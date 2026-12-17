@@ -1528,7 +1528,11 @@ fn settled_from_reply(reply: &WaitReply) -> (Settled, Option<CommandExit>) {
     (settled, exit)
 }
 
-pub(super) fn background_result(task_id: &str, reply: &WaitReply) -> (ExecStatus, ToolResult) {
+pub(super) fn background_result(
+    task_id: &str,
+    env: Option<&str>,
+    reply: &WaitReply,
+) -> (ExecStatus, ToolResult) {
     let (settled, exit) = settled_from_reply(reply);
     let (status, summary, name) = match reply.status {
         WaitStatus::Cancelled => (
@@ -1597,11 +1601,14 @@ pub(super) fn background_result(task_id: &str, reply: &WaitReply) -> (ExecStatus
     if let Some(path) = &settled.output_path {
         structured.insert("outputPath".into(), path.clone().into());
     }
+    if let Some(env) = env {
+        structured.insert("env".into(), env.into());
+    }
     insert_exit(&mut structured, exit.as_ref());
     let result = ToolResult {
         structured_content: Some(structured),
         is_error: (status != ExecStatus::Completed).then_some(true),
-        ..ToolResult::text(settled_content(&settled, Some(&note)))
+        ..ToolResult::text(settled_content(env, &settled, Some(&note)))
     };
     (status, result)
 }
@@ -1627,16 +1634,19 @@ fn exit_failure_summary(status: &CommandExit) -> String {
 }
 
 fn file_backed_content(
+    env: Option<&str>,
     path: &str,
     bytes: u64,
     truncated: bool,
     preview: &str,
     note: Option<&str>,
 ) -> String {
-    let mut lines = vec![
-        format!("Output saved to: {path}"),
-        format!("Output bytes: {bytes}"),
-    ];
+    let mut lines = Vec::new();
+    if let Some(env) = env {
+        lines.push(format!("Env: {env}"));
+    }
+    lines.push(format!("Output saved to: {path}"));
+    lines.push(format!("Output bytes: {bytes}"));
     if truncated {
         lines.push(format!(
             "Output file truncated at {OUTPUT_FILE_BYTE_LIMIT} bytes."
@@ -1657,9 +1667,10 @@ fn append_note(content: &str, note: Option<&str>) -> String {
     }
 }
 
-fn settled_content(settled: &Settled, note: Option<&str>) -> String {
+fn settled_content(env: Option<&str>, settled: &Settled, note: Option<&str>) -> String {
     match &settled.output_path {
         Some(path) => file_backed_content(
+            env,
             path,
             settled.output_bytes,
             settled.truncated,
@@ -1670,17 +1681,26 @@ fn settled_content(settled: &Settled, note: Option<&str>) -> String {
     }
 }
 
-fn running_content(reason: &str, task_id: &str, output_path: &str, preview: &str) -> String {
-    [
-        reason,
-        &format!("Task ID: {task_id}"),
-        &format!("Output: {output_path}"),
-        "Stop with exec_stop({\"taskId\":\"<Task ID>\"}); this is not a Collaboration agentId.",
-        "",
-        "Preview:",
-        preview,
-    ]
-    .join("\n")
+fn running_content(
+    env: Option<&str>,
+    reason: &str,
+    task_id: &str,
+    output_path: &str,
+    preview: &str,
+) -> String {
+    let mut lines = vec![reason.to_owned(), format!("Task ID: {task_id}")];
+    if let Some(env) = env {
+        lines.push(format!("Env: {env}"));
+    }
+    lines.push(format!("Output: {output_path}"));
+    lines.push(
+        "Stop with exec_stop({\"taskId\":\"<Task ID>\"}); this is not a Collaboration agentId."
+            .to_owned(),
+    );
+    lines.push(String::new());
+    lines.push("Preview:".to_owned());
+    lines.push(preview.to_owned());
+    lines.join("\n")
 }
 
 fn offload_failed(reason: &str) -> ToolResult {
@@ -1690,17 +1710,27 @@ fn offload_failed(reason: &str) -> ToolResult {
     )
 }
 
-pub(super) fn recovered_result(task_id: &str, output_path: &str) -> ToolResult {
-    ToolResult {
-        structured_content: Some(object(json!({
-            "type": "finished",
-            "status": "failed",
-            "taskId": task_id,
-            "outputPath": output_path,
-        }))),
-        ..ToolResult::error(format!(
+pub(super) fn recovered_result(env: Option<&str>, task_id: &str, output_path: &str) -> ToolResult {
+    let mut fields = object(json!({
+        "type": "finished",
+        "status": "failed",
+        "taskId": task_id,
+        "outputPath": output_path,
+    }));
+    if let Some(env) = env {
+        fields.insert("env".into(), env.into());
+    }
+    let message = match env {
+        Some(env) => format!(
+            "Env: {env}\nBackground task {task_id} did not survive a restart of its owner; its final result is unknown. Output so far: {output_path}."
+        ),
+        None => format!(
             "Background task {task_id} did not survive a restart of its owner; its final result is unknown. Output so far: {output_path}."
-        ))
+        ),
+    };
+    ToolResult {
+        structured_content: Some(fields),
+        ..ToolResult::error(message)
     }
 }
 
@@ -1863,10 +1893,14 @@ async fn run_process(
     let platform = &tools.platform;
     let host_task_id = spawn.task_id;
     let output_path = spawn.output_path.expect("a captured stdout names its path");
+    let local_env = tools
+        .show_env_attribution(&MountTarget::Local)
+        .then_some(crate::environment::LOCAL_TARGET);
     if run_in_background {
         return hand_off(
             platform,
             background,
+            local_env,
             call,
             context,
             request,
@@ -1893,6 +1927,7 @@ async fn run_process(
             return hand_off(
                 platform,
                 background,
+                local_env,
                 call,
                 context,
                 request,
@@ -1906,7 +1941,7 @@ async fn run_process(
         }
         Ok(reply) => reply,
         Err(HostPlatformError::Cancelled) => {
-            return cancel_foreground(platform, &host_task_id).await;
+            return cancel_foreground(platform, local_env, &host_task_id).await;
         }
         Err(error) => {
             stop_and_settle(platform, &host_task_id).await;
@@ -1916,11 +1951,12 @@ async fn run_process(
             ));
         }
     };
-    finish_foreground(platform, request, &host_task_id, reply).await
+    finish_foreground(platform, local_env, request, &host_task_id, reply).await
 }
 
 async fn finish_foreground(
     platform: &HostPlatform,
+    env: Option<&str>,
     request: &Call<'_>,
     host_task_id: &str,
     reply: WaitReply,
@@ -1937,12 +1973,12 @@ async fn finish_foreground(
     if let Some(TaskFailure::OutputWriteFailed { message }) = &settled.failure {
         let note = format!("exec output offload failed: {message}");
         let mut result = failed(note.clone(), "exec_output_offload_failed");
-        result.content = ToolContent::Text(settled_content(&settled, Some(&note)));
+        result.content = ToolContent::Text(settled_content(env, &settled, Some(&note)));
         return Ok((result, None));
     }
     if reply.status == WaitStatus::Cancelled {
         return Ok((
-            ToolResult::error(settled_content(&settled, Some("Command cancelled."))),
+            ToolResult::error(settled_content(env, &settled, Some("Command cancelled."))),
             None,
         ));
     }
@@ -1959,10 +1995,13 @@ async fn finish_foreground(
         if let Some(path) = &settled.output_path {
             fields["outputPath"] = path.clone().into();
         }
+        if let Some(env) = env {
+            fields["env"] = env.into();
+        }
         return Ok((
             ToolResult {
                 structured_content: Some(request.structured(fields)),
-                ..ToolResult::error(settled_content(&settled, Some("Command timed out.")))
+                ..ToolResult::error(settled_content(env, &settled, Some("Command timed out.")))
             },
             None,
         ));
@@ -1991,10 +2030,13 @@ async fn finish_foreground(
     if let Some(path) = &settled.output_path {
         fields.insert("outputPath".into(), path.clone().into());
     }
+    if let Some(env) = env {
+        fields.insert("env".into(), env.into());
+    }
     insert_exit(&mut fields, exit.as_ref());
     Ok((
         ToolResult {
-            content: ToolContent::Text(settled_content(&settled, note.as_deref())),
+            content: ToolContent::Text(settled_content(env, &settled, note.as_deref())),
             is_error: (!completed).then_some(true),
             structured_content: Some(request.structured(Value::Object(fields))),
             ..ToolResult::default()
@@ -2005,6 +2047,7 @@ async fn finish_foreground(
 
 async fn cancel_foreground(
     platform: &HostPlatform,
+    env: Option<&str>,
     host_task_id: &str,
 ) -> Result<(ToolResult, Option<CommandExit>), HostError> {
     let killed = platform
@@ -2029,7 +2072,7 @@ async fn cancel_foreground(
         ),
         (_, Some(reply)) => {
             let (settled, _) = settled_from_reply(&reply);
-            ToolResult::error(settled_content(&settled, Some("Command cancelled.")))
+            ToolResult::error(settled_content(env, &settled, Some("Command cancelled.")))
         }
         (_, None) => cancelled_result(),
     };
@@ -2048,6 +2091,7 @@ async fn cancel_foreground(
 async fn hand_off(
     platform: &HostPlatform,
     background: &Arc<BackgroundExec>,
+    env: Option<&str>,
     call: &ToolCall,
     context: &ToolExecutionContext,
     request: &Call<'_>,
@@ -2090,7 +2134,7 @@ async fn hand_off(
                 .collect(),
             title: request.title.map(String::from),
             output_path: retained.clone(),
-            env: None,
+            env: env.map(str::to_owned),
         })
         .await;
     let task_id = match started {
@@ -2123,6 +2167,9 @@ async fn hand_off(
         "timeoutMs": request.timeout_ms,
         "notification": "completion-will-be-sent",
     }));
+    if let Some(env) = env {
+        structured.insert("env".into(), env.into());
+    }
     structured.insert("taskId".into(), task_id.clone().into());
     structured.insert("chunkId".into(), task_id.clone().into());
     let reason = if immediate {
@@ -2137,7 +2184,13 @@ async fn hand_off(
     Ok((
         ToolResult {
             structured_content: Some(structured),
-            ..ToolResult::text(running_content(&reason, &task_id, output_path, &preview))
+            ..ToolResult::text(running_content(
+                env,
+                &reason,
+                &task_id,
+                output_path,
+                &preview,
+            ))
         },
         None,
     ))
@@ -2309,9 +2362,6 @@ async fn execute_remote(
         }
         Err(error) => return Ok(failed(error.to_string(), "remote_exec_failed")),
     };
-    let output_path = spawn
-        .output_path
-        .unwrap_or_else(|| format!("{host_task_id}.log"));
     let (mut result, exit) = if run_in_background {
         hand_off_remote(
             &remote,
@@ -2321,7 +2371,6 @@ async fn execute_remote(
             context,
             &request,
             &spawn.task_id,
-            &output_path,
             None,
             true,
             &cancel,
@@ -2348,14 +2397,15 @@ async fn execute_remote(
                     context,
                     &request,
                     &spawn.task_id,
-                    &output_path,
                     Some(reply),
                     false,
                     &cancel,
                 )
                 .await?
             }
-            Ok(reply) => finish_remote_foreground(&remote, &request, &spawn.task_id, reply).await,
+            Ok(reply) => {
+                finish_remote_foreground(&remote, target, &request, &spawn.task_id, reply).await
+            }
             Err(RemoteEnvError::Cancelled) => {
                 let _ = remote.kill(spawn.task_id.clone()).await;
                 let reply = remote
@@ -2372,7 +2422,11 @@ async fn execute_remote(
                 let res = match reply {
                     Some(reply) => {
                         let (settled, _) = settled_from_reply(&reply);
-                        ToolResult::error(settled_content(&settled, Some("Command cancelled.")))
+                        ToolResult::error(settled_content(
+                            Some(target.as_str()),
+                            &settled,
+                            Some("Command cancelled."),
+                        ))
                     }
                     None => cancelled_result(),
                 };
@@ -2397,10 +2451,12 @@ async fn execute_remote(
 
 async fn finish_remote_foreground(
     remote: &RemotePlatformClient,
+    target: &MountTarget,
     request: &Call<'_>,
     host_task_id: &str,
     reply: WaitReply,
 ) -> (ToolResult, Option<CommandExit>) {
+    let env = Some(target.as_str());
     let (settled, exit) = settled_from_reply(&reply);
     let _ = remote.settle(host_task_id.to_owned()).await;
     let completed = reply.status == WaitStatus::Exited
@@ -2409,12 +2465,12 @@ async fn finish_remote_foreground(
     if let Some(TaskFailure::OutputWriteFailed { message }) = &settled.failure {
         let note = format!("exec output offload failed: {message}");
         let mut result = failed(note.clone(), "exec_output_offload_failed");
-        result.content = ToolContent::Text(settled_content(&settled, Some(&note)));
+        result.content = ToolContent::Text(settled_content(env, &settled, Some(&note)));
         return (result, None);
     }
     if reply.status == WaitStatus::Cancelled {
         return (
-            ToolResult::error(settled_content(&settled, Some("Command cancelled."))),
+            ToolResult::error(settled_content(env, &settled, Some("Command cancelled."))),
             None,
         );
     }
@@ -2434,7 +2490,7 @@ async fn finish_remote_foreground(
         return (
             ToolResult {
                 structured_content: Some(request.structured(fields)),
-                ..ToolResult::error(settled_content(&settled, Some("Command timed out.")))
+                ..ToolResult::error(settled_content(env, &settled, Some("Command timed out.")))
             },
             None,
         );
@@ -2466,7 +2522,7 @@ async fn finish_remote_foreground(
     insert_exit(&mut fields, exit.as_ref());
     (
         ToolResult {
-            content: ToolContent::Text(settled_content(&settled, note.as_deref())),
+            content: ToolContent::Text(settled_content(env, &settled, note.as_deref())),
             is_error: (!completed).then_some(true),
             structured_content: Some(request.structured(Value::Object(fields))),
             ..ToolResult::default()
@@ -2487,7 +2543,6 @@ async fn hand_off_remote(
     context: &ToolExecutionContext,
     request: &Call<'_>,
     host_task_id: &str,
-    output_path: &str,
     reply: Option<WaitReply>,
     immediate: bool,
     cancel: &CancellationToken,
@@ -2565,7 +2620,13 @@ async fn hand_off_remote(
     Ok((
         ToolResult {
             structured_content: Some(structured),
-            ..ToolResult::text(running_content(&reason, &task_id, output_path, &preview))
+            ..ToolResult::text(running_content(
+                Some(target.as_str()),
+                &reason,
+                &task_id,
+                &retained,
+                &preview,
+            ))
         },
         None,
     ))

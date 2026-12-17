@@ -87,38 +87,11 @@ pub async fn mount_endpoint_plugins(
     ctx: &Ctx,
     config: &EndpointConfig,
 ) -> Result<MountedEndpoint, EndpointError> {
-    let mut files_plugin =
-        FileStoragePlugin::for_target(config.roots.clone(), config.target.clone());
-    if let Some(workspace) = config.roots.first() {
-        let boundary_home = config
-            .home
-            .as_ref()
-            .filter(|home| config.roots.iter().any(|root| home.starts_with(root)))
-            .cloned()
-            .unwrap_or_else(|| workspace.clone());
-        files_plugin = files_plugin.workspace_boundary(
-            dim_agent_capabilities::workspace_tools::FileToolBoundary {
-                workspace: workspace.clone(),
-                home: boundary_home,
-                write_roots: config.roots[1..].to_vec(),
-                read_only_roots: Vec::new(),
-            },
-        );
-    }
-    if let Some(home) = &config.home {
-        files_plugin = files_plugin.resolution_home(home.clone());
-    }
-    let files = ctx.plugin(files_plugin);
-    wait_fiber_active(&files, PLUGIN_WAIT_TIMEOUT).await?;
-
     let platform = ctx.plugin(HostPlatformPlugin::standalone(
         config.target.clone(),
         config.home.clone(),
     ));
-    if let Err(error) = wait_fiber_active(&platform, PLUGIN_WAIT_TIMEOUT).await {
-        let _ = files.dispose().await;
-        return Err(error);
-    }
+    wait_fiber_active(&platform, PLUGIN_WAIT_TIMEOUT).await?;
 
     #[derive(Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -139,10 +112,48 @@ pub async fn mount_endpoint_plugins(
         Ok(info) => info,
         Err(error) => {
             let _ = platform.dispose().await;
-            let _ = files.dispose().await;
             return Err(EndpointError::Runtime(error.to_string()));
         }
     };
+
+    let endpoint_home = config
+        .home
+        .clone()
+        .or_else(|| (!info.home.is_empty()).then(|| PathBuf::from(&info.home)));
+    let mut files_plugin =
+        FileStoragePlugin::for_target(config.roots.clone(), config.target.clone());
+    if let Some(workspace) = config.roots.first() {
+        let boundary_home = config
+            .home
+            .as_ref()
+            .filter(|home| config.roots.iter().any(|root| home.starts_with(root)))
+            .cloned()
+            .unwrap_or_else(|| workspace.clone());
+        let read_only_roots = match &endpoint_home {
+            Some(home) if home.is_absolute() => {
+                let dim_dir = home.join(".dim");
+                vec![dim_dir.join("exec"), dim_dir.join("session-files")]
+            }
+            _ => Vec::new(),
+        };
+        files_plugin = files_plugin.workspace_boundary(
+            dim_agent_capabilities::workspace_tools::FileToolBoundary {
+                workspace: workspace.clone(),
+                home: boundary_home,
+                write_roots: config.roots[1..].to_vec(),
+                read_only_roots,
+            },
+        );
+    }
+    if let Some(home) = &endpoint_home {
+        files_plugin = files_plugin.resolution_home(home.clone());
+    }
+    let files = ctx.plugin(files_plugin);
+    if let Err(error) = wait_fiber_active(&files, PLUGIN_WAIT_TIMEOUT).await {
+        let _ = platform.dispose().await;
+        return Err(error);
+    }
+
     let manifest_data = EnvironmentManifest {
         target: config.target.as_str().to_owned(),
         os: info.os,
@@ -157,8 +168,8 @@ pub async fn mount_endpoint_plugins(
     };
     let manifest = ctx.plugin(EnvManifestPlugin::new(config.target.clone(), manifest_data));
     if let Err(error) = wait_fiber_active(&manifest, PLUGIN_WAIT_TIMEOUT).await {
-        let _ = platform.dispose().await;
         let _ = files.dispose().await;
+        let _ = platform.dispose().await;
         return Err(error);
     }
 

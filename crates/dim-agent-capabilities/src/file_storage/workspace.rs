@@ -140,6 +140,26 @@ pub struct MentionsReply {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StageSessionFileRequest {
+    pub session_id: String,
+    pub key: String,
+    pub name: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StageSessionFileReply {
+    pub path: String,
+    pub bytes: u64,
+}
+
+pub const MAX_STAGED_SESSION_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STAGE_SEGMENT_BYTES: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceBoundary {
     pub workspace: String,
     pub home: String,
@@ -1001,4 +1021,230 @@ pub(crate) fn identity(file: &File) -> io::Result<(u64, u64)> {
         u64::from(info.dwVolumeSerialNumber),
         (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
     ))
+}
+
+fn valid_stage_segment(value: &str) -> bool {
+    (1..=MAX_STAGE_SEGMENT_BYTES).contains(&value.len())
+        && !value.starts_with('.')
+        && !value.contains("..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn ensure_private_directory(parent: &Path, segment: &str) -> Result<PathBuf, FileError> {
+    let dir = parent.join(segment);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(FileError::rejected(
+                    "symlink_not_supported",
+                    format!("refusing to traverse symlink directory: {}", dir.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(FileError::invalid(format!(
+                    "expected directory at {}",
+                    dir.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(&dir)?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(FileError::rejected(
+                            "symlink_not_supported",
+                            format!("refusing to traverse non-directory: {}", dir.display()),
+                        ));
+                    }
+                }
+                Err(create_err) => return Err(FileError::from(create_err)),
+            }
+        }
+        Err(error) => return Err(FileError::from(error)),
+    }
+    Ok(dir)
+}
+
+struct StagedTempGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagedTempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for StagedTempGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) async fn stage_session_file_op<F>(
+    storage: &FileStorage,
+    request: StageSessionFileRequest,
+    source: F,
+    cancel: CancellationToken,
+) -> Result<StageSessionFileReply, FileError>
+where
+    F: Fn() -> rutis::host::BoxFuture<'static, Result<Option<super::Bytes>, FileError>>,
+{
+    if cancel.is_cancelled() {
+        return Err(FileError::cancelled());
+    }
+    if !valid_stage_segment(&request.session_id) {
+        return Err(FileError::invalid("invalid sessionId for staged file"));
+    }
+    if !valid_stage_segment(&request.key) {
+        return Err(FileError::invalid("invalid key for staged file"));
+    }
+    if !valid_stage_segment(&request.name) {
+        return Err(FileError::invalid("invalid file name for staged file"));
+    }
+    let home = effective_resolution_home(storage).await;
+    let base_root = if home.as_os_str().is_empty() {
+        std::env::temp_dir()
+    } else {
+        home
+    };
+    let session_id = request.session_id.clone();
+    let key = request.key.clone();
+    let dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, FileError> {
+        let base_root = std::fs::canonicalize(&base_root)?;
+        let dim_dir = ensure_private_directory(&base_root, ".dim")?;
+        let files_dir = ensure_private_directory(&dim_dir, "session-files")?;
+        let session_dir = ensure_private_directory(&files_dir, &session_id)?;
+        let key_dir = ensure_private_directory(&session_dir, &key)?;
+        Ok(std::fs::canonicalize(&key_dir)?)
+    })
+    .await??;
+
+    let temp_path = dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
+    let create_path = temp_path.clone();
+    let mut temp_file = tokio::task::spawn_blocking(move || -> Result<File, FileError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        Ok(options.open(&create_path)?)
+    })
+    .await??;
+    let mut guard = StagedTempGuard::new(temp_path.clone());
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(FileError::cancelled());
+        }
+        let chunk = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(FileError::cancelled()),
+            next = source() => next?,
+        };
+        let Some(encoded) = chunk else {
+            break;
+        };
+        let decoded = encoded.decode()?;
+        if decoded.is_empty() {
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(decoded.len() as u64);
+        if total_bytes > MAX_STAGED_SESSION_FILE_BYTES {
+            return Err(FileError::too_large(format!(
+                "staged session file exceeds {MAX_STAGED_SESSION_FILE_BYTES} bytes"
+            )));
+        }
+        let write_result = tokio::task::spawn_blocking(move || -> Result<File, FileError> {
+            use std::io::Write;
+            temp_file.write_all(&decoded)?;
+            Ok(temp_file)
+        })
+        .await??;
+        temp_file = write_result;
+    }
+
+    if cancel.is_cancelled() {
+        return Err(FileError::cancelled());
+    }
+
+    let read_only = request.read_only;
+    let final_path = dir.join(&request.name);
+    let move_src = temp_path.clone();
+    let move_dst = final_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), FileError> {
+        temp_file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if read_only { 0o400 } else { 0o600 };
+            temp_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(windows)]
+        if read_only {
+            let mut perms = temp_file.metadata()?.permissions();
+            perms.set_readonly(true);
+            temp_file.set_permissions(perms)?;
+        }
+        drop(temp_file);
+        match std::fs::symlink_metadata(&move_dst) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(FileError::rejected(
+                        "symlink_not_supported",
+                        format!("refusing to replace symlink: {}", move_dst.display()),
+                    ));
+                }
+                if meta.is_dir() {
+                    return Err(FileError::rejected(
+                        "is_directory",
+                        format!("refusing to replace directory: {}", move_dst.display()),
+                    ));
+                }
+                #[cfg(windows)]
+                {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = std::fs::set_permissions(&move_dst, perms);
+                    }
+                    let _ = std::fs::remove_file(&move_dst);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(FileError::from(error)),
+        }
+        std::fs::rename(&move_src, &move_dst)?;
+        Ok(())
+    })
+    .await??;
+
+    guard.disarm();
+    let path = final_path
+        .to_str()
+        .ok_or_else(|| FileError::invalid("staged session file path is not UTF-8"))?
+        .to_owned();
+    Ok(StageSessionFileReply {
+        path,
+        bytes: total_bytes,
+    })
 }

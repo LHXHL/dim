@@ -1519,6 +1519,7 @@ fn every_call_ending_is_folded_onto_its_one_line() {
         description: "run the tests".into(),
         title: None,
         output_path: "out.txt".into(),
+        env: None,
     }));
     recorded.push(results(
         "t1",

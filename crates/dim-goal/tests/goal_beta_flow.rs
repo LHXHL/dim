@@ -715,6 +715,7 @@ async fn beta_7_a_started_creation_is_not_repeated() {
             description: "probe".into(),
             title: None,
             output_path: "/dev/null".into(),
+            env: None,
         }),
     );
     harness.goal_view().await;

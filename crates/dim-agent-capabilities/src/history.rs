@@ -244,6 +244,7 @@ pub struct HistoryEntry {
     pub operator: bool,
     pub web_search: Option<bool>,
     pub id: String,
+    pub input_id: Option<String>,
     pub message: Arc<Message>,
     pub tool_context: bool,
     pub baseline: Arc<[ContextBaselineEntry]>,
@@ -945,6 +946,7 @@ enum BaselineChange {
 pub(crate) struct ProjectionEntry {
     operator: bool,
     pub(crate) id: String,
+    input_id: Option<String>,
     pub(crate) message: Arc<Message>,
     web_search: Option<bool>,
     state: Option<BaselineChange>,
@@ -952,6 +954,7 @@ pub(crate) struct ProjectionEntry {
 
 pub(crate) fn render_input<'a>(
     consumed_id: &'a str,
+    input_id: &'a str,
     input: &'a InputMessageData,
 ) -> impl Iterator<Item = ProjectionEntry> + 'a {
     input
@@ -964,6 +967,7 @@ pub(crate) fn render_input<'a>(
             ProjectionEntry {
                 operator: false,
                 id: format!("{consumed_id}:block:{index}"),
+                input_id: Some(input_id.to_owned()),
                 web_search: None,
                 state: key.as_ref().map(|key| {
                     if *retire {
@@ -982,6 +986,7 @@ pub(crate) fn render_input<'a>(
         .chain(input.user.as_ref().map(move |user| ProjectionEntry {
             operator: true,
             id: consumed_id.to_owned(),
+            input_id: Some(input_id.to_owned()),
             message: Arc::new(user_message(user)),
             web_search: input.web_search,
             state: None,
@@ -1147,7 +1152,7 @@ fn replay(
                         data.input_id
                     )
                 })?;
-                for projection in render_input(&event.id, &input) {
+                for projection in render_input(&event.id, &data.input_id, &input) {
                     apply(&mut history, &mut delivered_state, projection);
                 }
             }
@@ -1761,6 +1766,7 @@ fn entry(
         operator: false,
         web_search: None,
         id,
+        input_id: None,
         message,
         tool_context,
         baseline,
@@ -1803,6 +1809,7 @@ fn apply(
         baseline(delivered_state),
     );
     entry.operator = projection.operator;
+    entry.input_id = projection.input_id;
     entry.web_search = projection.web_search;
     history.push(entry);
 }

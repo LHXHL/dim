@@ -23,7 +23,8 @@ pub use service::{
     Written,
 };
 pub use workspace::{
-    DirectoryIdentity, MentionCandidate, MentionsReply, MentionsRequest, WorkspaceBoundary,
+    DirectoryIdentity, MAX_STAGED_SESSION_FILE_BYTES, MentionCandidate, MentionsReply,
+    MentionsRequest, StageSessionFileReply, StageSessionFileRequest, WorkspaceBoundary,
     WorkspaceEditRequest, WorkspaceResolveReply, WorkspaceResolveRequest,
     WorkspaceResolveRootInput, WorkspaceResolveRootReply, WorkspaceToolRequest,
     WorkspaceWriteRequest, WorktreeCandidate,

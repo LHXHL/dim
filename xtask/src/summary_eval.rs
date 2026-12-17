@@ -708,6 +708,7 @@ impl PreparedStep {
                 operator: message.role == Role::User,
                 web_search: None,
                 id: format!("m{index}"),
+                input_id: None,
                 message: Arc::new(message.clone()),
                 tool_context: message.role == Role::ToolResult,
                 baseline: Arc::from([]),

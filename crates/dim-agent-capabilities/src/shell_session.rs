@@ -790,16 +790,43 @@ impl ShellSession {
                             as usize;
                     }
                 }
-                text.push_str(&format!(
-                    "Task {} still occupies the shell. The command was not executed; resend it after the task ends.\nTask ID: {}\nOutput: {}",
-                    task_id,
-                    task_id,
-                    output_path.display()
-                ));
+                if let Some(env) = self.env_label() {
+                    text.push_str(&format!(
+                        "Task {} still occupies the shell. The command was not executed; resend it after the task ends.\nTask ID: {}\nEnv: {}\nOutput: {}",
+                        task_id,
+                        task_id,
+                        env,
+                        output_path.display()
+                    ));
+                } else {
+                    text.push_str(&format!(
+                        "Task {} still occupies the shell. The command was not executed; resend it after the task ends.\nTask ID: {}\nOutput: {}",
+                        task_id,
+                        task_id,
+                        output_path.display()
+                    ));
+                }
                 Some(Ok(ToolResult::text(text)))
             }
             Err(error) => Some(Err(occupancy_error(&task_id, error))),
         }
+    }
+
+    fn env_label(&self) -> Option<String> {
+        if let Some(env) = self.host.env_name() {
+            return Some(env);
+        }
+        let show_local = self
+            .env_routing
+            .as_ref()
+            .is_some_and(|(ctx, key, fallback)| {
+                let envs = key
+                    .as_ref()
+                    .and_then(|key| ctx.get_at(key))
+                    .unwrap_or_else(|| fallback.clone());
+                !envs.get().snapshot().is_local_only()
+            });
+        show_local.then(|| crate::environment::LOCAL_TARGET.to_owned())
     }
 
     async fn clear_occupancy(&self, task_id: &str) {
@@ -1448,7 +1475,7 @@ impl ShellSession {
                 description: describe(command),
                 title: title.map(str::to_owned),
                 output_path: output_path.to_string_lossy().into_owned(),
-                env: self.host.env_name(),
+                env: self.env_label(),
             })
             .await
             .map_err(|error| match error {
@@ -1469,16 +1496,28 @@ impl ShellSession {
         if omitted {
             text.push_str("[Output truncated]\n");
         }
-        text.push_str(&format!(
-            "Command is still running and occupies the shell.\nTask ID: {started}\nOutput: {}",
-            output_path.display()
-        ));
+        let env = self.env_label();
+        if let Some(env_name) = &env {
+            text.push_str(&format!(
+                "Command is still running and occupies the shell.\nTask ID: {started}\nEnv: {env_name}\nOutput: {}",
+                output_path.display()
+            ));
+        } else {
+            text.push_str(&format!(
+                "Command is still running and occupies the shell.\nTask ID: {started}\nOutput: {}",
+                output_path.display()
+            ));
+        }
         let mut result = ToolResult::text(text);
-        result.structured_content = Some(structured(json!({
+        let mut fields = structured(json!({
             "type": "started",
             "taskId": started,
             "outputPath": output_path.to_string_lossy(),
-        })));
+        }));
+        if let Some(env_name) = env {
+            fields.insert("env".into(), env_name.into());
+        }
+        result.structured_content = Some(fields);
         Ok(result)
     }
 
@@ -1552,26 +1591,37 @@ impl ShellSession {
                 description,
                 title: title.map(str::to_owned),
                 output_path: output_path_text,
-                env: self.host.env_name(),
+                env: self.env_label(),
             })
             .await
             .map_err(|error| match error {
                 AdoptError::Closing => "shell session closed".to_owned(),
                 AdoptError::Timeline { reason } => reason,
             })?;
-        let mut text = format!(
-            "Background command started.\nTask ID: {started}\nOutput: {}",
-            output_path.display()
-        );
+        let env = self.env_label();
+        let mut text = match &env {
+            Some(env_name) => format!(
+                "Background command started.\nTask ID: {started}\nEnv: {env_name}\nOutput: {}",
+                output_path.display()
+            ),
+            None => format!(
+                "Background command started.\nTask ID: {started}\nOutput: {}",
+                output_path.display()
+            ),
+        };
         if let Some((_, error_path)) = &pwsh_paths {
             text.push_str(&format!("\nStandard error: {}", error_path.display()));
         }
         let mut result = ToolResult::text(text);
-        result.structured_content = Some(structured(json!({
+        let mut fields = structured(json!({
             "type": "started",
             "taskId": started,
             "outputPath": output_path.to_string_lossy(),
-        })));
+        }));
+        if let Some(env_name) = env {
+            fields.insert("env".into(), env_name.into());
+        }
+        result.structured_content = Some(fields);
         Ok(ran(result, command, None))
     }
 

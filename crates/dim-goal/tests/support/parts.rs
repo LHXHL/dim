@@ -1683,6 +1683,7 @@ impl Env {
                 description: "background work".into(),
                 title: None,
                 output_path: "/dev/null".into(),
+                env: None,
             }),
         )
     }

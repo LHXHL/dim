@@ -145,6 +145,10 @@ impl WorkspaceTools {
             .unwrap_or_else(|| self.fallback_environments.clone())
     }
 
+    pub(crate) fn show_env_attribution(&self, target: &crate::environment::MountTarget) -> bool {
+        !target.is_local() || !self.environments().get().snapshot().is_local_only()
+    }
+
     pub(crate) fn resolve_env_checked(
         &self,
         input: &JsonObject,
@@ -222,37 +226,32 @@ impl WorkspaceTools {
                         Ok(resolved) => resolved,
                         Err(denied) => return Ok(*denied),
                     };
-                if resolved.target.is_local() {
-                    self.files
-                        .execute_for_env(
-                            &resolved.target,
-                            std::path::Path::new(&resolved.cwd),
-                            None,
-                            &call,
-                            &reads,
-                            combined.clone(),
-                        )
-                        .await
+                let show_env = self.show_env_attribution(&resolved.target);
+                let remote_host = if resolved.target.is_local() {
+                    None
                 } else {
                     match crate::environment::RemoteFsClient::resolve(&self.ctx, &resolved.target) {
-                        Ok(client) => {
-                            self.files
-                                .execute_for_env(
-                                    &resolved.target,
-                                    std::path::Path::new(&resolved.cwd),
-                                    Some(files::FsHost::Remote(client)),
-                                    &call,
-                                    &reads,
-                                    combined.clone(),
-                                )
-                                .await
-                        }
+                        Ok(client) => Some(files::FsHost::Remote(client)),
                         Err(crate::environment::RemoteEnvError::Offline { target }) => {
-                            Ok(files::env_offline_result(&target))
+                            return Ok(files::env_offline_result(&target));
                         }
-                        Err(error) => Err(HostError::failed(error.to_string())),
+                        Err(error) => return Err(HostError::failed(error.to_string())),
                     }
-                }
+                };
+                self.files
+                    .execute_for_env(
+                        files::FileExecutionEnv {
+                            target: &resolved.target,
+                            cwd: std::path::Path::new(&resolved.cwd),
+                            remote_host,
+                            session_id: &self.session_id,
+                            show_env,
+                        },
+                        &call,
+                        &reads,
+                        combined.clone(),
+                    )
+                    .await
             } else {
                 Ok(ToolResult::error(format!("Unknown tool: {}", call.name)))
             }

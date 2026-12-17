@@ -2047,6 +2047,7 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
             description: task_id.into(),
             title: None,
             output_path: output_path.into(),
+            env: None,
         })
     };
     let lost = stored(
@@ -2422,6 +2423,7 @@ async fn an_end_after_the_branch_close_interrupt_does_not_wake() {
                 description: "exec-late".into(),
                 title: None,
                 output_path: "/tmp/exec-late.log".into(),
+                env: None,
             }),
             EventKind::StopInterrupt(StopInterruptData {
                 reason: "branch closed".into(),
@@ -3816,6 +3818,7 @@ async fn a_failed_recovery_wake_faults_the_session_and_is_posted_once_on_retry()
                             .join("owed.log")
                             .to_string_lossy()
                             .into_owned(),
+                        env: None,
                     }),
                     EventKind::ExecEnded(ExecEndedData {
                         task_id: "owed-task".into(),

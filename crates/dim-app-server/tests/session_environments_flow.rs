@@ -269,12 +269,21 @@ async fn mount_remote_with_roots(
     name: &str,
     roots: Vec<PathBuf>,
 ) -> (FiberView, tokio::task::JoinHandle<()>) {
-    let (kernel_ch, remote_ch) = memory::pair();
     let remote_home = roots
         .first()
         .and_then(|root| root.parent().map(Path::to_path_buf))
         .or_else(|| roots.first().cloned())
         .unwrap_or_else(|| PathBuf::from("/"));
+    mount_remote_with_home(server, name, roots, remote_home).await
+}
+
+async fn mount_remote_with_home(
+    server: &RunningServer,
+    name: &str,
+    roots: Vec<PathBuf>,
+    remote_home: PathBuf,
+) -> (FiberView, tokio::task::JoinHandle<()>) {
+    let (kernel_ch, remote_ch) = memory::pair();
     let config = EndpointConfig::remote(name, roots, Some(remote_home)).expect("valid endpoint");
     let task = tokio::spawn(async move {
         serve_channel(config, remote_ch)
@@ -2996,6 +3005,831 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
     assert_eq!(
         events_after_detach, events_after,
         "availability notices must not write to Timeline"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_tool_outputs_offload_attribute_page_and_enforce_owned_permissions() {
+    let home = Home::new();
+    let remote_a_home = home.0.join("remote-a-home");
+    let remote_a_work = remote_a_home.join("work");
+    std::fs::create_dir_all(&remote_a_work).unwrap();
+    let padding = "x".repeat(980);
+    let mut huge = String::with_capacity(18_000 * 1024);
+    for line in 1..=18_000 {
+        huge.push_str(&format!("remote-huge-line-{line:04}-{padding}\n"));
+    }
+    assert!(
+        huge.len() as u64 > dim_agent_capabilities::file_storage::MAX_STAGED_SESSION_FILE_BYTES
+    );
+    std::fs::write(remote_a_work.join("huge.txt"), &huge).unwrap();
+
+    let (model, requests) =
+        CapturingScriptedModel::new(vec![vec![("read", json!({"path": "huge.txt"}))], vec![]]);
+    let server = launch_server(&home, model.clone(), false).await;
+    let (view_a, task_a) = mount_remote_with_home(
+        &server,
+        "worker-a",
+        vec![remote_a_work.clone()],
+        remote_a_home.clone(),
+    )
+    .await;
+    let mut client = Client::connect(&server).await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "envs": ["worker-a"],
+                "permissionPolicy": {
+                    "preset": "workspace-write",
+                    "allowedTools": ["exec"]
+                }
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+
+    run_turn(&mut client, &session_id, "read huge remote file").await;
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(!results[0].1, "{:?}", results[0]);
+    assert!(
+        results[0].2.contains("Env: worker-a") && results[0].2.contains("Full output:"),
+        "{:?}",
+        results[0]
+    );
+    let read_structured = results[0].3.as_ref().expect("read structuredContent");
+    assert_eq!(read_structured["env"], "worker-a", "{read_structured}");
+    let read_output_path = read_structured["outputPath"]
+        .as_str()
+        .expect("read offload outputPath")
+        .to_owned();
+    let expected_remote_files = remote_a_home.join(".dim").join("session-files");
+    assert!(
+        Path::new(&read_output_path).starts_with(&expected_remote_files),
+        "remote read offload must live under worker-a home, got {read_output_path}"
+    );
+    assert!(
+        !home.0.join("outputs").exists()
+            || std::fs::read_dir(home.0.join("outputs"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "App Server local outputs directory must remain empty for remote read offload"
+    );
+
+    model.push_turn(vec![
+        vec![
+            (
+                "read",
+                json!({
+                    "path": read_output_path,
+                    "env": "worker-a",
+                    "offset": 1,
+                    "limit": 5
+                }),
+            ),
+            (
+                "write",
+                json!({
+                    "path": read_output_path,
+                    "env": "worker-a",
+                    "content": "tampered"
+                }),
+            ),
+            (
+                "exec",
+                json!({
+                    "command": "sh -c 'i=0; while [ $i -lt 700 ]; do printf \"exec-line-%04d-0123456789abcdef0123456789abcdef\\n\" \"$i\"; i=$((i+1)); done'"
+                }),
+            ),
+        ],
+        vec![],
+    ]);
+    run_turn(
+        &mut client,
+        &session_id,
+        "verify read offload and large exec",
+    )
+    .await;
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert!(
+        !results[1].1 && results[1].2.contains("remote-huge-line-0001"),
+        "reading remote read-offload must succeed without approval: {:?}",
+        results[1]
+    );
+    assert!(
+        results[2].1 && results[2].2.contains("session-owned"),
+        "writing to remote read-offload must be denied as session-owned: {:?}",
+        results[2]
+    );
+    assert!(!results[3].1, "{:?}", results[3]);
+    assert!(
+        results[3].2.contains("Env: worker-a") && results[3].2.contains("Output saved to:"),
+        "large remote exec output must carry Env attribution: {:?}",
+        results[3]
+    );
+    let exec_structured = results[3].3.as_ref().expect("exec structuredContent");
+    assert_eq!(exec_structured["env"], "worker-a", "{exec_structured}");
+    let exec_output_path = exec_structured["outputPath"]
+        .as_str()
+        .expect("exec outputPath")
+        .to_owned();
+    let expected_remote_exec = remote_a_home.join(".dim").join("exec");
+    assert!(
+        Path::new(&exec_output_path).starts_with(&expected_remote_exec),
+        "remote exec output must live under worker-a home, got {exec_output_path}"
+    );
+
+    model.push_turn(vec![
+        vec![
+            (
+                "read",
+                json!({
+                    "path": exec_output_path,
+                    "env": "worker-a",
+                    "offset": 1,
+                    "limit": 5
+                }),
+            ),
+            (
+                "write",
+                json!({
+                    "path": exec_output_path,
+                    "env": "worker-a",
+                    "content": "tampered"
+                }),
+            ),
+            (
+                "exec",
+                json!({
+                    "command": "sleep 0.2 && printf 'bg-line-1\\nbg-line-2\\nbg-line-3\\n'",
+                    "runInBackground": true
+                }),
+            ),
+        ],
+        vec![],
+    ]);
+    run_turn(&mut client, &session_id, "verify exec owned and background").await;
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 7, "{results:?}");
+    assert!(
+        !results[4].1 && results[4].2.contains("exec-line-0000"),
+        "reading remote exec output must succeed without approval: {:?}",
+        results[4]
+    );
+    assert!(
+        results[5].1 && results[5].2.contains("session-owned"),
+        "writing to remote exec output must be denied as session-owned: {:?}",
+        results[5]
+    );
+    assert!(
+        !results[6].1 && results[6].2.contains("Env: worker-a"),
+        "background remote exec handle must carry Env attribution: {:?}",
+        results[6]
+    );
+    let bg_task_id = results[6]
+        .3
+        .as_ref()
+        .and_then(|fields| fields["taskId"].as_str())
+        .expect("background taskId")
+        .to_owned();
+    assert_eq!(results[6].3.as_ref().unwrap()["env"], "worker-a");
+
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let current_events = chain_events(&live_session(&server, &session_id), "main", ..)
+            .await
+            .unwrap();
+        let bg_ended = current_events.iter().any(|event| {
+            matches!(
+                &event.kind,
+                EventKind::ExecEnded(data) if data.task_id == bg_task_id
+            )
+        });
+        let wake_seen = {
+            let captured = requests.lock().unwrap();
+            captured.iter().any(|req| {
+                let serialized = serde_json::to_string(&**req).unwrap();
+                serialized.contains("<dim-notification") && serialized.contains(&bg_task_id)
+            })
+        };
+        if bg_ended && wake_seen {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for remote background exec wake"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let started_env = events.iter().find_map(|event| match &event.kind {
+        EventKind::ExecStarted(data) if data.task_id == bg_task_id => data.env.clone(),
+        _ => None,
+    });
+    assert_eq!(
+        started_env.as_deref(),
+        Some("worker-a"),
+        "ExecStartedData.env must persist remote target"
+    );
+
+    let wake_request_json = {
+        let captured = requests.lock().unwrap();
+        captured
+            .iter()
+            .rev()
+            .map(|req| serde_json::to_string(&**req).unwrap())
+            .find(|text| text.contains("<dim-notification") && text.contains(&bg_task_id))
+            .expect("captured wake request")
+    };
+    assert!(
+        wake_request_json.contains("env=\\\"worker-a\\\"")
+            && wake_request_json.contains("Env: worker-a")
+            && wake_request_json.contains("Output: "),
+        "wake notification must attribute env and output path: {wake_request_json}"
+    );
+
+    let page = client
+        .rpc(
+            "session.exec.output.page",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "taskId": bg_task_id,
+                "cursor": 0,
+                "limit": 4096
+            }),
+        )
+        .await;
+    assert!(page.get("error").is_none(), "{page}");
+    assert_eq!(
+        page["result"]["text"], "bg-line-1\nbg-line-2\nbg-line-3\n",
+        "{page}"
+    );
+
+    drop(client);
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (restarted_model, _) = CapturingScriptedModel::new(vec![
+        vec![
+            (
+                "read",
+                json!({
+                    "path": read_output_path,
+                    "env": "worker-a",
+                    "offset": 1,
+                    "limit": 3
+                }),
+            ),
+            (
+                "write",
+                json!({
+                    "path": read_output_path,
+                    "env": "worker-a",
+                    "content": "tamper-after-restart"
+                }),
+            ),
+        ],
+        vec![],
+    ]);
+    let server = launch_server(&home, restarted_model, false).await;
+    let (view_a, task_a) =
+        mount_remote_with_home(&server, "worker-a", vec![remote_a_work], remote_a_home).await;
+    let mut client = Client::connect(&server).await;
+
+    run_turn(
+        &mut client,
+        &session_id,
+        "verify owned parity after restart",
+    )
+    .await;
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    let tail = &results[results.len() - 2..];
+    assert!(
+        !tail[0].1 && tail[0].2.contains("remote-huge-line-0001"),
+        "manifest-home fallback must allow reading remote session-owned file after restart: {:?}",
+        tail[0]
+    );
+    assert!(
+        tail[1].1 && tail[1].2.contains("session-owned"),
+        "manifest-home fallback must deny writing remote session-owned file after restart: {:?}",
+        tail[1]
+    );
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_session_files_auto_stage_rewrite_and_never_leak_local_paths() {
+    let home = Home::new();
+    let remote_a_home = home.0.join("remote-a-home");
+    let remote_a_work = remote_a_home.join("work");
+    let remote_b_home = home.0.join("remote-b-home");
+    let remote_b_work = remote_b_home.join("work");
+    std::fs::create_dir_all(&remote_a_work).unwrap();
+    std::fs::create_dir_all(&remote_b_work).unwrap();
+
+    let (model, requests) = CapturingScriptedModel::new(vec![vec![]]);
+    let server = launch_server(&home, model.clone(), false).await;
+    let (view_a, task_a) = mount_remote_with_home(
+        &server,
+        "worker-a",
+        vec![remote_a_work],
+        remote_a_home.clone(),
+    )
+    .await;
+    let (view_b, task_b) = mount_remote_with_home(
+        &server,
+        "worker-b",
+        vec![remote_b_work],
+        remote_b_home.clone(),
+    )
+    .await;
+    let mut client = Client::connect(&server).await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "envs": ["worker-a"],
+                "permissionPolicy": {"preset": "workspace-write"}
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+
+    let paste_content = "secret-paste-line-1\nsecret-paste-line-2\n";
+    let put_paste = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": session_id, "text": paste_content}),
+        )
+        .await;
+    assert!(put_paste.get("error").is_none(), "{put_paste}");
+    let paste_id = put_paste["result"]["attachmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let paste_local_path = put_paste["result"]["path"].as_str().unwrap().to_owned();
+
+    let binary_payload: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF, 0x01, 0x02, 0xFE];
+    let session_files = server
+        .service::<dim_agent_capabilities::host::SessionFiles>()
+        .expect("SessionFiles service");
+    let stored_blob = session_files
+        .0
+        .put(
+            session_id.clone(),
+            "blob.bin".into(),
+            binary_payload.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("store binary session file");
+
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "user": {
+                    "content": [
+                        {"type": "text", "text": "inspect attachments"},
+                        {
+                            "type": "attachment",
+                            "fileId": paste_id,
+                            "name": "paste.txt",
+                            "bytes": paste_content.len(),
+                            "text": format!("[Pasted text: {paste_local_path} (2 lines)]")
+                        },
+                        {
+                            "type": "attachment",
+                            "fileId": stored_blob.file_id,
+                            "name": "blob.bin",
+                            "bytes": binary_payload.len(),
+                            "text": format!("[Attached file: {}]", stored_blob.path.display())
+                        }
+                    ]
+                }
+            }),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+
+    let first_request_json = {
+        let captured = requests.lock().unwrap();
+        serde_json::to_string(&*captured[0]).unwrap()
+    };
+    let expected_a_stage_root = remote_a_home
+        .join(".dim")
+        .join("session-files")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        first_request_json.contains("env: worker-a")
+            && first_request_json.contains(&paste_id)
+            && first_request_json.contains(&stored_blob.file_id)
+            && first_request_json.contains(&expected_a_stage_root),
+        "projected request must stage attachments onto worker-a: {first_request_json}"
+    );
+    assert!(
+        !first_request_json.contains(&paste_local_path)
+            && !first_request_json.contains(stored_blob.path.to_str().unwrap()),
+        "remote-only session must never leak App Server local paths: {first_request_json}"
+    );
+
+    let staged_paste_path = remote_a_home
+        .join(".dim")
+        .join("session-files")
+        .join(&session_id)
+        .join(&paste_id)
+        .join("paste.txt");
+    let staged_blob_path = remote_a_home
+        .join(".dim")
+        .join("session-files")
+        .join(&session_id)
+        .join(&stored_blob.file_id)
+        .join("blob.bin");
+    assert_eq!(
+        std::fs::read_to_string(&staged_paste_path).unwrap(),
+        paste_content
+    );
+    assert_eq!(std::fs::read(&staged_blob_path).unwrap(), binary_payload);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&staged_blob_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+    }
+
+    model.push_turn(vec![
+        vec![
+            ("read", json!({"path": staged_paste_path.to_str().unwrap()})),
+            (
+                "write",
+                json!({
+                    "path": staged_paste_path.to_str().unwrap(),
+                    "content": "overwrite-staged"
+                }),
+            ),
+        ],
+        vec![],
+    ]);
+    run_turn(&mut client, &session_id, "read staged attachment").await;
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(
+        !results[0].1 && results[0].2.contains("secret-paste-line-1"),
+        "staged session file must be readable without approval: {:?}",
+        results[0]
+    );
+    assert!(
+        results[1].1 && results[1].2.contains("session-owned"),
+        "staged session file must deny writes as session-owned: {:?}",
+        results[1]
+    );
+
+    let overflow_payload = b"{\"event\":\"from-hub\"}".to_vec();
+    let stored_event = session_files
+        .0
+        .put(
+            session_id.clone(),
+            "event.json".into(),
+            overflow_payload.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("store overflow event file");
+    let event_local_path = stored_event.path.to_str().unwrap().to_owned();
+    live_session(&server, &session_id)
+        .line("main")
+        .unwrap()
+        .context()
+        .input(dim_agent_types::InputMessageData {
+            blocks: vec![dim_agent_types::InputBlock::Raw {
+                text: format!(
+                    "<dim-event source=\"hub\" type=\"alert\" file=\"{event_local_path}\" bytes=\"{}\"/>",
+                    overflow_payload.len()
+                ),
+                key: None,
+                retire: false,
+            }],
+            user: Some(dim_agent_types::UserInput {
+                content: vec![dim_agent_types::ContentBlock::Text {
+                    text: "handle hub event".into(),
+                }],
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+
+    let event_request_json = {
+        let captured = requests.lock().unwrap();
+        serde_json::to_string(&**captured.last().unwrap()).unwrap()
+    };
+    let staged_event_path = remote_a_home
+        .join(".dim")
+        .join("session-files")
+        .join(&session_id)
+        .join(&stored_event.file_id)
+        .join("event.json");
+    assert!(
+        event_request_json.contains("env=\\\"worker-a\\\"")
+            && event_request_json.contains(staged_event_path.to_str().unwrap())
+            && !event_request_json.contains(&event_local_path),
+        "dim-event overflow file must stage onto worker-a without leaking local path: {event_request_json}"
+    );
+    assert_eq!(std::fs::read(&staged_event_path).unwrap(), overflow_payload);
+
+    let attach_b = client
+        .rpc(
+            "session.env.attach",
+            json!({
+                "sessionId": session_id,
+                "target": "worker-b",
+                "makeDefault": true
+            }),
+        )
+        .await;
+    assert!(attach_b.get("error").is_none(), "{attach_b}");
+    run_turn(&mut client, &session_id, "switched to worker-b").await;
+
+    let switch_request_json = {
+        let captured = requests.lock().unwrap();
+        serde_json::to_string(&**captured.last().unwrap()).unwrap()
+    };
+    let staged_b_paste_path = remote_b_home
+        .join(".dim")
+        .join("session-files")
+        .join(&session_id)
+        .join(&paste_id)
+        .join("paste.txt");
+    assert!(
+        switch_request_json.contains("env: worker-b")
+            && switch_request_json.contains(staged_b_paste_path.to_str().unwrap()),
+        "switching defaultEnv to worker-b must stage attachments onto worker-b: {switch_request_json}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&staged_b_paste_path).unwrap(),
+        paste_content
+    );
+
+    let detach_a = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": session_id, "target": "worker-a"}),
+        )
+        .await;
+    assert!(detach_a.get("error").is_none(), "{detach_a}");
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_b.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_b).await;
+
+    let envs = server
+        .service::<ExecutionEnvironments>()
+        .expect("ExecutionEnvironments");
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    while !envs
+        .available_services(&MountTarget::remote("worker-b").unwrap())
+        .is_empty()
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "worker-b services did not unmount"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let offline_paste = "offline-paste-only\n";
+    let put_offline = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": session_id, "text": offline_paste}),
+        )
+        .await;
+    assert!(put_offline.get("error").is_none(), "{put_offline}");
+    let offline_id = put_offline["result"]["attachmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let offline_local_path = put_offline["result"]["path"].as_str().unwrap().to_owned();
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "user": {
+                    "content": [{
+                        "type": "attachment",
+                        "fileId": offline_id,
+                        "name": "paste.txt",
+                        "bytes": offline_paste.len(),
+                        "text": format!("[Pasted text: {offline_local_path} (1 lines)]")
+                    }]
+                }
+            }),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+
+    let offline_request_json = {
+        let captured = requests.lock().unwrap();
+        serde_json::to_string(&**captured.last().unwrap()).unwrap()
+    };
+    assert!(
+        offline_request_json.contains("unavailable on offline env worker-b")
+            && offline_request_json.contains(&offline_id)
+            && !offline_request_json.contains(&offline_local_path),
+        "offline remote-only session must report unavailability without leaking local path: {offline_request_json}"
+    );
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_only_session_preserves_legacy_output_and_attachment_format() {
+    let home = Home::new();
+    let mut huge = String::new();
+    for line in 1..=900 {
+        huge.push_str(&format!(
+            "local-huge-line-{line:04}-0123456789abcdef0123456789abcdef\n"
+        ));
+    }
+    std::fs::write(home.local_dir().join("huge.txt"), &huge).unwrap();
+
+    let (model, requests) = CapturingScriptedModel::new(vec![
+        vec![
+            ("read", json!({"path": "huge.txt"})),
+            (
+                "exec",
+                json!({
+                    "command": "sh -c 'i=0; while [ $i -lt 700 ]; do printf \"local-exec-%04d-0123456789abcdef0123456789abcdef\\n\" \"$i\"; i=$((i+1)); done'"
+                }),
+            ),
+        ],
+        vec![],
+    ]);
+    let server = launch_server(&home, model, false).await;
+    let mut client = Client::connect(&server).await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+
+    let paste = "local-paste-text\n";
+    let put = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": session_id, "text": paste}),
+        )
+        .await;
+    assert!(put.get("error").is_none(), "{put}");
+    let paste_id = put["result"]["attachmentId"].as_str().unwrap().to_owned();
+    let paste_path = put["result"]["path"].as_str().unwrap().to_owned();
+    let legacy_text = format!("[Pasted text: {paste_path} (1 lines)]");
+
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "user": {
+                    "content": [{
+                        "type": "attachment",
+                        "fileId": paste_id,
+                        "name": "paste.txt",
+                        "bytes": paste.len(),
+                        "text": legacy_text
+                    }]
+                }
+            }),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(
+        !results[0].1 && results[0].2.contains("Full output:") && !results[0].2.contains("Env:"),
+        "local-only read offload must keep legacy format without Env prefix: {:?}",
+        results[0]
+    );
+    assert!(
+        !results[1].1
+            && results[1].2.contains("Output saved to:")
+            && !results[1].2.contains("Env:"),
+        "local-only exec output must keep legacy format without Env prefix: {:?}",
+        results[1]
+    );
+
+    let first_request_json = {
+        let captured = requests.lock().unwrap();
+        serde_json::to_string(&*captured[0]).unwrap()
+    };
+    assert!(
+        first_request_json.contains(&legacy_text) && !first_request_json.contains("| env:"),
+        "local-only attachment must keep legacy text untouched: {first_request_json}"
     );
 
     server.shutdown();

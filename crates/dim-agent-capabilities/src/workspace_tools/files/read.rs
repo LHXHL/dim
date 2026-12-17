@@ -24,6 +24,12 @@ const DEFAULT_READ_LINES: u64 = 2000;
 const READ_RESULT_MAX_UTF16_UNITS: usize = 256 * 1024;
 const READ_INLINE_MAX_UTF16_UNITS: usize = 30_000;
 const READ_OFFLOAD_PREVIEW_UTF16_UNITS: usize = 2_000;
+const MAX_UTF8_BYTES_PER_UTF16_UNIT: usize = 3;
+const READ_WINDOW_ENVELOPE_BYTES: usize = 4096;
+const _: () = assert!(
+    READ_RESULT_MAX_UTF16_UNITS * MAX_UTF8_BYTES_PER_UTF16_UNIT + READ_WINDOW_ENVELOPE_BYTES
+        <= crate::file_storage::MAX_STAGED_SESSION_FILE_BYTES as usize
+);
 const DETECT_BYTES: usize = 4096;
 const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -203,16 +209,14 @@ pub(super) async fn run(
     let established = reads.established();
     let reply = match env.host.as_ref() {
         Some(host) => {
-            host.read(env.cwd, input.clone(), env.boundary.clone(), cancel)
+            host.read(env.cwd, input.clone(), env.boundary.clone(), cancel.clone())
                 .await?
         }
-        None => op(&tools.fs, env.cwd, input, cancel)
+        None => op(&tools.fs, env.cwd, input, cancel.clone())
             .await
             .map_err(super::FsHostError::Host)?,
     };
-    let result = offload(tools, call_id, reply.result)
-        .await
-        .map_err(super::FsHostError::Host)?;
+    let result = offload(tools, env, call_id, reply.result, &cancel).await?;
     if let (Some(binding), path) = (reply.binding, reply.path)
         && !path.is_empty()
     {
@@ -223,46 +227,87 @@ pub(super) async fn run(
 
 async fn offload(
     tools: &FileTools,
+    env: &super::FileEnv<'_>,
     call_id: &str,
     result: ToolResult,
-) -> Result<ToolResult, HostError> {
+    cancel: &CancellationToken,
+) -> Result<ToolResult, super::FsHostError> {
     let ToolContent::Text(content) = &result.content else {
         return Ok(result);
     };
     if result.is_error == Some(true) || js_len(content) <= READ_INLINE_MAX_UTF16_UNITS {
         return Ok(result);
     }
-    let dir = tools.output_dir.clone();
-    let path = dir.join(format!(
-        "read-{}-{}.txt",
-        file_safe(call_id),
-        uuid::Uuid::new_v4()
-    ));
-    let (text, target) = (content.clone(), path.clone());
-    blocking(move || {
-        let mut directory = std::fs::DirBuilder::new();
-        directory.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
-        directory.create(&dir)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        std::io::Write::write_all(&mut options.open(&target)?, text.as_bytes())
-    })
-    .await?
-    .map_err(|error| HostError::failed(format!("Failed to write read output: {error}")))?;
-    let output_path = path.to_string_lossy().into_owned();
+    let output_path = if env.target.is_local() {
+        let dir = tools.output_dir.clone();
+        let path = dir.join(format!(
+            "read-{}-{}.txt",
+            file_safe(call_id),
+            uuid::Uuid::new_v4()
+        ));
+        let (text, target) = (content.clone(), path.clone());
+        blocking(move || {
+            let mut directory = std::fs::DirBuilder::new();
+            directory.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+            directory.create(&dir)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            std::io::Write::write_all(&mut options.open(&target)?, text.as_bytes())
+        })
+        .await
+        .map_err(super::FsHostError::Host)?
+        .map_err(|error| {
+            super::FsHostError::Host(HostError::failed(format!(
+                "Failed to write read output: {error}"
+            )))
+        })?;
+        path.to_string_lossy().into_owned()
+    } else {
+        let Some(super::FsHost::Remote(remote)) = env.host.as_ref() else {
+            return Err(super::FsHostError::Offline(env.target.clone()));
+        };
+        let session_id = if env.session_id.is_empty() {
+            "session"
+        } else {
+            env.session_id
+        };
+        let staged = remote
+            .stage_session_file(
+                &crate::file_storage::StageSessionFileRequest {
+                    session_id: crate::environment::sanitize_stage_name(session_id),
+                    key: crate::environment::sanitize_stage_name(&format!("read-{call_id}")),
+                    name: format!("{}.txt", uuid::Uuid::new_v4()),
+                    read_only: true,
+                },
+                content.as_bytes().to_vec(),
+                cancel,
+            )
+            .await
+            .map_err(super::remote_host_error)?;
+        staged.path
+    };
     let preview = js_prefix(content, READ_OFFLOAD_PREVIEW_UTF16_UNITS);
     let mut structured = result.structured_content.clone().unwrap_or_default();
     structured.insert("offloaded".into(), Value::Bool(true));
     structured.insert("outputPath".into(), Value::String(output_path.clone()));
+    if !env.target.is_local() || env.show_env {
+        structured.insert("env".into(), Value::String(env.target.as_str().to_owned()));
+    }
+    let body = format!(
+        "Read output too large ({} bytes). Full output: {output_path}\n\nPreview (first {READ_OFFLOAD_PREVIEW_UTF16_UNITS} chars):\n{preview}",
+        content.len()
+    );
+    let text = if env.show_env {
+        format!("Env: {}\n{body}", env.target.as_str())
+    } else {
+        body
+    };
     Ok(ToolResult {
-        content: ToolContent::Text(format!(
-            "Read output too large ({} bytes). Full output: {output_path}\n\nPreview (first {READ_OFFLOAD_PREVIEW_UTF16_UNITS} chars):\n{preview}",
-            content.len()
-        )),
+        content: ToolContent::Text(text),
         structured_content: Some(structured),
         ..result
     })

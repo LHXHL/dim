@@ -418,11 +418,21 @@ fn remote_host_error(error: RemoteEnvError) -> FsHostError {
     }
 }
 
+pub struct FileExecutionEnv<'a> {
+    pub target: &'a MountTarget,
+    pub cwd: &'a Path,
+    pub remote_host: Option<FsHost>,
+    pub session_id: &'a str,
+    pub show_env: bool,
+}
+
 pub(crate) struct FileEnv<'a> {
     pub(crate) target: &'a MountTarget,
     pub(crate) cwd: &'a Path,
     pub(crate) host: Option<FsHost>,
     pub(crate) boundary: Option<WorkspaceBoundary>,
+    pub(crate) session_id: &'a str,
+    pub(crate) show_env: bool,
 }
 
 pub(crate) type FsHostResolver = Arc<
@@ -571,15 +581,24 @@ impl FileTools {
         reads: &FileReads,
         cancel: CancellationToken,
     ) -> Result<ToolResult, HostError> {
-        self.execute_for_env(&MountTarget::Local, &self.cwd, None, call, reads, cancel)
-            .await
+        self.execute_for_env(
+            FileExecutionEnv {
+                target: &MountTarget::Local,
+                cwd: &self.cwd,
+                remote_host: None,
+                session_id: "",
+                show_env: false,
+            },
+            call,
+            reads,
+            cancel,
+        )
+        .await
     }
 
     pub async fn execute_for_env(
         &self,
-        target: &MountTarget,
-        cwd: &Path,
-        remote_host: Option<FsHost>,
+        request: FileExecutionEnv<'_>,
         call: &ToolCall,
         reads: &FileReads,
         cancel: CancellationToken,
@@ -587,21 +606,23 @@ impl FileTools {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let host = match remote_host {
+        let host = match request.remote_host {
             Some(host) => Some(host),
-            None if target.is_local() => self.resolve_fs_host(&cancel).await,
-            None => return Ok(env_offline_result(target)),
+            None if request.target.is_local() => self.resolve_fs_host(&cancel).await,
+            None => return Ok(env_offline_result(request.target)),
         };
-        let boundary = if target.is_local() {
+        let boundary = if request.target.is_local() {
             self.wire_boundary()
         } else {
             None
         };
         let env = FileEnv {
-            target,
-            cwd,
+            target: request.target,
+            cwd: request.cwd,
             host,
             boundary,
+            session_id: request.session_id,
+            show_env: request.show_env,
         };
         let input = &call.input;
         let outcome = match call.name.as_str() {
@@ -756,7 +777,21 @@ impl FileToolBoundary {
             read_only_roots: self
                 .read_only_roots
                 .iter()
-                .map(std::fs::canonicalize)
+                .map(|root| match std::fs::canonicalize(root) {
+                    Ok(path) => Ok(path),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && root.is_absolute()
+                            && !root
+                                .components()
+                                .any(|component| matches!(component, Component::ParentDir)) =>
+                    {
+                        canonical_prefix(root.clone()).map_err(|message| {
+                            std::io::Error::new(std::io::ErrorKind::NotFound, message)
+                        })
+                    }
+                    Err(error) => Err(error),
+                })
                 .collect::<std::io::Result<_>>()?,
         })
     }

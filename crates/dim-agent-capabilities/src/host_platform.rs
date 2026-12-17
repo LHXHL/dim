@@ -826,6 +826,14 @@ pub struct OutputRequest {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OutputFileRequest {
+    pub path: String,
+    pub cursor: Option<u64>,
+    pub limit: Option<u64>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutputPathReply {
     pub output_path: String,
@@ -1984,6 +1992,70 @@ impl HostPlatform {
         })
     }
 
+    pub async fn output_file(
+        &self,
+        request: OutputFileRequest,
+    ) -> Result<OutputPageReply, HostPlatformError> {
+        let limit = request
+            .limit
+            .unwrap_or(crate::workspace_tools::background::OUTPUT_PAGE_BYTES);
+        if limit == 0 || limit > crate::workspace_tools::background::OUTPUT_PAGE_BYTES_MAX {
+            return Err(HostPlatformError::Invalid(
+                "outputFile limit must be between 1 and 4 MiB".into(),
+            ));
+        }
+        let requested = PathBuf::from(&request.path);
+        if !requested.is_absolute()
+            || requested
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(HostPlatformError::Invalid(
+                "outputFile path must be absolute without parent traversal".into(),
+            ));
+        }
+        let info = self.info().await?;
+        let home = PathBuf::from(&info.home);
+        let canonical =
+            tokio::task::spawn_blocking(move || -> Result<PathBuf, HostPlatformError> {
+                let home = std::fs::canonicalize(&home).map_err(|_| {
+                    HostPlatformError::OutputUnavailable("host home is unavailable".into())
+                })?;
+                let allowed_root = home.join(".dim").join("exec");
+                let meta = std::fs::symlink_metadata(&requested).map_err(|_| {
+                    HostPlatformError::OutputUnavailable("output file is unavailable".into())
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(HostPlatformError::Invalid(
+                        "outputFile target must be a regular file".into(),
+                    ));
+                }
+                let canonical = std::fs::canonicalize(&requested).map_err(|_| {
+                    HostPlatformError::OutputUnavailable("output file is unavailable".into())
+                })?;
+                if !canonical.starts_with(&allowed_root) || canonical == allowed_root {
+                    return Err(HostPlatformError::Invalid(
+                        "outputFile path is outside the endpoint exec output root".into(),
+                    ));
+                }
+                Ok(canonical)
+            })
+            .await
+            .map_err(|error| HostPlatformError::Failed(error.to_string()))??;
+        let page = output::page_file(&canonical, request.cursor.unwrap_or(0), limit as usize)
+            .await
+            .map_err(HostPlatformError::from)?;
+        Ok(OutputPageReply {
+            text: page.text,
+            bytes: page.bytes,
+            total_bytes: page.total_bytes.max(page.bytes),
+            next_cursor: page.next_cursor,
+            truncated: page.truncated,
+            retained_from: 0,
+            reset: None,
+        })
+    }
+
     pub async fn read_output(
         &self,
         request: ReadOutputRequest,
@@ -2776,6 +2848,11 @@ impl DynPlugin for HostPlatformPlugin {
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
             if let Some(home) = &self.config.home {
                 platform.home = home.clone();
+            }
+            if !self.target.is_local()
+                && let Ok(canonical) = std::fs::canonicalize(&platform.home)
+            {
+                platform.home = canonical;
             }
             platform.product_home = self.product_home.clone();
             platform.shell_file = shell_file;

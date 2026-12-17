@@ -3,8 +3,8 @@ use crate::{
     context_block,
     environment::{MountTarget, RemotePlatformClient, remote_error_to_platform_error},
     host_platform::{
-        HostPlatform, HostPlatformError, OutputPageReply, OutputRequest, TaskFailure, TaskRequest,
-        WaitReply, WaitRequest, WaitStatus,
+        HostPlatform, HostPlatformError, OutputFileRequest, OutputPageReply, OutputRequest,
+        TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus,
     },
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
 };
@@ -187,6 +187,7 @@ struct Task {
     cancel: CancellationToken,
     host_task_id: Option<String>,
     target: MountTarget,
+    env_label: Option<String>,
     output_path: String,
     final_preview: Option<String>,
     ended: watch::Sender<Option<ExecEndedData>>,
@@ -198,6 +199,7 @@ impl Task {
         cancel: CancellationToken,
         host_task_id: Option<String>,
         target: MountTarget,
+        env_label: Option<String>,
         output_path: String,
     ) -> Self {
         Self {
@@ -205,6 +207,7 @@ impl Task {
             cancel,
             host_task_id,
             target,
+            env_label,
             output_path,
             final_preview: None,
             ended: watch::Sender::new(None),
@@ -376,9 +379,8 @@ impl BackgroundExec {
         let cancel = self.inner.lifecycle.child_token();
         let description = request.description.clone();
         let host_task_id = request.host_task_id.clone();
+        let env_label = request.env.clone();
         let committed = {
-            // The task is recorded under the state lock held across the
-            // write, so close and the start record agree on what exists.
             let mut state = self.inner.state.lock().unwrap();
             if state.closing {
                 Err(AgentError::Closed("BackgroundExec".into()))
@@ -392,6 +394,7 @@ impl BackgroundExec {
                         description: request.description,
                         title: request.title,
                         output_path: request.output_path,
+                        env: env_label.clone(),
                     })
                     .into(),
                 );
@@ -406,6 +409,7 @@ impl BackgroundExec {
                             cancel.clone(),
                             Some(host_task_id.clone()),
                             target.clone(),
+                            data.env.clone(),
                             data.output_path.clone(),
                         ),
                     );
@@ -448,8 +452,12 @@ impl BackgroundExec {
                     }
                 }
                 let (status, result) = match reply {
-                    Some(reply) => background_result(&supervised, &reply),
-                    None => background_result(&supervised, &missing_reply(&output_path)),
+                    Some(reply) => background_result(&supervised, env_label.as_deref(), &reply),
+                    None => background_result(
+                        &supervised,
+                        env_label.as_deref(),
+                        &missing_reply(&output_path),
+                    ),
                 };
                 let mut ended = owner.timeline.append(
                     EventKind::ExecEnded(ExecEndedData {
@@ -582,7 +590,12 @@ impl BackgroundExec {
                 if self.inner.state.lock().unwrap().closed {
                     return Err(OutputPageError::Closed);
                 }
-                (None, MountTarget::Local, start.output_path)
+                let target = start
+                    .env
+                    .as_deref()
+                    .and_then(|value| MountTarget::parse(value).ok())
+                    .unwrap_or(MountTarget::Local);
+                (None, target, start.output_path)
             }
         };
         if let Some(host_task_id) = host_task_id
@@ -615,6 +628,25 @@ impl BackgroundExec {
                     )));
                 }
             }
+        }
+        if !target.is_local() {
+            let remote = RemotePlatformClient::resolve(&self.inner.ctx, &target)
+                .map_err(|_| OutputPageError::Unavailable)?;
+            let page = remote
+                .output_file(&OutputFileRequest {
+                    path: output_path,
+                    cursor: Some(cursor),
+                    limit: Some(limit as u64),
+                })
+                .await
+                .map_err(|_| OutputPageError::Unavailable)?;
+            return Ok(OutputPage {
+                text: page.text,
+                bytes: page.bytes,
+                total_bytes: page.total_bytes.max(page.bytes),
+                next_cursor: page.next_cursor,
+                truncated: page.truncated,
+            });
         }
         crate::host_platform::output::page_file(std::path::Path::new(&output_path), cursor, limit)
             .await
@@ -754,24 +786,37 @@ impl BackgroundExec {
     }
 
     async fn ended(&self, event_id: &str, data: ExecEndedData) -> dim_agent_runtime::Result<()> {
-        let (name, done) = {
+        let (task_info, done) = {
             let state = self.inner.state.lock().unwrap();
             let task = state.tasks.get(&data.task_id);
             (
-                task.map(|task| task.description.clone()),
+                task.map(|task| {
+                    (
+                        task.description.clone(),
+                        task.env_label.clone(),
+                        task.output_path.clone(),
+                    )
+                }),
                 task.map(|task| task.ended.clone()),
             )
         };
         if wakes(&data) {
-            let name = match name {
-                Some(name) => name,
-                None => self
+            let (name, env, output_path) = match task_info {
+                Some(info) => info,
+                None => match self
                     .started(&data.task_id, self.inner.timeline.committed())
                     .await?
-                    .map_or_else(|| data.task_id.clone(), |start| start.description),
+                {
+                    Some(start) => (start.description, start.env, start.output_path),
+                    None => (data.task_id.clone(), None, String::new()),
+                },
             };
             let closing = self.inner.state.lock().unwrap().closing;
-            if !closing && let Err(error) = self.wake(event_id, &data, name).await {
+            if !closing
+                && let Err(error) = self
+                    .wake(event_id, &data, name, env.as_deref(), &output_path)
+                    .await
+            {
                 tracing::warn!(%error, task_id = data.task_id, "exec wake was not posted");
             }
         }
@@ -786,8 +831,16 @@ impl BackgroundExec {
         event_id: &str,
         data: &ExecEndedData,
         name: String,
+        env: Option<&str>,
+        output_path: &str,
     ) -> dim_agent_runtime::Result<()> {
-        match self.inner.timeline.append(wake_input(event_id, data, name)) {
+        match self.inner.timeline.append(wake_input(
+            event_id,
+            data,
+            name,
+            env,
+            (!output_path.is_empty()).then_some(output_path),
+        )) {
             Err(AgentError::Closed(_)) => Ok(()),
             result => result.map(|_| ()),
         }
@@ -874,10 +927,18 @@ impl BackgroundExec {
                 data
             }))
     }
+}
 
-    async fn rebuild(
-        &self,
-    ) -> dim_agent_runtime::Result<(u64, Vec<(String, ExecEndedData, String)>)> {
+struct UnpostedWake {
+    event_id: String,
+    data: ExecEndedData,
+    name: String,
+    env: Option<String>,
+    output_path: String,
+}
+
+impl BackgroundExec {
+    async fn rebuild(&self) -> dim_agent_runtime::Result<(u64, Vec<UnpostedWake>)> {
         let through = self.inner.timeline.committed();
         let mut pending = self.query(
             through,
@@ -914,19 +975,29 @@ impl BackgroundExec {
                 let EventKind::ExecStarted(data) = Arc::unwrap_or_clone(row.event).kind else {
                     unreachable!("unfinished task start");
                 };
+                let target = data
+                    .env
+                    .as_deref()
+                    .and_then(|value| MountTarget::parse(value).ok())
+                    .unwrap_or(MountTarget::Local);
                 self.inner.state.lock().unwrap().tasks.insert(
                     data.task_id.clone(),
                     Task::new(
                         data.description,
                         CancellationToken::new(),
                         None,
-                        MountTarget::Local,
+                        target,
+                        data.env.clone(),
                         data.output_path.clone(),
                     ),
                 );
                 self.inner.timeline.append(
                     EventKind::ExecEnded(ExecEndedData {
-                        result: recovered_result(&data.task_id, &data.output_path),
+                        result: recovered_result(
+                            data.env.as_deref(),
+                            &data.task_id,
+                            &data.output_path,
+                        ),
                         task_id: data.task_id,
                         status: ExecStatus::Failed,
                     })
@@ -950,11 +1021,17 @@ impl BackgroundExec {
                 let EventKind::ExecEnded(data) = event.kind else {
                     unreachable!("unposted task terminal");
                 };
-                let name = self
-                    .started(&data.task_id, through)
-                    .await?
-                    .map_or_else(|| data.task_id.clone(), |start| start.description);
-                unposted.push((event.id, data, name));
+                let (name, env, output_path) = match self.started(&data.task_id, through).await? {
+                    Some(start) => (start.description, start.env, start.output_path),
+                    None => (data.task_id.clone(), None, String::new()),
+                };
+                unposted.push(UnpostedWake {
+                    event_id: event.id,
+                    data,
+                    name,
+                    env,
+                    output_path,
+                });
             }
             let Some(next) = reply.next else {
                 break;
@@ -964,14 +1041,16 @@ impl BackgroundExec {
         Ok((through, unposted))
     }
 
-    fn repost(&self, unposted: Vec<(String, ExecEndedData, String)>) {
-        for (event_id, data, name) in unposted {
-            if let Err(error) = self
-                .inner
-                .timeline
-                .append(wake_input(&event_id, &data, name))
-            {
-                tracing::warn!(%error, task_id = data.task_id, "lost exec wake was not posted");
+    fn repost(&self, unposted: Vec<UnpostedWake>) {
+        for wake in unposted {
+            if let Err(error) = self.inner.timeline.append(wake_input(
+                &wake.event_id,
+                &wake.data,
+                wake.name,
+                wake.env.as_deref(),
+                (!wake.output_path.is_empty()).then_some(wake.output_path.as_str()),
+            )) {
+                tracing::warn!(%error, task_id = wake.data.task_id, "lost exec wake was not posted");
             }
         }
     }
@@ -1088,7 +1167,13 @@ pub(crate) fn tagged<'a>(event: &'a AgentEvent, prefix: &str) -> Option<&'a str>
         .find_map(|tag| tag.strip_prefix(prefix))
 }
 
-pub(crate) fn wake_input(event_id: &str, data: &ExecEndedData, name: String) -> EventDraft {
+pub(crate) fn wake_input(
+    event_id: &str,
+    data: &ExecEndedData,
+    name: String,
+    env: Option<&str>,
+    output_path: Option<&str>,
+) -> EventDraft {
     let preview: Vec<&str> = match &data.result.content {
         ToolContent::Text(text) => vec![text.as_str()],
         ToolContent::Blocks(blocks) => blocks.iter().filter_map(ToolContentBlock::text).collect(),
@@ -1098,15 +1183,31 @@ pub(crate) fn wake_input(event_id: &str, data: &ExecEndedData, name: String) -> 
         ExecStatus::Failed => "failed",
         ExecStatus::Cancelled => "cancelled",
     };
-    let text = context_block::element(
-        "dim-notification",
-        &[("source", "exec"), ("task", &data.task_id)],
-        &format!(
-            "Background command \"{}\" {status}.\nOutput preview:\n{}\nFull result: see the output path in the command result.",
-            context_block::text(&name),
-            context_block::preview(&preview),
+    let text = match env {
+        Some(env) => {
+            let output_line = output_path
+                .map(|path| format!("\nOutput: {path}"))
+                .unwrap_or_default();
+            context_block::element(
+                "dim-notification",
+                &[("source", "exec"), ("task", &data.task_id), ("env", env)],
+                &format!(
+                    "Background command \"{}\" {status}.\nEnv: {env}{output_line}\nOutput preview:\n{}",
+                    context_block::text(&name),
+                    context_block::preview(&preview),
+                ),
+            )
+        }
+        None => context_block::element(
+            "dim-notification",
+            &[("source", "exec"), ("task", &data.task_id)],
+            &format!(
+                "Background command \"{}\" {status}.\nOutput preview:\n{}\nFull result: see the output path in the command result.",
+                context_block::text(&name),
+                context_block::preview(&preview),
+            ),
         ),
-    );
+    };
     let mut draft = EventDraft::from(EventKind::InputMessage(InputMessageData {
         blocks: vec![context_block::raw(text, None)],
         mode: Some(InputMode::Steer),

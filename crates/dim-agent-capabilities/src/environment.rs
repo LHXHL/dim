@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,13 +15,15 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::file_storage::{
-    MentionsReply, MentionsRequest, ReadReply, ReadRequest, WorkspaceEditRequest,
-    WorkspaceResolveReply, WorkspaceResolveRequest, WorkspaceToolRequest, WorkspaceWriteRequest,
+    Bytes, MentionsReply, MentionsRequest, ReadReply, ReadRequest, StageSessionFileReply,
+    StageSessionFileRequest, WorkspaceEditRequest, WorkspaceResolveReply, WorkspaceResolveRequest,
+    WorkspaceToolRequest, WorkspaceWriteRequest,
 };
 use crate::host_platform::command::OutputTail;
 use crate::host_platform::{
-    ExecShellRuntime, HostPlatformError, Os, OutputPageReply, OutputPathReply, OutputRequest,
-    ShellRequest, ShellWrite, SpawnReply, SpawnRequest, TaskRequest, WaitReply, WaitRequest,
+    ExecShellRuntime, HostPlatformError, Os, OutputFileRequest, OutputPageReply, OutputPathReply,
+    OutputRequest, ShellRequest, ShellWrite, SpawnReply, SpawnRequest, TaskRequest, WaitReply,
+    WaitRequest,
 };
 use crate::workspace_tools::files::{WorkspaceReadReply, WorkspaceWriteReply};
 
@@ -30,6 +33,7 @@ pub const SERVICE_HOST_PLATFORM: &str = "hostPlatform";
 pub const ENV_MANIFEST_PREFIX: &str = "env@";
 const MAX_TARGET_LEN: usize = 64;
 const REMOTE_DESCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+const STAGE_CHUNK_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MountTargetError {
@@ -507,6 +511,29 @@ pub enum EnvMountIdentity {
 }
 
 impl EnvMountIdentity {
+    pub fn same_mount(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local, Self::Local) => true,
+            (
+                Self::Remote {
+                    fs_host,
+                    host_platform,
+                    manifest,
+                },
+                Self::Remote {
+                    fs_host: other_fs,
+                    host_platform: other_platform,
+                    manifest: other_manifest,
+                },
+            ) => {
+                Arc::ptr_eq(fs_host, other_fs)
+                    && Arc::ptr_eq(host_platform, other_platform)
+                    && Arc::ptr_eq(manifest, other_manifest)
+            }
+            _ => false,
+        }
+    }
+
     pub fn matches(&self, root: &Ctx, target: &MountTarget) -> bool {
         match (self, target) {
             (Self::Local, MountTarget::Local) => true,
@@ -581,6 +608,66 @@ pub async fn describe_env(root: &Ctx, target: &MountTarget) -> Option<Environmen
     .await
     .ok()?
     .ok()
+}
+
+pub fn sanitize_stage_name(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("file");
+    let mut cleaned = String::with_capacity(base.len().min(96));
+    let mut previous_dot = false;
+    for ch in base.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            ch
+        } else {
+            '_'
+        };
+        if mapped == '.' && (cleaned.is_empty() || previous_dot) {
+            continue;
+        }
+        previous_dot = mapped == '.';
+        if cleaned.len() >= 96 {
+            break;
+        }
+        cleaned.push(mapped);
+    }
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "file".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub fn may_be_remote_session_owned_path(resolved_path: &str) -> bool {
+    resolved_path.contains("/.dim/exec/")
+        || resolved_path.contains("/.dim/session-files/")
+        || resolved_path.contains("\\.dim\\exec\\")
+        || resolved_path.contains("\\.dim\\session-files\\")
+}
+
+pub fn is_remote_session_owned_path(
+    remote_home: &str,
+    session_id: &str,
+    resolved_path: &str,
+) -> bool {
+    if remote_home.is_empty() || session_id.is_empty() || resolved_path.is_empty() {
+        return false;
+    }
+    let home = Path::new(remote_home);
+    let path = Path::new(resolved_path);
+    let exec_dir = home.join(".dim").join("exec").join(session_id);
+    if path.starts_with(&exec_dir) && path != exec_dir {
+        return true;
+    }
+    let files_dir = home.join(".dim").join("session-files").join(session_id);
+    if path.starts_with(&files_dir) && path != files_dir {
+        return true;
+    }
+    let sanitized = sanitize_stage_name(session_id);
+    let sanitized_files_dir = home.join(".dim").join("session-files").join(sanitized);
+    path.starts_with(&sanitized_files_dir) && path != sanitized_files_dir
 }
 
 pub fn resolve_remote_path(cwd: &str, home: &str, input: &str) -> Result<String, String> {
@@ -790,6 +877,75 @@ impl RemoteFsClient {
     ) -> Result<MentionsReply, RemoteEnvError> {
         self.call("mentions", request, Some(cancel)).await
     }
+
+    pub async fn stage_session_file(
+        &self,
+        request: &StageSessionFileRequest,
+        data: Vec<u8>,
+        cancel: &CancellationToken,
+    ) -> Result<StageSessionFileReply, RemoteEnvError> {
+        if cancel.is_cancelled() {
+            return Err(RemoteEnvError::Cancelled);
+        }
+        let value = serde_json::to_value(request).map_err(|error| RemoteEnvError::CallFailed {
+            target: self.target.clone(),
+            service: SERVICE_FS_HOST,
+            method: "stageSessionFile",
+            message: error.to_string(),
+        })?;
+        let data = Arc::new(data);
+        let offset = Arc::new(Mutex::new(0usize));
+        let pull_cancel = cancel.clone();
+        let source = SessionValue::callback(move |_| {
+            let data = Arc::clone(&data);
+            let offset = Arc::clone(&offset);
+            let pull_cancel = pull_cancel.clone();
+            Ok(SessionValue::future(async move {
+                if pull_cancel.is_cancelled() {
+                    return Err(SessionError::Remote {
+                        name: "cancelled".into(),
+                        message: "staged file write cancelled".into(),
+                        graph: None,
+                    });
+                }
+                let mut cursor = offset.lock().expect("stage chunk offset");
+                if *cursor >= data.len() {
+                    return Ok(SessionValue::from(serde_json::Value::Null));
+                }
+                let end = (*cursor + STAGE_CHUNK_BYTES).min(data.len());
+                let chunk = Bytes::new(&data[*cursor..end]);
+                *cursor = end;
+                Ok(SessionValue::from(serde_json::Value::String(
+                    chunk.as_str().to_owned(),
+                )))
+            }))
+        });
+        let reply = self
+            .dispatch
+            .invoke(
+                "stageSessionFile",
+                SessionValue::List(vec![value.into(), source]),
+            )
+            .map_err(|error| {
+                map_session_error(&self.target, SERVICE_FS_HOST, "stageSessionFile", error)
+            })?;
+        let settled = tokio::select! {
+            settled = settle(reply) => settled,
+            _ = cancel.cancelled() => return Err(RemoteEnvError::Cancelled),
+        }
+        .map_err(|error| {
+            map_session_error(&self.target, SERVICE_FS_HOST, "stageSessionFile", error)
+        })?;
+        let json = settled.json().map_err(|error| {
+            map_session_error(&self.target, SERVICE_FS_HOST, "stageSessionFile", error)
+        })?;
+        serde_json::from_value(json).map_err(|error| RemoteEnvError::CallFailed {
+            target: self.target.clone(),
+            service: SERVICE_FS_HOST,
+            method: "stageSessionFile",
+            message: error.to_string(),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -920,6 +1076,15 @@ impl RemotePlatformClient {
         let arg = self.serialize_arg("output", request)?;
         let value = self.call_raw("output", vec![arg]).await?;
         self.deserialize_reply("output", value)
+    }
+
+    pub async fn output_file(
+        &self,
+        request: &OutputFileRequest,
+    ) -> Result<OutputPageReply, RemoteEnvError> {
+        let arg = self.serialize_arg("outputFile", request)?;
+        let value = self.call_raw("outputFile", vec![arg]).await?;
+        self.deserialize_reply("outputFile", value)
     }
 
     pub async fn shell(&self, request: &ShellRequest) -> Result<SpawnReply, RemoteEnvError> {

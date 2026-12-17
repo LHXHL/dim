@@ -531,6 +531,13 @@ impl Permission {
                                     .into(),
                         });
                     }
+                    if self.is_remote_owned(remote, &resolved.path, cancel).await? {
+                        return Ok(Decision::Deny {
+                            reason:
+                                "Writing to a session-owned file is not allowed by the workspace-write preset"
+                                    .into(),
+                        });
+                    }
                     return Ok(if resolved.workspace {
                         decide(&policy, name, risk, &matches_allow)
                     } else {
@@ -640,7 +647,9 @@ impl Permission {
                 if self.state.get().version != dispatched.version {
                     return Box::pin(self.judge_call_inner(call, risk, cancel, pinned)).await;
                 }
-                if !(resolved.workspace || resolved.system) {
+                if !(resolved.workspace || resolved.system)
+                    && !self.is_remote_owned(remote, &resolved.path, cancel).await?
+                {
                     return Ok(Decision::Ask {
                         reason: format!(
                             "Reading outside the session workspace on `{}` requires approval: {}",
@@ -746,6 +755,33 @@ impl Permission {
             }
             decision => decision,
         })
+    }
+
+    async fn is_remote_owned(
+        &self,
+        remote: &ResolvedSessionEnv,
+        resolved_path: &str,
+        cancel: &CancellationToken,
+    ) -> Result<bool, DecisionError> {
+        if !crate::environment::may_be_remote_session_owned_path(resolved_path) {
+            return Ok(false);
+        }
+        let manifest = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                return Err(DecisionError::Cancelled {
+                    reason: CANCELLED.into(),
+                });
+            }
+            manifest = crate::environment::describe_env(&self.ctx, &remote.target) => manifest,
+        };
+        Ok(manifest.is_some_and(|manifest| {
+            crate::environment::is_remote_session_owned_path(
+                &manifest.home,
+                &self.session_id,
+                resolved_path,
+            )
+        }))
     }
 
     async fn resolve_remote_facts(
