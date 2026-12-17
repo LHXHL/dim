@@ -605,17 +605,7 @@ impl ToolRegistry {
     }
 
     pub fn declarations(&self) -> Declarations {
-        let (tools, sets) = self.snapshot();
-        Declarations {
-            tools,
-            sources: sets
-                .iter()
-                .map(|set| ToolSourceVersion {
-                    key: set.key.clone(),
-                    version: set.version.clone(),
-                })
-                .collect(),
-        }
+        self.declarations_for(self.configured.as_deref())
     }
 
     pub fn sources(&self) -> ToolSourcesState {
@@ -623,12 +613,12 @@ impl ToolRegistry {
     }
 
     pub fn visible_declarations(&self) -> Vec<ToolDefinition> {
-        let declared = self.snapshot().0;
+        let declared = self.declarations().tools;
         project(self.effective_of(&declared), &declared).0
     }
 
     pub fn delegated_declarations(&self) -> Vec<ToolDefinition> {
-        let declared = self.snapshot().0;
+        let declared = self.declarations().tools;
         project(self.mode(), &declared).1
     }
 
@@ -637,21 +627,7 @@ impl ToolRegistry {
     }
 
     pub fn effective_mode(&self) -> ToolMode {
-        let mode = self.mode();
-        let Some(entry) = mode.entry_tool() else {
-            return ToolMode::Normal;
-        };
-        let mounted =
-            self.mounts(entry) && (self.is_host(entry) || self.tools.get(entry).is_some());
-        if mounted {
-            return mode;
-        }
-        let provided = !self.excluded.contains(entry)
-            && self.sources.lock().unwrap().current.values().any(|set| {
-                !is_contributed(&set.key)
-                    && set.tools.iter().any(|tool| tool.definition.name == entry)
-            });
-        if provided { mode } else { ToolMode::Normal }
+        self.effective_mode_for(self.configured.as_deref())
     }
 
     pub fn set_mode(&self, mode: ToolMode) -> Result<(), ToolError> {
@@ -670,75 +646,7 @@ impl ToolRegistry {
         tools: Vec<ToolDefinition>,
         sources: Vec<ToolSourceVersion>,
     ) -> Result<Adoption, ToolError> {
-        if self.closed.is_cancelled() {
-            return Err(ToolError::Closed {
-                message: "toolRegistry is closed".into(),
-            });
-        }
-        let mut sets = Vec::with_capacity(sources.len());
-        for source in &sources {
-            let set = self
-                .source_set(&source.key, &source.version)
-                .ok_or_else(|| ToolError::Unavailable {
-                    message: format!(
-                        "tool source {}@{} is unavailable",
-                        source.key, source.version
-                    ),
-                })?;
-            sets.push(set);
-        }
-        let mut handlers = HashMap::with_capacity(tools.len());
-        for definition in &tools {
-            let handler = self
-                .fixed_tool(&definition.name)
-                .filter(|candidate| candidate.definition == *definition)
-                .or_else(|| {
-                    sets.iter()
-                        .flat_map(|set| set.tools.iter())
-                        .find(|candidate| candidate.definition == *definition)
-                        .cloned()
-                })
-                .ok_or_else(|| ToolError::Invalid {
-                    message: format!("tool {} has no handler", definition.name),
-                })?;
-            handlers.insert(definition.name.clone(), handler);
-        }
-        let id = uuid::Uuid::new_v4().to_string();
-        let adoptions = Arc::downgrade(&self.adoptions);
-        let remove_id = id.clone();
-        let disposer = ctx
-            .effect(move || async move {
-                if let Some(adoptions) = adoptions.upgrade() {
-                    let removed = adoptions.lock().unwrap().remove(&remove_id);
-                    drop(removed);
-                }
-                Ok(())
-            })
-            .map_err(|error| ToolError::Closed {
-                message: error.to_string(),
-            })?;
-        let cleanup = EffectCleanup {
-            handle: ctx.handle().clone(),
-            disposer,
-        };
-        let mut adoptions = self.adoptions.lock().unwrap();
-        if self.closed.is_cancelled() {
-            drop(adoptions);
-            cleanup.dispose();
-            return Err(ToolError::Closed {
-                message: "toolRegistry is closed".into(),
-            });
-        }
-        adoptions.insert(
-            id.clone(),
-            AdoptionRecord {
-                tools: handlers,
-                sets,
-                cleanup,
-            },
-        );
-        drop(adoptions);
-        Ok(Adoption { adoption: id })
+        self.adopt_for(ctx, tools, sources, self.configured.as_deref())
     }
 
     pub fn release(&self, adoption: AdoptionId) -> Released {
@@ -856,7 +764,7 @@ impl ToolRegistry {
     ) -> Option<(ToolDefinition, Vec<(String, String)>)> {
         registry.refresh();
         let sources = registry.sources.lock().unwrap();
-        let declared = registry.declared(&sources);
+        let declared = registry.declared(&sources, registry.configured.as_deref());
         let definition = declared.iter().find(|tool| tool.name == name)?.clone();
         let owners = crate::mcp_names::identity(&definition)
             .map(|(server, original)| {
@@ -1138,8 +1046,139 @@ impl ToolRegistry {
             })
     }
 
-    fn declared(&self, sources: &Sources) -> Vec<ToolDefinition> {
-        let mounted: Vec<Arc<ToolContribution>> = match &self.configured {
+    fn effective_mode_for(&self, configured: Option<&[String]>) -> ToolMode {
+        let mode = self.mode();
+        let Some(entry) = mode.entry_tool() else {
+            return ToolMode::Normal;
+        };
+        let mounted = self.mounted(entry, configured)
+            && (self.is_host(entry) || self.tools.get(entry).is_some());
+        if mounted {
+            return mode;
+        }
+        let provided = !self.excluded.contains(entry)
+            && self.sources.lock().unwrap().current.values().any(|set| {
+                !follows_mounts(&set.key)
+                    && set.tools.iter().any(|tool| tool.definition.name == entry)
+            });
+        if provided { mode } else { ToolMode::Normal }
+    }
+
+    fn declarations_for(&self, configured: Option<&[String]>) -> Declarations {
+        self.refresh();
+        let sources = self.sources.lock().unwrap();
+        let tools = self.declared(&sources, configured);
+        Declarations {
+            tools,
+            sources: sources
+                .current
+                .values()
+                .filter(|set| {
+                    !follows_mounts(&set.key)
+                        || set
+                            .tools
+                            .iter()
+                            .any(|tool| self.mounted(&tool.definition.name, configured))
+                })
+                .map(|set| ToolSourceVersion {
+                    key: set.key.clone(),
+                    version: set.version.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn adopt_for(
+        &self,
+        ctx: &Ctx,
+        tools: Vec<ToolDefinition>,
+        sources: Vec<ToolSourceVersion>,
+        configured: Option<&[String]>,
+    ) -> Result<Adoption, ToolError> {
+        if self.closed.is_cancelled() {
+            return Err(ToolError::Closed {
+                message: "toolRegistry is closed".into(),
+            });
+        }
+        let mut sets = Vec::with_capacity(sources.len());
+        for source in &sources {
+            let set = self
+                .source_set(&source.key, &source.version)
+                .ok_or_else(|| ToolError::Unavailable {
+                    message: format!(
+                        "tool source {}@{} is unavailable",
+                        source.key, source.version
+                    ),
+                })?;
+            if follows_mounts(&set.key)
+                && set
+                    .tools
+                    .iter()
+                    .any(|tool| !self.mounted(&tool.definition.name, configured))
+            {
+                return Err(ToolError::Invalid {
+                    message: format!("tool source {} is not mounted", set.key),
+                });
+            }
+            sets.push(set);
+        }
+        let mut handlers = HashMap::with_capacity(tools.len());
+        for definition in &tools {
+            let handler = self
+                .fixed_tool(&definition.name)
+                .filter(|_| self.mounted(&definition.name, configured))
+                .filter(|candidate| candidate.definition == *definition)
+                .or_else(|| {
+                    sets.iter()
+                        .flat_map(|set| set.tools.iter())
+                        .find(|candidate| candidate.definition == *definition)
+                        .cloned()
+                })
+                .ok_or_else(|| ToolError::Invalid {
+                    message: format!("tool {} has no handler", definition.name),
+                })?;
+            handlers.insert(definition.name.clone(), handler);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let adoptions = Arc::downgrade(&self.adoptions);
+        let remove_id = id.clone();
+        let disposer = ctx
+            .effect(move || async move {
+                if let Some(adoptions) = adoptions.upgrade() {
+                    let removed = adoptions.lock().unwrap().remove(&remove_id);
+                    drop(removed);
+                }
+                Ok(())
+            })
+            .map_err(|error| ToolError::Closed {
+                message: error.to_string(),
+            })?;
+        let cleanup = EffectCleanup {
+            handle: ctx.handle().clone(),
+            disposer,
+        };
+        let mut adoptions = self.adoptions.lock().unwrap();
+        if self.closed.is_cancelled() {
+            drop(adoptions);
+            cleanup.dispose();
+            return Err(ToolError::Closed {
+                message: "toolRegistry is closed".into(),
+            });
+        }
+        adoptions.insert(
+            id.clone(),
+            AdoptionRecord {
+                tools: handlers,
+                sets,
+                cleanup,
+            },
+        );
+        drop(adoptions);
+        Ok(Adoption { adoption: id })
+    }
+
+    fn declared(&self, sources: &Sources, configured: Option<&[String]>) -> Vec<ToolDefinition> {
+        let mounted: Vec<Arc<ToolContribution>> = match configured {
             Some(names) => names
                 .iter()
                 .filter(|name| !self.excluded.contains(*name))
@@ -1170,7 +1209,14 @@ impl ToolRegistry {
             .current
             .values()
             .filter(|set| !is_contributed(&set.key))
-            .flat_map(|set| set.tools.iter().cloned())
+            .flat_map(|set| {
+                set.tools
+                    .iter()
+                    .filter(move |tool| {
+                        !follows_mounts(&set.key) || self.mounted(&tool.definition.name, configured)
+                    })
+                    .cloned()
+            })
             .filter(|tool| !self.excluded.contains(&tool.definition.name));
         mounted
             .into_iter()
@@ -1179,27 +1225,17 @@ impl ToolRegistry {
             .collect()
     }
 
-    fn mounts(&self, name: &str) -> bool {
+    fn mounted(&self, name: &str, configured: Option<&[String]>) -> bool {
         !self.excluded.contains(name)
-            && self
-                .configured
-                .as_ref()
-                .is_none_or(|names| names.iter().any(|mounted| mounted == name))
+            && configured.is_none_or(|names| names.iter().any(|mounted| mounted == name))
     }
 
     fn is_host(&self, name: &str) -> bool {
         self.host.iter().any(|tool| tool.definition.name == name)
     }
 
-    fn snapshot(&self) -> (Vec<ToolDefinition>, Vec<Arc<ToolSourceSet>>) {
-        self.refresh();
-        let sources = self.sources.lock().unwrap();
-        let sets: Vec<_> = sources.current.values().cloned().collect();
-        (self.declared(&sources), sets)
-    }
-
     fn fixed_tool(&self, name: &str) -> Option<Arc<ToolContribution>> {
-        if !self.mounts(name) {
+        if self.excluded.contains(name) {
             return None;
         }
         self.host
@@ -1232,7 +1268,7 @@ impl ToolRegistry {
             .tools
             .all()
             .into_iter()
-            .filter(|registration| self.mounts(&registration.name))
+            .filter(|registration| !self.excluded.contains(&registration.name))
             .collect();
         let mut missing = self.missing.lock().unwrap();
         for name in self.configured.iter().flatten() {
@@ -1459,6 +1495,10 @@ fn tool_failure(error: HostError) -> ToolError {
 
 fn invalid(message: String) -> Error {
     AgentError::InvalidInput(message).into()
+}
+
+fn follows_mounts(key: &str) -> bool {
+    key == "web" || is_contributed(key)
 }
 
 pub fn is_contributed(key: &str) -> bool {
@@ -2030,6 +2070,95 @@ mod tests {
             declarations.iter().any(|tool| tool.name == "plain"),
             "{declarations:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn tool_adoptions_keep_independent_mounts_across_registration() {
+        let ctx = Ctx::root().unwrap();
+        let registry = registry(Some(vec!["codemode".into()]), vec!["blocked".into()]);
+        let names = ["late".to_owned(), "blocked".to_owned()];
+        let selection = Some(names.as_slice());
+        let original = registry.declarations();
+        let active = registry
+            .adopt(&ctx, original.tools, original.sources)
+            .unwrap();
+        assert!(registry.declarations_for(selection).tools.is_empty());
+        for name in &names {
+            ToolRegistry::register_contribution(&registry, &ctx, contribution(name, None)).unwrap();
+        }
+        let new = registry.declarations_for(selection);
+        assert_eq!(new.tools.len(), 1);
+        assert_eq!(new.tools[0].name, "late");
+        assert_eq!(new.sources.len(), 1);
+        assert!(registry.declarations().sources.is_empty());
+        let next = registry
+            .adopt_for(&ctx, new.tools, new.sources, selection)
+            .unwrap();
+        let ordering = |adoption: &Adoption, name: &str| {
+            registry.ordering(
+                adoption.adoption.clone(),
+                ToolCall {
+                    id: "test".into(),
+                    name: name.into(),
+                    input: JsonObject::new(),
+                },
+            )
+        };
+        assert!(ordering(&active, "codemode").is_ok());
+        assert!(ordering(&active, "late").is_err());
+        assert!(ordering(&next, "late").is_ok());
+        assert!(ordering(&next, "codemode").is_err());
+        assert!(ordering(&next, "blocked").is_err());
+        assert!(registry.declarations_for(Some(&[])).tools.is_empty());
+
+        struct Web;
+        impl ToolProvider for Web {
+            fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
+                vec![Arc::new(ToolSourceSet {
+                    key: "web".into(),
+                    version: "1".into(),
+                    tools: vec![Arc::new(contribution("web_search", None))],
+                })]
+            }
+        }
+        ToolRegistry::register_source(&registry, &ctx, "web", Arc::new(Web)).unwrap();
+        let search = ["web_search".to_owned()];
+        let enabled = registry.declarations_for(Some(&search));
+        assert_eq!(enabled.tools.len(), 1);
+        assert_eq!(enabled.tools[0].name, "web_search");
+        assert_eq!(enabled.sources.len(), 1);
+        assert!(
+            registry
+                .adopt_for(&ctx, enabled.tools, enabled.sources, Some(&[]))
+                .is_err()
+        );
+        assert!(registry.declarations_for(Some(&[])).sources.is_empty());
+
+        struct Mcp;
+        impl ToolProvider for Mcp {
+            fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
+                vec![Arc::new(ToolSourceSet {
+                    key: "mcp:docs".into(),
+                    version: "1".into(),
+                    tools: vec![Arc::new(contribution(
+                        "lookup",
+                        Some(ToolMetadata {
+                            mcp_server_id: Some("docs".into()),
+                            mcp_original_tool_name: Some("lookup".into()),
+                            ..Default::default()
+                        }),
+                    ))],
+                })]
+            }
+        }
+        ToolRegistry::register_source(&registry, &ctx, "mcp", Arc::new(Mcp)).unwrap();
+        let remaining = registry.declarations_for(Some(&[]));
+        assert_eq!(remaining.tools.len(), 1);
+        assert_eq!(remaining.tools[0].name, "lookup");
+        let external = registry
+            .adopt_for(&ctx, remaining.tools, remaining.sources, Some(&[]))
+            .unwrap();
+        assert!(ordering(&external, "lookup").is_ok());
     }
 
     #[test]

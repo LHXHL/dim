@@ -239,7 +239,7 @@ impl DynPlugin for WebSessionPlugin {
             );
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let cancel = ctx.cancellation_token();
-            let mounted = config
+            let observe_account = config
                 .tools
                 .as_ref()
                 .is_none_or(|names| names.iter().any(|name| name == SEARCH_TOOL));
@@ -247,7 +247,7 @@ impl DynPlugin for WebSessionPlugin {
                 settings,
                 account: account.clone(),
                 available: AtomicBool::new(false),
-                mounted,
+                observe_account,
                 cache: Mutex::new(PageCache::default()),
                 closing: CancellationToken::new(),
                 inflight: TaskTracker::new(),
@@ -290,7 +290,7 @@ impl DynPlugin for WebSessionPlugin {
                 })?;
             let mut settings_wake = wake.subscribe();
             let document = state.document(&cancel).await;
-            let needed = mounted && document.as_ref().is_ok_and(account_search_needed);
+            let needed = observe_account && document.as_ref().is_ok_and(account_search_needed);
             let signed_in = match (&account, needed) {
                 (Some(account), true) => account
                     .availability()
@@ -299,11 +299,10 @@ impl DynPlugin for WebSessionPlugin {
                 _ => false,
             };
             state.available.store(signed_in, Ordering::SeqCst);
-            let available = mounted
-                && match &document {
-                    Ok(document) => search_configured(document, signed_in),
-                    Err(_) => false,
-                };
+            let available = match &document {
+                Ok(document) => search_configured(document, signed_in),
+                Err(_) => false,
+            };
             let source = SearchSource::new(state.clone(), needed);
             source.set_available(available);
             ToolRegistry::register_source(&tools, ctx, SOURCE, source.clone())?;
@@ -405,7 +404,7 @@ impl SearchSource {
         let Ok(document) = self.state.document(cancel).await else {
             return;
         };
-        let needed = self.state.mounted && account_search_needed(&document);
+        let needed = self.state.observe_account && account_search_needed(&document);
         let observe = needed && !self.observed.swap(true, Ordering::SeqCst);
         if !needed {
             self.observed.store(false, Ordering::SeqCst);
@@ -426,7 +425,7 @@ impl SearchSource {
         } else {
             self.state.available.load(Ordering::SeqCst)
         };
-        let available = self.state.mounted && search_configured(&document, signed_in);
+        let available = search_configured(&document, signed_in);
         if self.set_available(available)
             && let Err(error) = ctx.emit(ToolProviderChanged {
                 name: tool_provider_changes(session),
@@ -538,7 +537,7 @@ struct SessionState {
     settings: Arc<Settings>,
     account: Option<Arc<DimAccount>>,
     available: AtomicBool,
-    mounted: bool,
+    observe_account: bool,
     cache: Mutex<PageCache>,
     closing: CancellationToken,
     inflight: TaskTracker,
