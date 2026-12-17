@@ -3017,12 +3017,14 @@ async fn remote_tool_outputs_offload_attribute_page_and_enforce_owned_permission
     let remote_a_home = home.0.join("remote-a-home");
     let remote_a_work = remote_a_home.join("work");
     std::fs::create_dir_all(&remote_a_work).unwrap();
-    let mut huge = String::new();
-    for line in 1..=900 {
-        huge.push_str(&format!(
-            "remote-huge-line-{line:04}-0123456789abcdef0123456789abcdef\n"
-        ));
+    let padding = "x".repeat(980);
+    let mut huge = String::with_capacity(18_000 * 1024);
+    for line in 1..=18_000 {
+        huge.push_str(&format!("remote-huge-line-{line:04}-{padding}\n"));
     }
+    assert!(
+        huge.len() as u64 > dim_agent_capabilities::file_storage::MAX_STAGED_SESSION_FILE_BYTES
+    );
     std::fs::write(remote_a_work.join("huge.txt"), &huge).unwrap();
 
     let (model, requests) =
