@@ -790,7 +790,7 @@ impl ShellSession {
                             as usize;
                     }
                 }
-                if let Some(env) = self.host.env_name() {
+                if let Some(env) = self.env_label() {
                     text.push_str(&format!(
                         "Task {} still occupies the shell. The command was not executed; resend it after the task ends.\nTask ID: {}\nEnv: {}\nOutput: {}",
                         task_id,
@@ -810,6 +810,23 @@ impl ShellSession {
             }
             Err(error) => Some(Err(occupancy_error(&task_id, error))),
         }
+    }
+
+    fn env_label(&self) -> Option<String> {
+        if let Some(env) = self.host.env_name() {
+            return Some(env);
+        }
+        let show_local = self
+            .env_routing
+            .as_ref()
+            .is_some_and(|(ctx, key, fallback)| {
+                let envs = key
+                    .as_ref()
+                    .and_then(|key| ctx.get_at(key))
+                    .unwrap_or_else(|| fallback.clone());
+                !envs.get().snapshot().is_local_only()
+            });
+        show_local.then(|| crate::environment::LOCAL_TARGET.to_owned())
     }
 
     async fn clear_occupancy(&self, task_id: &str) {
@@ -1458,7 +1475,7 @@ impl ShellSession {
                 description: describe(command),
                 title: title.map(str::to_owned),
                 output_path: output_path.to_string_lossy().into_owned(),
-                env: self.host.env_name(),
+                env: self.env_label(),
             })
             .await
             .map_err(|error| match error {
@@ -1479,7 +1496,7 @@ impl ShellSession {
         if omitted {
             text.push_str("[Output truncated]\n");
         }
-        let env = self.host.env_name();
+        let env = self.env_label();
         if let Some(env_name) = &env {
             text.push_str(&format!(
                 "Command is still running and occupies the shell.\nTask ID: {started}\nEnv: {env_name}\nOutput: {}",
@@ -1574,14 +1591,14 @@ impl ShellSession {
                 description,
                 title: title.map(str::to_owned),
                 output_path: output_path_text,
-                env: self.host.env_name(),
+                env: self.env_label(),
             })
             .await
             .map_err(|error| match error {
                 AdoptError::Closing => "shell session closed".to_owned(),
                 AdoptError::Timeline { reason } => reason,
             })?;
-        let env = self.host.env_name();
+        let env = self.env_label();
         let mut text = match &env {
             Some(env_name) => format!(
                 "Background command started.\nTask ID: {started}\nEnv: {env_name}\nOutput: {}",

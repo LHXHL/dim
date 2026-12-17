@@ -717,7 +717,6 @@ impl PreparedStep {
                     branch_id: "main".into(),
                     sequence: index as u64 + 1,
                 },
-                session_files: Vec::new(),
             })
             .collect();
         Ok(Self {

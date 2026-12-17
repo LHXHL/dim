@@ -239,14 +239,6 @@ fn runs<'a>(
     })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionFileMention {
-    pub part_index: Option<usize>,
-    pub file_id: String,
-    pub name: String,
-    pub bytes: u64,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
     pub operator: bool,
@@ -258,7 +250,6 @@ pub struct HistoryEntry {
     pub baseline: Arc<[ContextBaselineEntry]>,
     pub event_id: String,
     pub position: TimelinePosition,
-    pub session_files: Vec<SessionFileMention>,
 }
 
 pub type RenderHistory = fn(&ContextHistory) -> Result<Vec<HistoryEntry>, String>;
@@ -959,44 +950,6 @@ pub(crate) struct ProjectionEntry {
     pub(crate) message: Arc<Message>,
     web_search: Option<bool>,
     state: Option<BaselineChange>,
-    session_files: Vec<SessionFileMention>,
-}
-
-fn user_session_files(user: &UserInput) -> Vec<SessionFileMention> {
-    if let [
-        ContentBlock::Attachment {
-            file_id,
-            name,
-            bytes,
-            ..
-        },
-    ] = user.content.as_slice()
-    {
-        return vec![SessionFileMention {
-            part_index: None,
-            file_id: file_id.clone(),
-            name: name.clone(),
-            bytes: *bytes,
-        }];
-    }
-    user.content
-        .iter()
-        .enumerate()
-        .filter_map(|(index, block)| match block {
-            ContentBlock::Attachment {
-                file_id,
-                name,
-                bytes,
-                ..
-            } => Some(SessionFileMention {
-                part_index: Some(index),
-                file_id: file_id.clone(),
-                name: name.clone(),
-                bytes: *bytes,
-            }),
-            _ => None,
-        })
-        .collect()
 }
 
 pub(crate) fn render_input<'a>(
@@ -1028,7 +981,6 @@ pub(crate) fn render_input<'a>(
                     }
                 }),
                 message,
-                session_files: Vec::new(),
             }
         })
         .chain(input.user.as_ref().map(move |user| ProjectionEntry {
@@ -1038,7 +990,6 @@ pub(crate) fn render_input<'a>(
             message: Arc::new(user_message(user)),
             web_search: input.web_search,
             state: None,
-            session_files: user_session_files(user),
         }))
 }
 
@@ -1824,7 +1775,6 @@ fn entry(
             branch_id: String::new(),
             sequence: 0,
         },
-        session_files: Vec::new(),
     }
 }
 
@@ -1861,7 +1811,6 @@ fn apply(
     entry.operator = projection.operator;
     entry.input_id = projection.input_id;
     entry.web_search = projection.web_search;
-    entry.session_files = projection.session_files;
     history.push(entry);
 }
 

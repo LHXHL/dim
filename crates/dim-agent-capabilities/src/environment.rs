@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -287,22 +287,8 @@ struct SessionEnvState {
     invalid: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteOwnedPath {
-    pub target: String,
-    pub path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteOwnedStatus {
-    pub owned: bool,
-}
-
 pub struct SessionEnvironments {
     state: Mutex<SessionEnvState>,
-    remote_owned: Mutex<BTreeSet<(MountTarget, String)>>,
 }
 
 impl SessionEnvironments {
@@ -316,7 +302,6 @@ impl SessionEnvironments {
                         version: 0,
                         invalid: None,
                     }),
-                    remote_owned: Mutex::new(BTreeSet::new()),
                 },
                 Err(error) => Self {
                     state: Mutex::new(SessionEnvState {
@@ -325,7 +310,6 @@ impl SessionEnvironments {
                         version: 0,
                         invalid: Some(error.to_string()),
                     }),
-                    remote_owned: Mutex::new(BTreeSet::new()),
                 },
             };
         }
@@ -343,7 +327,6 @@ impl SessionEnvironments {
                 version: 0,
                 invalid: None,
             }),
-            remote_owned: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -440,35 +423,6 @@ impl SessionEnvironments {
         state.version += 1;
         state.invalid = None;
         Ok(Self::render_state(&state))
-    }
-
-    pub fn register_remote_owned(&self, request: RemoteOwnedPath) -> RemoteOwnedStatus {
-        let Ok(target) = MountTarget::parse(&request.target) else {
-            return RemoteOwnedStatus { owned: false };
-        };
-        if target.is_local() || request.path.is_empty() {
-            return RemoteOwnedStatus { owned: false };
-        }
-        self.remote_owned
-            .lock()
-            .expect("remote owned paths")
-            .insert((target, request.path));
-        RemoteOwnedStatus { owned: true }
-    }
-
-    pub fn owns_remote_path(&self, request: RemoteOwnedPath) -> RemoteOwnedStatus {
-        let Ok(target) = MountTarget::parse(&request.target) else {
-            return RemoteOwnedStatus { owned: false };
-        };
-        if target.is_local() || request.path.is_empty() {
-            return RemoteOwnedStatus { owned: false };
-        }
-        let owned = self
-            .remote_owned
-            .lock()
-            .expect("remote owned paths")
-            .contains(&(target, request.path));
-        RemoteOwnedStatus { owned }
     }
 }
 
@@ -679,14 +633,18 @@ pub fn sanitize_stage_name(name: &str) -> String {
         cleaned.push(mapped);
     }
     let trimmed = cleaned.trim_matches('.');
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("auth.json")
-        || trimmed.eq_ignore_ascii_case("auth.json.lock")
-    {
+    if trimmed.is_empty() {
         "file".to_owned()
     } else {
         trimmed.to_owned()
     }
+}
+
+pub fn may_be_remote_session_owned_path(resolved_path: &str) -> bool {
+    resolved_path.contains("/.dim/exec/")
+        || resolved_path.contains("/.dim/session-files/")
+        || resolved_path.contains("\\.dim\\exec\\")
+        || resolved_path.contains("\\.dim\\session-files\\")
 }
 
 pub fn is_remote_session_owned_path(

@@ -1030,8 +1030,6 @@ fn valid_stage_segment(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        && !value.eq_ignore_ascii_case("auth.json")
-        && !value.eq_ignore_ascii_case("auth.json.lock")
 }
 
 fn ensure_private_directory(parent: &Path, segment: &str) -> Result<PathBuf, FileError> {

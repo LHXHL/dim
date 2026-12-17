@@ -437,10 +437,37 @@ impl RemoteStageCache {
     }
 }
 
+struct AttachmentMention {
+    part_index: Option<usize>,
+    file_id: String,
+    name: String,
+    bytes: u64,
+}
+
 enum StagedOutcome {
     Local,
     Remote { env: String, path: String },
-    Unavailable { target: String },
+    Offline { target: String },
+    Failed { target: String },
+}
+
+pub(crate) struct StageContext<'a> {
+    pub(crate) ctx: &'a Ctx,
+    pub(crate) timeline: &'a Timeline,
+    pub(crate) through: u64,
+    pub(crate) environments: &'a crate::environment::SessionEnvironments,
+    pub(crate) cache: &'a RemoteStageCache,
+    pub(crate) files: Option<&'a SessionFiles>,
+    pub(crate) session_id: &'a str,
+}
+
+struct StageTarget<'a> {
+    cache: &'a RemoteStageCache,
+    default_env: &'a crate::environment::MountTarget,
+    remote: Option<crate::environment::RemoteFsClient>,
+    mount: Option<crate::environment::EnvMountIdentity>,
+    files: Option<&'a SessionFiles>,
+    session_id: &'a str,
 }
 
 async fn read_session_file_bytes(
@@ -486,79 +513,69 @@ async fn read_session_file_bytes(
     Ok(bytes)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "staging resolves a session file against environments, mount identity, remote client, and session storage"
-)]
 async fn stage_one(
-    environments: &crate::environment::SessionEnvironments,
-    cache: &RemoteStageCache,
-    default_env: &crate::environment::MountTarget,
-    remote: Option<&crate::environment::RemoteFsClient>,
-    mount: Option<&crate::environment::EnvMountIdentity>,
-    files: Option<&SessionFiles>,
-    session_id: &str,
+    target: &StageTarget<'_>,
     file_id: &str,
     name: &str,
     cancel: &CancellationToken,
 ) -> Result<StagedOutcome, HostError> {
-    if default_env.is_local() {
+    if target.default_env.is_local() {
         return Ok(StagedOutcome::Local);
     }
-    let (Some(remote), Some(mount), Some(files)) = (remote, mount, files) else {
-        return Ok(StagedOutcome::Unavailable {
-            target: default_env.as_str().to_owned(),
+    let (Some(remote), Some(mount)) = (target.remote.as_ref(), target.mount.as_ref()) else {
+        return Ok(StagedOutcome::Offline {
+            target: target.default_env.as_str().to_owned(),
         });
     };
-    if let Some(cached) = cache.get(default_env, mount, file_id) {
-        environments.register_remote_owned(crate::environment::RemoteOwnedPath {
-            target: default_env.as_str().to_owned(),
-            path: cached.path.clone(),
+    let Some(files) = target.files else {
+        return Ok(StagedOutcome::Failed {
+            target: target.default_env.as_str().to_owned(),
         });
+    };
+    if let Some(cached) = target.cache.get(target.default_env, mount, file_id) {
         return Ok(StagedOutcome::Remote {
-            env: default_env.as_str().to_owned(),
+            env: target.default_env.as_str().to_owned(),
             path: cached.path,
         });
     }
-    let bytes = match read_session_file_bytes(files, session_id, file_id, cancel).await {
+    let bytes = match read_session_file_bytes(files, target.session_id, file_id, cancel).await {
         Ok(bytes) => bytes,
         Err(error @ HostError::Cancelled(_)) => return Err(error),
         Err(_) => {
-            return Ok(StagedOutcome::Unavailable {
-                target: default_env.as_str().to_owned(),
+            return Ok(StagedOutcome::Failed {
+                target: target.default_env.as_str().to_owned(),
             });
         }
     };
     let request = crate::file_storage::StageSessionFileRequest {
-        session_id: crate::environment::sanitize_stage_name(session_id),
+        session_id: crate::environment::sanitize_stage_name(target.session_id),
         key: crate::environment::sanitize_stage_name(file_id),
         name: crate::environment::sanitize_stage_name(name),
         read_only: true,
     };
     match remote.stage_session_file(&request, bytes, cancel).await {
         Ok(reply) => {
-            cache.insert(
-                default_env,
+            target.cache.insert(
+                target.default_env,
                 mount.clone(),
                 file_id.to_owned(),
                 StagedRemoteFile {
                     path: reply.path.clone(),
                 },
             );
-            environments.register_remote_owned(crate::environment::RemoteOwnedPath {
-                target: default_env.as_str().to_owned(),
-                path: reply.path.clone(),
-            });
             Ok(StagedOutcome::Remote {
-                env: default_env.as_str().to_owned(),
+                env: target.default_env.as_str().to_owned(),
                 path: reply.path,
             })
         }
         Err(crate::environment::RemoteEnvError::Cancelled) => Err(HostError::Cancelled(
             "Session file staging cancelled".into(),
         )),
-        Err(_) => Ok(StagedOutcome::Unavailable {
-            target: default_env.as_str().to_owned(),
+        Err(crate::environment::RemoteEnvError::Offline { .. }) => Ok(StagedOutcome::Offline {
+            target: target.default_env.as_str().to_owned(),
+        }),
+        Err(_) => Ok(StagedOutcome::Failed {
+            target: target.default_env.as_str().to_owned(),
         }),
     }
 }
@@ -601,7 +618,7 @@ fn extract_local_attachment_path(original: &str) -> Option<&str> {
 
 fn format_attachment_text(
     original: &str,
-    mention: &crate::history::SessionFileMention,
+    mention: &AttachmentMention,
     outcome: &StagedOutcome,
     local_allowed: bool,
 ) -> String {
@@ -634,24 +651,31 @@ fn format_attachment_text(
                 mention.name, mention.file_id, mention.bytes
             ),
         },
-        StagedOutcome::Unavailable { target } => match (paste_lines, local_path) {
-            (Some(lines), Some(path)) => format!(
-                "[Pasted text: {} ({lines}) | env: local | path: {path} | fileId: {} | note: unavailable on offline env {target}]",
-                mention.name, mention.file_id
-            ),
-            (None, Some(path)) => format!(
-                "[Attached file: {} | env: local | path: {path} | fileId: {} | bytes: {} | note: unavailable on offline env {target}]",
-                mention.name, mention.file_id, mention.bytes
-            ),
-            (Some(lines), None) => format!(
-                "[Pasted text: {} ({lines}) | fileId: {} | unavailable on offline env {target}]",
-                mention.name, mention.file_id
-            ),
-            (None, None) => format!(
-                "[Attached file: {} | fileId: {} | bytes: {} | unavailable on offline env {target}]",
-                mention.name, mention.file_id, mention.bytes
-            ),
-        },
+        StagedOutcome::Offline { target } | StagedOutcome::Failed { target } => {
+            let status = if matches!(outcome, StagedOutcome::Offline { .. }) {
+                format!("unavailable on offline env {target}")
+            } else {
+                format!("unavailable on env {target}")
+            };
+            match (paste_lines, local_path) {
+                (Some(lines), Some(path)) => format!(
+                    "[Pasted text: {} ({lines}) | env: local | path: {path} | fileId: {} | note: {status}]",
+                    mention.name, mention.file_id
+                ),
+                (None, Some(path)) => format!(
+                    "[Attached file: {} | env: local | path: {path} | fileId: {} | bytes: {} | note: {status}]",
+                    mention.name, mention.file_id, mention.bytes
+                ),
+                (Some(lines), None) => format!(
+                    "[Pasted text: {} ({lines}) | fileId: {} | {status}]",
+                    mention.name, mention.file_id
+                ),
+                (None, None) => format!(
+                    "[Attached file: {} | fileId: {} | bytes: {} | {status}]",
+                    mention.name, mention.file_id, mention.bytes
+                ),
+            }
+        }
     }
 }
 
@@ -719,7 +743,7 @@ fn rewrite_dim_event_text(
             out.push_str(&text[attr_start..]);
             Some(out)
         }
-        StagedOutcome::Unavailable { .. } => {
+        StagedOutcome::Offline { .. } | StagedOutcome::Failed { .. } => {
             if local_allowed {
                 let mut out = String::with_capacity(text.len() + 12);
                 out.push_str(&text[..attr_start]);
@@ -797,10 +821,7 @@ fn mentions_for_entry(
     entry: &crate::history::HistoryEntry,
     message: &dim_agent_types::Message,
     referenced: &HashMap<String, Vec<InputAttachmentRef>>,
-) -> Vec<crate::history::SessionFileMention> {
-    if !entry.session_files.is_empty() {
-        return entry.session_files.clone();
-    }
+) -> Vec<AttachmentMention> {
     let Some(input_id) = entry.input_id.as_deref() else {
         return Vec::new();
     };
@@ -809,7 +830,7 @@ fn mentions_for_entry(
     };
     let single_text = matches!(message.content, MessageContent::Text(_));
     refs.iter()
-        .map(|item| crate::history::SessionFileMention {
+        .map(|item| AttachmentMention {
             part_index: (!single_text).then_some(item.block_index),
             file_id: item.file_id.clone(),
             name: item.name.clone(),
@@ -818,23 +839,13 @@ fn mentions_for_entry(
         .collect()
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "environment staging resolves attachments from timeline, session files, and target environment"
-)]
 pub(crate) async fn stage_for_environment(
-    ctx: &Ctx,
-    timeline: &Timeline,
-    through: u64,
-    environments: &crate::environment::SessionEnvironments,
-    cache: &RemoteStageCache,
-    files: Option<&SessionFiles>,
-    session_id: &str,
+    stage: StageContext<'_>,
     entries: &[crate::history::HistoryEntry],
     history: &mut [Arc<dim_agent_types::Message>],
     cancel: &CancellationToken,
 ) -> Result<(), HostError> {
-    let snapshot = environments.get().snapshot();
+    let snapshot = stage.environments.get().snapshot();
     if snapshot.is_local_only() {
         return Ok(());
     }
@@ -846,16 +857,25 @@ pub(crate) async fn stage_for_environment(
         (None, None)
     } else {
         (
-            crate::environment::RemoteFsClient::resolve(ctx, default_env).ok(),
-            crate::environment::env_mount_identity(ctx, default_env),
+            crate::environment::RemoteFsClient::resolve(stage.ctx, default_env).ok(),
+            crate::environment::env_mount_identity(stage.ctx, default_env),
         )
+    };
+    let target = StageTarget {
+        cache: stage.cache,
+        default_env,
+        remote,
+        mount,
+        files: stage.files,
+        session_id: stage.session_id,
     };
     let operator_ids: Vec<String> = entries
         .iter()
-        .filter(|entry| entry.operator && entry.session_files.is_empty())
+        .filter(|entry| entry.operator)
         .filter_map(|entry| entry.input_id.clone())
         .collect();
-    let referenced = load_referenced_attachments(timeline, through, &operator_ids).await;
+    let referenced =
+        load_referenced_attachments(stage.timeline, stage.through, &operator_ids).await;
     let prefix_offset = history.len().saturating_sub(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let Some(slot) = history.get_mut(prefix_offset + index) else {
@@ -866,19 +886,7 @@ pub(crate) async fn stage_for_environment(
         let mut updated = (**slot).clone();
         let mut changed = false;
         for mention in &mentions {
-            let outcome = stage_one(
-                environments,
-                cache,
-                default_env,
-                remote.as_ref(),
-                mount.as_ref(),
-                files,
-                session_id,
-                &mention.file_id,
-                &mention.name,
-                cancel,
-            )
-            .await?;
+            let outcome = stage_one(&target, &mention.file_id, &mention.name, cancel).await?;
             match (&mut updated.content, mention.part_index) {
                 (MessageContent::Text(text), None) => {
                     *text = format_attachment_text(text, mention, &outcome, local_allowed);
@@ -917,10 +925,10 @@ pub(crate) async fn stage_for_environment(
                 let Some((file_id, name)) = extract_session_file_from_path(local_path) else {
                     continue;
                 };
-                let bytes = match files {
+                let bytes = match stage.files {
                     Some(files) => match files
                         .0
-                        .size(session_id.to_owned(), file_id.clone(), cancel.clone())
+                        .size(stage.session_id.to_owned(), file_id.clone(), cancel.clone())
                         .await
                     {
                         Ok(size) => size,
@@ -928,25 +936,13 @@ pub(crate) async fn stage_for_environment(
                     },
                     None => continue,
                 };
-                let mention = crate::history::SessionFileMention {
+                let mention = AttachmentMention {
                     part_index: part_idx,
                     file_id: file_id.clone(),
                     name: name.clone(),
                     bytes,
                 };
-                let outcome = stage_one(
-                    environments,
-                    cache,
-                    default_env,
-                    remote.as_ref(),
-                    mount.as_ref(),
-                    files,
-                    session_id,
-                    &file_id,
-                    &name,
-                    cancel,
-                )
-                .await?;
+                let outcome = stage_one(&target, &file_id, &name, cancel).await?;
                 let replacement = format_attachment_text(&text, &mention, &outcome, local_allowed);
                 match (&mut updated.content, part_idx) {
                     (MessageContent::Text(target), None) => {
@@ -976,35 +972,23 @@ pub(crate) async fn stage_for_environment(
         {
             let outcome = if let Some((file_id, name)) = extract_session_file_from_path(&file_path)
             {
-                let owned = match files {
+                let owned = match stage.files {
                     Some(files) => files
                         .0
-                        .size(session_id.to_owned(), file_id.clone(), cancel.clone())
+                        .size(stage.session_id.to_owned(), file_id.clone(), cancel.clone())
                         .await
                         .is_ok(),
                     None => false,
                 };
                 if owned {
-                    stage_one(
-                        environments,
-                        cache,
-                        default_env,
-                        remote.as_ref(),
-                        mount.as_ref(),
-                        files,
-                        session_id,
-                        &file_id,
-                        &name,
-                        cancel,
-                    )
-                    .await?
+                    stage_one(&target, &file_id, &name, cancel).await?
                 } else {
-                    StagedOutcome::Unavailable {
+                    StagedOutcome::Failed {
                         target: default_env.as_str().to_owned(),
                     }
                 }
             } else {
-                StagedOutcome::Unavailable {
+                StagedOutcome::Failed {
                     target: default_env.as_str().to_owned(),
                 }
             };

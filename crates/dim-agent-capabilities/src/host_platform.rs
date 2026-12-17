@@ -2849,6 +2849,11 @@ impl DynPlugin for HostPlatformPlugin {
             if let Some(home) = &self.config.home {
                 platform.home = home.clone();
             }
+            if !self.target.is_local()
+                && let Ok(canonical) = std::fs::canonicalize(&platform.home)
+            {
+                platform.home = canonical;
+            }
             platform.product_home = self.product_home.clone();
             platform.shell_file = shell_file;
             let execution = match &self.execution {

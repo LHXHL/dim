@@ -139,21 +139,10 @@ export type SessionEnvError =
   | { code: "last_environment" }
   | { code: "invalid"; message: string }
 
-export type RemoteOwnedPath = {
-  target: string
-  path: string
-}
-
-export type RemoteOwnedStatus = {
-  owned: boolean
-}
-
 export interface SessionEnvironments {
   get(): Promise<SessionEnvironmentsState>
   /** @throws {SessionEnvErrorThrown} */
   set(config: SessionEnvironmentsConfig): Promise<SessionEnvironmentsState>
-  registerRemoteOwned(request: RemoteOwnedPath): Promise<RemoteOwnedStatus>
-  ownsRemotePath(request: RemoteOwnedPath): Promise<RemoteOwnedStatus>
 }
 
 export type SessionPresenceRequest = {

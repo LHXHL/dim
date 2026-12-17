@@ -1517,13 +1517,15 @@ impl AgentLoop {
                 {
                     let files = owner.files.as_ref().and_then(|key| owner.ctx.get_at(key));
                     crate::session_files::stage_for_environment(
-                        &owner.ctx,
-                        &owner.timeline,
-                        through,
-                        &environments,
-                        &owner.staged_files,
-                        files.as_deref(),
-                        &owner.session_id,
+                        crate::session_files::StageContext {
+                            ctx: &owner.ctx,
+                            timeline: &owner.timeline,
+                            through,
+                            environments: &environments,
+                            cache: &owner.staged_files,
+                            files: files.as_deref(),
+                            session_id: &owner.session_id,
+                        },
                         entries,
                         &mut history,
                         &cancel,

@@ -273,7 +273,7 @@ async fn offload(
             .stage_session_file(
                 &crate::file_storage::StageSessionFileRequest {
                     session_id: crate::environment::sanitize_stage_name(session_id),
-                    key: format!("read-{}", file_safe(call_id)),
+                    key: crate::environment::sanitize_stage_name(&format!("read-{call_id}")),
                     name: format!("{}.txt", uuid::Uuid::new_v4()),
                     read_only: true,
                 },
@@ -288,7 +288,7 @@ async fn offload(
     let mut structured = result.structured_content.clone().unwrap_or_default();
     structured.insert("offloaded".into(), Value::Bool(true));
     structured.insert("outputPath".into(), Value::String(output_path.clone()));
-    if env.show_env {
+    if !env.target.is_local() || env.show_env {
         structured.insert("env".into(), Value::String(env.target.as_str().to_owned()));
     }
     let body = format!(

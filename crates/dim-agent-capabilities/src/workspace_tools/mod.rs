@@ -227,41 +227,31 @@ impl WorkspaceTools {
                         Err(denied) => return Ok(*denied),
                     };
                 let show_env = self.show_env_attribution(&resolved.target);
-                if resolved.target.is_local() {
-                    self.files
-                        .execute_for_env_in(
-                            &resolved.target,
-                            std::path::Path::new(&resolved.cwd),
-                            None,
-                            &self.session_id,
-                            show_env,
-                            &call,
-                            &reads,
-                            combined.clone(),
-                        )
-                        .await
+                let remote_host = if resolved.target.is_local() {
+                    None
                 } else {
                     match crate::environment::RemoteFsClient::resolve(&self.ctx, &resolved.target) {
-                        Ok(client) => {
-                            self.files
-                                .execute_for_env_in(
-                                    &resolved.target,
-                                    std::path::Path::new(&resolved.cwd),
-                                    Some(files::FsHost::Remote(client)),
-                                    &self.session_id,
-                                    show_env,
-                                    &call,
-                                    &reads,
-                                    combined.clone(),
-                                )
-                                .await
-                        }
+                        Ok(client) => Some(files::FsHost::Remote(client)),
                         Err(crate::environment::RemoteEnvError::Offline { target }) => {
-                            Ok(files::env_offline_result(&target))
+                            return Ok(files::env_offline_result(&target));
                         }
-                        Err(error) => Err(HostError::failed(error.to_string())),
+                        Err(error) => return Err(HostError::failed(error.to_string())),
                     }
-                }
+                };
+                self.files
+                    .execute_for_env(
+                        files::FileExecutionEnv {
+                            target: &resolved.target,
+                            cwd: std::path::Path::new(&resolved.cwd),
+                            remote_host,
+                            session_id: &self.session_id,
+                            show_env,
+                        },
+                        &call,
+                        &reads,
+                        combined.clone(),
+                    )
+                    .await
             } else {
                 Ok(ToolResult::error(format!("Unknown tool: {}", call.name)))
             }
@@ -285,25 +275,20 @@ impl WorkspaceTools {
     }
 
     async fn register_output(&self, result: &ToolResult) -> Result<(), HostError> {
+        let Some(owner) = &self.owner else {
+            return Ok(());
+        };
         let Some(fields) = &result.structured_content else {
             return Ok(());
         };
-        let Some(path) = fields.get("outputPath").and_then(|value| value.as_str()) else {
-            return Ok(());
-        };
-        if let Some(env_name) = fields
+        if fields
             .get("env")
             .and_then(|value| value.as_str())
-            .filter(|env| *env != crate::environment::LOCAL_TARGET)
+            .is_some_and(|env| env != crate::environment::LOCAL_TARGET)
         {
-            self.environments()
-                .register_remote_owned(crate::environment::RemoteOwnedPath {
-                    target: env_name.to_owned(),
-                    path: path.to_owned(),
-                });
             return Ok(());
         }
-        let Some(owner) = &self.owner else {
+        let Some(path) = fields.get("outputPath").and_then(|value| value.as_str()) else {
             return Ok(());
         };
         let path = PathBuf::from(path);

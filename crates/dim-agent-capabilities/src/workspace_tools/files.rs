@@ -418,6 +418,14 @@ fn remote_host_error(error: RemoteEnvError) -> FsHostError {
     }
 }
 
+pub struct FileExecutionEnv<'a> {
+    pub target: &'a MountTarget,
+    pub cwd: &'a Path,
+    pub remote_host: Option<FsHost>,
+    pub session_id: &'a str,
+    pub show_env: bool,
+}
+
 pub(crate) struct FileEnv<'a> {
     pub(crate) target: &'a MountTarget,
     pub(crate) cwd: &'a Path,
@@ -573,25 +581,14 @@ impl FileTools {
         reads: &FileReads,
         cancel: CancellationToken,
     ) -> Result<ToolResult, HostError> {
-        self.execute_for_env(&MountTarget::Local, &self.cwd, None, call, reads, cancel)
-            .await
-    }
-
-    pub async fn execute_for_env(
-        &self,
-        target: &MountTarget,
-        cwd: &Path,
-        remote_host: Option<FsHost>,
-        call: &ToolCall,
-        reads: &FileReads,
-        cancel: CancellationToken,
-    ) -> Result<ToolResult, HostError> {
-        self.execute_for_env_in(
-            target,
-            cwd,
-            remote_host,
-            "",
-            !target.is_local(),
+        self.execute_for_env(
+            FileExecutionEnv {
+                target: &MountTarget::Local,
+                cwd: &self.cwd,
+                remote_host: None,
+                session_id: "",
+                show_env: false,
+            },
             call,
             reads,
             cancel,
@@ -599,17 +596,9 @@ impl FileTools {
         .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "routed file execution needs target, cwd, host, session identity, env display flag, call, reads, and cancel"
-    )]
-    pub async fn execute_for_env_in(
+    pub async fn execute_for_env(
         &self,
-        target: &MountTarget,
-        cwd: &Path,
-        remote_host: Option<FsHost>,
-        session_id: &str,
-        show_env: bool,
+        request: FileExecutionEnv<'_>,
         call: &ToolCall,
         reads: &FileReads,
         cancel: CancellationToken,
@@ -617,23 +606,23 @@ impl FileTools {
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let host = match remote_host {
+        let host = match request.remote_host {
             Some(host) => Some(host),
-            None if target.is_local() => self.resolve_fs_host(&cancel).await,
-            None => return Ok(env_offline_result(target)),
+            None if request.target.is_local() => self.resolve_fs_host(&cancel).await,
+            None => return Ok(env_offline_result(request.target)),
         };
-        let boundary = if target.is_local() {
+        let boundary = if request.target.is_local() {
             self.wire_boundary()
         } else {
             None
         };
         let env = FileEnv {
-            target,
-            cwd,
+            target: request.target,
+            cwd: request.cwd,
             host,
             boundary,
-            session_id,
-            show_env,
+            session_id: request.session_id,
+            show_env: request.show_env,
         };
         let input = &call.input;
         let outcome = match call.name.as_str() {
