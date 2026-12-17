@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 )
 
 type v4MobileCall struct {
@@ -36,8 +37,10 @@ func (result *v4MobileToolResult) UnmarshalJSON(data []byte) error {
 	}
 	if string(result.Content) == "null" {
 		var details struct {
-			Diff     string `json:"diff"`
-			ExitCode *int64 `json:"exitCode"`
+			Diff     string                   `json:"diff"`
+			ExitCode *int64                   `json:"exitCode"`
+			Answers  []v4MobileQuestionAnswer `json:"answers"`
+			Declined *bool                    `json:"declined"`
 		}
 		if len(result.Structured) != 0 {
 			if err := json.Unmarshal(result.Structured, &details); err != nil {
@@ -50,9 +53,29 @@ func (result *v4MobileToolResult) UnmarshalJSON(data []byte) error {
 		} else if details.ExitCode != nil {
 			text = "Exit code: " + strconv.FormatInt(*details.ExitCode, 10)
 		}
+		if details.Declined != nil && details.Answers != nil {
+			if *details.Declined && len(details.Answers) == 0 {
+				text = "User declined to answer. Proceed without these answers."
+			} else if !*details.Declined && len(details.Answers) != 0 {
+				text = mobileAnswerSummary(details.Answers)
+			}
+		}
 		result.Content, _ = json.Marshal(text)
 	}
 	return nil
+}
+
+func mobileAnswerSummary(answers []v4MobileQuestionAnswer) string {
+	var text strings.Builder
+	text.WriteString("User answered:")
+	for i, answer := range answers {
+		chosen := answer.Selected
+		if answer.Custom != "" {
+			chosen = append(chosen, "(custom) "+answer.Custom)
+		}
+		text.WriteString("\n" + strconv.Itoa(i+1) + ". " + answer.QuestionID + "\n   -> " + strings.Join(chosen, ", "))
+	}
+	return text.String()
 }
 
 func (result v4MobileToolResult) valid() bool {

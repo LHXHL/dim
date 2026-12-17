@@ -221,3 +221,49 @@ func TestMobileChildQuestionNoticesShareTheInventoryWithoutEnteringChat(t *testi
 		t.Fatalf("child settlement did not stay in the question stream: %+v", phone)
 	}
 }
+
+func TestMobileQuestionResultsMatchHistoryAndLegacyLiveNotifications(t *testing.T) {
+	target := v4MobileTarget{"s", "real-branch"}
+	for _, tc := range []struct{ name, structured, want string }{
+		{"answered", `{"answers":[{"questionId":"db","selected":["SQLite"],"custom":"local"}],"declined":false}`, "User answered:\n1. db\n   -> SQLite, (custom) local"},
+		{"declined", `{"answers":[],"declined":true}`, "User declined to answer. Proceed without these answers."},
+		{"withheld", `{}`, "Additional tool output is available on the host."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := `{"callId":"call","isError":false,"content":null,"structuredContent":` + tc.structured + `}`
+			wire := `[
+                {"id":"dispatch","kind":"tool_calls","dispatched":true,"requestId":"request","sequence":1,"createAt":1,"calls":[{"id":"call","name":"ask_user","input":{"questions":[{"id":"db","question":"Choose a database","options":[{"label":"SQLite"},{"label":"PostgreSQL"}],"allowCustom":true,"multiSelect":true}]}}]},
+                {"id":"started","kind":"tool_start","requestId":"request","callEventId":"dispatch","callId":"call","sequence":2,"createAt":2},
+                {"id":"finished","kind":"tool_completed","requestId":"request","callEventId":"dispatch","result":` + result + `,"sequence":3,"createAt":3},
+                {"id":"batch","kind":"tool_results","requestId":"request","callEventId":"dispatch","results":[` + result + `],"sequence":4,"createAt":4}
+            ]`
+			var facts []v4MobileFact
+			if err := json.Unmarshal([]byte(wire), &facts); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := mobileHistoryRows(target, facts)
+			if err != nil || len(rows) != 2 || rows[1].Role != "tool_result" || len(rows[1].Parts) != 1 {
+				t.Fatalf("history: %+v %v", rows, err)
+			}
+			var text string
+			if err := json.Unmarshal(rows[1].Parts[0].Content, &text); err != nil || text != tc.want {
+				t.Fatalf("history content: %q %v", text, err)
+			}
+			head := uint64(0)
+			b := mobileBusiness{active: &mobileSubscription{v4MobileTarget: target, history: mobileHistoryCursor{through: &head}}}
+			for _, fact := range facts {
+				b.notices = append(b.notices, v4MobileNotice{v4MobileTarget: target, Fact: fact})
+			}
+			var results []string
+			err = b.flushNotices(t.Context(), func(n mobileNotification) error {
+				if n.Method == "event/tool:completed" {
+					results = append(results, n.Params.(mobileToolNotice).Result)
+				}
+				return nil
+			})
+			if err != nil || len(results) != 1 || results[0] != text {
+				t.Fatalf("live completion: %v %v", results, err)
+			}
+		})
+	}
+}
