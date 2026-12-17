@@ -1,3 +1,5 @@
+pub mod host_config;
+
 use crate::host::*;
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Names, Registration, Registrations, SessionConfig,

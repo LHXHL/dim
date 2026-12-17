@@ -422,3 +422,36 @@ pub(super) async fn read_one(
     };
     Ok(events.into_iter().next().map(|row| row.event))
 }
+
+pub(super) async fn missing_creation(
+    line: &dim_agent_runtime::Line,
+    at: u64,
+) -> Result<Option<dim_agent_capabilities::host_config::Creation>> {
+    let through = line.sequence();
+    if through <= at {
+        return Ok(None);
+    }
+    let filter = QueryFilter::And {
+        conditions: vec![
+            in_field("kind", &["host-config/created"]),
+            field("position.sequence", QueryComparison::Gt, at.into()),
+        ],
+    };
+    let Some(event) = read_one(
+        line,
+        TimelineQueryScope::Branch,
+        through,
+        filter,
+        QueryPick::First,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let EventKind::Extension(extension) = &event.kind else {
+        unreachable!()
+    };
+    serde_json::from_value(extension.data().clone())
+        .map(Some)
+        .map_err(|error| AgentError::Storage(format!("host prompt boundary: {error}")))
+}

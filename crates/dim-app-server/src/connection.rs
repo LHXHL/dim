@@ -2483,12 +2483,10 @@ impl Connection {
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;
         }
-        if let Some(prompt) = params.append_system_prompt {
-            if !config.system_prompt.is_empty() {
-                config.system_prompt.push_str("\n\n");
-            }
-            config.system_prompt.push_str(&prompt);
-        }
+        let creation = dim_agent_capabilities::host_config::Creation::capture(
+            &mut config.system_prompt,
+            params.append_system_prompt.as_deref(),
+        );
         if let Some(tools) = params.tools {
             config.tools = Some(tools);
         }
@@ -2604,7 +2602,14 @@ impl Connection {
                             origin,
                             worktree,
                             launch_input.clone(),
-                            |_| Box::pin(async { Ok(()) }),
+                            move |session| {
+                                Box::pin(async move {
+                                    creation
+                                        .record(&session)
+                                        .await
+                                        .map_err(crate::agents::CreateSessionError::Agent)
+                                })
+                            },
                         )
                         .await
                     {
@@ -2785,6 +2790,10 @@ impl Connection {
                 Box::pin(async move {
                     let _source = source;
                     let _admission = startup_admission;
+                    creation
+                        .record(&session)
+                        .await
+                        .map_err(crate::agents::CreateSessionError::Agent)?;
                     if retain {
                         let provider = provider.ok_or_else(|| {
                             crate::agents::CreateSessionError::Rpc(RpcError::reloading())
