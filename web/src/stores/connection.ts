@@ -22,7 +22,9 @@ export const useConnectionStore = defineStore("connection", () => {
       hello.value = result
       void useExtensionsStore().refresh()
       if (reconnected) await useChatStore().resync()
-      void useSessionsStore().refresh()
+      const sessions = useSessionsStore()
+      void sessions.flushPendingE2bCleanups()
+      void sessions.refresh()
     },
     notification(notification) {
       if (notification.method === "ui.extensions.changed") { void useExtensionsStore().refresh(true); return }

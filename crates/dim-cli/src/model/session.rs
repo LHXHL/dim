@@ -199,6 +199,20 @@ pub enum Command {
         mode: String,
         session: Origin,
     },
+    ListEnvironments,
+    EnvSetDefault {
+        target: String,
+    },
+    EnvAttach {
+        target: String,
+        make_default: bool,
+    },
+    EnvConnectE2b {
+        make_default: bool,
+    },
+    EnvDetach {
+        target: String,
+    },
     Stop {
         line: String,
         session: Origin,
@@ -1052,6 +1066,43 @@ impl DeleteOutcome {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEnvEntry {
+    pub target: String,
+    pub cwd: String,
+    pub online: bool,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEnvs {
+    pub envs: Vec<SessionEnvEntry>,
+    pub default_env: String,
+}
+
+impl SessionEnvs {
+    pub fn is_local_only(&self) -> bool {
+        self.envs.len() == 1 && self.envs[0].target == "local"
+    }
+
+    pub fn active(&self) -> Option<&SessionEnvEntry> {
+        self.envs
+            .iter()
+            .find(|entry| entry.target == self.default_env)
+            .or_else(|| self.envs.first())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostEnvironmentItem {
+    pub target: String,
+    pub online: bool,
+    pub os: Option<String>,
+    pub arch: Option<String>,
+    pub home: Option<String>,
+}
+
 pub enum Update {
     DraftDelivery {
         id: String,
@@ -1082,6 +1133,11 @@ pub enum Update {
         available: Vec<String>,
         saved: bool,
     },
+    SessionEnvironments(Option<SessionEnvs>),
+    EnvironmentsPanel {
+        session: Option<SessionEnvs>,
+        available: Result<Vec<HostEnvironmentItem>, String>,
+    },
     LineRefusal {
         projection_id: u64,
         branch_id: String,
@@ -1094,6 +1150,7 @@ pub enum Update {
     },
     DaemonCapabilities {
         can_drain: bool,
+        environments_supported: bool,
     },
     Reconnecting,
     Reconnected {

@@ -630,7 +630,11 @@ async fn run(
     let can_drain = options.endpoint.is_none()
         && options.server.is_none()
         && client.offers("daemon.shutdown.drain");
-    let _ = updates.send(Update::DaemonCapabilities { can_drain });
+    let environments_supported = client.offers("session.create.envs");
+    let _ = updates.send(Update::DaemonCapabilities {
+        can_drain,
+        environments_supported,
+    });
     let mut worker = Worker::new(options, client, updates.clone(), ctx);
     worker.send(Update::Permissions(Ok(dim_agent_types::PermissionPolicy {
         preset: worker
@@ -1124,6 +1128,8 @@ struct ApprovalNotice {
     request_id: String,
     call: ApprovalCallView,
     reason: String,
+    #[serde(default)]
+    env: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1177,6 +1183,148 @@ impl Worker {
             Err(error) => self.send(Update::Notice(format!("tool mode: {error}"))),
         }
     }
+
+    async fn fetch_session_envs(&mut self) -> Option<crate::model::session::SessionEnvs> {
+        if self.session_id.is_empty() || !self.methods.contains("session.env.get") {
+            return None;
+        }
+        let params = serde_json::to_value(SessionIdEnvRequest {
+            session_id: &self.session_id,
+        })
+        .ok()?;
+        let reply: SessionEnvsWire = self.client.typed("session.env.get", params).await.ok()?;
+        Some(reply.into())
+    }
+
+    async fn read_session_envs(&mut self) {
+        let envs = self.fetch_session_envs().await;
+        self.send(Update::SessionEnvironments(envs));
+    }
+
+    async fn fetch_available_envs(
+        &mut self,
+    ) -> std::result::Result<Vec<crate::model::session::HostEnvironmentItem>, String> {
+        if !self.client.supports(&["environments.list"]) {
+            return Err("This daemon does not provide execution environments".into());
+        }
+        let params = serde_json::to_value(EmptyEnvRequest {}).map_err(|error| error.to_string())?;
+        let reply: HostEnvironmentsWire = self
+            .client
+            .typed("environments.list", params)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(reply.environments.into_iter().map(Into::into).collect())
+    }
+}
+
+#[derive(Serialize)]
+struct EmptyEnvRequest {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionIdEnvRequest<'a> {
+    session_id: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionEnvTargetRequest<'a> {
+    session_id: &'a str,
+    target: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionEnvAttachRequest<'a> {
+    session_id: &'a str,
+    target: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<&'a str>,
+    make_default: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    owner: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnvManifestWire {
+    os: Option<String>,
+    arch: Option<String>,
+    home: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionEnvEntryWire {
+    target: String,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    online: bool,
+    manifest: Option<EnvManifestWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionEnvsWire {
+    envs: Vec<SessionEnvEntryWire>,
+    default_env: String,
+}
+
+impl From<SessionEnvsWire> for crate::model::session::SessionEnvs {
+    fn from(wire: SessionEnvsWire) -> Self {
+        Self {
+            envs: wire
+                .envs
+                .into_iter()
+                .map(|entry| crate::model::session::SessionEnvEntry {
+                    target: entry.target,
+                    cwd: entry.cwd,
+                    online: entry.online,
+                    os: entry.manifest.as_ref().and_then(|m| m.os.clone()),
+                    arch: entry.manifest.and_then(|m| m.arch),
+                })
+                .collect(),
+            default_env: wire.default_env,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostEnvWire {
+    target: String,
+    #[serde(default)]
+    online: bool,
+    manifest: Option<EnvManifestWire>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostEnvironmentsWire {
+    environments: Vec<HostEnvWire>,
+}
+
+impl From<HostEnvWire> for crate::model::session::HostEnvironmentItem {
+    fn from(wire: HostEnvWire) -> Self {
+        let (os, arch, home) = match wire.manifest {
+            Some(manifest) => (manifest.os, manifest.arch, manifest.home),
+            None => (None, None, None),
+        };
+        Self {
+            target: wire.target,
+            online: wire.online,
+            os,
+            arch,
+            home,
+        }
+    }
+}
+
+fn parse_session_envs(value: &serde_json::Value) -> Option<crate::model::session::SessionEnvs> {
+    serde_json::from_value::<SessionEnvsWire>(value.clone())
+        .ok()
+        .map(Into::into)
 }
 
 impl Worker {
@@ -1381,7 +1529,7 @@ impl Worker {
             auto_compact_window_elevation: Option<crate::wire::AutoCompactWindowElevation>,
         }
         let preview: Preview = tokio::time::timeout_at(deadline, async {
-            let mut params = session_create_from_options(&mut self.client, &self.options).await?;
+            let mut params = session_create_from_options(&self.client, &self.options)?;
             let object = params.as_object_mut().expect("creation parameters");
             object.remove("permissionPolicy");
             object.remove("worktree");
@@ -1408,13 +1556,15 @@ impl Worker {
         let attached_session = self.invalidate_projection();
         let initial = self.model.is_none() && self.model_session.is_none();
         let mut params = if initial {
-            session_create_from_options(&mut self.client, &self.options).await?
+            session_create_from_options(&self.client, &self.options)?
         } else {
             let mut params = session_create_params(&self.options);
             crate::add_creation_tool_mode(&self.client, &self.options, &mut params);
             crate::add_creation_worktree(&self.client, &self.options, &mut params)?;
             params
         };
+        let provisioned_e2b =
+            crate::provision_creation_envs(&mut self.client, &self.options, &mut params).await?;
         let from_session =
             self.model_session.is_some() && self.client.offers("session.create.modelFromSession");
         if let (false, Some((_, pending))) = (from_session, &self.pending) {
@@ -1450,12 +1600,17 @@ impl Worker {
             }
             match self.client.typed::<Created>("session.create", params).await {
                 Ok(created) => Ok(created),
-                Err(error) => Err(crate::model_adoption_error(
-                    &mut self.client,
-                    target.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
-                    error,
-                )
-                .await),
+                Err(error) => {
+                    if crate::is_definite_rpc_rejection(&error) && !provisioned_e2b.is_empty() {
+                        crate::disconnect_e2b_targets(&mut self.client, &provisioned_e2b).await;
+                    }
+                    Err(crate::model_adoption_error(
+                        &mut self.client,
+                        target.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
+                        error,
+                    )
+                    .await)
+                }
             }
         }
         .await;
@@ -1643,6 +1798,7 @@ impl Worker {
             kind,
             cwd: self.session_cwd.clone(),
         });
+        self.read_session_envs().await;
         let mut reads = Vec::new();
         if self.client.offers("provider.catalog") {
             reads.push((
@@ -1998,7 +2154,11 @@ impl Worker {
         let can_drain = self.options.endpoint.is_none()
             && self.options.server.is_none()
             && self.client.offers("daemon.shutdown.drain");
-        self.send(Update::DaemonCapabilities { can_drain });
+        let environments_supported = self.client.offers("session.create.envs");
+        self.send(Update::DaemonCapabilities {
+            can_drain,
+            environments_supported,
+        });
         if self.session_id.is_empty() {
             if let Some(shell) = self.shell.take() {
                 self.send(Update::ShellDone {
@@ -2160,9 +2320,11 @@ impl Worker {
             );
             self.model = Some(configuration);
         }
+        self.methods.clear();
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
         self.send(Update::SuggestionMethods(offered));
+        self.read_session_envs().await;
         if self.client.supports(&["session.branches"]) {
             let directory: dim_client::wire::BranchDirectory = self
                 .client
@@ -3024,10 +3186,11 @@ impl Worker {
                 remember,
                 grant,
             } => {
-                let is_member = self.projection.approvals().iter().any(|approval| {
-                    approval.request_id == request_id
-                        && approval.branch_id == branch_id
-                        && approval.tool_name == dim_agent_types::MEMBER_APPROVAL_ALLOW
+                let matching_approval = self.projection.approvals().into_iter().find(|approval| {
+                    approval.request_id == request_id && approval.branch_id == branch_id
+                });
+                let is_member = matching_approval.as_ref().is_some_and(|approval| {
+                    approval.tool_name == dim_agent_types::MEMBER_APPROVAL_ALLOW
                 });
                 if allow && is_member {
                     self.read_member_approval(&branch_id, &request_id, true)
@@ -3035,20 +3198,34 @@ impl Worker {
                     return Ok(());
                 }
                 if allow && let Some(grant) = grant {
-                    let result = self
-                        .client
-                        .rpc(
-                            "session.grants.add",
-                            json!({
-                                "sessionId": self.session_id,
-                                "path": grant.path,
-                                "kind": grant.kind,
-                                "mode": grant.mode,
-                            }),
-                        )
-                        .await;
-                    if let Err(error) = result {
-                        self.send(Update::Toast(format!("Grant not saved: {error}")));
+                    let envs_supported = self.client.offers("session.create.envs")
+                        || self
+                            .methods
+                            .iter()
+                            .any(|method| method == "session.env.get");
+                    let local_grant_allowed = matching_approval.as_ref().is_some_and(|approval| {
+                        crate::is_verified_local_approval(approval.env.as_deref(), envs_supported)
+                    });
+                    if local_grant_allowed {
+                        let result = self
+                            .client
+                            .rpc(
+                                "session.grants.add",
+                                json!({
+                                    "sessionId": self.session_id,
+                                    "path": grant.path,
+                                    "kind": grant.kind,
+                                    "mode": grant.mode,
+                                }),
+                            )
+                            .await;
+                        if let Err(error) = result {
+                            self.send(Update::Toast(format!("Grant not saved: {error}")));
+                        }
+                    } else {
+                        self.send(Update::Toast(
+                            "Session file grants apply only to local environment approvals.".into(),
+                        ));
                     }
                 }
                 if allow && remember {
@@ -3320,6 +3497,215 @@ impl Worker {
                 self.send_models(query, after, 1).await;
             }
             Command::ReadToolMode => self.read_tool_mode().await,
+            Command::ListEnvironments => {
+                let session = self.fetch_session_envs().await;
+                let available = self.fetch_available_envs().await;
+                self.send(Update::EnvironmentsPanel { session, available });
+            }
+            Command::EnvSetDefault { target } => {
+                if self.session_id.is_empty() {
+                    self.send(Update::Notice(
+                        "Start or resume a session before switching its default environment".into(),
+                    ));
+                } else if !self.methods.contains("session.env.set_default") {
+                    self.send(Update::Notice(
+                        "This session does not support switching execution environments".into(),
+                    ));
+                } else {
+                    let params = serde_json::to_value(SessionEnvTargetRequest {
+                        session_id: &self.session_id,
+                        target: &target,
+                    })
+                    .expect("env request serializes");
+                    match self
+                        .client
+                        .typed::<SessionEnvsWire>("session.env.set_default", params)
+                        .await
+                    {
+                        Ok(reply) => {
+                            let session: crate::model::session::SessionEnvs = reply.into();
+                            self.send(Update::SessionEnvironments(Some(session.clone())));
+                            let available = self.fetch_available_envs().await;
+                            self.send(Update::EnvironmentsPanel {
+                                session: Some(session),
+                                available,
+                            });
+                        }
+                        Err(error) => {
+                            self.send(Update::Notice(format!("env: {error}")));
+                        }
+                    }
+                }
+            }
+            Command::EnvAttach {
+                target,
+                make_default,
+            } => {
+                if self.session_id.is_empty() {
+                    self.send(Update::Notice(
+                        "Start or resume a session before attaching an environment".into(),
+                    ));
+                } else if !self.methods.contains("session.env.attach") {
+                    self.send(Update::Notice(
+                        "This session does not support attaching execution environments".into(),
+                    ));
+                } else {
+                    let params = serde_json::to_value(SessionEnvAttachRequest {
+                        session_id: &self.session_id,
+                        target: &target,
+                        cwd: None,
+                        make_default,
+                        owner: false,
+                    })
+                    .expect("env attach request serializes");
+                    match self
+                        .client
+                        .typed::<SessionEnvsWire>("session.env.attach", params)
+                        .await
+                    {
+                        Ok(reply) => {
+                            let session: crate::model::session::SessionEnvs = reply.into();
+                            self.send(Update::SessionEnvironments(Some(session.clone())));
+                            let available = self.fetch_available_envs().await;
+                            self.send(Update::EnvironmentsPanel {
+                                session: Some(session),
+                                available,
+                            });
+                        }
+                        Err(error) => {
+                            self.send(Update::Notice(format!("env: {error}")));
+                        }
+                    }
+                }
+            }
+            Command::EnvConnectE2b { make_default } => {
+                if self.session_id.is_empty() {
+                    self.send(Update::Notice(
+                        "Start or resume a session before creating an E2B sandbox".into(),
+                    ));
+                } else if !self.methods.contains("session.env.attach") {
+                    self.send(Update::Notice(
+                        "This session does not support attaching execution environments".into(),
+                    ));
+                } else if !self.client.supports(&["environments.e2b.connect"]) {
+                    self.send(Update::Notice(
+                        "This daemon does not support E2B sandbox connections".into(),
+                    ));
+                } else {
+                    let suffix = uuid::Uuid::new_v4().simple().to_string();
+                    let name = format!("e2b-{}", &suffix[..8]);
+                    let connect_params = serde_json::to_value(crate::E2bConnectRequest {
+                        name: &name,
+                        owner_session: Some(&self.session_id),
+                    })
+                    .expect("e2b connect request serializes");
+                    match self
+                        .client
+                        .typed::<crate::E2bConnectReply>("environments.e2b.connect", connect_params)
+                        .await
+                    {
+                        Ok(reply) => {
+                            let target = reply.status.target;
+                            let attach_params = serde_json::to_value(SessionEnvAttachRequest {
+                                session_id: &self.session_id,
+                                target: &target,
+                                cwd: Some(&reply.status.remote_root),
+                                make_default,
+                                owner: true,
+                            })
+                            .expect("env attach request serializes");
+                            match self
+                                .client
+                                .typed::<SessionEnvsWire>("session.env.attach", attach_params)
+                                .await
+                            {
+                                Ok(reply) => {
+                                    let session: crate::model::session::SessionEnvs = reply.into();
+                                    self.send(Update::SessionEnvironments(Some(session.clone())));
+                                    let available = self.fetch_available_envs().await;
+                                    self.send(Update::EnvironmentsPanel {
+                                        session: Some(session),
+                                        available,
+                                    });
+                                }
+                                Err(error) => {
+                                    let should_cleanup = if crate::is_definite_rpc_rejection(&error)
+                                    {
+                                        true
+                                    } else if dim_client::app_error(&error)
+                                        == Some("operation_interrupted")
+                                    {
+                                        self.fetch_session_envs().await.is_some_and(|session| {
+                                            !session.envs.iter().any(|entry| entry.target == target)
+                                        })
+                                    } else {
+                                        false
+                                    };
+                                    if should_cleanup {
+                                        crate::disconnect_e2b_targets(
+                                            &mut self.client,
+                                            std::slice::from_ref(&target),
+                                        )
+                                        .await;
+                                    }
+                                    self.send(Update::Notice(format!("env: {error}")));
+                                    let session = self.fetch_session_envs().await;
+                                    let available = self.fetch_available_envs().await;
+                                    self.send(Update::EnvironmentsPanel { session, available });
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if !crate::is_definite_rpc_rejection(&error) {
+                                crate::disconnect_e2b_targets(
+                                    &mut self.client,
+                                    std::slice::from_ref(&name),
+                                )
+                                .await;
+                            }
+                            self.send(Update::Notice(format!("E2B connect failed: {error}")));
+                            let session = self.fetch_session_envs().await;
+                            let available = self.fetch_available_envs().await;
+                            self.send(Update::EnvironmentsPanel { session, available });
+                        }
+                    }
+                }
+            }
+            Command::EnvDetach { target } => {
+                if self.session_id.is_empty() {
+                    self.send(Update::Notice(
+                        "No active session to detach an environment from".into(),
+                    ));
+                } else if !self.methods.contains("session.env.detach") {
+                    self.send(Update::Notice(
+                        "This session does not support detaching execution environments".into(),
+                    ));
+                } else {
+                    let params = serde_json::to_value(SessionEnvTargetRequest {
+                        session_id: &self.session_id,
+                        target: &target,
+                    })
+                    .expect("env detach request serializes");
+                    match self
+                        .client
+                        .typed::<SessionEnvsWire>("session.env.detach", params)
+                        .await
+                    {
+                        Ok(reply) => {
+                            let session: crate::model::session::SessionEnvs = reply.into();
+                            self.send(Update::SessionEnvironments(Some(session.clone())));
+                            let available = self.fetch_available_envs().await;
+                            self.send(Update::EnvironmentsPanel {
+                                session: Some(session),
+                                available,
+                            });
+                        }
+                        Err(error) => {
+                            self.send(Update::Notice(format!("env: {error}")));
+                        }
+                    }
+                }
+            }
             Command::SetToolMode { mode, .. } => {
                 if self.session_id.is_empty() {
                     match configure::save_tool_mode(&self.options.home, &mode) {
@@ -4601,14 +4987,17 @@ impl Worker {
                     let member = notice.call.name == dim_agent_types::MEMBER_APPROVAL_ALLOW;
                     let branch_id = notice.branch_id.clone();
                     let request_id = notice.request_id.clone();
-                    self.projection.add_approval(
-                        notice.branch_id,
-                        notice.request_id,
-                        notice.call.name,
-                        notice.call.input,
-                        notice.reason,
-                        always,
-                    );
+                    self.projection
+                        .add_approval(crate::model::view::ApprovalView {
+                            member: None,
+                            request_id: notice.request_id,
+                            branch_id: notice.branch_id,
+                            reason: notice.reason,
+                            tool_name: notice.call.name,
+                            tool_input: Value::Object(notice.call.input),
+                            always,
+                            env: notice.env,
+                        });
                     self.changed();
                     if member {
                         self.publish();
@@ -4651,6 +5040,15 @@ impl Worker {
                     && params["kind"] == "title" =>
             {
                 self.title_notice(&params["data"]);
+            }
+            "session.notice"
+                if params["sessionId"] == self.session_id
+                    && params["source"] == "SessionEnvironments"
+                    && params["kind"] == "environments" =>
+            {
+                if let Some(envs) = parse_session_envs(&params["data"]) {
+                    self.send(Update::SessionEnvironments(Some(envs)));
+                }
             }
             "session.notice"
                 if params["sessionId"] == self.session_id
@@ -9498,5 +9896,744 @@ mod tests {
             .find(|u| matches!(u, Update::Isolation(_)))
             .expect("isolation error update is sent");
         assert!(matches!(update, Update::Isolation(Err(_))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preview_model_with_e2b_flag_never_provisions_or_sends_envs() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut options = Options::parse(
+            [
+                "--home".into(),
+                home.path().to_str().unwrap().to_owned(),
+                "--env".into(),
+                "e2b".into(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        options.set_workspace_path(home.path().to_str().unwrap().to_owned());
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&sent);
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    return;
+                };
+                let method = request["method"].as_str().unwrap_or("").to_owned();
+                recorded.lock().unwrap().push(request.clone());
+                let reply = match method.as_str() {
+                    "hello" => {
+                        let mut features = TEST_FEATURES.to_vec();
+                        features.extend([
+                            "session.create.envs",
+                            "session.model.preview",
+                            "environments.e2b.connect",
+                            "environments.e2b.disconnect",
+                        ]);
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "instanceId":"preview-env","serverVersion":"test","protocolVersion":4,
+                            "features":features,"daemonProfile":{"kind":"product"}
+                        }})
+                    }
+                    "session.model.preview" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "model":{"providerId":"test","modelId":"preview-model"}
+                    }}),
+                    _ => continue,
+                };
+                if writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let client = Client::connect(&dim_client::ConnectionConfig {
+            endpoint,
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-cli-test",
+            protocol_version: 4,
+        })
+        .await
+        .unwrap();
+        let (updates, _receiver) = mpsc::channel();
+        let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
+        worker
+            .preview_model(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        let requests = sent.lock().unwrap().clone();
+        assert!(
+            !requests
+                .iter()
+                .any(|r| r["method"] == "environments.e2b.connect"),
+            "preview must never provision E2B sandboxes: {requests:?}"
+        );
+        let preview_req = requests
+            .iter()
+            .find(|r| r["method"] == "session.model.preview")
+            .expect("preview sent");
+        assert!(preview_req["params"].get("envs").is_none(), "{preview_req}");
+        assert!(
+            preview_req["params"].get("defaultEnv").is_none(),
+            "{preview_req}"
+        );
+        drop(worker);
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn e2b_provisioning_cleans_up_on_definite_create_and_attach_rejections() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut options = Options::parse(
+            [
+                "--home".into(),
+                home.path().to_str().unwrap().to_owned(),
+                "--env".into(),
+                "e2b".into(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        options.set_workspace_path(home.path().to_str().unwrap().to_owned());
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&sent);
+        let attach_mode = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let server_attach_mode = std::sync::Arc::clone(&attach_mode);
+        let connect_interrupted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_connect_interrupted = std::sync::Arc::clone(&connect_interrupted);
+        let attached_target = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let server_attached_target = std::sync::Arc::clone(&attached_target);
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    return;
+                };
+                let method = request["method"].as_str().unwrap_or("").to_owned();
+                recorded.lock().unwrap().push(request.clone());
+                let reply = match method.as_str() {
+                    "hello" => {
+                        let mut features = TEST_FEATURES.to_vec();
+                        features.extend([
+                            "session.create.envs",
+                            "session.methods",
+                            "environments.list",
+                            "environments.e2b.connect",
+                            "environments.e2b.disconnect",
+                        ]);
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "instanceId":"e2b-cleanup","serverVersion":"test","protocolVersion":4,
+                            "features":features,"daemonProfile":{"kind":"product"}
+                        }})
+                    }
+                    "environments.e2b.connect" => {
+                        if server_connect_interrupted.load(std::sync::atomic::Ordering::SeqCst) {
+                            json!({"jsonrpc":"2.0","id":request["id"],
+                                "error":{"code":-32000,"message":"interrupted","data":{"appError":"operation_interrupted"}}
+                            })
+                        } else {
+                            let name = request["params"]["name"].as_str().unwrap().to_owned();
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "status":{
+                                    "target": name,
+                                    "sandboxId": "sbx-1",
+                                    "template": "base",
+                                    "remoteRoot": "/srv/work",
+                                    "ownerSession": request["params"].get("ownerSession").cloned().unwrap_or(serde_json::Value::Null),
+                                },
+                                "environment":{
+                                    "target": name,
+                                    "online": true,
+                                    "services": ["fsHost", "hostPlatform"]
+                                }
+                            }})
+                        }
+                    }
+                    "environments.e2b.disconnect" => json!({
+                        "jsonrpc":"2.0","id":request["id"],"result":{"disconnected":true}
+                    }),
+                    "environments.list" => json!({
+                        "jsonrpc":"2.0","id":request["id"],"result":{"environments":[]}
+                    }),
+                    "session.env.get" => {
+                        let mut envs = vec![json!({"target":"local","cwd":"/tmp","online":true})];
+                        if let Some(target) = server_attached_target.lock().unwrap().clone() {
+                            envs.push(json!({"target":target,"cwd":"/srv/work","online":true}));
+                        }
+                        json!({
+                            "jsonrpc":"2.0","id":request["id"],"result":{"envs":envs,"defaultEnv":"local"}
+                        })
+                    }
+                    "session.create" => json!({
+                        "jsonrpc":"2.0","id":request["id"],
+                        "error":{"code":-32602,"message":"invalid model"}
+                    }),
+                    "session.env.attach" => {
+                        if server_attach_mode.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+                            let target = request["params"]["target"].as_str().unwrap().to_owned();
+                            *server_attached_target.lock().unwrap() = Some(target);
+                            json!({
+                                "jsonrpc":"2.0","id":request["id"],
+                                "error":{"code":-32000,"message":"interrupted","data":{"appError":"operation_interrupted"}}
+                            })
+                        } else {
+                            json!({
+                                "jsonrpc":"2.0","id":request["id"],
+                                "error":{"code":-32000,"message":"attach refused"}
+                            })
+                        }
+                    }
+                    _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+                };
+                if writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let client = Client::connect(&dim_client::ConnectionConfig {
+            endpoint,
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-cli-test",
+            protocol_version: 4,
+        })
+        .await
+        .unwrap();
+        let (updates, _receiver) = mpsc::channel();
+        let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
+
+        assert!(worker.start_session().await.is_err());
+        {
+            let requests = sent.lock().unwrap().clone();
+            let connect = requests
+                .iter()
+                .find(|r| r["method"] == "environments.e2b.connect")
+                .expect("connect called");
+            let name = connect["params"]["name"].as_str().unwrap();
+            let create = requests
+                .iter()
+                .find(|r| r["method"] == "session.create")
+                .expect("create called");
+            assert_eq!(create["params"]["envs"][0]["cwd"], "/srv/work");
+            assert_eq!(create["params"]["envs"][0]["owner"], true);
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r["method"] == "environments.e2b.disconnect"
+                        && r["params"]["name"] == name),
+                "definite session.create rejection must disconnect provisioned E2B: {requests:?}"
+            );
+        }
+
+        sent.lock().unwrap().clear();
+        worker.session_id = "s-live".into();
+        worker.methods.insert("session.env.get".into());
+        worker.methods.insert("session.env.attach".into());
+        worker
+            .command(Command::EnvConnectE2b { make_default: true })
+            .await
+            .unwrap();
+        {
+            let requests = sent.lock().unwrap().clone();
+            let connect = requests
+                .iter()
+                .find(|r| r["method"] == "environments.e2b.connect")
+                .expect("connect called");
+            assert_eq!(connect["params"]["ownerSession"], "s-live");
+            let name = connect["params"]["name"].as_str().unwrap();
+            let attach = requests
+                .iter()
+                .find(|r| r["method"] == "session.env.attach")
+                .expect("attach called");
+            assert_eq!(attach["params"]["cwd"], "/srv/work");
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r["method"] == "environments.e2b.disconnect"
+                        && r["params"]["name"] == name),
+                "definite attach rejection must disconnect E2B: {requests:?}"
+            );
+        }
+
+        sent.lock().unwrap().clear();
+        attach_mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        worker
+            .command(Command::EnvConnectE2b { make_default: true })
+            .await
+            .unwrap();
+        {
+            let requests = sent.lock().unwrap().clone();
+            assert!(
+                !requests
+                    .iter()
+                    .any(|r| r["method"] == "environments.e2b.disconnect"),
+                "operation_interrupted after attach committed must not disconnect E2B: {requests:?}"
+            );
+        }
+
+        sent.lock().unwrap().clear();
+        *attached_target.lock().unwrap() = None;
+        connect_interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
+        worker
+            .command(Command::EnvConnectE2b { make_default: true })
+            .await
+            .unwrap();
+        {
+            let requests = sent.lock().unwrap().clone();
+            let connect = requests
+                .iter()
+                .find(|r| r["method"] == "environments.e2b.connect")
+                .expect("connect called");
+            let name = connect["params"]["name"].as_str().unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .any(|r| r["method"] == "environments.e2b.disconnect"
+                        && r["params"]["name"] == name),
+                "interrupted connect must send pre-mount disconnect cancellation: {requests:?}"
+            );
+        }
+
+        drop(worker);
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approval_grant_gate_and_cursor_reconnect_env_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let options =
+            Options::parse(["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter())
+                .unwrap();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&sent);
+        let offer_env_get = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_offer_env_get = std::sync::Arc::clone(&offer_env_get);
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    return;
+                };
+                let method = request["method"].as_str().unwrap_or("").to_owned();
+                recorded.lock().unwrap().push(request.clone());
+                let reply = match method.as_str() {
+                    "hello" => {
+                        let mut features = TEST_FEATURES.to_vec();
+                        features.extend([
+                            "session.attach",
+                            "session.create.envs",
+                            "session.methods",
+                            "session.branches",
+                        ]);
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "instanceId":"grant-reconnect","serverVersion":"test","protocolVersion":4,
+                            "features":features,"daemonProfile":{"kind":"product"}
+                        }})
+                    }
+                    "session.methods" => {
+                        let methods =
+                            if server_offer_env_get.load(std::sync::atomic::Ordering::SeqCst) {
+                                json!([
+                                    {"name":"session.env.get","mutating":false}
+                                ])
+                            } else {
+                                json!([
+                                    {"name":"session.goal.get","mutating":false}
+                                ])
+                            };
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"methods":methods}})
+                    }
+                    "session.attach" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "sequence":5,"cwd":"/tmp","model":{"providerId":"test","modelId":"test"}
+                    }}),
+                    "session.branches" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "defaultBranchId":"main",
+                        "branches":[{"branchId":"main","state":"open","head":5}]
+                    }}),
+                    "session.history" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "events":[],"through":5,"nextAfter":5,"done":true
+                    }}),
+                    "session.env.get" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "envs":[
+                            {"target":"local","cwd":"/tmp","online":true},
+                            {"target":"e2b-9","cwd":"/home/user","online":false}
+                        ],
+                        "defaultEnv":"e2b-9"
+                    }}),
+                    _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{"ok":true}}),
+                };
+                if writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let client = Client::connect(&dim_client::ConnectionConfig {
+            endpoint,
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-cli-test",
+            protocol_version: 4,
+        })
+        .await
+        .unwrap();
+        let (updates, receiver) = mpsc::channel();
+        let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
+
+        worker
+            .attach("s0".into(), SwitchKind::New, false)
+            .await
+            .unwrap();
+        worker
+            .attach("s1".into(), SwitchKind::Resumed, false)
+            .await
+            .unwrap();
+        worker.cursors.insert("main".into(), 5);
+        worker.reattach_after_reconnect(true).await.unwrap();
+        assert!(
+            !sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r["method"] == "session.env.get"),
+            "session.env.get must not be called when omitted from session.methods: {:?}",
+            sent.lock().unwrap()
+        );
+        let saw_some_without_method = receiver
+            .try_iter()
+            .any(|u| matches!(u, Update::SessionEnvironments(Some(_))));
+        assert!(!saw_some_without_method);
+
+        sent.lock().unwrap().clear();
+        offer_env_get.store(true, std::sync::atomic::Ordering::SeqCst);
+        worker
+            .attach("s2".into(), SwitchKind::Resumed, false)
+            .await
+            .unwrap();
+        let switch_envs = receiver.try_iter().find_map(|u| match u {
+            Update::SessionEnvironments(Some(envs)) => Some(envs),
+            _ => None,
+        });
+        assert_eq!(
+            switch_envs
+                .expect("switch must fetch session envs when session.env.get is advertised")
+                .default_env,
+            "e2b-9"
+        );
+        assert_eq!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r["method"] == "session.env.get")
+                .count(),
+            1,
+            "attach/switch should fetch session.env.get once"
+        );
+
+        sent.lock().unwrap().clear();
+        worker.cursors.insert("main".into(), 5);
+        worker.reattach_after_reconnect(true).await.unwrap();
+        let refreshed_envs = receiver.try_iter().find_map(|u| match u {
+            Update::SessionEnvironments(Some(envs)) => Some(envs),
+            _ => None,
+        });
+        let refreshed_envs = refreshed_envs.expect("cursor reconnect must refresh session envs");
+        assert_eq!(refreshed_envs.default_env, "e2b-9");
+
+        let push_approval = |worker: &mut Worker, id: &str, env: Option<&str>| {
+            worker
+                .projection
+                .add_approval(crate::model::view::ApprovalView {
+                    member: None,
+                    request_id: id.into(),
+                    branch_id: "main".into(),
+                    reason: "write outside workspace".into(),
+                    tool_name: "write".into(),
+                    tool_input: json!({"path": "/tmp/target.txt"}),
+                    always: None,
+                    env: env.map(str::to_owned),
+                });
+        };
+
+        sent.lock().unwrap().clear();
+        push_approval(&mut worker, "req-remote", Some("e2b-9"));
+        worker
+            .command(Command::Approval {
+                request_id: "req-remote".into(),
+                branch_id: "main".into(),
+                allow: true,
+                remember: false,
+                grant: Some(crate::model::session::GrantRequest {
+                    path: "/tmp/target.txt".into(),
+                    kind: "file".into(),
+                    mode: "write".into(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r["method"] == "session.grants.add"),
+            "remote approval must never call session.grants.add"
+        );
+
+        sent.lock().unwrap().clear();
+        push_approval(&mut worker, "req-unverified", None);
+        worker
+            .command(Command::Approval {
+                request_id: "req-unverified".into(),
+                branch_id: "main".into(),
+                allow: true,
+                remember: false,
+                grant: Some(crate::model::session::GrantRequest {
+                    path: "/tmp/target.txt".into(),
+                    kind: "file".into(),
+                    mode: "write".into(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r["method"] == "session.grants.add"),
+            "unverified approval when envs supported must never call session.grants.add"
+        );
+
+        sent.lock().unwrap().clear();
+        push_approval(&mut worker, "req-local", Some("local"));
+        worker
+            .command(Command::Approval {
+                request_id: "req-local".into(),
+                branch_id: "main".into(),
+                allow: true,
+                remember: false,
+                grant: Some(crate::model::session::GrantRequest {
+                    path: "/tmp/target.txt".into(),
+                    kind: "file".into(),
+                    mode: "write".into(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(
+            sent.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r["method"] == "session.grants.add"),
+            "verified local approval must call session.grants.add"
+        );
+
+        drop(worker);
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn e2b_multi_env_transport_drop_reconnects_and_reclaims_targets() {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut options = Options::parse(
+            [
+                "--home".into(),
+                home.path().to_str().unwrap().to_owned(),
+                "--env".into(),
+                "e2b".into(),
+                "--env".into(),
+                "e2b".into(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        options.set_workspace_path(home.path().to_str().unwrap().to_owned());
+
+        let connected = std::sync::Arc::new(std::sync::Mutex::new(BTreeSet::<String>::new()));
+        let server_connected = std::sync::Arc::clone(&connected);
+        let requested_connects = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_connects = std::sync::Arc::clone(&requested_connects);
+        let reconnect_disconnects =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_reconnect_disconnects = std::sync::Arc::clone(&reconnect_disconnects);
+        let create_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_create_called = std::sync::Arc::clone(&create_called);
+
+        let server = tokio::spawn(async move {
+            let mut features = TEST_FEATURES.to_vec();
+            features.extend([
+                "session.create.envs",
+                "session.methods",
+                "environments.list",
+                "environments.e2b.connect",
+                "environments.e2b.disconnect",
+            ]);
+
+            for connection_index in 0..2usize {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                let mut connect_count = 0usize;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                        break;
+                    };
+                    let method = request["method"].as_str().unwrap_or("");
+                    let reply = match method {
+                        "hello" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "instanceId":"e2b-reconnect-cleanup","serverVersion":"test","protocolVersion":4,
+                            "features":features,"daemonProfile":{"kind":"product"}
+                        }}),
+                        "environments.e2b.connect" => {
+                            connect_count += 1;
+                            let name = request["params"]["name"].as_str().unwrap().to_owned();
+                            server_connects.lock().unwrap().push(name.clone());
+                            server_connected.lock().unwrap().insert(name.clone());
+                            if connection_index == 0 && connect_count == 2 {
+                                break;
+                            }
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "status":{
+                                    "target": name,
+                                    "sandboxId": format!("sbx-{connect_count}"),
+                                    "template": "base",
+                                    "remoteRoot": "/srv/work",
+                                    "ownerSession": serde_json::Value::Null,
+                                },
+                                "environment":{
+                                    "target": name,
+                                    "online": true,
+                                    "services": ["fsHost", "hostPlatform"]
+                                }
+                            }})
+                        }
+                        "environments.e2b.disconnect" => {
+                            let name = request["params"]["name"].as_str().unwrap().to_owned();
+                            server_connected.lock().unwrap().remove(&name);
+                            if connection_index == 1 {
+                                server_reconnect_disconnects.lock().unwrap().push(name);
+                            }
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"disconnected":true}})
+                        }
+                        "session.create" => {
+                            server_create_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{}})
+                        }
+                        _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+                    };
+                    if writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let client = Client::connect(&dim_client::ConnectionConfig {
+            endpoint,
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-cli-test",
+            protocol_version: 4,
+        })
+        .await
+        .unwrap();
+        let (updates, _receiver) = mpsc::channel();
+        let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
+
+        assert!(worker.start_session().await.is_err());
+        assert!(
+            !create_called.load(std::sync::atomic::Ordering::SeqCst),
+            "session.create must not be called after second E2B connect drops"
+        );
+        let expected = requested_connects.lock().unwrap().clone();
+        assert_eq!(expected.len(), 2);
+        let reclaimed = reconnect_disconnects.lock().unwrap().clone();
+        assert_eq!(
+            reclaimed, expected,
+            "reconnected cleanup must disconnect both first and uncertain second E2B targets"
+        );
+        assert!(
+            connected.lock().unwrap().is_empty(),
+            "daemon must have zero leaked unowned E2B targets left: {:?}",
+            connected.lock().unwrap()
+        );
+
+        drop(worker);
+        server.await.unwrap();
     }
 }

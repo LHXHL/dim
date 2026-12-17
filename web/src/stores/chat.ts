@@ -8,9 +8,17 @@ import { ConnectionLost, RpcError } from "../rpc/client"
 import type { Goal, GoalCall } from "../goal"
 import { readLoops as readLoopsReply, readStartedLoop, type Loop } from "../loop"
 import { readSubmit, readUploadedImage } from "../rpc/read"
-import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
+import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEnvironmentsReply, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
+import {
+  E2B_CONNECT_TIMEOUT_MS,
+  isDefiniteRpcRejection,
+  isInterruptedRpcError,
+  newE2bTargetName,
+  readE2bConnect,
+  readE2bDisconnect,
+} from "../rpc/environments"
 import { readRevision, readRules } from "../rpc/general-settings"
-import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
+import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionEnvironments, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
 import { useConnectionStore } from "./connection"
 import { useSessionsStore } from "./sessions"
 import { useUiStore } from "./ui"
@@ -71,6 +79,7 @@ export type SessionView = {
   permissionVersion: number | undefined
   /** This Session's tool mode: the chosen one and the one in force. */
   toolMode: ToolModeState | undefined
+  environments: SessionEnvironmentsReply | undefined
   /** The default branch's current goal from its owner. */
   goal: Goal | undefined
   /** Messages queued on the default branch while it runs, oldest first. */
@@ -200,6 +209,7 @@ export const useChatStore = defineStore("chat", () => {
       permission: undefined,
       permissionVersion: undefined,
       toolMode: undefined,
+      environments: undefined,
       goal: undefined,
       queued: [],
       model: stored?.model,
@@ -350,9 +360,13 @@ export const useChatStore = defineStore("chat", () => {
       // installed. A goal event that arrives meanwhile and fails owns the page:
       // neither this read's result nor a ready page may take it back.
       if (view.status === "loading" && channel.main === target) {
-        const policy = await sessionPermission(view.sessionId, centreId)
+        const [policy, envs] = await Promise.all([
+          sessionPermission(view.sessionId, centreId),
+          sessionEnvironments(view.sessionId, view.methods),
+        ])
         if (view.status === "loading" && channel.main === target) {
           showPermission(view, centreId, policy)
+          if (envs !== undefined) view.environments = envs
           setStatus(channel, "ready")
           view.error = ""
         }
@@ -558,6 +572,9 @@ export const useChatStore = defineStore("chat", () => {
         }
         break
       }
+      case "session.environments":
+        view.environments = notification.data
+        break
       case "session.closed":
         clearTimeout(channel.publishTimer)
         channel.publishTimer = undefined
@@ -1315,8 +1332,11 @@ function uploadReason(body: string): string {
 
   /** Saves a session grant for the approval's file, then allows it. */
   async function allowForSession(sessionId: string, approval: ApprovalRequest): Promise<void> {
-    const grant = fileGrant(approval)
-    if (grant === undefined) throw new Error("This approval names no file to allow")
+    const view = views[sessionId]
+    const environmentsSupported = useConnectionStore().supports("session.create.envs")
+      || (view !== undefined && (view.methods.includes("session.env.get") || view.environments !== undefined))
+    const grant = fileGrant(approval, { environmentsSupported })
+    if (grant === undefined) throw new Error("Session file grants apply only to verified local file approvals")
     await client().call("session.grants.add", { sessionId, ...grant }, readAck)
     await respond(sessionId, approval, "allow")
   }
@@ -1600,5 +1620,100 @@ function uploadReason(body: string): string {
     publish(channel)
   }
 
-  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
+  async function sessionEnvironments(sessionId: string, methods: readonly string[]): Promise<SessionEnvironmentsReply | undefined> {
+    if (!methods.includes("session.env.get")) return undefined
+    return client().call("session.env.get", { sessionId }, readSessionEnvironments)
+      .then((state) => state, () => undefined)
+  }
+
+  async function refreshEnvironments(sessionId: string): Promise<SessionEnvironmentsReply | undefined> {
+    const view = views[sessionId]
+    if (view === undefined || !view.methods.includes("session.env.get")) return undefined
+    const state = await client().call("session.env.get", { sessionId }, readSessionEnvironments)
+    view.environments = state
+    return state
+  }
+
+  async function setDefaultEnvironment(sessionId: string, target: string): Promise<SessionEnvironmentsReply> {
+    const state = await client().call("session.env.set_default", { sessionId, target }, readSessionEnvironments)
+    const view = views[sessionId]
+    if (view !== undefined) view.environments = state
+    return state
+  }
+
+  async function attachEnvironment(
+    sessionId: string,
+    target: string,
+    options?: { cwd?: string; makeDefault?: boolean; owner?: boolean; timeoutMs?: number },
+  ): Promise<SessionEnvironmentsReply> {
+    const state = await client().call("session.env.attach", {
+      sessionId,
+      target,
+      ...(options?.cwd ? { cwd: options.cwd } : {}),
+      makeDefault: options?.makeDefault ?? true,
+      owner: options?.owner ?? false,
+    }, readSessionEnvironments, options?.timeoutMs)
+    const view = views[sessionId]
+    if (view !== undefined) view.environments = state
+    return state
+  }
+
+  async function disconnectE2bBestEffort(target: string): Promise<void> {
+    if (!useConnectionStore().supports("environments.e2b.disconnect")) return
+    await client().call("environments.e2b.disconnect", { name: target }, readE2bDisconnect).catch(() => {})
+  }
+
+  async function isEnvironmentAttached(sessionId: string, target: string): Promise<boolean | undefined> {
+    const view = views[sessionId]
+    if (view !== undefined && !view.methods.includes("session.env.get")) return undefined
+    try {
+      const state = await client().call("session.env.get", { sessionId }, readSessionEnvironments)
+      if (view !== undefined) view.environments = state
+      return state.envs.some((entry) => entry.target === target)
+    } catch {
+      return undefined
+    }
+  }
+
+  async function connectAndAttachE2b(sessionId: string, makeDefault = true): Promise<SessionEnvironmentsReply> {
+    const name = newE2bTargetName()
+    let reply
+    try {
+      reply = await client().call(
+        "environments.e2b.connect",
+        { name, ownerSession: sessionId },
+        readE2bConnect,
+        E2B_CONNECT_TIMEOUT_MS,
+      )
+    } catch (cause) {
+      if (!isDefiniteRpcRejection(cause)) await disconnectE2bBestEffort(name)
+      throw cause
+    }
+    const target = reply.status.target
+    try {
+      return await attachEnvironment(sessionId, target, {
+        cwd: reply.status.remoteRoot,
+        makeDefault,
+        owner: true,
+        timeoutMs: E2B_CONNECT_TIMEOUT_MS,
+      })
+    } catch (cause) {
+      if (isDefiniteRpcRejection(cause)) {
+        await disconnectE2bBestEffort(target)
+      } else if (isInterruptedRpcError(cause)) {
+        const attached = await isEnvironmentAttached(sessionId, target)
+        if (attached === false) await disconnectE2bBestEffort(target)
+      }
+      throw cause
+    }
+  }
+
+  async function detachEnvironment(sessionId: string, target: string): Promise<SessionEnvironmentsReply> {
+    const state = await client().call("session.env.detach", { sessionId, target }, readSessionEnvironments)
+    const view = views[sessionId]
+    if (view !== undefined) view.environments = state
+    return state
+  }
+
+  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel, refreshEnvironments, setDefaultEnvironment, attachEnvironment, connectAndAttachE2b, detachEnvironment }
 })

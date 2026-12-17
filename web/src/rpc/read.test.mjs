@@ -513,3 +513,61 @@ test("thread reference marker boundary matches Unicode White_Space", () => {
   assert.equal(withNel.events[0].content.content.length, 1)
   assert.equal(withNel.events[0].content.text, "visible")
 })
+
+test("approval.request preserves target env and session.notice decodes SessionEnvironments", () => {
+  assert.deepEqual(readNotification("approval.request", {
+    sessionId: "s1",
+    branchId: "main",
+    requestId: "r1",
+    source: { kind: "tool", call_id: "c1" },
+    call: { name: "exec", input: { command: "ls" } },
+    reason: "needs approval",
+    env: "gpu-box",
+  }), {
+    method: "approval.request",
+    request: {
+      sessionId: "s1",
+      branchId: "main",
+      requestId: "r1",
+      callId: "c1",
+      call: { name: "exec", input: { command: "ls" } },
+      reason: "needs approval",
+      env: "gpu-box",
+    },
+  })
+
+  assert.deepEqual(readNotification("session.notice", {
+    sessionId: "s1",
+    source: "SessionEnvironments",
+    kind: "environments",
+    data: {
+      envs: [
+        { target: "local", cwd: "/repo", online: true },
+        {
+          target: "gpu-box",
+          cwd: "/work",
+          online: false,
+          manifest: { os: "linux", arch: "x86_64", home: "/home/user", roots: ["/work"] },
+        },
+      ],
+      defaultEnv: "gpu-box",
+      version: 3,
+    },
+  }), {
+    method: "session.environments",
+    sessionId: "s1",
+    data: {
+      envs: [
+        { target: "local", cwd: "/repo", online: true },
+        {
+          target: "gpu-box",
+          cwd: "/work",
+          online: false,
+          manifest: { os: "linux", arch: "x86_64", home: "/home/user", roots: ["/work"] },
+        },
+      ],
+      defaultEnv: "gpu-box",
+      version: 3,
+    },
+  })
+})

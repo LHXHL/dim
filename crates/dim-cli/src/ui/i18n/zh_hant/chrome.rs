@@ -1070,6 +1070,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "p pause · r resume · x stop workflow · Esc close" => {
             "p 暫停 · r 繼續 · x 停止工作流程 · Esc 關閉"
         }
+        "manage execution environments" => "管理執行環境",
+        "Environments" => "執行環境",
+        "Enter default/attach · Ctrl+X detach · Ctrl+R refresh · Esc close" => {
+            "Enter 設為預設/掛載 · Ctrl+X 移除 · Ctrl+R 重新整理 · Esc 關閉"
+        }
+        "Loading environments…" => "正在載入執行環境…",
+        "No environments available" => "目前沒有可用的執行環境",
+        "No matching environments" => "沒有符合的執行環境",
+        "New E2B sandbox" => "新增 E2B 沙箱",
+        "Session environments" => "目前工作階段環境",
+        "Available environments" => "可新增環境",
         _ => return None,
     })
 }

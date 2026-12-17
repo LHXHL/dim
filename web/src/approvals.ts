@@ -28,8 +28,18 @@ export function sameRule(existing: CommandRule, rule: CommandRule): boolean {
   return existing.decision === rule.decision && existing.match === rule.match && existing.command.split(/\s+/).filter((word) => word !== "").join(" ") === rule.command
 }
 
+/** Whether an approval is verified to target the local environment. */
+export function isVerifiedLocalApproval(env: string | undefined, environmentsSupported: boolean): boolean {
+  if (env !== undefined) return env === "local"
+  return !environmentsSupported
+}
+
 /** The session grant a file tool's approval may add: its path, read or write. */
-export function fileGrant(request: ApprovalRequest): { path: string; kind: "file"; mode: "read" | "write" } | undefined {
+export function fileGrant(
+  request: ApprovalRequest,
+  options?: { environmentsSupported?: boolean },
+): { path: string; kind: "file"; mode: "read" | "write" } | undefined {
+  if (!isVerifiedLocalApproval(request.env, options?.environmentsSupported ?? false)) return undefined
   const tool = request.call.name
   if (tool !== "read" && tool !== "write" && tool !== "edit") return undefined
   const path = request.call.input.path

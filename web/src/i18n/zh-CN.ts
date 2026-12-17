@@ -464,6 +464,17 @@ const zhCN: Messages = {
   "work.unknown": "其他{count}次",
   "work.webFetch": "抓取{count}次",
   "work.webSearch": "网络搜{count}次",
+  "env.label": "执行环境",
+  "env.newSessionTitle": "允许的执行环境",
+  "env.sessionTitle": "当前会话环境",
+  "env.availableTitle": "可添加环境",
+  "env.newE2b": "新建 E2B 沙箱",
+  "env.pendingE2b": "发送时创建",
+  "env.offline": "离线",
+  "env.unknown": "状态未知",
+  "env.refresh": "刷新环境",
+  "env.setDefault": "设 {target} 为默认",
+  "env.detach": "移除 {target}",
 }
 
 export default zhCN

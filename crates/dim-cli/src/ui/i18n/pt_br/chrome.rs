@@ -1206,6 +1206,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "p pause · r resume · x stop workflow · Esc close" => {
             "p pausar · r continuar · x parar fluxo · Esc fechar"
         }
+        "manage execution environments" => "gerenciar ambientes de execução",
+        "Environments" => "Ambientes",
+        "Enter default/attach · Ctrl+X detach · Ctrl+R refresh · Esc close" => {
+            "Enter padrão/anexar · Ctrl+X remover · Ctrl+R atualizar · Esc fechar"
+        }
+        "Loading environments…" => "Carregando ambientes…",
+        "No environments available" => "Nenhum ambiente disponível",
+        "No matching environments" => "Nenhum ambiente correspondente",
+        "New E2B sandbox" => "Novo sandbox E2B",
+        "Session environments" => "Ambientes da sessão",
+        "Available environments" => "Ambientes disponíveis",
         _ => return None,
     })
 }

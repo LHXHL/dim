@@ -1128,6 +1128,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "p pause · r resume · x stop workflow · Esc close" => {
             "p 일시 중지 · r 재개 · x 워크플로 중지 · Esc 닫기"
         }
+        "manage execution environments" => "실행 환경 관리",
+        "Environments" => "실행 환경",
+        "Enter default/attach · Ctrl+X detach · Ctrl+R refresh · Esc close" => {
+            "Enter 기본값/연결 · Ctrl+X 분리 · Ctrl+R 새로고침 · Esc 닫기"
+        }
+        "Loading environments…" => "실행 환경 불러오는 중…",
+        "No environments available" => "사용 가능한 실행 환경이 없습니다",
+        "No matching environments" => "일치하는 실행 환경이 없습니다",
+        "New E2B sandbox" => "새 E2B 샌드박스",
+        "Session environments" => "세션 환경",
+        "Available environments" => "추가 가능한 환경",
         _ => return None,
     })
 }

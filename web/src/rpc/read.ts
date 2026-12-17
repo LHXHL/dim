@@ -33,6 +33,7 @@ import type {
   ProviderPresentation,
   ProviderSummary,
   RawBlock,
+  SessionEnvironmentsReply,
   SessionEvent,
   SessionSummary,
   SessionTitle,
@@ -953,6 +954,7 @@ function readApproval(params: Json): ApprovalRequest {
   const call = obj(params.call, `${at}.call`)
   const source = obj(params.source, `${at}.source`)
   const callId = source.kind === "tool" ? str(source, "call_id", `${at}.source`) : undefined
+  const env = optStr(params, "env", at)
   const mcp = readMcp(call.mcp, `${at}.call.mcp`)
   return {
     sessionId: str(params, "sessionId", at),
@@ -961,6 +963,40 @@ function readApproval(params: Json): ApprovalRequest {
     ...(callId === undefined ? {} : { callId }),
     call: { name: str(call, "name", `${at}.call`), input: obj(call.input, `${at}.call.input`), ...(mcp === undefined ? {} : { mcp }) },
     reason: str(params, "reason", at),
+    ...(env === undefined ? {} : { env }),
+  }
+}
+
+export function readSessionEnvironments(value: unknown): SessionEnvironmentsReply {
+  const at = "session.env"
+  const source = obj(value, at)
+  const envs = arr(source.envs, `${at}.envs`).map((item, index) => {
+    const entry = obj(item, `${at}.envs[${index}]`)
+    const manifestRaw = entry.manifest === undefined || entry.manifest === null
+      ? undefined
+      : obj(entry.manifest, `${at}.envs[${index}].manifest`)
+    const manifest = manifestRaw === undefined ? undefined : {
+      os: str(manifestRaw, "os", `${at}.envs[${index}].manifest`),
+      arch: str(manifestRaw, "arch", `${at}.envs[${index}].manifest`),
+      home: str(manifestRaw, "home", `${at}.envs[${index}].manifest`),
+      roots: arr(manifestRaw.roots, `${at}.envs[${index}].manifest.roots`).map((root) => {
+        if (typeof root !== "string") fail(`${at}.envs[${index}].manifest.roots`, "strings")
+        return root
+      }),
+    }
+    return {
+      target: str(entry, "target", `${at}.envs[${index}]`),
+      cwd: str(entry, "cwd", `${at}.envs[${index}]`),
+      online: bool(entry, "online", `${at}.envs[${index}]`),
+      ...(manifest === undefined ? {} : { manifest }),
+    }
+  })
+  const outcome = optStr(source, "outcome", at)
+  return {
+    envs,
+    defaultEnv: str(source, "defaultEnv", at),
+    version: num(source, "version", at),
+    ...(outcome === undefined ? {} : { outcome }),
   }
 }
 
@@ -1076,6 +1112,9 @@ export function readNotification(method: string, value: unknown): Notification |
     case "session.notice": {
       if (params.source === "SessionStore" && params.kind === "title") {
         return { method: "session.title", sessionId: str(params, "sessionId", method), data: readSessionTitle(obj(params.data, `${method}.data`), `${method}.data`) }
+      }
+      if (params.source === "SessionEnvironments" && params.kind === "environments") {
+        return { method: "session.environments", sessionId: str(params, "sessionId", method), data: readSessionEnvironments(params.data) }
       }
       if (params.source !== "Collaboration" || params.kind !== "memberApprovalEnded") return undefined
       const data = obj(params.data, method)

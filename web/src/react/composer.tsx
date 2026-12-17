@@ -20,6 +20,7 @@ import { useToastStore } from "../stores/toast"
 import { FileMentions, useFileMentions } from "./file-mentions"
 import { CommandPalette, commandOrder, contextCommand, goalCommand, loopCommand, takesWords, useCommandPalette, type CommandChoice, type CommandName, type SkillChoice } from "./composer-commands"
 import { ModelPicker, PermissionPicker, type PickerHandle } from "./composer-controls"
+import { SessionEnvPicker } from "./env-picker"
 import { PromptEditor, type PromptEditorHandle } from "./prompt-editor"
 import { chat, connection, errorMessage, readFixedModelConfig, useStoreValue } from "./stores"
 import { randomId } from "../uuid"
@@ -486,7 +487,9 @@ export function Composer({ session, connected, branchId, active = true, readOnly
       {taskChips}
     </div>}
     {approval && <Approval key={approval.requestId} request={approval} sessionId={session.sessionId} enabled={enabled && !readOnly}
-      methods={session.methods} canEnableFullAccess={permission !== undefined && permission.preset !== "full-access"} />}
+      methods={session.methods}
+      environmentsSupported={connection.supports("session.create.envs") || session.methods.includes("session.env.get") || session.environments !== undefined}
+      canEnableFullAccess={permission !== undefined && permission.preset !== "full-access"} />}
     {!approval && questions.map((question) => <Question key={`${question.requestId}:${question.callId}`} question={question} sessionId={session.sessionId} enabled={enabled && !readOnly} />)}
     {prompt && branch?.running && <div className="rw-prompt-stop">
       <Button size="sm" variant="tertiary" isDisabled={!enabled || stopping || branch.stopping} onPress={() => { void stopRun() }}>
@@ -612,6 +615,8 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           <PermissionPicker ref={permissionPicker} policy={permission} disabled={!enabled} openSettings={actions.settings} choose={async (preset) => {
             if (await chat.setPermission(session.sessionId, preset) === "conflict") throw new Error(translate("permission.conflict"))
           }} />}
+        {!prompt && !readOnly && (session.environments !== undefined || session.methods.includes("session.env.get")) &&
+          <SessionEnvPicker sessionId={session.sessionId} environments={session.environments} disabled={!enabled} />}
         {canChooseModel
           ? <ModelPicker ref={modelPicker} model={branch?.model} disabled={!enabled} efforts={efforts} chooseEffort={setEffort}
               choose={(model) => chat.setModel(session.sessionId, model, branchId)} />
@@ -640,8 +645,8 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   </>
 }
 
-function Approval({ request, sessionId, enabled, methods, canEnableFullAccess }: {
-  request: ApprovalRequest; sessionId: string; enabled: boolean; methods: readonly string[]; canEnableFullAccess: boolean
+function Approval({ request, sessionId, enabled, methods, environmentsSupported, canEnableFullAccess }: {
+  request: ApprovalRequest; sessionId: string; enabled: boolean; methods: readonly string[]; environmentsSupported: boolean; canEnableFullAccess: boolean
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
@@ -651,7 +656,7 @@ function Approval({ request, sessionId, enabled, methods, canEnableFullAccess }:
   const memberRequest = request.call.name === "member_approval_allow"
   const permanent = !memberRequest && alwaysCommand(request) !== undefined
     && connection.supports("permission.rules") && connection.supports("permission.set_rules")
-  const sessionGrant = !memberRequest && fileGrant(request) !== undefined && methods.includes("session.grants.add")
+  const sessionGrant = !memberRequest && fileGrant(request, { environmentsSupported }) !== undefined && methods.includes("session.grants.add")
 
   const [unsupported, setUnsupported] = useState(false)
   /** Each read is asked for once: an earlier reply cannot describe the newest one. */
@@ -708,7 +713,10 @@ function Approval({ request, sessionId, enabled, methods, canEnableFullAccess }:
   const call = member?.call ?? request.call
   return <section className={memberRequest ? "rw-prompt rw-approval rw-member-approval" : "rw-prompt rw-approval"} aria-label="Approval required">
     <div className="rw-approval-body" tabIndex={0}>
-      <h2>Approval required · {call.name}</h2>
+      <h2>
+        Approval required · {call.name}
+        {request.env && <span className="rw-env-badge">[{request.env}]</span>}
+      </h2>
       <p>{request.reason}</p>
       {memberRequest && <p>Leader branch: {request.branchId}</p>}
       {member && <>

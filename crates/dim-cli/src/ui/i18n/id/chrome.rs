@@ -1184,6 +1184,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "p pause · r resume · x stop workflow · Esc close" => {
             "p jeda · r lanjutkan · x hentikan alur kerja · Esc tutup"
         }
+        "manage execution environments" => "kelola lingkungan eksekusi",
+        "Environments" => "Lingkungan",
+        "Enter default/attach · Ctrl+X detach · Ctrl+R refresh · Esc close" => {
+            "Enter default/lampirkan · Ctrl+X lepas · Ctrl+R muat ulang · Esc tutup"
+        }
+        "Loading environments…" => "Memuat lingkungan…",
+        "No environments available" => "Tidak ada lingkungan tersedia",
+        "No matching environments" => "Tidak ada lingkungan yang cocok",
+        "New E2B sandbox" => "Sandbox E2B baru",
+        "Session environments" => "Lingkungan sesi",
+        "Available environments" => "Lingkungan tersedia",
         _ => return None,
     })
 }

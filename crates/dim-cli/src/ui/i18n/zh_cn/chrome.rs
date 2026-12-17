@@ -1068,6 +1068,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "p pause · r resume · x stop workflow · Esc close" => {
             "p 暂停 · r 继续 · x 停止工作流 · Esc 关闭"
         }
+        "manage execution environments" => "管理执行环境",
+        "Environments" => "执行环境",
+        "Enter default/attach · Ctrl+X detach · Ctrl+R refresh · Esc close" => {
+            "Enter 设为默认/挂载 · Ctrl+X 移除 · Ctrl+R 刷新 · Esc 关闭"
+        }
+        "Loading environments…" => "正在加载执行环境…",
+        "No environments available" => "暂无可用执行环境",
+        "No matching environments" => "没有匹配的执行环境",
+        "New E2B sandbox" => "新建 E2B 沙箱",
+        "Session environments" => "当前会话环境",
+        "Available environments" => "可添加环境",
         _ => return None,
     })
 }

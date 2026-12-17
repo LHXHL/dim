@@ -163,6 +163,11 @@ pub enum Effect {
     LanguagePreview(Option<crate::ui::i18n::Locale>),
     LanguageApply(Option<crate::ui::i18n::Locale>),
     LanguageRestore(Option<crate::ui::i18n::Locale>),
+    EnvRefresh,
+    EnvSetDefault(String),
+    EnvAttach(String),
+    EnvConnectE2b,
+    EnvDetach(String),
     Setting(crate::ui::settings_panel::Setting),
     OpenArea {
         area: crate::model::session::Area,
@@ -445,6 +450,8 @@ pub struct PermissionPrompt {
     pub reason: String,
     pub tool_name: String,
     pub input: Value,
+    pub env: Option<String>,
+    environments_supported: bool,
     pub selected: usize,
     actions: Vec<PermissionAction>,
 }
@@ -475,8 +482,44 @@ impl PermissionPrompt {
             reason,
             tool_name,
             input,
+            env: None,
+            environments_supported: false,
             selected: 0,
             actions,
+        }
+    }
+
+    pub fn with_env(mut self, env: Option<String>, environments_supported: bool) -> Self {
+        self.env = env;
+        self.environments_supported = environments_supported;
+        self.sync_session_grant_action();
+        self
+    }
+
+    pub fn set_environments_supported(&mut self, environments_supported: bool) {
+        if self.environments_supported != environments_supported {
+            self.environments_supported = environments_supported;
+            self.sync_session_grant_action();
+        }
+    }
+
+    fn sync_session_grant_action(&mut self) {
+        if self.tool_name == dim_agent_types::MEMBER_APPROVAL_ALLOW {
+            return;
+        }
+        let allowed = self.grant().is_some();
+        let has_action = self.actions.contains(&PermissionAction::AllowSession);
+        if allowed && !has_action {
+            let index = self
+                .actions
+                .iter()
+                .position(|action| *action == PermissionAction::Reject)
+                .unwrap_or(self.actions.len());
+            self.actions.insert(index, PermissionAction::AllowSession);
+        } else if !allowed && has_action {
+            self.actions
+                .retain(|action| *action != PermissionAction::AllowSession);
+            self.selected = self.selected.min(self.actions.len().saturating_sub(1));
         }
     }
 
@@ -510,11 +553,15 @@ impl PermissionPrompt {
         }
         let hint = self.hint(false, p);
         let target = self.target();
+        let heading = match &self.env {
+            Some(env) => format!("{} [{env}]", t("Permission required")),
+            None => t("Permission required").to_owned(),
+        };
         if height < 5 {
             return self.compact(
                 width,
                 height,
-                t("Permission required"),
+                &heading,
                 target.last().map(String::as_str),
                 &hint,
                 p,
@@ -522,7 +569,7 @@ impl PermissionPrompt {
         }
         let inner = width.saturating_sub(4).max(1);
         let title = paint(
-            &truncate_cells(t("Permission required"), inner),
+            &truncate_cells(&heading, inner),
             Paint {
                 fg: Some(&p.warning),
                 bold: true,
@@ -755,6 +802,9 @@ impl PermissionPrompt {
     }
 
     fn grant(&self) -> Option<crate::model::session::GrantRequest> {
+        if !crate::is_verified_local_approval(self.env.as_deref(), self.environments_supported) {
+            return None;
+        }
         Self::grant_for(&self.tool_name, &self.input)
     }
 
@@ -2658,5 +2708,79 @@ mod tests {
         assert_eq!(exit.handle_key(key(KeyCode::Char('y'))), Effect::Exit);
         exit.handle_key(key(KeyCode::Left));
         assert_eq!(exit.handle_key(key(KeyCode::Enter)), Effect::Exit);
+    }
+
+    #[test]
+    fn permission_prompt_renders_target_environment_badge() {
+        let theme = Theme::system(ColorMode::Ansi16, Appearance::Dark, None);
+        let prompt = PermissionPrompt::new(
+            "req-1".into(),
+            "main".into(),
+            "command needs approval".into(),
+            "exec".into(),
+            serde_json::json!({ "command": "ls -la" }),
+            false,
+        )
+        .with_env(Some("gpu-box".into()), true);
+        let rendered = strip(&prompt.render_sized(80, 12, &theme.palette).join("\n"));
+        assert!(
+            rendered.contains("Permission required [gpu-box]"),
+            "rendered prompt should show target env badge: {rendered}"
+        );
+    }
+
+    #[test]
+    fn permission_prompt_omits_session_file_grant_for_remote_or_unverified_env() {
+        let remote = PermissionPrompt::new(
+            "req-r".into(),
+            "main".into(),
+            "write outside workspace".into(),
+            "write".into(),
+            serde_json::json!({ "path": "/tmp/out.txt" }),
+            false,
+        )
+        .with_env(Some("e2b-1".into()), true);
+        assert!(!remote.actions.contains(&PermissionAction::AllowSession));
+        assert!(remote.grant().is_none());
+
+        let unverified = PermissionPrompt::new(
+            "req-u".into(),
+            "main".into(),
+            "read outside workspace".into(),
+            "read".into(),
+            serde_json::json!({ "path": "/tmp/in.txt" }),
+            false,
+        )
+        .with_env(None, true);
+        assert!(!unverified.actions.contains(&PermissionAction::AllowSession));
+        assert!(unverified.grant().is_none());
+
+        let verified_local = PermissionPrompt::new(
+            "req-l".into(),
+            "main".into(),
+            "write outside workspace".into(),
+            "write".into(),
+            serde_json::json!({ "path": "/tmp/out.txt" }),
+            false,
+        )
+        .with_env(Some("local".into()), true);
+        assert!(
+            verified_local
+                .actions
+                .contains(&PermissionAction::AllowSession)
+        );
+        assert!(verified_local.grant().is_some());
+
+        let legacy = PermissionPrompt::new(
+            "req-legacy".into(),
+            "main".into(),
+            "write outside workspace".into(),
+            "write".into(),
+            serde_json::json!({ "path": "/tmp/out.txt" }),
+            false,
+        )
+        .with_env(None, false);
+        assert!(legacy.actions.contains(&PermissionAction::AllowSession));
+        assert!(legacy.grant().is_some());
     }
 }

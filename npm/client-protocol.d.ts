@@ -357,8 +357,30 @@ export type ApprovalRequest = {
   callId?: string
   call: { name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   reason: string
+  env?: string
   /** Present only when the connection declared "session.approval.tool". */
   tool?: ApprovalToolMeta
+}
+
+export type EnvironmentManifest = {
+  os: string
+  arch: string
+  home: string
+  roots: string[]
+}
+
+export type SessionEnvView = {
+  target: string
+  cwd: string
+  online: boolean
+  manifest?: EnvironmentManifest
+}
+
+export type SessionEnvironmentsReply = {
+  envs: SessionEnvView[]
+  defaultEnv: string
+  version: number
+  outcome?: string
 }
 
 /** One question of an `ask_user` call, as the model wrote it and the boundary checked it. */
@@ -443,4 +465,5 @@ export type Notification =
   | { method: "approval.cancelled" | "approval.resolved"; sessionId: string; branchId: string; requestId: string }
   | { method: "memberApprovalEnded"; sessionId: string; branchId: string; approvalId: string }
   | { method: "session.title"; sessionId: string; data: SessionTitle }
+  | { method: "session.environments"; sessionId: string; data: SessionEnvironmentsReply }
   | { method: "session.closed"; sessionId: string; reason?: string }
