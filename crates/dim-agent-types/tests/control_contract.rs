@@ -33,6 +33,7 @@ fn internal_controls_use_the_common_event_envelope() {
                     input: JsonObject::new(),
                 },
                 reason: "permission required".into(),
+                env: None,
             }),
             "approval/request",
             json!({"type":"approval","name":"request","data":{"approval_id":"approval","source":{"kind":"tool","turn_id":"turn","request_id":"request","call_id":"call"},"call":{"name":"echo","input":{}},"reason":"permission required"}}),

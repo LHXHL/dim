@@ -263,6 +263,7 @@ async fn restore_cancels_only_unsettled_approvals_across_pages_without_running_t
                         input: JsonObject::from_iter([("unused".into(), "x".repeat(4096).into())]),
                     },
                     reason: "needs approval".into(),
+                    env: None,
                 })
                 .into(),
             )
@@ -1329,6 +1330,7 @@ async fn full_access_releases_all_waiting_calls_without_user_responses() {
                         .admit(
                             AdmitRequest {
                                 risk: Some("execute_process".into()),
+                                env: None,
                                 ..exec_call(command)
                             },
                             cancelled_fn(&cancel),
@@ -2118,6 +2120,7 @@ async fn admit(
 ) -> std::result::Result<(), AdmitError> {
     let request = AdmitRequest {
         risk: risk.map(str::to_owned),
+        env: None,
         ..call
     };
     tokio::time::timeout(
@@ -2232,6 +2235,7 @@ async fn advisors_are_asked_in_name_order_and_an_ask_refines_an_allow() {
                 .admit(
                     AdmitRequest {
                         risk: Some("execute_process".into()),
+                        env: None,
                         ..exec_call("ls")
                     },
                     cancelled_fn(&CancellationToken::new()),
@@ -2313,6 +2317,7 @@ async fn full_access_keeps_advisor_questions_without_repeating_advice() {
                 .admit(
                     AdmitRequest {
                         risk: Some("execute_process".into()),
+                        env: None,
                         ..exec_call("ls")
                     },
                     cancelled_fn(&CancellationToken::new()),
@@ -2374,6 +2379,7 @@ async fn a_policy_change_during_advice_does_not_leave_a_stale_question() {
                 .admit(
                     AdmitRequest {
                         risk: Some("execute_process".into()),
+                        env: None,
                         ..exec_call("ls")
                     },
                     cancelled_fn(&CancellationToken::new()),
@@ -2548,6 +2554,7 @@ async fn a_registration_is_withdrawn_when_its_part_unloads() {
                 .admit(
                     AdmitRequest {
                         risk: Some("execute_process".into()),
+                        env: None,
                         ..exec_call("pwd")
                     },
                     cancelled_fn(&CancellationToken::new()),
@@ -2609,6 +2616,7 @@ async fn advisors_are_not_asked_when_the_policy_denies() {
             .admit(
                 AdmitRequest {
                     risk: Some("execute_process".into()),
+                    env: None,
                     ..exec_call("ls")
                 },
                 cancelled_fn(&CancellationToken::new()),
@@ -2662,6 +2670,7 @@ async fn advisors_are_not_asked_when_a_command_rule_denies() {
         .admit(
             AdmitRequest {
                 risk: Some("execute_process".into()),
+                env: None,
                 ..exec_call("rm -rf")
             },
             cancelled_fn(&CancellationToken::new()),
@@ -2708,6 +2717,7 @@ async fn advisors_are_not_asked_on_the_recheck_after_an_answer() {
                 .admit(
                     AdmitRequest {
                         risk: Some("execute_process".into()),
+                        env: None,
                         ..exec_call("ls")
                     },
                     cancelled_fn(&CancellationToken::new()),
@@ -2798,6 +2808,7 @@ async fn cancelling_the_batch_fails_the_admission_and_the_advisor_sees_it() {
                 .admit(
                     AdmitRequest {
                         risk: Some("execute_process".into()),
+                        env: None,
                         ..exec_call("ls")
                     },
                     cancelled_fn(&cancel),
@@ -2851,6 +2862,7 @@ async fn cancelling_the_batch_drops_an_advice_that_never_answers() {
                 .admit(
                     AdmitRequest {
                         risk: Some("execute_process".into()),
+                        env: None,
                         ..exec_call("ls")
                     },
                     cancelled_fn(&cancel),
@@ -2903,6 +2915,7 @@ async fn an_advisor_withdrawn_while_its_advice_is_pending_counts_as_none() {
                 .admit(
                     AdmitRequest {
                         risk: Some("execute_process".into()),
+                        env: None,
                         ..exec_call("ls")
                     },
                     cancelled_fn(&CancellationToken::new()),
@@ -3397,6 +3410,7 @@ async fn closing_or_reloading_permission_or_approval_returns_closed() {
                 .admit(
                     AdmitRequest {
                         risk: Some("network".into()),
+                        env: None,
                         ..exec_call("curl")
                     },
                     cancelled_fn(&CancellationToken::new()),
@@ -3451,6 +3465,7 @@ async fn closing_or_reloading_permission_or_approval_returns_closed() {
             .admit(
                 AdmitRequest {
                     risk: Some("network".into()),
+                    env: None,
                     ..exec_call("after-close")
                 },
                 cancelled_fn(&CancellationToken::new()),

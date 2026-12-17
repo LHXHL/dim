@@ -988,6 +988,9 @@ async fn admit(
     } else {
         None
     };
+    let resolved_env = bound_env
+        .as_ref()
+        .map(|bound| bound.resolved.target.as_str().to_owned());
     let adoption = binding
         .adoption(&context.request_id)
         .map_err(|message| AdmissionFailure::Failed(HostError::failed(message)))?;
@@ -1021,7 +1024,8 @@ async fn admit(
                     call_id: call.id.clone(),
                 },
                 info.risk.as_deref(),
-            ),
+            )
+            .with_env(resolved_env),
             info.mcp_origin,
             info.mcp_owner,
             pinned_legacy,

@@ -83,6 +83,7 @@ fn every_internal_control_is_excluded_by_the_shared_v1_boundary() {
                 input: JsonObject::new(),
             },
             reason: "approval".into(),
+            env: None,
         }),
         EventKind::ApprovalRespond(ApprovalRespondData {
             approval_id: "approval".into(),

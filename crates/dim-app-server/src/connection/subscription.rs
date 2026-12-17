@@ -666,6 +666,7 @@ fn approval_request(
                 mcp,
             },
             reason: request.reason,
+            env: request.env,
             tool: approval_tool,
         })
     }

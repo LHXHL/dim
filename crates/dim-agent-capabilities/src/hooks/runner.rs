@@ -2876,6 +2876,7 @@ mod tests {
                 input: JsonObject::new(),
             },
             reason: "needs permission".into(),
+            env: None,
         }
     }
 

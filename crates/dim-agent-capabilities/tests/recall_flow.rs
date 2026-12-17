@@ -1464,6 +1464,7 @@ fn every_call_ending_is_folded_onto_its_one_line() {
             input: JsonObject::new(),
         },
         reason: "writes outside the workspace".into(),
+        env: None,
     }));
     recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
         approval_id: "a1".into(),
@@ -1697,6 +1698,7 @@ fn every_call_ending_is_folded_onto_its_one_line() {
             input: JsonObject::new(),
         },
         reason: "runs a command".into(),
+        env: None,
     }));
     cancelled.push(EventKind::ApprovalCancelled(ApprovalCancelledData {
         approval_id: "a1".into(),

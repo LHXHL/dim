@@ -49,6 +49,8 @@ pub struct ApprovalRequestData {
     pub source: BranchSource,
     pub call: ApprovalCallData,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

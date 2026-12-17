@@ -2005,3 +2005,999 @@ async fn local_shell_queue_rejects_cwd_update_and_local_detach() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_requests_carry_target_env_and_respect_workspace_write_on_remote() {
+    let home = Home::new();
+    std::fs::write(home.local_dir().join("who.txt"), "local-file").unwrap();
+    std::fs::write(home.worker_a().join("who.txt"), "worker-a-file").unwrap();
+
+    let (model, _requests) = CapturingScriptedModel::new(vec![
+        vec![(
+            "write",
+            json!({"path": "remote_ok.txt", "content": "written-in-workspace"}),
+        )],
+        vec![("exec", json!({"command": "cat who.txt"}))],
+        vec![("exec", json!({"command": "cat who.txt", "env": "local"}))],
+        vec![(
+            "exec",
+            json!({"command": "echo forbidden", "env": "worker-b"}),
+        )],
+        vec![],
+    ]);
+
+    let server = launch_server(&home, model, false).await;
+    let (view_a, task_a) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": ["local", "worker-a"],
+                "defaultEnv": "worker-a",
+                "permissionPolicy": {"preset": "workspace-write"}
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": session_id}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session_id, "branchId": "main", "text": "run approvals"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+
+    let first_approval = client
+        .next_notice(|msg| msg["method"] == "approval.request")
+        .await;
+    assert_eq!(first_approval["params"]["call"]["name"], "exec");
+    assert_eq!(
+        first_approval["params"]["env"], "worker-a",
+        "{first_approval}"
+    );
+    let first_id = first_approval["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let responded = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "requestId": first_id,
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(responded.get("error").is_none(), "{responded}");
+
+    let second_approval = client
+        .next_notice(|msg| msg["method"] == "approval.request")
+        .await;
+    assert_eq!(second_approval["params"]["call"]["name"], "exec");
+    assert_eq!(
+        second_approval["params"]["env"], "local",
+        "{second_approval}"
+    );
+    let second_id = second_approval["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let responded = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "requestId": second_id,
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(responded.get("error").is_none(), "{responded}");
+
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+
+    assert!(
+        !client
+            .notices
+            .iter()
+            .any(|msg| msg["method"] == "approval.request"),
+        "disallowed env must not trigger approval: {:?}",
+        client.notices
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(home.worker_a().join("remote_ok.txt")).unwrap(),
+        "written-in-workspace"
+    );
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let approval_envs: Vec<Option<String>> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ApprovalRequest(data) => Some(data.env.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        approval_envs,
+        vec![Some("worker-a".to_owned()), Some("local".to_owned())]
+    );
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert!(!results[0].1, "{:?}", results[0]);
+    assert!(
+        !results[1].1 && results[1].2.contains("worker-a-file"),
+        "{:?}",
+        results[1]
+    );
+    assert!(
+        !results[2].1 && results[2].2.contains("local-file"),
+        "{:?}",
+        results[2]
+    );
+    assert!(
+        results[3].1
+            && results[3].2.contains("not allowed")
+            && results[3]
+                .3
+                .as_ref()
+                .is_some_and(|s| s["code"] == "env_not_allowed"),
+        "{:?}",
+        results[3]
+    );
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_environment_disconnect_and_reconnect_broadcast_session_notices() {
+    let home = Home::new();
+    let (model, _requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model, false).await;
+    let (view_a, task_a) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": ["local", "worker-a"],
+                "defaultEnv": "worker-a"
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": session_id}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let events_before = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let seq_before = events_before.len();
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+
+    let offline_notice = client
+        .next_notice(|msg| {
+            msg["method"] == "session.notice"
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["kind"] == "environments"
+                && msg["params"]["data"]["envs"]
+                    .as_array()
+                    .is_some_and(|envs| {
+                        envs.iter()
+                            .any(|entry| entry["target"] == "worker-a" && entry["online"] == false)
+                    })
+        })
+        .await;
+    assert_eq!(offline_notice["params"]["sessionId"], session_id);
+
+    let (view_a2, task_a2) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+    let online_notice = client
+        .next_notice(|msg| {
+            msg["method"] == "session.notice"
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["kind"] == "environments"
+                && msg["params"]["data"]["envs"]
+                    .as_array()
+                    .is_some_and(|envs| {
+                        envs.iter().any(|entry| {
+                            entry["target"] == "worker-a"
+                                && entry["online"] == true
+                                && entry.get("manifest").is_some()
+                        })
+                    })
+        })
+        .await;
+    assert_eq!(online_notice["params"]["sessionId"], session_id);
+
+    let seq_after = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(
+        seq_after, seq_before,
+        "live environment online/offline notices must not write Timeline events"
+    );
+
+    client.notices.clear();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a2.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a2).await;
+    let (view_a3, task_a3) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+    let rapid_offline = client
+        .next_notice(|msg| {
+            msg["method"] == "session.notice"
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["kind"] == "environments"
+                && msg["params"]["data"]["envs"]
+                    .as_array()
+                    .is_some_and(|envs| {
+                        envs.iter()
+                            .any(|entry| entry["target"] == "worker-a" && entry["online"] == false)
+                    })
+        })
+        .await;
+    assert_eq!(rapid_offline["params"]["sessionId"], session_id);
+    let rapid_online = client
+        .next_notice(|msg| {
+            msg["method"] == "session.notice"
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["kind"] == "environments"
+                && msg["params"]["data"]["envs"]
+                    .as_array()
+                    .is_some_and(|envs| {
+                        envs.iter()
+                            .any(|entry| entry["target"] == "worker-a" && entry["online"] == true)
+                    })
+        })
+        .await;
+    assert_eq!(rapid_online["params"]["sessionId"], session_id);
+
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": session_id, "target": "worker-a"}),
+        )
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    let _ = client
+        .next_notice(|msg| {
+            msg["method"] == "session.notice"
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["kind"] == "environments"
+                && msg["params"]["data"]["envs"]
+                    .as_array()
+                    .is_some_and(|envs| !envs.iter().any(|entry| entry["target"] == "worker-a"))
+        })
+        .await;
+    client.notices.clear();
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a3.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a3).await;
+    let (view_a4, task_a4) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = client
+        .rpc("session.env.get", json!({"sessionId": session_id}))
+        .await;
+    assert!(
+        !client.notices.iter().any(|msg| {
+            msg["method"] == "session.notice"
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["kind"] == "environments"
+        }),
+        "detached target must not trigger availability notices: {:?}",
+        client.notices
+    );
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a4.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a4).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snapshot() {
+    use rutis::host::CtxHost;
+    use rutis_bridge::session::{
+        Error as BridgeError, HostDispatch, Reply as BridgeReply, Value as BridgeValue, host_key,
+    };
+    use tokio::sync::Notify;
+
+    struct DummyService;
+    impl HostDispatch for DummyService {
+        fn methods(&self) -> Option<Value> {
+            Some(json!({}))
+        }
+        fn invoke(&self, _method: &str, _args: BridgeValue) -> BridgeReply {
+            Err(BridgeError::value("unused"))
+        }
+    }
+
+    struct DropNotify(Arc<Notify>);
+    impl Drop for DropNotify {
+        fn drop(&mut self) {
+            self.0.notify_waiters();
+        }
+    }
+
+    struct StalledDescribe {
+        target: &'static str,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        dropped: Arc<Notify>,
+    }
+    impl HostDispatch for StalledDescribe {
+        fn methods(&self) -> Option<Value> {
+            Some(json!({"describe": "async"}))
+        }
+        fn invoke(&self, _method: &str, _args: BridgeValue) -> BridgeReply {
+            let target = self.target;
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            let dropped = self.dropped.clone();
+            Ok(BridgeValue::cancellable_future(async move {
+                let _guard = DropNotify(dropped);
+                entered.notify_waiters();
+                release.notified().await;
+                Ok(BridgeValue::from(json!({
+                    "target": target,
+                    "os": "linux",
+                    "arch": "x86_64",
+                    "home": format!("/srv/{target}"),
+                    "roots": [format!("/srv/{target}")],
+                    "services": ["fsHost", "hostPlatform"]
+                })))
+            }))
+        }
+    }
+
+    struct StalledEnvPlugin {
+        target: &'static str,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        dropped: Arc<Notify>,
+    }
+    impl rutis::host::DynPlugin for StalledEnvPlugin {
+        fn name(&self) -> &str {
+            "stalled-env"
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+            let target = self.target;
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            let dropped = self.dropped.clone();
+            Box::pin(async move {
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("fsHost@{target}")),
+                    Arc::new(DummyService),
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("hostPlatform@{target}")),
+                    Arc::new(DummyService),
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("env@{target}")),
+                    Arc::new(StalledDescribe {
+                        target,
+                        entered,
+                        release,
+                        dropped,
+                    }),
+                )?;
+                Ok(rutis::host::Effect::Done)
+            })
+        }
+    }
+
+    struct RecoverableDescribe {
+        target: &'static str,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        slow_once: Arc<std::sync::atomic::AtomicBool>,
+        slow_entered: Arc<Notify>,
+        slow_release: Arc<Notify>,
+        describe_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl HostDispatch for RecoverableDescribe {
+        fn methods(&self) -> Option<Value> {
+            Some(json!({"describe": "async"}))
+        }
+        fn invoke(&self, _method: &str, _args: BridgeValue) -> BridgeReply {
+            let target = self.target;
+            self.describe_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let slow = self
+                .slow_once
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            let fail = self.fail.clone();
+            let slow_entered = self.slow_entered.clone();
+            let slow_release = self.slow_release.clone();
+            Ok(BridgeValue::cancellable_future(async move {
+                if slow {
+                    slow_entered.notify_waiters();
+                    slow_release.notified().await;
+                }
+                if fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err(BridgeError::value("describe failed"))
+                } else {
+                    Ok(BridgeValue::from(json!({
+                        "target": target,
+                        "os": "linux",
+                        "arch": "x86_64",
+                        "home": format!("/srv/{target}"),
+                        "roots": [format!("/srv/{target}")],
+                        "services": ["fsHost", "hostPlatform"]
+                    })))
+                }
+            }))
+        }
+    }
+
+    struct RecoverableEnvPlugin {
+        target: &'static str,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        slow_once: Arc<std::sync::atomic::AtomicBool>,
+        slow_entered: Arc<Notify>,
+        slow_release: Arc<Notify>,
+        describe_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl rutis::host::DynPlugin for RecoverableEnvPlugin {
+        fn name(&self) -> &str {
+            "recoverable-env"
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+            let target = self.target;
+            let fail = self.fail.clone();
+            let slow_once = self.slow_once.clone();
+            let slow_entered = self.slow_entered.clone();
+            let slow_release = self.slow_release.clone();
+            let describe_calls = self.describe_calls.clone();
+            Box::pin(async move {
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("fsHost@{target}")),
+                    Arc::new(DummyService),
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("hostPlatform@{target}")),
+                    Arc::new(DummyService),
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("env@{target}")),
+                    Arc::new(RecoverableDescribe {
+                        target,
+                        fail,
+                        slow_once,
+                        slow_entered,
+                        slow_release,
+                        describe_calls,
+                    }),
+                )?;
+                Ok(rutis::host::Effect::Done)
+            })
+        }
+    }
+
+    fn notice_target_online(msg: &Value, target: &str) -> Option<bool> {
+        if msg["method"] != "session.notice"
+            || msg["params"]["source"] != "SessionEnvironments"
+            || msg["params"]["kind"] != "environments"
+        {
+            return None;
+        }
+        msg["params"]["data"]["envs"]
+            .as_array()?
+            .iter()
+            .find(|entry| entry["target"] == target)?["online"]
+            .as_bool()
+    }
+
+    fn reply_target_online(reply: &Value, target: &str) -> bool {
+        reply["result"]["envs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["target"] == target)
+            .unwrap()["online"]
+            .as_bool()
+            .unwrap()
+    }
+
+    let home = Home::new();
+    let (model, _requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model, false).await;
+    let mut client = Client::connect(&server).await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [
+                    {"target": "local"},
+                    {"target": "stalled", "cwd": "/srv/stalled"},
+                    {"target": "beta", "cwd": home.worker_b()},
+                    {"target": "failing", "cwd": "/srv/failing"},
+                    {"target": "parked", "cwd": "/srv/parked"}
+                ],
+                "defaultEnv": "local"
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": session_id}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let mut client_y = Client::connect(&server).await;
+    let attached_y = client_y
+        .rpc("session.attach", json!({"sessionId": session_id}))
+        .await;
+    assert!(attached_y.get("error").is_none(), "{attached_y}");
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let events_before = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap()
+        .len();
+
+    let root = server.root();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let dropped = Arc::new(Notify::new());
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    entered_wait.as_mut().enable();
+    let dropped_wait = dropped.notified();
+    tokio::pin!(dropped_wait);
+    dropped_wait.as_mut().enable();
+    let stalled_plugin = root.plugin(StalledEnvPlugin {
+        target: "stalled",
+        entered: entered.clone(),
+        release: release.clone(),
+        dropped: dropped.clone(),
+    });
+    wait_fiber_active(&stalled_plugin).await;
+    tokio::time::timeout(WAIT_TIMEOUT, entered_wait)
+        .await
+        .expect("registry entered stalled describe");
+
+    client.notices.clear();
+    let (beta_view_1, beta_task_1) = mount_remote(&server, "beta", &home.worker_b()).await;
+    let beta_online_notice = client
+        .next_notice(|msg| notice_target_online(msg, "beta") == Some(true))
+        .await;
+    assert_eq!(
+        notice_target_online(&beta_online_notice, "stalled"),
+        Some(false),
+        "stalled target must not report online while describe is pending: {beta_online_notice}"
+    );
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, beta_view_1.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, beta_task_1).await;
+    let beta_offline_notice = client
+        .next_notice(|msg| notice_target_online(msg, "beta") == Some(false))
+        .await;
+    assert_eq!(
+        notice_target_online(&beta_offline_notice, "stalled"),
+        Some(false),
+        "beta offline must arrive while stalled describe remains pending: {beta_offline_notice}"
+    );
+
+    let events_after_beta = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(
+        events_before, events_after_beta,
+        "availability transitions while stalled must not write to Timeline"
+    );
+
+    let detach_start = tokio::time::Instant::now();
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": session_id, "target": "stalled"}),
+        )
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    assert!(
+        detach_start.elapsed() < Duration::from_secs(1),
+        "detach must not block on stalled describe: {:?}",
+        detach_start.elapsed()
+    );
+    client.notices.clear();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, stalled_plugin.dispose()).await;
+    tokio::time::timeout(Duration::from_secs(2), dropped_wait)
+        .await
+        .expect("unmounting stalled target must interrupt its pending describe");
+    release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = client
+        .rpc("session.env.get", json!({"sessionId": session_id}))
+        .await;
+    assert!(
+        !client.notices.iter().any(|msg| {
+            msg["method"] == "session.notice"
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["data"]["envs"]
+                    .as_array()
+                    .is_some_and(|envs| envs.iter().any(|entry| entry["target"] == "stalled"))
+        }),
+        "detached target must not reappear after stalled describe settles: {:?}",
+        client.notices
+    );
+
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    let events_after_detach = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap()
+        .len();
+
+    let (beta_view_2, beta_task_2) = mount_remote(&server, "beta", &home.worker_b()).await;
+    let _ = client
+        .next_notice(|msg| notice_target_online(msg, "beta") == Some(true))
+        .await;
+    client.notices.clear();
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, beta_view_2.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, beta_task_2).await;
+    let (beta_view_3, beta_task_3) = mount_remote(&server, "beta", &home.worker_b()).await;
+    let flip1 = client
+        .next_notice(|msg| notice_target_online(msg, "beta").is_some())
+        .await;
+    let flip2 = client
+        .next_notice(|msg| notice_target_online(msg, "beta").is_some())
+        .await;
+    assert_eq!(
+        (
+            notice_target_online(&flip1, "beta"),
+            notice_target_online(&flip2, "beta")
+        ),
+        (Some(false), Some(true)),
+        "rapid offline then online flips must arrive in order: flip1={flip1}, flip2={flip2}"
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, beta_view_3.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, beta_task_3).await;
+    let beta_off_3 = client
+        .next_notice(|msg| notice_target_online(msg, "beta").is_some())
+        .await;
+    assert_eq!(notice_target_online(&beta_off_3, "beta"), Some(false));
+
+    client.notices.clear();
+    let (beta_view_4, beta_task_4) = mount_remote(&server, "beta", &home.worker_b()).await;
+    let beta_on_4 = client
+        .next_notice(|msg| notice_target_online(msg, "beta").is_some())
+        .await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, beta_view_4.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, beta_task_4).await;
+    let beta_off_4 = client
+        .next_notice(|msg| notice_target_online(msg, "beta").is_some())
+        .await;
+    assert_eq!(
+        (
+            notice_target_online(&beta_on_4, "beta"),
+            notice_target_online(&beta_off_4, "beta")
+        ),
+        (Some(true), Some(false)),
+        "ready online then offline must emit [true, false] in order"
+    );
+
+    let envs_registry = root
+        .get::<dim_app_server::environment::ExecutionEnvironments>()
+        .expect("ExecutionEnvironments registered");
+    let failing_target = MountTarget::remote("failing").unwrap();
+    let parked_target = MountTarget::remote("parked").unwrap();
+
+    client.notices.clear();
+    let fail_describe = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let slow_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slow_entered = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    let describe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let failing_plugin = root.plugin(RecoverableEnvPlugin {
+        target: "failing",
+        fail: fail_describe.clone(),
+        slow_once: slow_once.clone(),
+        slow_entered: slow_entered.clone(),
+        slow_release: slow_release.clone(),
+        describe_calls: describe_calls.clone(),
+    });
+    wait_fiber_active(&failing_plugin).await;
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !envs_registry.is_unhealthy(&failing_target) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("failing target reaches Unhealthy after initial describe error");
+    let snapshot = client
+        .rpc("session.env.get", json!({"sessionId": session_id}))
+        .await;
+    assert!(
+        !reply_target_online(&snapshot, "failing"),
+        "failed describe must stay offline in snapshot: {snapshot}"
+    );
+    assert!(
+        !client
+            .notices
+            .iter()
+            .any(|msg| notice_target_online(msg, "failing").is_some()),
+        "failed initial describe must not emit online or offline notice: {:?}",
+        client.notices
+    );
+
+    fail_describe.store(false, std::sync::atomic::Ordering::SeqCst);
+    let recovered = client
+        .rpc("session.env.get", json!({"sessionId": session_id}))
+        .await;
+    assert!(
+        reply_target_online(&recovered, "failing"),
+        "recovered describe must report online: {recovered}"
+    );
+    let recovered_notice = client
+        .next_notice(|msg| notice_target_online(msg, "failing") == Some(true))
+        .await;
+    assert_eq!(
+        notice_target_online(&recovered_notice, "failing"),
+        Some(true)
+    );
+
+    client.notices.clear();
+    let (beta_view_5, beta_task_5) = mount_remote(&server, "beta", &home.worker_b()).await;
+    let beta_on_5 = client
+        .next_notice(|msg| notice_target_online(msg, "beta") == Some(true))
+        .await;
+    assert_eq!(
+        notice_target_online(&beta_on_5, "failing"),
+        Some(true),
+        "unrelated online notice must preserve Ready target readiness: {beta_on_5}"
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, beta_view_5.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, beta_task_5).await;
+    let beta_off_5 = client
+        .next_notice(|msg| notice_target_online(msg, "beta") == Some(false))
+        .await;
+    assert_eq!(
+        notice_target_online(&beta_off_5, "failing"),
+        Some(true),
+        "unrelated offline notice must preserve Ready target readiness: {beta_off_5}"
+    );
+
+    let calls_before_cached_reads = describe_calls.load(std::sync::atomic::Ordering::SeqCst);
+    fail_describe.store(true, std::sync::atomic::Ordering::SeqCst);
+    let cached_y = client_y
+        .rpc("session.env.get", json!({"sessionId": session_id}))
+        .await;
+    assert!(
+        reply_target_online(&cached_y, "failing"),
+        "Ready mount generation must reuse cached manifest without re-probing: {cached_y}"
+    );
+    assert_eq!(
+        describe_calls.load(std::sync::atomic::Ordering::SeqCst),
+        calls_before_cached_reads,
+        "session.env.get must not invoke describe again for an already Ready target"
+    );
+
+    client.notices.clear();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, failing_plugin.dispose()).await;
+    let failing_offline = client
+        .next_notice(|msg| notice_target_online(msg, "failing") == Some(false))
+        .await;
+    assert_eq!(
+        notice_target_online(&failing_offline, "failing"),
+        Some(false),
+        "unmounting Ready target must deliver offline notice"
+    );
+
+    client.notices.clear();
+    fail_describe.store(false, std::sync::atomic::Ordering::SeqCst);
+    let control_wait = slow_entered.notified();
+    tokio::pin!(control_wait);
+    control_wait.as_mut().enable();
+    slow_once.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failing_plugin_control = root.plugin(RecoverableEnvPlugin {
+        target: "failing",
+        fail: fail_describe.clone(),
+        slow_once: slow_once.clone(),
+        slow_entered: slow_entered.clone(),
+        slow_release: slow_release.clone(),
+        describe_calls: describe_calls.clone(),
+    });
+    wait_fiber_active(&failing_plugin_control).await;
+    tokio::time::timeout(WAIT_TIMEOUT, control_wait)
+        .await
+        .expect("control probe entered pending describe");
+    let while_probing = client
+        .rpc("session.env.get", json!({"sessionId": session_id}))
+        .await;
+    assert!(
+        !reply_target_online(&while_probing, "failing"),
+        "Probing target must report offline until Ready: {while_probing}"
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, failing_plugin_control.dispose()).await;
+    slow_release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ = client
+        .rpc("session.env.get", json!({"sessionId": session_id}))
+        .await;
+    assert!(
+        !client
+            .notices
+            .iter()
+            .any(|msg| notice_target_online(msg, "failing").is_some()),
+        "unready Probing target unmounted before Ready must stay suppressed: {:?}",
+        client.notices
+    );
+
+    let parked_fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let parked_slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let parked_entered = Arc::new(Notify::new());
+    let parked_release = Arc::new(Notify::new());
+    let parked_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let parked_plugin = root.plugin(RecoverableEnvPlugin {
+        target: "parked",
+        fail: parked_fail.clone(),
+        slow_once: parked_slow.clone(),
+        slow_entered: parked_entered.clone(),
+        slow_release: parked_release.clone(),
+        describe_calls: parked_calls.clone(),
+    });
+    wait_fiber_active(&parked_plugin).await;
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !envs_registry.is_unhealthy(&parked_target) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parked target reaches Unhealthy");
+
+    client.notices.clear();
+    let pending_wait = slow_entered.notified();
+    tokio::pin!(pending_wait);
+    pending_wait.as_mut().enable();
+    slow_once.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failing_plugin_pending = root.plugin(RecoverableEnvPlugin {
+        target: "failing",
+        fail: fail_describe.clone(),
+        slow_once: slow_once.clone(),
+        slow_entered: slow_entered.clone(),
+        slow_release: slow_release.clone(),
+        describe_calls: describe_calls.clone(),
+    });
+    wait_fiber_active(&failing_plugin_pending).await;
+    tokio::time::timeout(WAIT_TIMEOUT, pending_wait)
+        .await
+        .expect("pending probe entered describe");
+
+    let parked_get_wait = parked_entered.notified();
+    tokio::pin!(parked_get_wait);
+    parked_get_wait.as_mut().enable();
+    parked_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    parked_slow.store(true, std::sync::atomic::Ordering::SeqCst);
+    let sid_y = session_id.clone();
+    let parked_get = tokio::spawn(async move {
+        let reply = client_y
+            .rpc("session.env.get", json!({"sessionId": sid_y}))
+            .await;
+        (client_y, reply)
+    });
+    tokio::time::timeout(WAIT_TIMEOUT, parked_get_wait)
+        .await
+        .expect("client_y get parked on parked target refresh");
+
+    slow_release.notify_waiters();
+    let ready_while_parked = client
+        .next_notice(|msg| notice_target_online(msg, "failing") == Some(true))
+        .await;
+    assert_eq!(
+        notice_target_online(&ready_while_parked, "failing"),
+        Some(true)
+    );
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, failing_plugin_pending.dispose()).await;
+    let offline_while_parked = client
+        .next_notice(|msg| notice_target_online(msg, "failing") == Some(false))
+        .await;
+    assert_eq!(
+        notice_target_online(&offline_while_parked, "failing"),
+        Some(false),
+        "disconnect during parked get must emit offline notice exactly once"
+    );
+
+    parked_release.notify_waiters();
+    let (mut client_y, parked_reply) = tokio::time::timeout(WAIT_TIMEOUT, parked_get)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !reply_target_online(&parked_reply, "failing"),
+        "parked get resuming after disconnect must never paint disconnected target online: {parked_reply}"
+    );
+    assert!(
+        reply_target_online(&parked_reply, "parked"),
+        "parked target recovered during get: {parked_reply}"
+    );
+    let _ = client_y
+        .rpc("session.env.get", json!({"sessionId": session_id}))
+        .await;
+    assert!(
+        !client
+            .notices
+            .iter()
+            .any(|msg| notice_target_online(msg, "failing") == Some(false)),
+        "disconnect must reach client exactly once: {:?}",
+        client.notices
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, parked_plugin.dispose()).await;
+
+    let events_after = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap()
+        .len();
+    assert_eq!(
+        events_after_detach, events_after,
+        "availability notices must not write to Timeline"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
