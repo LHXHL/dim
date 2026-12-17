@@ -137,9 +137,12 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			releaseCatalog := make(chan struct{})
 			helloStarted, finishHello, finalAuthorization := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			dial := func(context.Context) (io.ReadWriteCloser, error) {
-				opened.Add(1)
-				// Each mount starts its own local App Server connection.
+				attempt := opened.Add(1)
 				local, app := net.Pipe()
+				if name == iosStorePolicy && attempt == 1 {
+					go mobileFixtureBackend(t, app, "discovery", backendClosed, func() {}, func() {})
+					return local, nil
+				}
 				go mobileFixtureBackend(t, app, name, backendClosed, func() {
 					if name == "re-paired during hello" {
 						close(helloStarted)
@@ -398,7 +401,9 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			}
 			wantChecked, wantOpened := int32(0), int32(0)
 			switch name {
-			case "paired", iosStorePolicy, "re-paired during hello", "cancelled during final authorization":
+			case iosStorePolicy:
+				wantOpened, wantChecked = 2, 2
+			case "paired", "re-paired during hello", "cancelled during final authorization":
 				wantOpened = 1
 				wantChecked = 2
 			case "incompatible App Server", "incomplete restricted App Server":
@@ -410,7 +415,7 @@ func TestMobileRelayTicketHandshake(t *testing.T) {
 			if checked.Load() != wantChecked || opened.Load() != wantOpened || (promoted.Load() == 1) != paired {
 				t.Fatal("unexpected grant or App Server access")
 			}
-			if wantOpened != 0 {
+			for range wantOpened {
 				select {
 				case err := <-backendClosed:
 					if err != nil {
@@ -451,7 +456,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 		return
 	}
 	if name == iosStorePolicy && (hello.Params.SubmissionAuthorization == nil || hello.Params.SubmissionAuthorization.Claims.ClientPolicy.Name != iosStorePolicy) ||
-		name == "paired" && hello.Params.SubmissionAuthorization != nil {
+		(name == "paired" || name == "discovery") && hello.Params.SubmissionAuthorization != nil {
 		closed <- errors.New("local connection did not match the approved policy")
 		return
 	}
@@ -462,6 +467,9 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 	}
 	if name == iosStorePolicy {
 		reply = strings.Replace(reply, `"session.attach.expectedCwd"]`, `"session.attach.expectedCwd","session.create","session.submit","session.input_lookup"]`, 1)
+	}
+	if name == "discovery" || knownIOSPolicy(name) {
+		reply = strings.Replace(reply, "provider.models.query", `session.submit.authorization.binding","provider.models.query`, 1)
 	}
 	if name == "incompatible App Server" {
 		reply = strings.Replace(reply, `"protocolVersion":4`, `"protocolVersion":3`, 1)

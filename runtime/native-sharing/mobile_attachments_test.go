@@ -550,7 +550,7 @@ func attachmentPipe(t *testing.T, payload []byte, reply string, imports *atomic.
 func TestMobileNativeFileKeepsTheGrantWhenTheUploadConnectionLacksAuthorizationSupport(t *testing.T) {
 	auth := &v4ExecutionAuthorization{ProviderID: "managed"}
 	auth.Claims.Owner = "original"
-	backend := mobileBackend{instanceID: "owner", authorization: auth, iosInput: true}
+	backend := mobileBackend{instanceID: "owner", authorization: auth, iosInput: true, features: []string{mobileNativeUploadMethod}}
 	conn, peer := net.Pipe()
 	defer peer.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -577,7 +577,7 @@ func TestMobileNativeFileKeepsTheGrantWhenTheUploadConnectionLacksAuthorizationS
 	if err := reader.Decode(&hello); err != nil || hello.Params.Authorization == nil || *hello.Params.Authorization != *auth {
 		t.Fatalf("transfer lost the original authorization: %+v %v", hello, err)
 	}
-	if _, err := fmt.Fprintln(peer, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"owner","features":["native.uploadSessionFile"]}}`); err != nil {
+	if _, err := fmt.Fprintln(peer, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"owner","features":["session.submit.authorization.binding","native.uploadSessionFile"]}}`); err != nil {
 		t.Fatal(err)
 	}
 	var header json.RawMessage

@@ -411,7 +411,13 @@ func (b *mobileBusiness) submitInput(ctx context.Context, record mobileInputReco
 		mode = "steer"
 	}
 	input := v4MobileSubmit{v4MobileInputLookup: lookup, Mode: mode, Text: text, User: user, Authorization: b.eligibility.authorization()}
-	if err := b.call(ctx, "session.submit", input, &receipt); err != nil {
+	var err error
+	if b.legacy && input.Authorization != nil {
+		err = b.submitLegacyStore(ctx, input, &receipt)
+	} else {
+		err = b.call(ctx, "session.submit", input, &receipt)
+	}
+	if err != nil {
 		var failure *mobileBackendError
 		if errors.As(err, &failure) {
 			switch failure.Data.Kind {

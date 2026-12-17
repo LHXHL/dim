@@ -57,7 +57,7 @@ type v4MobileTarget struct {
 }
 
 type v4MobileHistoryParams struct {
-	PortableBytes int `json:"portableBytes"`
+	PortableBytes int `json:"portableBytes,omitempty"`
 	v4MobileTarget
 	Limit   int     `json:"limit"`
 	Before  *uint64 `json:"before,omitempty"`
@@ -355,7 +355,7 @@ func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget,
 		}
 		var page v4MobilePage
 		params := v4MobileHistoryParams{PortableBytes: mobileReplyBytes, v4MobileTarget: target, Limit: mobileHistoryReadLimit, Before: before, Through: cursor.through}
-		if err := b.call(ctx, "session.history.display", params, &page); err != nil {
+		if err := b.readTranscript(ctx, params, &page); err != nil {
 			return mobileLoadReply{}, cursor, err
 		}
 		if page.Items == nil || page.Through == nil || page.NextAfter == nil || page.Done == nil ||
@@ -618,7 +618,7 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 	b.approvalsReady = false
 	defer func() { b.attaching = "" }()
 	var attached v4MobileAttached
-	if err := b.call(ctx, "session.attach", v4MobileAttach{SessionID: params.SessionID, Cwd: row.Cwd, Portable: true}, &attached); err != nil {
+	if err := b.attachTranscript(ctx, params.SessionID, row.Cwd, &attached); err != nil {
 		if !errors.Is(err, errMobileBackendRejected) && !errors.Is(err, errMobileBackendInvalidParams) {
 			b.noticeErr = err
 		}
@@ -742,9 +742,22 @@ func (b *mobileBusiness) detach(ctx context.Context, sessionID string) error {
 
 func (b *mobileBusiness) bufferNotice(message mobileBackendMessage) error {
 	var notice v4MobileNotice
+	if b.legacy {
+		switch message.Method {
+		case "session.mobile.event", "session.mobile.steer":
+			if err := decodeLegacyEvent(message, &notice); err != nil {
+				return err
+			}
+			message.Method = "session.transcript.event"
+		case "session.mobile.question":
+			message.Method = "session.question.changed"
+		case "session.mobile.approvals_ready":
+			message.Method = "session.approval.replay_complete"
+		}
+	}
 	switch message.Method {
 	case "session.transcript.event":
-		if json.Unmarshal(message.Params, &notice) != nil || notice.SessionID == "" || notice.BranchID == "" || !notice.Fact.valid() {
+		if (!b.legacy && json.Unmarshal(message.Params, &notice) != nil) || notice.SessionID == "" || notice.BranchID == "" || !notice.Fact.valid() {
 			return errMobileHistoryIncomplete
 		}
 		if notice.Fact.Kind == "steer_inserted" && !b.control(mobileSteerCapability) {

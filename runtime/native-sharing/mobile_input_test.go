@@ -255,10 +255,13 @@ func TestRestrictedMobileInputRecoversTheExecutionDecision(t *testing.T) {
 		name   string
 		policy string
 		reason string
+		legacy bool
 	}{
-		{"Store approval", iosStorePolicy, ""},
-		{"Store denial", iosStorePolicy, "execution_authorization_denied"},
-		{"Store withdrawal", iosStorePolicy, "input_withdrawn"},
+		{"Store approval", iosStorePolicy, "", false},
+		{"Store denial", iosStorePolicy, "execution_authorization_denied", false},
+		{"Store withdrawal", iosStorePolicy, "input_withdrawn", false},
+		{"legacy Store approval", iosStorePolicy, "", true},
+		{"legacy Store denial", iosStorePolicy, "execution_authorization_denied", true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			policy := accountIOSPolicy{Name: scenario.policy, Issuer: "https://accounts.example.test", Subject: "owner"}
@@ -276,9 +279,23 @@ func TestRestrictedMobileInputRecoversTheExecutionDecision(t *testing.T) {
 			var decided atomic.Bool
 			handle := func(request mobileInputTestRequest) string {
 				switch request.Method {
+				case "session.submit.store":
+					var params struct {
+						v4MobileInputLookup
+						Text                string
+						Identity            struct{ Owner, Issuer, Subject string }
+						Mode, Authorization json.RawMessage
+					}
+					if !scenario.legacy || json.Unmarshal(request.Params, &params) != nil || params.v4MobileInputLookup != wantLookup ||
+						params.Identity.Owner != eligibility.Owner || params.Identity.Issuer != policy.Issuer || params.Identity.Subject != policy.Subject ||
+						params.Mode != nil || params.Authorization != nil || params.Text != "keep this draft" || submissions.Add(1) != 1 {
+						t.Errorf("invalid legacy restricted submission: %s", request.Params)
+						return ""
+					}
+					return "{" + event + "}"
 				case "session.submit":
 					var params v4MobileSubmit
-					if json.Unmarshal(request.Params, &params) != nil || params.v4MobileInputLookup != wantLookup ||
+					if scenario.legacy || json.Unmarshal(request.Params, &params) != nil || params.v4MobileInputLookup != wantLookup ||
 						params.Authorization == nil || params.Authorization.ProviderID != "dimcode-api-oauth" || params.Mode != "queue" || params.Authorization.Claims.Owner != eligibility.Owner || (params.Authorization.Claims.ClientPolicy.Issuer != policy.Issuer || params.Authorization.Claims.ClientPolicy.Subject != policy.Subject) ||
 						params.Text != "keep this draft" || submissions.Add(1) != 1 {
 						t.Errorf("invalid or duplicate restricted submission: %s", request.Params)
@@ -309,6 +326,7 @@ func TestRestrictedMobileInputRecoversTheExecutionDecision(t *testing.T) {
 			status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
 			b := inputTestBusiness(t, store, handle)
 			b.eligibility = eligibility
+			b.legacy = scenario.legacy
 			if got := inputTestCall(t, b, "session.send_input", params); got != (mobileInputReply{State: "unknown", ID: fixtureInputID}) {
 				t.Fatalf("saving an input settled its execution: %+v", got)
 			}
@@ -316,6 +334,7 @@ func TestRestrictedMobileInputRecoversTheExecutionDecision(t *testing.T) {
 			ticket.ID = "new-ticket"
 			reconnected := inputTestBusiness(t, newMobileInputStore(dir, ticket), handle)
 			reconnected.eligibility = eligibility
+			reconnected.legacy = scenario.legacy
 			want := mobileInputReply{State: "accepted", ID: fixtureInputID, Session: "s", Branch: "real-branch", Event: "saved"}
 			if scenario.reason != "" {
 				want.State, want.Reason = "executionRejected", scenario.reason
@@ -328,6 +347,7 @@ func TestRestrictedMobileInputRecoversTheExecutionDecision(t *testing.T) {
 				return ""
 			})
 			reopened.eligibility = eligibility
+			reopened.legacy = scenario.legacy
 			if got := inputTestCall(t, reopened, "session.send_input", params); got != want {
 				t.Fatalf("retry lost the terminal execution decision: %+v", got)
 			}

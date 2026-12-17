@@ -13,11 +13,13 @@ import (
 )
 
 const mobileBackendVersion = 4
+const mobileBindingFeature = "session.submit.authorization.binding"
 
 type mobileBackend struct {
 	conn          io.ReadWriteCloser
 	frames        *bufio.Scanner
 	instanceID    string
+	legacy        bool
 	mobileRead    bool
 	modelQuery    bool
 	features      []string
@@ -74,9 +76,35 @@ func mobileBackendDialer(lifetime context.Context, endpoint string) func(context
 	}
 }
 
-// openMobileBackend opens one local NDJSON connection for this authenticated RCP peer.
-// Only a host-created hello is sent here. Mobile requests never enter the local connection.
 func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadWriteCloser, error), authorization *v4ExecutionAuthorization) (*mobileBackend, error) {
+	probe, err := dialMobileBackend(ctx, dial, nil)
+	if err != nil || authorization == nil {
+		return probe, err
+	}
+	if probe.legacy {
+		probe.authorization = authorization
+		probe.iosInput = slices.Contains(probe.features, legacyStoreSubmit)
+		if !slices.Contains(probe.features, legacyStoreAttachments) {
+			probe.features = slices.DeleteFunc(probe.features, func(name string) bool { return name == mobileNativeUploadMethod })
+		}
+		return probe, nil
+	}
+	probe.conn.Close()
+	if !slices.Contains(probe.features, mobileBindingFeature) {
+		return nil, errIOSMobilePolicy
+	}
+	bound, err := dialMobileBackend(ctx, dial, authorization)
+	if err != nil {
+		return nil, err
+	}
+	if bound.instanceID != probe.instanceID {
+		bound.conn.Close()
+		return nil, errIOSMobilePolicy
+	}
+	return bound, nil
+}
+
+func dialMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadWriteCloser, error), authorization *v4ExecutionAuthorization) (*mobileBackend, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -110,7 +138,7 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 	hello.Params.Features = []string{
 		"session.history.display.portable", mobileHistoryForwardFeature, mobileForkResolve,
 		"session.attach.approvalReplay", "session.attach.questions",
-		"session.model.update.expectedModel", mobileAuthorizedSubmitFeature,
+		"session.model.update.expectedModel", mobileBindingFeature, mobileAuthorizedSubmitFeature,
 	}
 	if err := json.NewEncoder(conn).Encode(hello); err != nil {
 		return nil, err
@@ -133,20 +161,31 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 	if err := json.Unmarshal(reader.Bytes(), &reply); err != nil || reply.Version != "2.0" || reply.ID != hello.ID || len(reply.Error) != 0 || reply.Result.Version != mobileBackendVersion || reply.Result.InstanceID == "" {
 		return nil, errors.New("backend did not confirm an App Server v4 connection")
 	}
+	features := reply.Result.Features
+	if authorization != nil && !slices.Contains(features, mobileBindingFeature) {
+		return nil, errIOSMobilePolicy
+	}
+	legacy := slices.Contains(features, legacyHistory) &&
+		!slices.Contains(features, "session.history.display.portable") &&
+		!slices.Contains(features, mobileBindingFeature) &&
+		!slices.Contains(features, mobileAuthorizedSubmitFeature)
+	if legacy {
+		translateLegacyFeatures(features)
+	}
 	if !stop() {
 		return nil, ctx.Err()
 	}
 	ready = true
-	canRead := mobileBackendCanRead(reply.Result.Features)
+	canRead := mobileBackendCanRead(features)
 	return &mobileBackend{
 		conn: conn, frames: reader, instanceID: reply.Result.InstanceID,
-		mobileRead: canRead,
-		modelQuery: slices.Contains(reply.Result.Features, mobileModelQuery),
-		mobileInput: canRead && slices.Contains(reply.Result.Features, "session.create") &&
-			slices.Contains(reply.Result.Features, "session.submit") && slices.Contains(reply.Result.Features, "session.input_lookup"),
-		features:      reply.Result.Features,
+		legacy: legacy, mobileRead: canRead,
+		modelQuery: slices.Contains(features, mobileModelQuery),
+		mobileInput: canRead && slices.Contains(features, "session.create") &&
+			slices.Contains(features, "session.submit") && slices.Contains(features, "session.input_lookup"),
+		features:      features,
 		authorization: authorization,
-		iosInput:      authorization != nil && slices.Contains(reply.Result.Features, mobileAuthorizedSubmitFeature),
+		iosInput:      authorization != nil && slices.Contains(features, mobileAuthorizedSubmitFeature),
 	}, nil
 }
 
