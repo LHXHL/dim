@@ -503,13 +503,33 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         "the original queue entry must remain held"
     );
     let refused = uuid::Uuid::new_v4().to_string();
+    let busy = mobile
+        .rpc("session.submit", submit(&refused, "busy input"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        dim_client::app_error(&busy),
+        Some("execution_authorization_unavailable")
+    );
+    model.release.notify_one();
+    native.rpc("session.idle", branch.clone()).await.unwrap();
+
+    let checks = fixture.service.calls("GET Store eligibility");
     for (field, value) in [
         ("mode", json!("steer")),
+        ("mode", json!("append")),
+        ("mode", Value::Null),
+        ("webSearch", json!(true)),
         ("webSearch", json!(false)),
         ("webSearch", Value::Null),
+        ("references", json!([{"kind":"session","sessionId":id}])),
         ("references", json!([])),
         ("references", Value::Null),
         ("user", json!({"content":[{"type":"text","text":"extra"}]})),
+        ("text", Value::Null),
+        ("user", Value::Null),
+        ("undeclaredOption", json!(false)),
+        ("undeclaredOption", Value::Null),
         ("authorization", Value::Null),
         ("branchId", Value::Null),
         ("submissionId", Value::Null),
@@ -517,7 +537,11 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         let mut malformed = submit(&refused, "invalid restricted input");
         malformed[field] = value;
         let error = mobile.rpc("session.submit", malformed).await.unwrap_err();
-        assert_eq!(dim_client::app_error(&error), Some("invalid_params"));
+        assert_eq!(
+            dim_client::app_error(&error),
+            Some("invalid_params"),
+            "{field}"
+        );
     }
     for field in ["mode", "branchId", "submissionId", "authorization", "text"] {
         let mut malformed = submit(&refused, "invalid restricted input");
@@ -553,16 +577,30 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         .await
         .unwrap();
     assert_eq!(unsubmitted["status"], "unknown");
-    let busy = mobile
-        .rpc("session.submit", submit(&refused, "busy input"))
+    assert_eq!(fixture.service.calls("GET Store eligibility"), checks);
+
+    let structured_id = uuid::Uuid::new_v4().to_string();
+    let mut structured = target(&structured_id);
+    structured["authorization"] = authorization.clone();
+    structured["mode"] = json!("queue");
+    structured["user"] = json!({"content":[{"type":"text","text":"guarded structured input"}]});
+    let receipt = mobile.rpc("session.submit", structured).await.unwrap();
+    let actual = tokio::time::timeout(HANG, requests.recv())
         .await
-        .unwrap_err();
-    assert_eq!(
-        dim_client::app_error(&busy),
-        Some("execution_authorization_unavailable")
+        .unwrap()
+        .unwrap();
+    assert!(
+        serde_json::to_string(&actual.messages)
+            .unwrap()
+            .contains("guarded structured input")
     );
-    model.release.notify_one();
     native.rpc("session.idle", branch.clone()).await.unwrap();
+    let lookup = mobile
+        .rpc("session.input_lookup", target(&structured_id))
+        .await
+        .unwrap();
+    assert_eq!(lookup["executionAuthorized"], true);
+    assert_eq!(lookup["event"]["id"], receipt["event"]["id"]);
 
     let moved = uuid::Uuid::new_v4().to_string();
     fixture.service.store_wait.store(true, Ordering::SeqCst);
@@ -732,6 +770,7 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
             .unwrap();
         for item in visible["items"].as_array().unwrap() {
             let text = item.to_string();
+            assert!(!text.contains("invalid restricted input"));
             assert!(!text.contains("guarded input after switch"));
             assert!(!text.contains("guarded input denied at execution"));
             if item["kind"] == "user"
