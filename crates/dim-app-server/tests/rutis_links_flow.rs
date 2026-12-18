@@ -19,7 +19,9 @@ use dim_app_server::endpoint::{
     EndpointConfig, EndpointLinksConfig, mount_endpoint_plugins, start_links,
 };
 use dim_app_server::environment::{EnvironmentError, ExecutionEnvironments};
-use dim_app_server::links::{LinkRow, read_links_file};
+use dim_app_server::links::{
+    LinkRow, archive_filename_for_current_host, lookup_official_plugin, read_links_file,
+};
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use rutis::Ctx;
 use rutis::host::{CtxHost, FiberState, FiberView};
@@ -895,33 +897,95 @@ async fn real_rutis_network_link_websocket_connects_endpoint_and_remote_app_serv
 
     let a_base = scratch.path().join("app-a");
     let a_work = a_base.join("workspace");
+    let a_go_plugins = scratch.path().join("app-a-go-plugins");
     std::fs::create_dir_all(&a_work).unwrap();
+    std::fs::create_dir_all(&a_go_plugins).unwrap();
     std::fs::write(a_work.join("marker.txt"), "from-real-ws-app-a").unwrap();
+
+    let ws_plugin = lookup_official_plugin("websocket").expect("official websocket plugin");
+    let ws_archive_name =
+        archive_filename_for_current_host(ws_plugin).expect("host archive filename");
+    let real_ws_bytes = std::fs::read(&binary_path).expect("read compiled link-websocket");
+    let ws_archive = build_tar_gz("plugins/go/link-websocket", &real_ws_bytes);
+    let ws_sha = sha256_hex(&ws_archive);
+    let (mock_url, mock_task) = spawn_mock_release_server(vec![
+        (
+            "SHA256SUMS".to_owned(),
+            format!("{ws_sha}  {ws_archive_name}\n").into_bytes(),
+        ),
+        (ws_archive_name, ws_archive),
+    ])
+    .await;
+
     let server_a = start_server(&a_base, &a_work, |cfg| {
         cfg.peer_id = Some("app-a".into());
-        cfg.go_plugin_dirs = vec![go_plugins.clone()];
+        cfg.go_plugin_dirs = vec![a_go_plugins.clone()];
     })
     .await;
 
     let mut client_a = Client::connect(&server_a).await;
-    for (id, address) in [("to-edge-ep", &ep_addr), ("to-app-b", &app_b_addr)] {
-        let added = client_a
-            .rpc(
-                "environments.links.set",
-                json!({
-                    "id": id,
-                    "name": "go:link-websocket-dial",
-                    "config": {
-                        "address": address,
-                        "ca": ca_pem.to_string_lossy(),
-                        "tokenFile": token_file.to_string_lossy(),
-                    },
-                    "enabled": true
-                }),
-            )
-            .await;
-        assert!(added.get("error").is_none(), "add link {id}: {added}");
-    }
+    let unresolved_edge = client_a
+        .rpc(
+            "environments.links.set",
+            json!({
+                "id": "to-edge-ep",
+                "name": "go:link-websocket-dial",
+                "config": {
+                    "address": ep_addr,
+                    "ca": ca_pem.to_string_lossy(),
+                    "tokenFile": token_file.to_string_lossy(),
+                },
+                "enabled": true,
+                "autoInstall": false,
+            }),
+        )
+        .await;
+    assert!(
+        unresolved_edge.get("error").is_none(),
+        "add unresolved edge-ep link: {unresolved_edge}"
+    );
+    assert_eq!(unresolved_edge["result"]["state"], "unresolved");
+
+    let installed_ws = client_a
+        .rpc(
+            "environments.links.install",
+            json!({
+                "plugin": "websocket",
+                "releaseUrl": mock_url,
+            }),
+        )
+        .await;
+    assert!(
+        installed_ws.get("error").is_none(),
+        "install link-websocket: {installed_ws}"
+    );
+    assert_eq!(installed_ws["result"]["alreadyInstalled"], false);
+
+    let added_b = client_a
+        .rpc(
+            "environments.links.set",
+            json!({
+                "id": "to-app-b",
+                "name": "go:link-websocket-dial",
+                "config": {
+                    "address": app_b_addr,
+                    "ca": ca_pem.to_string_lossy(),
+                    "tokenFile": token_file.to_string_lossy(),
+                },
+                "enabled": true,
+                "autoInstall": true,
+                "releaseUrl": mock_url,
+            }),
+        )
+        .await;
+    assert!(
+        added_b.get("error").is_none(),
+        "add link to-app-b: {added_b}"
+    );
+    assert!(
+        a_go_plugins.join("link-websocket").is_file(),
+        "install must place link-websocket into server A plugins/go"
+    );
 
     let envs_a = server_a
         .service::<ExecutionEnvironments>()
@@ -1087,9 +1151,249 @@ async fn real_rutis_network_link_websocket_connects_endpoint_and_remote_app_serv
     wait_process_exited(pid).await;
 
     drop(client_a);
+    mock_task.abort();
     server_a.shutdown();
     server_b.shutdown();
     server_a.join().await.unwrap();
     server_b.join().await.unwrap();
     endpoint.shutdown().await;
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn build_tar_gz(entry_path: &str, payload: &[u8]) -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut builder = tar::Builder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    header.set_size(payload.len() as u64);
+    header.set_mode(0o755);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, entry_path, payload)
+        .unwrap();
+    let encoder = builder.into_inner().unwrap();
+    encoder.finish().unwrap()
+}
+
+async fn spawn_mock_release_server(
+    files: Vec<(String, Vec<u8>)>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use axum::{Router, extract::Path as AxumPath, http::StatusCode, routing::get};
+    use std::collections::HashMap;
+    let map: Arc<HashMap<String, Vec<u8>>> = Arc::new(files.into_iter().collect());
+    let router = Router::new().route(
+        "/{name}",
+        get(move |AxumPath(name): AxumPath<String>| {
+            let map = map.clone();
+            async move {
+                match map.get(&name) {
+                    Some(bytes) => (StatusCode::OK, bytes.clone()),
+                    None => (StatusCode::NOT_FOUND, Vec::new()),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind mock release server");
+    let addr = listener.local_addr().expect("mock server addr");
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), task)
+}
+
+#[tokio::test]
+async fn links_install_verifies_sha256_rejects_bad_archives_and_supports_auto_install() {
+    let scratch = ScratchDir::new("links-install");
+    let base = scratch.path().join("app");
+    let work = base.join("workspace");
+    let go_dir = scratch.path().join("go-plugins");
+    let links_path = scratch.path().join("links.json");
+    std::fs::create_dir_all(&go_dir).unwrap();
+
+    let server = start_server(&base, &work, |cfg| {
+        cfg.links_file = Some(links_path.clone());
+        cfg.go_plugin_dirs = vec![go_dir.clone()];
+    })
+    .await;
+    let mut client = Client::connect(&server).await;
+
+    let initial = client.rpc("environments.links.list", json!({})).await;
+    assert!(initial.get("error").is_none(), "{initial}");
+    let available = initial["result"]["availablePlugins"].as_array().unwrap();
+    assert!(
+        available
+            .iter()
+            .any(|p| p["kind"] == "websocket" && p["installed"] == false),
+        "expected uninstalled websocket in availablePlugins: {initial}"
+    );
+
+    let unknown = client
+        .rpc(
+            "environments.links.install",
+            json!({ "plugin": "not-a-plugin" }),
+        )
+        .await;
+    assert!(
+        unknown.get("error").is_some(),
+        "unknown plugin must fail: {unknown}"
+    );
+
+    let disallowed_url = client
+        .rpc(
+            "environments.links.install",
+            json!({
+                "plugin": "websocket",
+                "releaseUrl": "http://example.com/link/websocket/v0.3.0"
+            }),
+        )
+        .await;
+    assert!(
+        disallowed_url.get("error").is_some(),
+        "non-loopback HTTP releaseUrl must be refused: {disallowed_url}"
+    );
+
+    let ws_plugin = lookup_official_plugin("websocket").unwrap();
+    let ws_archive_name = archive_filename_for_current_host(ws_plugin).unwrap();
+
+    let bad_checksum_archive = build_tar_gz("plugins/go/link-websocket", b"#!/bin/sh\nexit 0\n");
+    let (bad_sum_url, bad_sum_task) = spawn_mock_release_server(vec![
+        (
+            "SHA256SUMS".to_owned(),
+            format!("{}  {ws_archive_name}\n", "0".repeat(64)).into_bytes(),
+        ),
+        (ws_archive_name.clone(), bad_checksum_archive),
+    ])
+    .await;
+    let mismatch = client
+        .rpc(
+            "environments.links.install",
+            json!({ "plugin": "websocket", "releaseUrl": bad_sum_url }),
+        )
+        .await;
+    assert!(
+        mismatch["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("SHA-256 mismatch"),
+        "expected SHA-256 mismatch error: {mismatch}"
+    );
+    assert!(!go_dir.join("link-websocket").exists());
+    bad_sum_task.abort();
+
+    let wrong_entry_archive = build_tar_gz("wrong/path/link-websocket", b"#!/bin/sh\nexit 0\n");
+    let wrong_entry_sha = sha256_hex(&wrong_entry_archive);
+    let (wrong_entry_url, wrong_entry_task) = spawn_mock_release_server(vec![
+        (
+            "SHA256SUMS".to_owned(),
+            format!("{wrong_entry_sha}  {ws_archive_name}\n").into_bytes(),
+        ),
+        (ws_archive_name.clone(), wrong_entry_archive),
+    ])
+    .await;
+    let missing_entry = client
+        .rpc(
+            "environments.links.install",
+            json!({ "plugin": "websocket", "releaseUrl": wrong_entry_url }),
+        )
+        .await;
+    assert!(
+        missing_entry["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("missing regular file"),
+        "expected missing regular file error: {missing_entry}"
+    );
+    assert!(!go_dir.join("link-websocket").exists());
+    wrong_entry_task.abort();
+
+    let valid_ws_archive = build_tar_gz("plugins/go/link-websocket", b"#!/bin/sh\nexit 0\n");
+    let valid_ws_sha = sha256_hex(&valid_ws_archive);
+    let ssh_plugin = lookup_official_plugin("ssh").unwrap();
+    let ssh_archive_name = archive_filename_for_current_host(ssh_plugin).unwrap();
+    let valid_ssh_archive = build_tar_gz("plugins/go/link-ssh", b"#!/bin/sh\nexit 0\n");
+    let valid_ssh_sha = sha256_hex(&valid_ssh_archive);
+    let (good_url, good_task) = spawn_mock_release_server(vec![
+        (
+            "SHA256SUMS".to_owned(),
+            format!("{valid_ws_sha}  {ws_archive_name}\n{valid_ssh_sha}  {ssh_archive_name}\n")
+                .into_bytes(),
+        ),
+        (ws_archive_name, valid_ws_archive),
+        (ssh_archive_name, valid_ssh_archive),
+    ])
+    .await;
+
+    let installed = client
+        .rpc(
+            "environments.links.install",
+            json!({ "plugin": "go:link-websocket-dial", "releaseUrl": good_url }),
+        )
+        .await;
+    assert!(installed.get("error").is_none(), "{installed}");
+    assert_eq!(installed["result"]["kind"], "websocket");
+    assert_eq!(installed["result"]["alreadyInstalled"], false);
+    let ws_dest = go_dir.join("link-websocket");
+    assert!(ws_dest.is_file());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&ws_dest).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    let repeat = client
+        .rpc(
+            "environments.links.install",
+            json!({ "plugin": "websocket" }),
+        )
+        .await;
+    assert!(repeat.get("error").is_none(), "{repeat}");
+    assert_eq!(repeat["result"]["alreadyInstalled"], true);
+
+    let after_install = client.rpc("environments.links.list", json!({})).await;
+    assert!(
+        after_install["result"]["availablePlugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["kind"] == "websocket" && p["installed"] == true),
+        "websocket must report installed: {after_install}"
+    );
+
+    let auto_installed = client
+        .rpc(
+            "environments.links.set",
+            json!({
+                "id": "ssh-vps",
+                "name": "go:link-ssh-dial",
+                "config": { "address": "127.0.0.1:22" },
+                "enabled": true,
+                "autoInstall": true,
+                "releaseUrl": good_url
+            }),
+        )
+        .await;
+    assert!(auto_installed.get("error").is_none(), "{auto_installed}");
+    assert!(
+        go_dir.join("link-ssh").is_file(),
+        "autoInstall on environments.links.set must install link-ssh"
+    );
+    let persisted = read_links_file(&links_path).unwrap();
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].id, "ssh-vps");
+
+    good_task.abort();
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
 }

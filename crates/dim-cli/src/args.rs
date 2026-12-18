@@ -129,6 +129,17 @@ Commands:
                    [--ready-timeout SECONDS] [--json]
                                   Start and mount an E2B sandbox environment
   env disconnect NAME [--json]    Disconnect and terminate an E2B environment
+  env link list [--json]          List configured rutis-network links and Go
+                                  link plugins
+  env link install PLUGIN [--release-url URL] [--json]
+                                  Download and verify a rutis-network Go link
+                                  plugin binary into plugins/go
+  env link add ID PLUGIN [--config JSON | --config-file PATH |
+               --address URL --token-file PATH --ca PATH --cert PATH --key PATH]
+               [--disabled] [--no-install] [--release-url URL] [--json]
+                                  Configure a rutis-network link row (auto-
+                                  installing the Go plugin unless --no-install)
+  env link remove ID [--json]     Remove a configured rutis-network link row
 
   scheduled list                  List scheduled jobs, their windows and
                                   last runs
@@ -1483,9 +1494,127 @@ impl Options {
                         Some("disconnect") => Action::Env(Command::Disconnect {
                             name: value(&mut args)?,
                         }),
+                        Some("link") => {
+                            use crate::env_command::LinkCommand;
+                            match args.next().as_deref() {
+                                None | Some("list") => {
+                                    Action::Env(Command::Link(LinkCommand::List))
+                                }
+                                Some("install") => {
+                                    let plugin = value(&mut args)?;
+                                    let mut release_url = None;
+                                    while let Some(flag) = args.next() {
+                                        match flag.as_str() {
+                                            "--release-url" => {
+                                                release_url = Some(value(&mut args)?)
+                                            }
+                                            "--json" => options.json = true,
+                                            "--home" => {
+                                                options.home = PathBuf::from(value(&mut args)?);
+                                                options.home_explicit = true;
+                                            }
+                                            "--target" => {
+                                                let target = value(&mut args)?;
+                                                options.named_target = Some((target, 0));
+                                            }
+                                            "--server" => {
+                                                options.server =
+                                                    Some(PathBuf::from(value(&mut args)?));
+                                            }
+                                            other => {
+                                                return Err(format!(
+                                                    "Unknown env link install option: {other}"
+                                                )
+                                                .into());
+                                            }
+                                        }
+                                    }
+                                    Action::Env(Command::Link(LinkCommand::Install {
+                                        plugin,
+                                        release_url,
+                                    }))
+                                }
+                                Some("add") | Some("set") => {
+                                    let id = value(&mut args)?;
+                                    let plugin = value(&mut args)?;
+                                    let mut config = None;
+                                    let mut config_file = None;
+                                    let mut address = None;
+                                    let mut token_file = None;
+                                    let mut ca = None;
+                                    let mut cert = None;
+                                    let mut key = None;
+                                    let mut enabled = true;
+                                    let mut auto_install = true;
+                                    let mut release_url = None;
+                                    while let Some(flag) = args.next() {
+                                        match flag.as_str() {
+                                            "--config" => config = Some(value(&mut args)?),
+                                            "--config-file" => {
+                                                config_file = Some(PathBuf::from(value(&mut args)?))
+                                            }
+                                            "--address" => address = Some(value(&mut args)?),
+                                            "--token-file" => token_file = Some(value(&mut args)?),
+                                            "--ca" => ca = Some(value(&mut args)?),
+                                            "--cert" => cert = Some(value(&mut args)?),
+                                            "--key" => key = Some(value(&mut args)?),
+                                            "--disabled" => enabled = false,
+                                            "--no-install" => auto_install = false,
+                                            "--release-url" => {
+                                                release_url = Some(value(&mut args)?)
+                                            }
+                                            "--json" => options.json = true,
+                                            "--home" => {
+                                                options.home = PathBuf::from(value(&mut args)?);
+                                                options.home_explicit = true;
+                                            }
+                                            "--target" => {
+                                                let target = value(&mut args)?;
+                                                options.named_target = Some((target, 0));
+                                            }
+                                            "--server" => {
+                                                options.server =
+                                                    Some(PathBuf::from(value(&mut args)?));
+                                            }
+                                            other => {
+                                                return Err(format!(
+                                                    "Unknown env link add option: {other}"
+                                                )
+                                                .into());
+                                            }
+                                        }
+                                    }
+                                    Action::Env(Command::Link(LinkCommand::Add {
+                                        id,
+                                        plugin,
+                                        config,
+                                        config_file,
+                                        address,
+                                        token_file,
+                                        ca,
+                                        cert,
+                                        key,
+                                        enabled,
+                                        auto_install,
+                                        release_url,
+                                    }))
+                                }
+                                Some("remove") | Some("rm") => {
+                                    Action::Env(Command::Link(LinkCommand::Remove {
+                                        id: value(&mut args)?,
+                                    }))
+                                }
+                                Some(other) => {
+                                    return Err(format!(
+                                        "Use env link list, env link install PLUGIN, env link add ID PLUGIN [...] or env link remove ID; {other} is not an env link command"
+                                    )
+                                    .into());
+                                }
+                            }
+                        }
                         Some(other) => {
                             return Err(format!(
-                                "Use env list, env connect NAME [...] or env disconnect NAME; {other} is not an env command"
+                                "Use env list, env connect NAME [...], env disconnect NAME or env link ...; {other} is not an env command"
                             )
                             .into());
                         }
@@ -3085,5 +3214,93 @@ mod worktree_tests {
             disconnect.action,
             Action::Env(crate::env_command::Command::Disconnect { ref name }) if name == "sandbox-1"
         ));
+
+        let link_list = parse(&["env", "link", "list", "--json"]).unwrap();
+        assert!(link_list.json);
+        assert!(matches!(
+            link_list.action,
+            Action::Env(crate::env_command::Command::Link(
+                crate::env_command::LinkCommand::List
+            ))
+        ));
+
+        let link_install = parse(&[
+            "env",
+            "link",
+            "install",
+            "websocket",
+            "--release-url",
+            "https://mirror.example/ws",
+            "--json",
+        ])
+        .unwrap();
+        assert!(link_install.json);
+        assert!(matches!(
+            link_install.action,
+            Action::Env(crate::env_command::Command::Link(
+                crate::env_command::LinkCommand::Install {
+                    ref plugin,
+                    ref release_url,
+                }
+            )) if plugin == "websocket" && release_url.as_deref() == Some("https://mirror.example/ws")
+        ));
+
+        let link_add = parse(&[
+            "env",
+            "link",
+            "add",
+            "vps-1",
+            "websocket-dial",
+            "--address",
+            "wss://vps.example:7443/rutis",
+            "--token-file",
+            "/etc/dim/link.token",
+            "--ca",
+            "/etc/dim/ca.pem",
+            "--no-install",
+            "--disabled",
+        ])
+        .unwrap();
+        assert!(matches!(
+            link_add.action,
+            Action::Env(crate::env_command::Command::Link(
+                crate::env_command::LinkCommand::Add {
+                    ref id,
+                    ref plugin,
+                    ref address,
+                    ref token_file,
+                    ref ca,
+                    enabled: false,
+                    auto_install: false,
+                    ..
+                }
+            )) if id == "vps-1"
+                && plugin == "websocket-dial"
+                && address.as_deref() == Some("wss://vps.example:7443/rutis")
+                && token_file.as_deref() == Some("/etc/dim/link.token")
+                && ca.as_deref() == Some("/etc/dim/ca.pem")
+        ));
+
+        let link_remove = parse(&["env", "link", "remove", "vps-1", "--json"]).unwrap();
+        assert!(link_remove.json);
+        assert!(matches!(
+            link_remove.action,
+            Action::Env(crate::env_command::Command::Link(
+                crate::env_command::LinkCommand::Remove { ref id }
+            )) if id == "vps-1"
+        ));
+
+        assert_eq!(
+            crate::env_command::normalize_link_plugin_name("websocket-dial"),
+            "go:link-websocket-dial"
+        );
+        assert_eq!(
+            crate::env_command::normalize_link_plugin_name("link-ssh-dial"),
+            "go:link-ssh-dial"
+        );
+        assert_eq!(
+            crate::env_command::normalize_link_plugin_name("go:link-tailscale"),
+            "go:link-tailscale"
+        );
     }
 }

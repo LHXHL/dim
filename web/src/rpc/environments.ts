@@ -2,6 +2,7 @@ import type { EnvironmentManifest } from "./protocol"
 import { ProtocolError } from "./read"
 
 export const E2B_CONNECT_TIMEOUT_MS = 180_000
+export const LINK_INSTALL_TIMEOUT_MS = 180_000
 
 type ObjectValue = Record<string, unknown>
 
@@ -205,4 +206,181 @@ export function newE2bTargetName(): string {
   crypto.getRandomValues(bytes)
   const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")
   return `e2b-${hex}`
+}
+
+export type LinkStatusEntry = {
+  id: string
+  name: string
+  config: Record<string, unknown>
+  enabled: boolean
+  state: string
+  error?: string
+}
+
+export type GoRuntimeStatusEntry = {
+  name: string
+  state: string
+  error?: string
+}
+
+export type AvailableLinkPluginEntry = {
+  kind: string
+  binary: string
+  version: string
+  plugins: string[]
+  installed: boolean
+  binaryPath?: string
+}
+
+export type LinksListReply = {
+  links: LinkStatusEntry[]
+  goRuntimes: GoRuntimeStatusEntry[]
+  availablePlugins: AvailableLinkPluginEntry[]
+}
+
+export type LinkInstallReply = {
+  kind: string
+  binary: string
+  version: string
+  binaryPath: string
+  alreadyInstalled: boolean
+}
+
+export function readLinkStatusEntry(value: unknown, at = "link"): LinkStatusEntry {
+  const source = object(value, at)
+  const error = optionalString(source.error, `${at}.error`)
+  return {
+    id: string(source.id, `${at}.id`),
+    name: string(source.name, `${at}.name`),
+    config: object(source.config, `${at}.config`),
+    enabled: boolean(source.enabled, `${at}.enabled`),
+    state: string(source.state, `${at}.state`),
+    ...(error === undefined ? {} : { error }),
+  }
+}
+
+function readGoRuntimeStatusEntry(value: unknown, at: string): GoRuntimeStatusEntry {
+  const source = object(value, at)
+  const error = optionalString(source.error, `${at}.error`)
+  return {
+    name: string(source.name, `${at}.name`),
+    state: string(source.state, `${at}.state`),
+    ...(error === undefined ? {} : { error }),
+  }
+}
+
+function readAvailableLinkPluginEntry(value: unknown, at: string): AvailableLinkPluginEntry {
+  const source = object(value, at)
+  const binaryPath = optionalString(source.binaryPath, `${at}.binaryPath`)
+  return {
+    kind: string(source.kind, `${at}.kind`),
+    binary: string(source.binary, `${at}.binary`),
+    version: string(source.version, `${at}.version`),
+    plugins: array(source.plugins, `${at}.plugins`, string),
+    installed: boolean(source.installed, `${at}.installed`),
+    ...(binaryPath === undefined ? {} : { binaryPath }),
+  }
+}
+
+export function readLinksList(value: unknown): LinksListReply {
+  const source = object(value, "environments.links.list")
+  return {
+    links: array(source.links, "environments.links.list.links", readLinkStatusEntry),
+    goRuntimes: source.goRuntimes === undefined
+      ? []
+      : array(source.goRuntimes, "environments.links.list.goRuntimes", readGoRuntimeStatusEntry),
+    availablePlugins: source.availablePlugins === undefined
+      ? []
+      : array(source.availablePlugins, "environments.links.list.availablePlugins", readAvailableLinkPluginEntry),
+  }
+}
+
+export function readLinkInstall(value: unknown): LinkInstallReply {
+  const source = object(value, "environments.links.install")
+  return {
+    kind: string(source.kind, "environments.links.install.kind"),
+    binary: string(source.binary, "environments.links.install.binary"),
+    version: string(source.version, "environments.links.install.version"),
+    binaryPath: string(source.binaryPath, "environments.links.install.binaryPath"),
+    alreadyInstalled: boolean(source.alreadyInstalled, "environments.links.install.alreadyInstalled"),
+  }
+}
+
+export function readLinkRemove(value: unknown): boolean {
+  const source = object(value, "environments.links.remove")
+  return boolean(source.removed, "environments.links.remove.removed")
+}
+
+export type RemoteLinkPreset =
+  | "go:link-websocket-dial"
+  | "go:link-websocket-listen"
+  | "go:link-ssh-dial"
+  | "go:link-tailscale"
+  | "go:link-tcp-dial"
+  | "custom"
+
+export type RemoteLinkDraft = {
+  id: string
+  preset: RemoteLinkPreset
+  customName: string
+  address: string
+  tokenFile: string
+  ca: string
+  cert: string
+  key: string
+  configJson: string
+}
+
+export function defaultRemoteLinkDraft(): RemoteLinkDraft {
+  return {
+    id: "",
+    preset: "go:link-websocket-dial",
+    customName: "",
+    address: "",
+    tokenFile: "",
+    ca: "",
+    cert: "",
+    key: "",
+    configJson: "{}",
+  }
+}
+
+export function buildLinkSetRequest(draft: RemoteLinkDraft): {
+  id: string
+  name: string
+  config: Record<string, unknown>
+  enabled: boolean
+  autoInstall: boolean
+} {
+  const id = draft.id.trim()
+  if (!id) throw new Error("Link ID is required")
+  const name = draft.preset === "custom" ? draft.customName.trim() : draft.preset
+  if (!name) throw new Error("Link plugin name is required")
+  let config: Record<string, unknown>
+  if (draft.preset === "go:link-websocket-dial" || draft.preset === "go:link-websocket-listen") {
+    const address = draft.address.trim()
+    if (!address) throw new Error("WebSocket address is required")
+    config = { address }
+    if (draft.tokenFile.trim() !== "") config.tokenFile = draft.tokenFile.trim()
+    if (draft.preset === "go:link-websocket-dial") {
+      if (draft.ca.trim() !== "") config.ca = draft.ca.trim()
+    } else {
+      if (draft.cert.trim() !== "") config.cert = draft.cert.trim()
+      if (draft.key.trim() !== "") config.key = draft.key.trim()
+    }
+  } else {
+    const raw = draft.configJson.trim() || "{}"
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Link config must be a JSON object")
+    }
+    config = parsed as Record<string, unknown>
+  }
+  return {
+    id,
+    name,
+    config,
+    enabled: true,
+    autoInstall: true,
+  }
 }

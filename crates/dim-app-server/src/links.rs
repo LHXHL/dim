@@ -1,3 +1,6 @@
+mod install;
+
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,6 +11,11 @@ use dim_agent_runtime::Names;
 pub use dim_endpoint::links::{
     LINKS_LAYER, LinkRow, LinksFile, RUTIS_SESSIONS_SERVICE, go_resolver, go_spawner, links_layer,
     read_links_file, validate_link_id, validate_link_rows, write_links_file,
+};
+pub use install::{
+    AvailableLinkPluginEntry, DEFAULT_RELEASE_HOST_BASE, LinkInstallReply, OFFICIAL_LINK_PLUGINS,
+    OfficialLinkPlugin, RELEASE_BASE_URL_ENV, archive_filename_for_current_host, available_plugins,
+    binary_filename, find_installed_binary, lookup_official_plugin,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, Key, TypeKey};
@@ -48,6 +56,38 @@ pub struct GoRuntimeStatusEntry {
 pub struct LinksListReply {
     pub links: Vec<LinkStatusEntry>,
     pub go_runtimes: Vec<GoRuntimeStatusEntry>,
+    pub available_plugins: Vec<AvailableLinkPluginEntry>,
+}
+
+fn default_config_object() -> Value {
+    Value::Object(Default::default())
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinkSetParams {
+    id: String,
+    name: String,
+    #[serde(default = "default_config_object")]
+    config: Value,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    #[serde(default)]
+    auto_install: bool,
+    #[serde(default)]
+    release_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LinkInstallParams {
+    plugin: String,
+    #[serde(default)]
+    release_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -66,8 +106,10 @@ struct LinkRemoveReply {
 struct LinksService {
     loader: Loader,
     storage_path: Option<PathBuf>,
+    go_plugin_dirs: Vec<PathBuf>,
     go_runtimes: Option<BinaryRuntimesHandle<Go>>,
     rows: Mutex<Vec<LinkRow>>,
+    install_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl LinksService {
@@ -100,11 +142,103 @@ impl LinksService {
                     .collect()
             })
             .unwrap_or_default();
-        LinksListReply { links, go_runtimes }
+        let available_plugins = install::available_plugins(&self.go_plugin_dirs);
+        LinksListReply {
+            links,
+            go_runtimes,
+            available_plugins,
+        }
     }
 
-    async fn set(&self, row: LinkRow) -> Result<LinkStatusEntry, RpcError> {
+    async fn install_plugin(
+        &self,
+        plugin_spec: &str,
+        release_url: Option<&str>,
+    ) -> Result<LinkInstallReply, RpcError> {
+        let plugin = install::lookup_official_plugin(plugin_spec).ok_or_else(|| {
+            let known: Vec<&str> = OFFICIAL_LINK_PLUGINS
+                .iter()
+                .map(|entry| entry.kind)
+                .collect();
+            RpcError::invalid(format!(
+                "unknown rutis-network link plugin {plugin_spec:?}; supported plugins: {}",
+                known.join(", ")
+            ))
+        })?;
+        let install_dir = self.go_plugin_dirs.first().cloned().ok_or_else(|| {
+            RpcError::service(
+                "links_install_unavailable",
+                "no Go plugin directory is configured on this server",
+            )
+        })?;
+        let lock = {
+            let mut locks = self.install_locks.lock().await;
+            locks
+                .entry(plugin.kind.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+        let reply = install::install_official_plugin(
+            &install_dir,
+            &self.go_plugin_dirs,
+            plugin,
+            release_url,
+        )
+        .await
+        .map_err(|error| RpcError::service("link_install_failed", error))?;
+        if !reply.already_installed {
+            self.reload_unresolved_rows_for(plugin).await;
+        }
+        Ok(reply)
+    }
+
+    async fn reload_unresolved_rows_for(&self, plugin: &OfficialLinkPlugin) {
+        let unresolved_ids: Vec<String> = {
+            let rows = self.rows.lock().await;
+            rows.iter()
+                .filter(|row| {
+                    row.enabled
+                        && install::lookup_official_plugin(&row.name)
+                            .is_some_and(|matched| matched.kind == plugin.kind)
+                })
+                .map(LinkRow::loader_row_id)
+                .filter(|loader_id| {
+                    matches!(
+                        self.loader.get(loader_id).map(|info| info.status),
+                        Some(EntryStatus::Unresolved(_))
+                    )
+                })
+                .collect()
+        };
+        for loader_id in unresolved_ids {
+            let _ = self.loader.reload(&loader_id).await;
+        }
+    }
+
+    async fn set(&self, request: LinkSetParams) -> Result<LinkStatusEntry, RpcError> {
+        let row = LinkRow {
+            id: request.id,
+            name: request.name,
+            config: request.config,
+            enabled: request.enabled,
+        };
         row.validate().map_err(RpcError::invalid)?;
+        let installed_plugin = if row.enabled && request.auto_install {
+            match install::lookup_official_plugin(&row.name) {
+                Some(plugin)
+                    if install::find_installed_binary(&self.go_plugin_dirs, plugin).is_none() =>
+                {
+                    let installed = self
+                        .install_plugin(plugin.kind, request.release_url.as_deref())
+                        .await?;
+                    (!installed.already_installed).then_some(plugin)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut rows = self.rows.lock().await;
         let previous = rows.clone();
         match rows.iter_mut().find(|existing| existing.id == row.id) {
@@ -115,6 +249,17 @@ impl LinksService {
             *rows = previous;
             let _ = self.apply(&rows).await;
             return Err(error);
+        }
+        drop(rows);
+        if installed_plugin.is_some()
+            && matches!(
+                self.loader
+                    .get(&row.loader_row_id())
+                    .map(|info| info.status),
+                Some(EntryStatus::Unresolved(_))
+            )
+        {
+            let _ = self.loader.reload(&row.loader_row_id()).await;
         }
         Ok(self.describe(row))
     }
@@ -209,6 +354,7 @@ pub(crate) struct LinksPlugin {
     loader: Key<Loader>,
     methods: Key<ManagementMethods>,
     storage_path: Option<PathBuf>,
+    go_plugin_dirs: Vec<PathBuf>,
     initial_rows: Vec<LinkRow>,
     go_runtimes: Option<BinaryRuntimesHandle<Go>>,
 }
@@ -217,6 +363,7 @@ impl LinksPlugin {
     pub(crate) fn new(
         names: &Names<'_>,
         storage_path: Option<PathBuf>,
+        go_plugin_dirs: Vec<PathBuf>,
         initial_rows: Vec<LinkRow>,
         go_runtimes: Option<BinaryRuntimesHandle<Go>>,
     ) -> rutis::Result<Self> {
@@ -224,6 +371,7 @@ impl LinksPlugin {
             loader: names.key()?,
             methods: names.key()?,
             storage_path,
+            go_plugin_dirs,
             initial_rows,
             go_runtimes,
         })
@@ -241,6 +389,7 @@ impl DynPlugin for LinksPlugin {
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         let storage_path = self.storage_path.clone();
+        let go_plugin_dirs = self.go_plugin_dirs.clone();
         let initial_rows = self.initial_rows.clone();
         let go_runtimes = self.go_runtimes.clone();
         Box::pin(async move {
@@ -249,8 +398,10 @@ impl DynPlugin for LinksPlugin {
             let service = Arc::new(LinksService {
                 loader,
                 storage_path,
+                go_plugin_dirs,
                 go_runtimes,
                 rows: Mutex::new(initial_rows),
+                install_locks: Mutex::new(HashMap::new()),
             });
             ManagementMethods::register_handler(
                 &methods,
@@ -260,6 +411,7 @@ impl DynPlugin for LinksPlugin {
                     MethodDecl::new("environments.links.list", false, Interruption::Report),
                     MethodDecl::new("environments.links.set", true, Interruption::Report),
                     MethodDecl::new("environments.links.remove", true, Interruption::Report),
+                    MethodDecl::new("environments.links.install", true, Interruption::Report),
                 ],
                 Arc::new(move |call, _, _| {
                     let MethodCall {
@@ -275,12 +427,23 @@ impl DynPlugin for LinksPlugin {
                                 reply(service.list().await)
                             }
                             "environments.links.set" => {
-                                let row: LinkRow = params(value)?;
-                                reply(service.set(row).await?)
+                                let request: LinkSetParams = params(value)?;
+                                reply(service.set(request).await?)
                             }
                             "environments.links.remove" => {
                                 let request: LinkRemoveParams = params(value)?;
                                 reply(service.remove(request.id).await?)
+                            }
+                            "environments.links.install" => {
+                                let request: LinkInstallParams = params(value)?;
+                                reply(
+                                    service
+                                        .install_plugin(
+                                            &request.plugin,
+                                            request.release_url.as_deref(),
+                                        )
+                                        .await?,
+                                )
                             }
                             other => {
                                 Err(RpcError::invalid(format!("unknown links method: {other}")))
