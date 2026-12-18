@@ -18,6 +18,7 @@ pub enum LinkCommand {
     Install {
         plugin: String,
         release_url: Option<String>,
+        force: bool,
     },
     Add {
         id: String,
@@ -285,6 +286,8 @@ struct LinkInstallRequest<'a> {
     plugin: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     release_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    force: bool,
 }
 
 #[derive(Deserialize)]
@@ -295,6 +298,8 @@ struct LinkInstallReply {
     version: String,
     binary_path: String,
     already_installed: bool,
+    #[serde(default)]
+    reload_errors: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -327,7 +332,8 @@ async fn run_link(client: &mut Client, options: &Options, command: LinkCommand) 
         LinkCommand::Install {
             plugin,
             release_url,
-        } => link_install(client, options, &plugin, release_url.as_deref()).await,
+            force,
+        } => link_install(client, options, &plugin, release_url.as_deref(), force).await,
         LinkCommand::Add {
             id,
             plugin,
@@ -494,6 +500,7 @@ async fn link_install(
     options: &Options,
     plugin: &str,
     release_url: Option<&str>,
+    force: bool,
 ) -> Result<i32> {
     if !client.supports(&["environments.links.install"]) {
         return Err("This daemon does not provide remote link plugin installation".into());
@@ -504,6 +511,7 @@ async fn link_install(
             serde_json::to_value(LinkInstallRequest {
                 plugin,
                 release_url,
+                force,
             })?,
         )
         .await?;
@@ -524,6 +532,9 @@ async fn link_install(
         crate::sanitize::safe(&reply.version),
         crate::sanitize::safe(&reply.binary_path),
     );
+    for error in reply.reload_errors {
+        eprintln!("Warning: reload failed: {}", crate::sanitize::safe(&error));
+    }
     Ok(0)
 }
 

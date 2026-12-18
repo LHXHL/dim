@@ -88,7 +88,7 @@ it("decodes remote links list/install replies and builds link set requests", () 
         version: "v0.3.0",
         plugins: ["go:link-websocket-dial", "go:link-websocket-listen"],
         installed: true,
-        binaryPath: "/home/user/.dimcode/plugins/go/link-websocket",
+        binaryPath: "/home/user/.dimcode/link-plugins/link-websocket",
       },
     ],
   })
@@ -101,10 +101,12 @@ it("decodes remote links list/install replies and builds link set requests", () 
     kind: "websocket",
     binary: "link-websocket",
     version: "v0.3.0",
-    binaryPath: "/home/user/.dimcode/plugins/go/link-websocket",
+    binaryPath: "/home/user/.dimcode/link-plugins/link-websocket",
     alreadyInstalled: false,
+    reloadErrors: ["vps-1: binary incompatible"],
   })
   expect(installed.alreadyInstalled).toBe(false)
+  expect(installed.reloadErrors).toEqual(["vps-1: binary incompatible"])
 
   const wsDial = buildLinkSetRequest({
     ...defaultRemoteLinkDraft(),

@@ -1329,7 +1329,7 @@ async fn links_install_verifies_sha256_rejects_bad_archives_and_supports_auto_in
             format!("{valid_ws_sha}  {ws_archive_name}\n{valid_ssh_sha}  {ssh_archive_name}\n")
                 .into_bytes(),
         ),
-        (ws_archive_name, valid_ws_archive),
+        (ws_archive_name.clone(), valid_ws_archive),
         (ssh_archive_name, valid_ssh_archive),
     ])
     .await;
@@ -1359,6 +1359,35 @@ async fn links_install_verifies_sha256_rejects_bad_archives_and_supports_auto_in
         .await;
     assert!(repeat.get("error").is_none(), "{repeat}");
     assert_eq!(repeat["result"]["alreadyInstalled"], true);
+
+    let updated_ws_archive =
+        build_tar_gz("plugins/go/link-websocket", b"#!/bin/sh\necho updated\n");
+    let updated_ws_sha = sha256_hex(&updated_ws_archive);
+    let (reinstall_url, reinstall_task) = spawn_mock_release_server(vec![
+        (
+            "SHA256SUMS".to_owned(),
+            format!("{updated_ws_sha}  {ws_archive_name}\n").into_bytes(),
+        ),
+        (ws_archive_name.clone(), updated_ws_archive),
+    ])
+    .await;
+    let forced = client
+        .rpc(
+            "environments.links.install",
+            json!({
+                "plugin": "websocket",
+                "releaseUrl": reinstall_url,
+                "force": true
+            }),
+        )
+        .await;
+    assert!(forced.get("error").is_none(), "{forced}");
+    assert_eq!(forced["result"]["alreadyInstalled"], false);
+    assert_eq!(
+        std::fs::read(&ws_dest).unwrap(),
+        b"#!/bin/sh\necho updated\n"
+    );
+    reinstall_task.abort();
 
     let after_install = client.rpc("environments.links.list", json!({})).await;
     assert!(

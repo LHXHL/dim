@@ -88,6 +88,8 @@ struct LinkInstallParams {
     plugin: String,
     #[serde(default)]
     release_url: Option<String>,
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -154,6 +156,7 @@ impl LinksService {
         &self,
         plugin_spec: &str,
         release_url: Option<&str>,
+        force: bool,
     ) -> Result<LinkInstallReply, RpcError> {
         let plugin = install::lookup_official_plugin(plugin_spec).ok_or_else(|| {
             let known: Vec<&str> = OFFICIAL_LINK_PLUGINS
@@ -179,22 +182,23 @@ impl LinksService {
                 .clone()
         };
         let _guard = lock.lock().await;
-        let reply = install::install_official_plugin(
+        let mut reply = install::install_official_plugin(
             &install_dir,
             &self.go_plugin_dirs,
             plugin,
             release_url,
+            force,
         )
         .await
         .map_err(|error| RpcError::service("link_install_failed", error))?;
         if !reply.already_installed {
-            self.reload_unresolved_rows_for(plugin).await;
+            reply.reload_errors = self.reload_rows_for(plugin, force).await;
         }
         Ok(reply)
     }
 
-    async fn reload_unresolved_rows_for(&self, plugin: &OfficialLinkPlugin) {
-        let unresolved_ids: Vec<String> = {
+    async fn reload_rows_for(&self, plugin: &OfficialLinkPlugin, all_enabled: bool) -> Vec<String> {
+        let target_rows: Vec<(String, String)> = {
             let rows = self.rows.lock().await;
             rows.iter()
                 .filter(|row| {
@@ -202,18 +206,30 @@ impl LinksService {
                         && install::lookup_official_plugin(&row.name)
                             .is_some_and(|matched| matched.kind == plugin.kind)
                 })
-                .map(LinkRow::loader_row_id)
-                .filter(|loader_id| {
-                    matches!(
-                        self.loader.get(loader_id).map(|info| info.status),
-                        Some(EntryStatus::Unresolved(_))
-                    )
+                .filter_map(|row| {
+                    let loader_id = row.loader_row_id();
+                    let should_reload = all_enabled
+                        || matches!(
+                            self.loader.get(&loader_id).map(|info| info.status),
+                            Some(EntryStatus::Unresolved(_))
+                        );
+                    should_reload.then(|| (row.id.clone(), loader_id))
                 })
                 .collect()
         };
-        for loader_id in unresolved_ids {
-            let _ = self.loader.reload(&loader_id).await;
+        let mut errors = Vec::new();
+        for (row_id, loader_id) in target_rows {
+            if let Err(error) = self.loader.reload(&loader_id).await {
+                tracing::warn!(
+                    link_id = %row_id,
+                    plugin = plugin.kind,
+                    %error,
+                    "failed reloading link row after plugin install"
+                );
+                errors.push(format!("{row_id}: {error}"));
+            }
         }
+        errors
     }
 
     async fn set(&self, request: LinkSetParams) -> Result<LinkStatusEntry, RpcError> {
@@ -230,7 +246,7 @@ impl LinksService {
                     if install::find_installed_binary(&self.go_plugin_dirs, plugin).is_none() =>
                 {
                     let installed = self
-                        .install_plugin(plugin.kind, request.release_url.as_deref())
+                        .install_plugin(plugin.kind, request.release_url.as_deref(), false)
                         .await?;
                     (!installed.already_installed).then_some(plugin)
                 }
@@ -251,6 +267,7 @@ impl LinksService {
             return Err(error);
         }
         drop(rows);
+        let mut reload_error = None;
         if installed_plugin.is_some()
             && matches!(
                 self.loader
@@ -258,10 +275,20 @@ impl LinksService {
                     .map(|info| info.status),
                 Some(EntryStatus::Unresolved(_))
             )
+            && let Err(error) = self.loader.reload(&row.loader_row_id()).await
         {
-            let _ = self.loader.reload(&row.loader_row_id()).await;
+            tracing::warn!(
+                link_id = %row.id,
+                %error,
+                "failed reloading link row after auto-install"
+            );
+            reload_error = Some(error.to_string());
         }
-        Ok(self.describe(row))
+        let mut entry = self.describe(row);
+        if entry.error.is_none() {
+            entry.error = reload_error;
+        }
+        Ok(entry)
     }
 
     async fn remove(&self, id: String) -> Result<LinkRemoveReply, RpcError> {
@@ -441,6 +468,7 @@ impl DynPlugin for LinksPlugin {
                                         .install_plugin(
                                             &request.plugin,
                                             request.release_url.as_deref(),
+                                            request.force,
                                         )
                                         .await?,
                                 )

@@ -985,7 +985,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     let mut go_dirs = config.go_plugin_dirs.clone();
     if let Some(home) = &plugin_home {
-        let default_dir = home.join("plugins").join("go");
+        let default_dir = home.join("link-plugins");
         if !go_dirs.contains(&default_dir) {
             go_dirs.push(default_dir);
         }

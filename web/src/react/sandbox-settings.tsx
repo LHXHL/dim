@@ -117,16 +117,16 @@ export function SandboxSettings({ text, onDirty }: {
     }
   }
 
-  async function loadLinks() {
+  async function loadLinks(clearError = true) {
     if (!canListLinks) {
       setLinksView(undefined)
       return
     }
-    setLinkError("")
+    if (clearError) setLinkError("")
     try {
       setLinksView(await connection.client.call("environments.links.list", {}, readLinksList))
     } catch (cause) {
-      setLinkError(errorMessage(cause))
+      if (clearError) setLinkError(errorMessage(cause))
     }
   }
 
@@ -207,7 +207,7 @@ export function SandboxSettings({ text, onDirty }: {
     }
   }
 
-  async function installLinkPlugin(kind: string) {
+  async function installLinkPlugin(kind: string, force = false) {
     if (!canInstallLinks || installingPlugin !== undefined) return
     setInstallingPlugin(kind)
     setLinkError("")
@@ -215,16 +215,20 @@ export function SandboxSettings({ text, onDirty }: {
     try {
       const reply = await connection.client.call(
         "environments.links.install",
-        { plugin: kind },
+        force ? { plugin: kind, force: true } : { plugin: kind },
         readLinkInstall,
         LINK_INSTALL_TIMEOUT_MS,
       )
       setLinkStatus(reply.alreadyInstalled
         ? text(`${reply.binary} ${reply.version} is already installed.`, `${reply.binary} ${reply.version} 已安装。`)
         : text(`Installed ${reply.binary} ${reply.version}.`, `已安装 ${reply.binary} ${reply.version}。`))
-      await Promise.all([loadLinks(), loadEnvironments()])
+      if (reply.reloadErrors.length > 0) {
+        setLinkError(reply.reloadErrors.join("; "))
+      }
+      await Promise.all([loadLinks(false), loadEnvironments()])
     } catch (cause) {
       setLinkError(errorMessage(cause))
+      await Promise.all([loadLinks(false), loadEnvironments()])
     } finally {
       setInstallingPlugin(undefined)
     }
@@ -255,9 +259,10 @@ export function SandboxSettings({ text, onDirty }: {
         `Configured link "${entry.id}" (${entry.state}).`,
         `已配置远程连接 "${entry.id}"（${entry.state}）。`,
       ))
-      await Promise.all([loadLinks(), loadEnvironments()])
+      await Promise.all([loadLinks(false), loadEnvironments()])
     } catch (cause) {
       setLinkError(errorMessage(cause))
+      await Promise.all([loadLinks(false), loadEnvironments()])
     } finally {
       setLinkBusy(false)
     }
@@ -281,9 +286,10 @@ export function SandboxSettings({ text, onDirty }: {
         readLinkStatusEntry,
         LINK_INSTALL_TIMEOUT_MS,
       )
-      await Promise.all([loadLinks(), loadEnvironments()])
+      await Promise.all([loadLinks(false), loadEnvironments()])
     } catch (cause) {
       setLinkError(errorMessage(cause))
+      await Promise.all([loadLinks(false), loadEnvironments()])
     } finally {
       setTogglingLink(undefined)
     }
@@ -477,10 +483,10 @@ export function SandboxSettings({ text, onDirty }: {
       </Button>
     </section>}
     {canListLinks && <section className="rw-settings-card">
-      <h2>{text("Remote links (rutis-network)", "远程连接（rutis-network）")}</h2>
+      <h2>{text("Custom remote links (rutis-network)", "自定义远程连接（rutis-network）")}</h2>
       <p>{text(
-        "Connect remote machines running dim-endpoint or another dim-app-server (--expose-env) over rutis-network Go link plugins. Missing official plugins are downloaded and SHA-256 verified automatically.",
-        "通过 rutis-network Go 连接插件接入远端机器（dim-endpoint 或开启 --expose-env 的另一台 dim-app-server）。缺少的官方插件会自动下载并做 SHA-256 校验。",
+        "Connect headless machines (dim-endpoint) or another dim-app-server (--expose-env) over rutis-network Go link plugins. Missing official plugins are downloaded and verified against pinned SHA-256 digests.",
+        "通过 rutis-network Go 连接插件接入无界面远端机器（dim-endpoint）或开启 --expose-env 的另一台 dim-app-server。缺少的官方插件会自动下载并按内置 SHA-256 摘要校验。",
       )}</p>
       {linkError && <p className="rw-error" role="alert">{linkError}</p>}
       {linkStatus && <p role="status">{linkStatus}</p>}
@@ -593,7 +599,14 @@ export function SandboxSettings({ text, onDirty }: {
               <small>{plugin.plugins.join(", ")}</small>
             </span>
             {plugin.installed
-              ? <span className="rw-muted">{text("Installed", "已安装")}</span>
+              ? <div className="rw-sandbox-actions">
+                <span className="rw-muted">{text("Installed", "已安装")}</span>
+                {canInstallLinks && <Button size="sm" variant="tertiary"
+                  isPending={installingPlugin === plugin.kind} isDisabled={installingPlugin !== undefined}
+                  onPress={() => void installLinkPlugin(plugin.kind, true)}>
+                  <RefreshCw size={14} aria-hidden="true" /> {text("Reinstall", "重装")}
+                </Button>}
+              </div>
               : canInstallLinks && <Button size="sm" variant="secondary"
                 isPending={installingPlugin === plugin.kind} isDisabled={installingPlugin !== undefined}
                 onPress={() => void installLinkPlugin(plugin.kind)}>

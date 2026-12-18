@@ -2,7 +2,7 @@ import type { EnvironmentManifest } from "./protocol"
 import { ProtocolError } from "./read"
 
 export const E2B_CONNECT_TIMEOUT_MS = 180_000
-export const LINK_INSTALL_TIMEOUT_MS = 180_000
+export const LINK_INSTALL_TIMEOUT_MS = 240_000
 
 type ObjectValue = Record<string, unknown>
 
@@ -244,6 +244,7 @@ export type LinkInstallReply = {
   version: string
   binaryPath: string
   alreadyInstalled: boolean
+  reloadErrors: string[]
 }
 
 export function readLinkStatusEntry(value: unknown, at = "link"): LinkStatusEntry {
@@ -303,6 +304,9 @@ export function readLinkInstall(value: unknown): LinkInstallReply {
     version: string(source.version, "environments.links.install.version"),
     binaryPath: string(source.binaryPath, "environments.links.install.binaryPath"),
     alreadyInstalled: boolean(source.alreadyInstalled, "environments.links.install.alreadyInstalled"),
+    reloadErrors: source.reloadErrors === undefined
+      ? []
+      : array(source.reloadErrors, "environments.links.install.reloadErrors", string),
   }
 }
 

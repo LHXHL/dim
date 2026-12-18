@@ -131,9 +131,9 @@ Commands:
   env disconnect NAME [--json]    Disconnect and terminate an E2B environment
   env link list [--json]          List configured rutis-network links and Go
                                   link plugins
-  env link install PLUGIN [--release-url URL] [--json]
+  env link install PLUGIN [--force] [--release-url URL] [--json]
                                   Download and verify a rutis-network Go link
-                                  plugin binary into plugins/go
+                                  plugin binary into link-plugins
   env link add ID PLUGIN [--config JSON | --config-file PATH |
                --address URL --token-file PATH --ca PATH --cert PATH --key PATH]
                [--disabled] [--no-install] [--release-url URL] [--json]
@@ -1503,8 +1503,10 @@ impl Options {
                                 Some("install") => {
                                     let plugin = value(&mut args)?;
                                     let mut release_url = None;
+                                    let mut force = false;
                                     while let Some(flag) = args.next() {
                                         match flag.as_str() {
+                                            "--force" => force = true,
                                             "--release-url" => {
                                                 release_url = Some(value(&mut args)?)
                                             }
@@ -1532,6 +1534,7 @@ impl Options {
                                     Action::Env(Command::Link(LinkCommand::Install {
                                         plugin,
                                         release_url,
+                                        force,
                                     }))
                                 }
                                 Some("add") | Some("set") => {
@@ -3229,6 +3232,7 @@ mod worktree_tests {
             "link",
             "install",
             "websocket",
+            "--force",
             "--release-url",
             "https://mirror.example/ws",
             "--json",
@@ -3241,8 +3245,11 @@ mod worktree_tests {
                 crate::env_command::LinkCommand::Install {
                     ref plugin,
                     ref release_url,
+                    force,
                 }
-            )) if plugin == "websocket" && release_url.as_deref() == Some("https://mirror.example/ws")
+            )) if plugin == "websocket"
+                && release_url.as_deref() == Some("https://mirror.example/ws")
+                && force
         ));
 
         let link_add = parse(&[
