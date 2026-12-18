@@ -1,6 +1,13 @@
 import { expect, it } from "vitest"
 import { fileGrant, isVerifiedLocalApproval } from "../approvals"
-import { buildSandboxDocument, readSandboxSettings } from "./environments"
+import {
+  buildLinkSetRequest,
+  buildSandboxDocument,
+  defaultRemoteLinkDraft,
+  readLinkInstall,
+  readLinksList,
+  readSandboxSettings,
+} from "./environments"
 import type { ApprovalRequest } from "./protocol"
 
 function makeApproval(overrides: Partial<ApprovalRequest> = {}): ApprovalRequest {
@@ -60,4 +67,81 @@ it("gates local session file grants on verified local approval provenance", () =
     kind: "file",
     mode: "write",
   })
+})
+
+it("decodes remote links list/install replies and builds link set requests", () => {
+  const list = readLinksList({
+    links: [
+      {
+        id: "vps-1",
+        name: "go:link-websocket-dial",
+        config: { address: "wss://vps.example:7443/rutis" },
+        enabled: true,
+        state: "active",
+      },
+    ],
+    goRuntimes: [{ name: "go-link-websocket", state: "running" }],
+    availablePlugins: [
+      {
+        kind: "websocket",
+        binary: "link-websocket",
+        version: "v0.3.0",
+        plugins: ["go:link-websocket-dial", "go:link-websocket-listen"],
+        installed: true,
+        binaryPath: "/home/user/.dimcode/link-plugins/link-websocket",
+      },
+    ],
+  })
+  expect(list.links).toHaveLength(1)
+  expect(list.links[0]?.state).toBe("active")
+  expect(list.goRuntimes[0]?.name).toBe("go-link-websocket")
+  expect(list.availablePlugins[0]?.installed).toBe(true)
+
+  const installed = readLinkInstall({
+    kind: "websocket",
+    binary: "link-websocket",
+    version: "v0.3.0",
+    binaryPath: "/home/user/.dimcode/link-plugins/link-websocket",
+    alreadyInstalled: false,
+    reloadErrors: ["vps-1: binary incompatible"],
+  })
+  expect(installed.alreadyInstalled).toBe(false)
+  expect(installed.reloadErrors).toEqual(["vps-1: binary incompatible"])
+
+  const wsDial = buildLinkSetRequest({
+    ...defaultRemoteLinkDraft(),
+    id: "vps-1",
+    preset: "go:link-websocket-dial",
+    address: "wss://vps.example:7443/rutis",
+    tokenFile: "/etc/dim/link.token",
+    ca: "/etc/dim/ca.pem",
+  })
+  expect(wsDial).toEqual({
+    id: "vps-1",
+    name: "go:link-websocket-dial",
+    config: {
+      address: "wss://vps.example:7443/rutis",
+      tokenFile: "/etc/dim/link.token",
+      ca: "/etc/dim/ca.pem",
+    },
+    enabled: true,
+    autoInstall: true,
+  })
+
+  const custom = buildLinkSetRequest({
+    ...defaultRemoteLinkDraft(),
+    id: "ts-1",
+    preset: "go:link-tailscale",
+    configJson: '{"hostname":"dim-vps"}',
+  })
+  expect(custom.name).toBe("go:link-tailscale")
+  expect(custom.config).toEqual({ hostname: "dim-vps" })
+  expect(custom.autoInstall).toBe(true)
+
+  expect(() => buildLinkSetRequest({
+    ...defaultRemoteLinkDraft(),
+    id: "bad-json",
+    preset: "go:link-ssh-dial",
+    configJson: "[]",
+  })).toThrow(/JSON object/)
 })

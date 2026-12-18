@@ -332,6 +332,10 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "environments.e2b.connect",
     "environments.e2b.disconnect",
     "environments.e2b.status",
+    "environments.links.list",
+    "environments.links.set",
+    "environments.links.remove",
+    "environments.links.install",
 ];
 
 pub const WEB_SETTINGS_SOURCES: &[&str] = &["model-log", "execution", "sandbox"];

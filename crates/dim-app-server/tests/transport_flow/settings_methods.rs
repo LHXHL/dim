@@ -604,6 +604,149 @@ async fn a_web_entry_is_not_served_settings_sources() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_entry_exposes_remote_links_and_blocks_custom_release_url() {
+    let home = product_home();
+    let link_plugins_dir = home.join("link-plugins");
+    std::fs::create_dir_all(&link_plugins_dir).unwrap();
+    let binary_name = format!("link-websocket{}", std::env::consts::EXE_SUFFIX);
+    std::fs::write(link_plugins_dir.join(&binary_name), b"installed-binary").unwrap();
+    let assets = super::web_entry::frontend_fixture();
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            web_assets: Some(assets.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut local = Client::new_version(&server, false, 4).await;
+    let opened = local.rpc("web.open", json!({"port": 0})).await["result"].clone();
+    let address = opened["address"].as_str().unwrap().to_owned();
+    let bootstrap = opened["url"]
+        .as_str()
+        .unwrap()
+        .split_once("#bootstrap=")
+        .unwrap()
+        .1
+        .to_owned();
+    let origin = format!("http://{address}");
+    let (status, head, _) = super::web_entry::http(
+        &address,
+        super::web_entry::post(
+            &address,
+            "/api/auth/exchange",
+            &origin,
+            &json!({"token": bootstrap}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let cookie = head
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let mut web = super::web_entry::web_client(&address, &cookie).await;
+    let web_features = web.features.as_array().unwrap();
+    for method in [
+        "environments.links.list",
+        "environments.links.set",
+        "environments.links.remove",
+        "environments.links.install",
+    ] {
+        assert!(
+            web_features.contains(&json!(method)),
+            "web hello features missing {method}: {}",
+            web.features
+        );
+    }
+
+    let list = web.rpc("environments.links.list", json!({})).await;
+    assert_ok(&list);
+    assert!(
+        list["result"]["availablePlugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|plugin| plugin["kind"] == "websocket"),
+        "{list}"
+    );
+
+    let blocked_install = web
+        .rpc(
+            "environments.links.install",
+            json!({
+                "plugin": "websocket",
+                "releaseUrl": "https://mirror.example/ws"
+            }),
+        )
+        .await;
+    assert_eq!(
+        blocked_install["error"]["data"]["appError"],
+        "local_transport_required"
+    );
+
+    let blocked_set = web
+        .rpc(
+            "environments.links.set",
+            json!({
+                "id": "web-ws",
+                "name": "go:link-websocket-dial",
+                "config": {"address": "wss://remote.example:7443/rutis"},
+                "enabled": true,
+                "autoInstall": true,
+                "releaseUrl": "https://mirror.example/ws"
+            }),
+        )
+        .await;
+    assert_eq!(
+        blocked_set["error"]["data"]["appError"],
+        "local_transport_required"
+    );
+
+    let created = web
+        .rpc(
+            "environments.links.set",
+            json!({
+                "id": "web-ws",
+                "name": "go:link-websocket-dial",
+                "config": {"address": "wss://remote.example:7443/rutis"},
+                "enabled": false,
+                "autoInstall": false
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    assert_eq!(created["result"]["state"], "disabled");
+
+    assert!(
+        link_plugins_dir.join(&binary_name).is_file(),
+        "startup PluginsDir cleanup must preserve link-plugins binaries"
+    );
+    let installed = web
+        .rpc("environments.links.install", json!({"plugin": "websocket"}))
+        .await;
+    assert_ok(&installed);
+    assert_eq!(installed["result"]["alreadyInstalled"], true);
+
+    let removed = web
+        .rpc("environments.links.remove", json!({"id": "web-ws"}))
+        .await;
+    assert_ok(&removed);
+    assert_eq!(removed["result"]["removed"], true);
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&assets);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_client_lists_authorized_project_roots() {
     let home = product_home();
     let project = home.join("project");

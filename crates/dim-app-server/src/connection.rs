@@ -1341,6 +1341,21 @@ impl Connection {
         match self.entry {
             Entry::Local => Ok(()),
             Entry::Web => {
+                if let Call::Contributed { method, params } = call
+                    && matches!(
+                        method.as_str(),
+                        "environments.links.install" | "environments.links.set"
+                    )
+                    && params
+                        .get("releaseUrl")
+                        .is_some_and(|value| !value.is_null())
+                {
+                    return Err(RpcError::app(
+                        -32000,
+                        "local_transport_required",
+                        "Custom link releaseUrl requires a local connection",
+                    ));
+                }
                 let allowed = match call {
                     Call::Shutdown(_) => false,
                     Call::Contributed { method, params } => {

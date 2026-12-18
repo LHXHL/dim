@@ -456,7 +456,7 @@ fn parse_cli_action(args: impl IntoIterator<Item = String>) -> Result<CliAction,
 
     let links_path = links_file.expect("links_file checked");
     if let Some(home) = &endpoint.home {
-        let default_dir = home.join("plugins").join("go");
+        let default_dir = home.join("link-plugins");
         if !go_plugin_dirs.contains(&default_dir) {
             go_plugin_dirs.push(default_dir);
         }

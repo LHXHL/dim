@@ -985,7 +985,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     let mut go_dirs = config.go_plugin_dirs.clone();
     if let Some(home) = &plugin_home {
-        let default_dir = home.join("plugins").join("go");
+        let default_dir = home.join("link-plugins");
         if !go_dirs.contains(&default_dir) {
             go_dirs.push(default_dir);
         }
@@ -1216,6 +1216,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     })?);
     {
         let storage_path = links_storage_path.clone();
+        let go_plugin_dirs = go_dirs.clone();
         let initial_rows = initial_link_rows.clone();
         let go_runtimes = Some(go_runtimes_handle.clone());
         rows.push(register_part(
@@ -1225,6 +1226,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 Ok(Box::new(links::LinksPlugin::new(
                     names,
                     storage_path.clone(),
+                    go_plugin_dirs.clone(),
                     initial_rows.clone(),
                     go_runtimes.clone(),
                 )?))
