@@ -16,17 +16,21 @@ const DESCRIPTION: &str = "Run a raw JavaScript async function body in a fresh c
 
 Give every program a title: one short line, at most 20 characters, saying what it does. The transcript shows it instead of `Ran code`, so write it for the person watching.
 
-This request declares only `codemode` at the top level, plus `skill` when that tool is available. Every other tool in tools.list() is not declared at the top level; call it inside the program with tools.call(name, args). A top-level call to one of those tools fails with `Unknown tool`.
+All tools are discovered and called through `codemode`.
+Find the tools you need with `tools.list` or `tools.search` (search may miss tools whose wording differs, so check `tools.list` before assuming something is unavailable), inspect parameters with `tools.schema`, then call them with `tools.call`.
 
-tools.list() -> [{name, description}]
-tools.describe(name) -> full declaration | undefined (check unfamiliar tools first)
-tools.call(name, args) -> the whole tool result
+tools.search(query, { type?, cursor? }) -> Page
+tools.list({ type?, cursor? }) -> Page
+  type: \"builtin\" | \"extension\" | \"mcp\" (or array); pass nextCursor as cursor while hasMore is true
+  Page: {tools: [{name, type, server?, originalName?, temporary?, description}], total, returned, hasMore, nextCursor}
+tools.schema(name | names[]) -> [{name, inputSchema}]
+tools.call(name, args) -> tool result
   args is a JSON object.
-  {content, structuredContent?, isError?, and other optional fields}: content is a string or content blocks, structuredContent is the tool's structured data; neither replaces the other.
-  Returning an unmodified result, even inside arrays or objects, outputs only {content}.
-  For the value alone, use return (await tools.call(name, args)).content
-  For structured data, select fields from result.structuredContent explicitly.
-  A failed tool throws ToolCallError with code, message and optional data. Catch only expected probe failures.
+  {content, structuredContent?, isError?, ...}: content is a string or content blocks; structuredContent holds structured data.
+  Returning an unmodified result (even inside arrays or objects) outputs only {content}.
+  For the value alone: return (await tools.call(name, args)).content
+  For structured data: pick fields from result.structuredContent explicitly.
+  A failed tool throws ToolCallError with code, message, and optional data. Catch only expected probe failures.
   Use Promise.all for independent reads and await edits before tests.
   codemode cannot call itself.
 

@@ -1424,6 +1424,7 @@ dependencies = [
  "dim-agent-runtime",
  "dim-agent-types",
  "futures-util",
+ "jsonschema",
  "rquickjs",
  "rutis",
  "rutis-bridge",

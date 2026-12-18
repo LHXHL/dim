@@ -861,10 +861,13 @@ async fn codemode_description_names_the_only_top_level_entry_and_computed_aggreg
     assert!(system.contains("`recall`, if available"));
     let description = &tools[0].description;
     for rule in [
-        "This request declares only `codemode` at the top level",
-        "plus `skill` when that tool is available",
-        "call it inside the program with tools.call(name, args)",
-        "fails with `Unknown tool`",
+        "All tools are discovered and called through `codemode`.",
+        "search may miss tools whose wording differs",
+        "inspect parameters with `tools.schema`, then call them with `tools.call`",
+        "tools.search(query, { type?, cursor? })",
+        "tools.list({ type?, cursor? })",
+        "tools.schema(name | names[])",
+        "tools.call(name, args)",
         "return (await tools.call(name, args)).content",
         "compute the result in JavaScript",
         "named object whose fields keep each value with its source",

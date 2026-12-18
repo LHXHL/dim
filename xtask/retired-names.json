@@ -134,6 +134,11 @@
     { "old": "ToolRegistry::delegated_definitions", "new": "ToolRegistry::delegated_declarations" },
     { "old": "ToolRegistry::sources_state", "new": "ToolSourcesView::observe" },
     { "old": "ToolBinding::handler", "new": "ToolRegistry::run" },
-    { "old": "ToolBinding::take_claim", "new": "ToolRegistry::run" }
+    { "old": "ToolBinding::take_claim", "new": "ToolRegistry::run" },
+    {
+      "old": "tools.describe",
+      "new": "tools.schema",
+      "note": "Code Mode fetches pure inputSchema through tools.schema"
+    }
   ]
 }

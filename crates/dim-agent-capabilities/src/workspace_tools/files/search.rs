@@ -77,7 +77,7 @@ pub(super) fn grep_definition() -> Value {
     let context = |description: &str| json!({ "type": "number", "minimum": 0, "maximum": 10, "description": description });
     json!({
         "name": "grep",
-        "description": "Search file contents with smart-case regex or literal matching. Returns a bounded preview with at most 10 matches per file; raise it with matchesPerFile.",
+        "description": "Search file contents with smart-case regex or literal matching, including multiline patterns and optional surrounding context lines. Can return either matching content lines or matching file paths only, as a bounded preview with at most 10 matches per file; raise it with matchesPerFile.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,

@@ -1,8 +1,10 @@
 mod branch;
 mod config;
+mod discovery;
 mod interpreter;
 mod process;
 mod session;
+mod tool_state;
 
 pub use branch::{CodeModeError, CodeModeLine, RunProgram};
 pub use config::CodeModeConfig;

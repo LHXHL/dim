@@ -6,7 +6,10 @@ use dim_agent_capabilities::{
     host::*,
     host_platform::{HostPlatform, testing},
     methods::{RpcError, SessionMethods},
-    tool_registry::definition,
+    tool_registry::{
+        ToolContribution, ToolHandler, ToolProvider, ToolProviderChanged, ToolRegistry,
+        ToolSourceSet, definition, tool_provider_changes,
+    },
     workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::{
@@ -1284,10 +1287,12 @@ async fn interpreter_lists_errors_limits_and_isolation() {
             "slow",
             "blocks",
         ],
-        "return tools.list().map((tool) => tool.name);",
+        "return { names: tools.list().tools.map((tool) => tool.name), describeType: typeof tools.describe };",
     )
     .await;
-    let names: Vec<String> = serde_json::from_str(text(&listed)).unwrap();
+    let listed_value: serde_json::Value = serde_json::from_str(text(&listed)).unwrap();
+    let names: Vec<String> = serde_json::from_value(listed_value["names"].clone()).unwrap();
+    assert_eq!(listed_value["describeType"], "undefined");
     assert!(names.contains(&"echo".to_owned()));
     assert!(names.contains(&"fail".to_owned()));
     assert!(names.contains(&"write_effect".to_owned()));
@@ -1370,11 +1375,24 @@ async fn interpreter_lists_errors_limits_and_isolation() {
     let recursive = run_one(
         &fixture,
         vec!["codemode"],
-        r#"try { await tools.call("codemode", {code: "return 1"}); } catch (error) { return error.code; }"#,
+        r#"try { await tools.call("codemode", {code: "return 1"}); } catch (error) { return {code: error.code, message: error.message}; }"#,
     )
     .await;
     let value: serde_json::Value = serde_json::from_str(text(&recursive)).unwrap();
-    assert_eq!(value, "not_allowed");
+    assert_eq!(value["code"], "not_allowed");
+    assert!(
+        value["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("tools.list()") && msg.contains("tools.search()")),
+        "{value}"
+    );
+    assert!(
+        !value["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Closest available"),
+        "{value}"
+    );
 
     fixture.shutdown().await;
 }
@@ -2342,4 +2360,703 @@ async fn code_mode_slots_owner_face_enforces_admission_cancellation_close_and_re
 
     session.close().await.unwrap();
     fixture.shutdown().await;
+}
+
+struct DynamicToolsProvider {
+    sets: Arc<Mutex<Vec<Arc<ToolSourceSet>>>>,
+}
+
+impl ToolProvider for DynamicToolsProvider {
+    fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
+        self.sets.lock().unwrap().clone()
+    }
+}
+
+struct StrictHandler;
+
+impl ToolHandler for StrictHandler {
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            if call.input.get("action").and_then(serde_json::Value::as_str) == Some("run_now") {
+                if call
+                    .input
+                    .get("failRuntime")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    Ok(ToolResult::error("job target not found"))
+                } else {
+                    Ok(ToolResult::text("triggered"))
+                }
+            } else {
+                Ok(ToolResult::error("参数不对"))
+            }
+        })
+    }
+}
+
+fn dynamic_tool(
+    name: &str,
+    description: &str,
+    source: ToolSource,
+    schema: serde_json::Value,
+    metadata: Option<ToolMetadata>,
+) -> Arc<ToolContribution> {
+    let mut def = definition(name, description, schema);
+    def.source = source;
+    def.risk = Some("session".into());
+    def.metadata = metadata;
+    Arc::new(ToolContribution {
+        definition: def,
+        handler: Arc::new(StrictHandler),
+    })
+}
+
+fn session_registry_and_ctx(
+    fixture: &Fixture,
+    session: &Session,
+) -> (rutis::Ctx, rutis::host::InstanceId, Arc<ToolRegistry>) {
+    let ctx = fixture
+        .branch_probe
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("CodeModeDispatchProbe captured the branch context");
+    let diag = session.diagnostics().unwrap();
+    let scope = diag
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "SessionScope")
+        .expect("SessionScope is mounted");
+    let group = scope.parent.expect("SessionScope runs in session group");
+    let instance = diag
+        .plugins
+        .iter()
+        .find(|plugin| plugin.id == group)
+        .expect("session group")
+        .instance;
+    let registry = ctx
+        .get_at::<ToolRegistry>(&Key::of().instance(instance))
+        .expect("ToolRegistry is registered at session scope");
+    (ctx, instance, registry)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_lists_filters_paginates_searches_and_fetches_pure_schema() {
+    let default_cfg = CodeModeConfig::default();
+    assert_eq!(default_cfg.max_discovery_page_tools, 50);
+    assert_eq!(default_cfg.max_discovery_page_bytes, 48 * 1024);
+
+    let fixture = Fixture::with_config(CodeModeConfig {
+        max_discovery_page_tools: 3,
+        max_discovery_page_bytes: 512,
+        ..Default::default()
+    })
+    .await;
+    let session = fixture
+        .agent
+        .create_session(
+            SessionConfig {
+                tools: None,
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: dim_agent_runtime::ToolMode::Codemode,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await;
+    let session = session.unwrap();
+    let (ctx, session_instance, registry) = session_registry_and_ctx(&fixture, &session);
+
+    let temp_server = "temporary:11111111-2222-3333-4444-555555555555:dim-desktop-browser";
+    let temp_nav = "mcp_dim_desktop_browser_browser_navigate_h0123456789ab";
+    let cfg_issue = "mcp_github_create_issue_habcdef012345";
+    let huge_desc = "X".repeat(700);
+    let sets = Arc::new(Mutex::new(vec![Arc::new(ToolSourceSet {
+        key: "discovery_suite".into(),
+        version: "v1".into(),
+        tools: vec![
+            dynamic_tool(
+                "ext_schedule",
+                "Manage scheduled jobs across this host.",
+                ToolSource::Extension,
+                json!({
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "run_now", "history"] },
+                        "outputMode": { "type": "string", "enum": ["summary", "detail"] },
+                        "failRuntime": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
+                }),
+                None,
+            ),
+            dynamic_tool(
+                "dyn_plugin_helper",
+                "Non-MCP dynamic plugin helper.",
+                ToolSource::Dynamic,
+                json!({ "type": "object", "properties": {} }),
+                None,
+            ),
+            dynamic_tool(
+                "ext_huge",
+                &huge_desc,
+                ToolSource::Extension,
+                json!({ "type": "object", "properties": {} }),
+                None,
+            ),
+            dynamic_tool(
+                temp_nav,
+                "Navigate the embedded browser to a URL.",
+                ToolSource::Dynamic,
+                json!({
+                    "type": "object",
+                    "required": ["url"],
+                    "properties": { "url": { "type": "string" } }
+                }),
+                Some(ToolMetadata {
+                    mcp_server_id: Some(temp_server.into()),
+                    mcp_original_tool_name: Some("browser_navigate".into()),
+                    ..Default::default()
+                }),
+            ),
+            dynamic_tool(
+                cfg_issue,
+                "Create a GitHub issue in a repository.",
+                ToolSource::Dynamic,
+                json!({
+                    "type": "object",
+                    "required": ["title"],
+                    "properties": { "title": { "type": "string" } }
+                }),
+                Some(ToolMetadata {
+                    mcp_server_id: Some("github".into()),
+                    mcp_original_tool_name: Some("create_issue".into()),
+                    ..Default::default()
+                }),
+            ),
+        ],
+    })]));
+    ToolRegistry::register_source(
+        &registry,
+        &ctx,
+        "discovery_suite",
+        Arc::new(DynamicToolsProvider { sets }),
+    )
+    .unwrap();
+    ctx.emit(ToolProviderChanged {
+        name: tool_provider_changes(session_instance),
+    })
+    .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let code = format!(
+        r#"
+        const all = [];
+        const pageSizes = [];
+        let cursor = undefined;
+        for (let i = 0; i < 20; i++) {{
+            const page = tools.list(cursor ? {{ cursor }} : {{}});
+            pageSizes.push(page.returned);
+            for (const item of page.tools) all.push(item);
+            if (!page.hasMore) break;
+            cursor = page.nextCursor;
+        }}
+        const mcpOnly = tools.list({{ type: "mcp" }});
+        const extAndMcp = tools.list({{ type: ["extension", "mcp"] }});
+        const enumHit = tools.search("run_now");
+        const camelHit = tools.search("output mode");
+        const browserHit = tools.search("dim-desktop-browser", {{ type: "mcp" }});
+        const miss = tools.search("definitely_nonexistent_capability_xyz");
+        const schemas = tools.schema(["ext_schedule", "{temp_nav}", "ext_schedule"]);
+        let unknownSchemaErr = null;
+        try {{ tools.schema(["ext_schedule", "unknown_name"]); }} catch (e) {{ unknownSchemaErr = e.message; }}
+        let badTypeErr = null;
+        try {{ tools.list({{ type: "bogus" }}); }} catch (e) {{ badTypeErr = e.message; }}
+        let badLimitErr = null;
+        try {{ tools.search("dim", {{ limit: 1 }}); }} catch (e) {{ badLimitErr = e.message; }}
+        let badArgErr = null;
+        try {{ await tools.call("ext_schedule", {{}}); }} catch (e) {{ badArgErr = e.message; }}
+        let runtimeErr = null;
+        try {{ await tools.call("ext_schedule", {{ action: "run_now", failRuntime: true }}); }} catch (e) {{ runtimeErr = e.message; }}
+        return {{
+            all,
+            pageSizes,
+            mcpOnly,
+            extAndMcpTotal: extAndMcp.total,
+            enumHit,
+            camelHit,
+            browserHit,
+            miss,
+            schemas,
+            unknownSchemaErr,
+            badTypeErr,
+            badLimitErr,
+            badArgErr,
+            runtimeErr,
+        }};
+        "#
+    );
+
+    fixture
+        .model
+        .push(&[("codemode", "c_disc", json!({ "code": code }))]);
+    session
+        .submit("discover".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let out = result(&session, "c_disc").await;
+    let value: serde_json::Value = serde_json::from_str(text(&out)).unwrap();
+
+    let all = value["all"].as_array().unwrap();
+    assert!(all.iter().all(|item| item.get("inputSchema").is_none()));
+    let huge_item = all
+        .iter()
+        .find(|item| item["name"] == "ext_huge")
+        .expect("oversized single tool is still returned whole");
+    assert_eq!(huge_item["description"].as_str().unwrap().len(), 700);
+    let dyn_plugin_item = all
+        .iter()
+        .find(|item| item["name"] == "dyn_plugin_helper")
+        .expect("non-MCP dynamic tool is listed");
+    assert_eq!(
+        dyn_plugin_item["type"], "extension",
+        "non-MCP dynamic tools classify as extension, not builtin"
+    );
+
+    let first_ext_idx = all
+        .iter()
+        .position(|item| item["type"] == "extension")
+        .unwrap();
+    let first_mcp_idx = all.iter().position(|item| item["type"] == "mcp").unwrap();
+    let last_builtin_idx = all
+        .iter()
+        .rposition(|item| item["type"] == "builtin")
+        .unwrap();
+    assert!(last_builtin_idx < first_ext_idx);
+    assert!(first_ext_idx < first_mcp_idx);
+
+    let mcp_tools = value["mcpOnly"]["tools"].as_array().unwrap();
+    assert_eq!(mcp_tools.len(), 2);
+    assert_eq!(mcp_tools[0]["name"], temp_nav);
+    assert_eq!(mcp_tools[0]["server"], "dim-desktop-browser");
+    assert_eq!(mcp_tools[0]["originalName"], "browser_navigate");
+    assert_eq!(mcp_tools[0]["temporary"], true);
+    assert_eq!(mcp_tools[1]["name"], cfg_issue);
+    assert_eq!(mcp_tools[1]["server"], "github");
+    assert_eq!(mcp_tools[1]["temporary"], false);
+
+    assert_eq!(value["enumHit"]["tools"][0]["name"], "ext_schedule");
+    assert_eq!(value["camelHit"]["tools"][0]["name"], "ext_schedule");
+    assert_eq!(value["browserHit"]["returned"], 1);
+    assert_eq!(value["browserHit"]["tools"][0]["name"], temp_nav);
+    assert_eq!(value["miss"]["total"], 0);
+    assert_eq!(value["miss"]["returned"], 0);
+    assert_eq!(value["miss"]["hasMore"], false);
+
+    let schemas = value["schemas"].as_array().unwrap();
+    assert_eq!(schemas.len(), 2);
+    assert_eq!(schemas[0]["name"], "ext_schedule");
+    assert!(schemas[0].get("description").is_none());
+    assert!(schemas[0].get("inputSchema").is_some());
+    assert_eq!(schemas[1]["name"], temp_nav);
+    assert!(schemas[1].get("description").is_none());
+    assert!(schemas[1].get("inputSchema").is_some());
+
+    assert!(
+        value["unknownSchemaErr"].as_str().is_some_and(|msg| {
+            msg.contains("unknown_name")
+                && msg.contains("tools.list()")
+                && msg.contains("tools.search()")
+        }),
+        "{value}"
+    );
+    assert!(
+        value["badTypeErr"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("invalid tool type")),
+        "{value}"
+    );
+    assert!(
+        value["badLimitErr"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("unknown field `limit`")),
+        "{value}"
+    );
+    assert!(
+        value["badArgErr"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("tools.schema(\"ext_schedule\")")),
+        "{value}"
+    );
+    assert!(
+        value["runtimeErr"].as_str().is_some_and(
+            |msg| msg.contains("job target not found") && !msg.contains("tools.schema(")
+        ),
+        "{value}"
+    );
+
+    session.close().await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mid_session_tool_changes_emit_dim_state_and_retire_when_leaving_codemode() {
+    let fixture = Fixture::new().await;
+    let session = fixture
+        .agent
+        .create_session(
+            SessionConfig {
+                tools: None,
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: dim_agent_runtime::ToolMode::Codemode,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let codemode_state_blocks = |events: &[Arc<AgentEvent>]| -> Vec<(String, bool)> {
+        events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::InputMessage(data) => Some(&data.blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|block| {
+                let InputBlock::Raw { text, key, retire } = block;
+                key.as_deref()
+                    .is_some_and(|k| k.starts_with("state:dim/codemode/tools:"))
+                    .then_some((text.clone(), *retire))
+            })
+            .collect()
+    };
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let initial_events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        codemode_state_blocks(&initial_events).is_empty(),
+        "initial branch open does not emit a change notice"
+    );
+
+    let (ctx, session_instance, registry) = session_registry_and_ctx(&fixture, &session);
+    let startup_sets = Arc::new(Mutex::new(vec![Arc::new(ToolSourceSet {
+        key: "startup_mcp".into(),
+        version: "v1".into(),
+        tools: vec![dynamic_tool(
+            "mcp_startup_ping_h001122334455",
+            "Startup MCP tool arriving before the first turn.",
+            ToolSource::Dynamic,
+            json!({ "type": "object", "properties": {} }),
+            Some(ToolMetadata {
+                mcp_server_id: Some(
+                    "temporary:11111111-2222-3333-4444-555555555555:startup".into(),
+                ),
+                mcp_original_tool_name: Some("ping".into()),
+                ..Default::default()
+            }),
+        )],
+    })]));
+    ToolRegistry::register_source(
+        &registry,
+        &ctx,
+        "startup_mcp",
+        Arc::new(DynamicToolsProvider { sets: startup_sets }),
+    )
+    .unwrap();
+    ctx.emit(ToolProviderChanged {
+        name: tool_provider_changes(session_instance),
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let pre_turn_events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        codemode_state_blocks(&pre_turn_events).is_empty(),
+        "async MCP attaching before the first model call must not emit a change notice"
+    );
+
+    fixture.model.push(&[]);
+    session
+        .submit("first turn".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = branch_events(&session, "main", ..).await.unwrap();
+        if events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::TurnEnd(_)))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < turn_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let sets = Arc::new(Mutex::new(vec![Arc::new(ToolSourceSet {
+        key: "live_mcp".into(),
+        version: "v1".into(),
+        tools: vec![dynamic_tool(
+            "mcp_demo_open_h001122334455",
+            "Open a demo view.",
+            ToolSource::Dynamic,
+            json!({ "type": "object", "properties": {} }),
+            Some(ToolMetadata {
+                mcp_server_id: Some("temporary:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee:demo".into()),
+                mcp_original_tool_name: Some("open".into()),
+                ..Default::default()
+            }),
+        )],
+    })]));
+    ToolRegistry::register_source(
+        &registry,
+        &ctx,
+        "live_mcp",
+        Arc::new(DynamicToolsProvider { sets: sets.clone() }),
+    )
+    .unwrap();
+    ctx.emit(ToolProviderChanged {
+        name: tool_provider_changes(session_instance),
+    })
+    .unwrap();
+
+    let expected_body = "<dim-state source=\"dim/codemode/tools\">Available Code Mode tools changed. Re-check with tools.list() or tools.search() and tools.schema() before calling tools.</dim-state>";
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = branch_events(&session, "main", ..).await.unwrap();
+        let blocks = codemode_state_blocks(&events);
+        if !blocks.is_empty() {
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].0, expected_body);
+            assert!(!blocks[0].1);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for dim-state notice"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    ctx.emit(ToolProviderChanged {
+        name: tool_provider_changes(session_instance),
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let after_noop = branch_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        codemode_state_blocks(&after_noop).len(),
+        1,
+        "unchanged tool refresh must not emit duplicate notices"
+    );
+
+    registry
+        .set_mode(dim_agent_runtime::ToolMode::Normal)
+        .unwrap();
+    let retire_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = branch_events(&session, "main", ..).await.unwrap();
+        let blocks = codemode_state_blocks(&events);
+        if blocks.len() >= 2 {
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(
+                blocks[1].0,
+                "<dim-state source=\"dim/codemode/tools\" cleared=\"true\"></dim-state>"
+            );
+            assert!(blocks[1].1);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < retire_deadline,
+            "timed out waiting for cleared dim-state"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    session.close().await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_after_offline_tool_change_emits_dim_state_once() {
+    struct OfflineMcpPlugin {
+        registry: Key<ToolRegistry>,
+    }
+    impl rutis::host::DynPlugin for OfflineMcpPlugin {
+        fn name(&self) -> &str {
+            "OfflineMcp"
+        }
+        fn injects(&self) -> Vec<rutis::host::TypeKey> {
+            vec![self.registry.erase()]
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+            Box::pin(async move {
+                let registry = ctx.require_at(&self.registry)?;
+                let sets = Arc::new(Mutex::new(vec![Arc::new(ToolSourceSet {
+                    key: "offline_mcp".into(),
+                    version: "v1".into(),
+                    tools: vec![dynamic_tool(
+                        "mcp_offline_browser_open_h001122334455",
+                        "Open a browser tab.",
+                        ToolSource::Dynamic,
+                        json!({ "type": "object", "properties": {} }),
+                        Some(ToolMetadata {
+                            mcp_server_id: Some("browser".into()),
+                            mcp_original_tool_name: Some("open".into()),
+                            ..Default::default()
+                        }),
+                    )],
+                })]));
+                ToolRegistry::register_source(
+                    &registry,
+                    ctx,
+                    "offline_mcp",
+                    Arc::new(DynamicToolsProvider { sets }),
+                )?;
+                Ok(rutis::host::Effect::Done)
+            })
+        }
+    }
+
+    let start_host = |store: Arc<MemoryTimelineStore>, with_mcp: bool| async move {
+        let model = Arc::new(Script::default());
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        builder
+            .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store))
+            .session_value(Arc::new(HistoryRenderer::default()))
+            .process_value(Arc::new(ModelHost(model.clone())))
+            .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+            .session_value(Arc::new(ContextModelHost(None)))
+            .session_value(Arc::new(CompactionStrategyHost(None)))
+            .require_feature(
+                Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                    Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+                }),
+            );
+        defaults::install(&mut builder);
+        defaults::tool_host(&mut builder, Arc::new(TestTools { inner: MockTools }));
+        if with_mcp {
+            builder.require_feature(Feature::new("OfflineMcp").session("OfflineMcp", |names| {
+                Ok(Box::new(OfflineMcpPlugin {
+                    registry: names.key()?,
+                }))
+            }));
+        }
+        dim_codemode::install_required_with_config(&mut builder, CodeModeConfig::default());
+        (MinimalHost::start(&builder).await.unwrap(), model)
+    };
+
+    let codemode_state_blocks = |events: &[Arc<AgentEvent>]| -> Vec<(String, bool)> {
+        events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::InputMessage(data) => Some(&data.blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|block| {
+                let InputBlock::Raw { text, key, retire } = block;
+                key.as_deref()
+                    .is_some_and(|k| k.starts_with("state:dim/codemode/tools:"))
+                    .then_some((text.clone(), *retire))
+            })
+            .collect()
+    };
+
+    let store = Arc::new(MemoryTimelineStore::default());
+    let (host_a, model_a) = start_host(store.clone(), false).await;
+    let session_a = host_a
+        .create_session(
+            SessionConfig {
+                tools: None,
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: dim_agent_runtime::ToolMode::Codemode,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let session_id = session_a.id().to_owned();
+    session_a
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "mock".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    model_a.push(&[]);
+    session_a
+        .submit("first turn".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = branch_events(&session_a, "main", ..).await.unwrap();
+        if events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::TurnEnd(_)))
+        {
+            assert!(codemode_state_blocks(&events).is_empty());
+            break;
+        }
+        assert!(tokio::time::Instant::now() < turn_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    session_a.close().await.unwrap();
+    host_a.close().await.unwrap();
+
+    let (host_b, _model_b) = start_host(store.clone(), true).await;
+    let session_b = host_b
+        .restore_session(session_id.clone(), Default::default())
+        .await
+        .unwrap();
+    let events_b = branch_events(&session_b, "main", ..).await.unwrap();
+    let blocks_b = codemode_state_blocks(&events_b);
+    assert_eq!(blocks_b.len(), 1, "resume with added tool emits one notice");
+    assert_eq!(
+        blocks_b[0].0,
+        "<dim-state source=\"dim/codemode/tools\">Available Code Mode tools changed. Re-check with tools.list() or tools.search() and tools.schema() before calling tools.</dim-state>"
+    );
+    assert!(!blocks_b[0].1);
+    session_b.close().await.unwrap();
+    host_b.close().await.unwrap();
+
+    let (host_c, _model_c) = start_host(store.clone(), true).await;
+    let session_c = host_c
+        .restore_session(session_id, Default::default())
+        .await
+        .unwrap();
+    let events_c = branch_events(&session_c, "main", ..).await.unwrap();
+    assert_eq!(
+        codemode_state_blocks(&events_c).len(),
+        1,
+        "resuming again before another turn must not duplicate the notice"
+    );
+    session_c.close().await.unwrap();
+    host_c.close().await.unwrap();
 }

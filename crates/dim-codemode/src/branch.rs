@@ -2,11 +2,19 @@ use crate::{
     config::CodeModeConfig,
     interpreter::run_program,
     process::{CodeModeSlots, CodeModeSlotsError},
+    tool_state::{self, WatcherDeps},
 };
-use dim_agent_capabilities::{host::ToolExecutionContext, tool_executor::ToolExecutor};
-use dim_agent_runtime::{Names, PublicService};
+use dim_agent_capabilities::{
+    host::ToolExecutionContext,
+    tool_executor::ToolExecutor,
+    tool_registry::{ToolRegistry, ToolSourcesView},
+};
+use dim_agent_runtime::{
+    BRANCH_GROUP, BranchLifecycle, BranchOpening, Dispatcher, Names, PublicService, SESSION_GROUP,
+    Timeline,
+};
 use dim_agent_types::ToolResult;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -100,8 +108,15 @@ impl CodeModeLine {
 impl PublicService for CodeModeLine {}
 
 pub struct CodeModeBranchPlugin {
+    session: InstanceId,
     executor: Key<ToolExecutor>,
     slots: Key<CodeModeSlots>,
+    registry: Key<ToolRegistry>,
+    sources: Key<ToolSourcesView>,
+    timeline: Key<Timeline>,
+    phase: Key<BranchLifecycle>,
+    opening: Key<BranchOpening>,
+    dispatcher: Key<Dispatcher>,
     line: Key<CodeModeLine>,
     config: Arc<CodeModeConfig>,
 }
@@ -112,8 +127,15 @@ impl CodeModeBranchPlugin {
         config: Arc<CodeModeConfig>,
     ) -> Result<Self, Error> {
         Ok(Self {
+            session: names.instance(SESSION_GROUP)?,
             executor: names.key()?,
             slots: names.key()?,
+            registry: names.key()?,
+            sources: names.key()?,
+            timeline: names.key()?,
+            phase: names.key()?,
+            opening: Key::of().instance(names.instance(BRANCH_GROUP)?),
+            dispatcher: names.key()?,
             line: names.key()?,
             config,
         })
@@ -126,13 +148,40 @@ impl DynPlugin for CodeModeBranchPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.executor.erase(), self.slots.erase()]
+        vec![
+            self.executor.erase(),
+            self.slots.erase(),
+            self.registry.erase(),
+            self.sources.erase(),
+            self.timeline.erase(),
+            self.phase.erase(),
+            self.opening.erase(),
+            self.dispatcher.erase(),
+        ]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let executor = ctx.require_at(&self.executor)?;
             let slots = ctx.require_at(&self.slots)?;
+            let registry = ctx.require_at(&self.registry)?;
+            let sources = ctx.require_at(&self.sources)?;
+            let timeline = ctx.require_at(&self.timeline)?;
+            let phase = ctx.require_at(&self.phase)?;
+            let opening = ctx.require_at(&self.opening)?;
+            let dispatcher = ctx.require_at(&self.dispatcher)?;
+            tool_state::install(
+                ctx,
+                WatcherDeps {
+                    session: self.session,
+                    registry,
+                    sources,
+                    timeline,
+                    phase,
+                    opening,
+                    dispatcher,
+                },
+            )?;
             let line = Arc::new(CodeModeLine {
                 executor,
                 slots,
