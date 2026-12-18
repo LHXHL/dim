@@ -8,6 +8,8 @@ pub struct CodeModeConfig {
     pub max_programs: usize,
     pub max_output_bytes: usize,
     pub max_single_result_bytes: usize,
+    pub max_discovery_page_tools: usize,
+    pub max_discovery_page_bytes: usize,
 }
 
 impl Default for CodeModeConfig {
@@ -21,6 +23,8 @@ impl Default for CodeModeConfig {
             max_programs: 2,
             max_output_bytes: 16 * 1024 * 1024,
             max_single_result_bytes: 4 * 1024 * 1024,
+            max_discovery_page_tools: 50,
+            max_discovery_page_bytes: 48 * 1024,
         }
     }
 }

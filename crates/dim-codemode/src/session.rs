@@ -16,10 +16,15 @@ const DESCRIPTION: &str = "Run a raw JavaScript async function body in a fresh c
 
 Give every program a title: one short line, at most 20 characters, saying what it does. The transcript shows it instead of `Ran code`, so write it for the person watching.
 
-This request declares only `codemode` at the top level, plus `skill` when that tool is available. Every other tool in tools.list() is not declared at the top level; call it inside the program with tools.call(name, args). A top-level call to one of those tools fails with `Unknown tool`.
+All tools are listed and called with the `codemode` tool. This request declares only `codemode` at the top level, plus `skill` when that tool is available. Every other tool is not declared at the top level; call it inside the program with tools.call(name, args). A top-level call to one of those tools fails with `Unknown tool`.
 
-tools.list() -> [{name, description}]
-tools.describe(name) -> full declaration | undefined (check unfamiliar tools first)
+Discover, inspect, and call tools through `tools`:
+- Start with `tools.search(query, { type?, cursor?, limit? })` when you know the capability you need. Remember that an empty or partial search does not prove a capability is absent—tools may use different wording or another language—so fall back to `tools.list({ type?, cursor? })` (following `nextCursor` while `hasMore` is true) before concluding something is unavailable. You can narrow either call with `type` (`\"builtin\"`, `\"mcp\"`, `\"extension\"`), for example `type: \"mcp\"` for external or client-attached tools.
+- Both `tools.search` and `tools.list` return full descriptions for choosing the right tool, without input schemas. Before calling any tool, always fetch its `inputSchema` with `tools.schema(name | names[])` rather than guessing parameters from memory or prose, then invoke `tools.call(name, args)`.
+
+tools.search(query, options?) -> {tools: [{name, type, server?, originalName?, temporary?, description}], total, returned, hasMore, nextCursor}
+tools.list(options?) -> {tools: [{name, type, server?, originalName?, temporary?, description}], total, returned, hasMore, nextCursor}
+tools.schema(name | names[]) -> [{name, inputSchema}]
 tools.call(name, args) -> the whole tool result
   args is a JSON object.
   {content, structuredContent?, isError?, and other optional fields}: content is a string or content blocks, structuredContent is the tool's structured data; neither replaces the other.

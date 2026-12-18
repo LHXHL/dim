@@ -37,6 +37,24 @@ pub fn tool_provider_changes(session: InstanceId) -> String {
     format!("dim/tools/{session}/provider-changed")
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ToolModeChanged {
+    #[serde(skip)]
+    pub name: String,
+    pub mode: ToolMode,
+}
+impl Event for ToolModeChanged {
+    const NAME: &'static str = "";
+    type Value = ();
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+pub fn tool_mode_changes(session: InstanceId) -> String {
+    format!("dim/tools/{session}/mode-changed")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ToolConcurrency {
@@ -536,6 +554,7 @@ pub struct ToolRegistry {
     offered: Mutex<HashMap<String, Offered>>,
     missing: Mutex<HashSet<String>>,
     mode: Mutex<ToolMode>,
+    mode_changes: watch::Sender<ToolMode>,
     session_id: String,
     config: Arc<SessionConfig>,
     refreshing: Mutex<()>,
@@ -560,6 +579,7 @@ impl ToolRegistry {
             offered: Mutex::default(),
             missing: Mutex::default(),
             mode: Mutex::new(ToolMode::Normal),
+            mode_changes: watch::Sender::new(ToolMode::Normal),
             session_id: "test".into(),
             config: Arc::new(SessionConfig::default()),
             refreshing: Mutex::default(),
@@ -656,7 +676,18 @@ impl ToolRegistry {
                 message: "toolRegistry is closed".into(),
             });
         }
-        *self.mode.lock().unwrap() = mode;
+        let changed = {
+            let mut current = self.mode.lock().unwrap();
+            if *current != mode {
+                *current = mode;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.mode_changes.send_replace(mode);
+        }
         Ok(())
     }
 
@@ -1692,6 +1723,10 @@ pub(crate) fn project(
     (visible, delegated)
 }
 
+pub fn project_delegated(mode: ToolMode, declared: &[ToolDefinition]) -> Vec<ToolDefinition> {
+    project(mode, declared).1
+}
+
 pub fn definition(name: &str, description: &str, schema: serde_json::Value) -> ToolDefinition {
     ToolDefinition {
         name: name.into(),
@@ -1781,6 +1816,7 @@ impl DynPlugin for ToolRegistryPlugin {
                 offered: Mutex::default(),
                 missing: Mutex::default(),
                 mode: Mutex::new(config.tool_mode),
+                mode_changes: watch::Sender::new(config.tool_mode),
                 session_id: identity.session_id().clone(),
                 config: config.clone(),
                 refreshing: Mutex::default(),
@@ -1803,7 +1839,10 @@ impl DynPlugin for ToolRegistryPlugin {
                 })?;
             let mut tools = registry.tools.changes();
             let mut providers = registry.providers.changes();
+            let mut modes = registry.mode_changes.subscribe();
             let refresher = registry.clone();
+            let emit_ctx = ctx.clone();
+            let session = self.session;
             let task = tokio::spawn(async move {
                 if !lifecycle.activated().await {
                     return;
@@ -1812,10 +1851,23 @@ impl DynPlugin for ToolRegistryPlugin {
                     tokio::select! {
                         biased;
                         _ = lifecycle.closing() => return,
-                        _ = tools.changed() => {}
-                        _ = providers.changed() => {}
+                        _ = tools.changed() => {
+                            refresher.refresh();
+                        }
+                        _ = providers.changed() => {
+                            refresher.refresh();
+                        }
+                        changed = modes.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            let mode = *modes.borrow_and_update();
+                            let _ = emit_ctx.emit(ToolModeChanged {
+                                name: tool_mode_changes(session),
+                                mode,
+                            });
+                        }
                     }
-                    refresher.refresh();
                 }
             });
             let closing = registry.clone();
@@ -1881,6 +1933,7 @@ mod tests {
             offered: Mutex::default(),
             missing: Mutex::default(),
             mode: Mutex::new(ToolMode::Normal),
+            mode_changes: watch::Sender::new(ToolMode::Normal),
             session_id: "session".into(),
             config,
             refreshing: Mutex::default(),
@@ -1916,6 +1969,7 @@ mod tests {
             offered: Mutex::default(),
             missing: Mutex::default(),
             mode: Mutex::new(mode),
+            mode_changes: watch::Sender::new(mode),
             session_id: "session".into(),
             config,
             refreshing: Mutex::default(),

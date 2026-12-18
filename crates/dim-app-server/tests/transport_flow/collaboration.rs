@@ -1395,7 +1395,7 @@ async fn codemode_member_keeps_entry_tool_without_expanding_profile_delegated_to
         let lead_session = agent.get_session(&lead).unwrap();
 
         let agent_only_probe = codemode_call(
-            r#"const names = tools.list().map(t => t.name).sort();
+            r#"const names = tools.list().tools.map(t => t.name).sort();
                let echoErr = null;
                try { await tools.call("echo", {text: "x"}); } catch (e) { echoErr = e.code; }
                let selfErr = null;
@@ -1439,7 +1439,7 @@ async fn codemode_member_keeps_entry_tool_without_expanding_profile_delegated_to
         );
 
         let echo_probe = codemode_call(
-            r#"const names = tools.list().map(t => t.name).sort();
+            r#"const names = tools.list().tools.map(t => t.name).sort();
                const echoed = (await tools.call("echo", {text: "ok"})).content;
                let waitErr = null;
                try { await tools.call("wait", {}); } catch (e) { waitErr = e.code; }

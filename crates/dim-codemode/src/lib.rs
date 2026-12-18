@@ -1,5 +1,6 @@
 mod branch;
 mod config;
+mod discovery;
 mod interpreter;
 mod process;
 mod session;
