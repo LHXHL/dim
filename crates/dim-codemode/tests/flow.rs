@@ -152,6 +152,18 @@ impl ToolDriver for TestTools {
             )
         });
         definitions.push(ToolDefinition {
+            risk: Some("execute_process".into()),
+            ..definition(
+                "execute",
+                "Persistent shell tool reserved for shell mode.",
+                json!({
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "additionalProperties": false
+                }),
+            )
+        });
+        definitions.push(ToolDefinition {
             risk: Some("session".into()),
             ..definition(
                 "slow",
@@ -205,6 +217,7 @@ impl ToolDriver for TestTools {
                 }]);
                 Ok(result)
             }),
+            "execute" => Box::pin(async move { Ok(ToolResult::text("executed")) }),
             "run" => Box::pin(async move { Ok(ToolResult::text("ran")) }),
             "fail" => Box::pin(async move {
                 Ok(ToolResult {
@@ -1262,7 +1275,15 @@ async fn interpreter_lists_errors_limits_and_isolation() {
 
     let listed = run_one(
         &fixture,
-        vec!["codemode", "echo", "fail", "write_effect", "slow", "blocks"],
+        vec![
+            "codemode",
+            "execute",
+            "echo",
+            "fail",
+            "write_effect",
+            "slow",
+            "blocks",
+        ],
         "return tools.list().map((tool) => tool.name);",
     )
     .await;
@@ -1273,6 +1294,16 @@ async fn interpreter_lists_errors_limits_and_isolation() {
     assert!(names.contains(&"slow".to_owned()));
     assert!(names.contains(&"blocks".to_owned()));
     assert!(!names.contains(&"codemode".to_owned()));
+    assert!(!names.contains(&"execute".to_owned()));
+
+    let shell_only = run_one(
+        &fixture,
+        vec!["codemode", "execute", "echo"],
+        r#"try { await tools.call("execute", {command: "pwd"}); } catch (error) { return error.code; }"#,
+    )
+    .await;
+    let value: serde_json::Value = serde_json::from_str(text(&shell_only)).unwrap();
+    assert_eq!(value, "not_allowed");
 
     let blocks = run_one(
         &fixture,
