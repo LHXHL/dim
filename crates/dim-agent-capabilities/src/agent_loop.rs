@@ -49,6 +49,7 @@ struct Request {
 struct Preparation {
     through: u64,
     turn_start: u64,
+    host_config: Option<crate::host_config::HostAdoption>,
     turn_id: String,
     request_id: String,
     recovery: Option<ContextPrepareData>,
@@ -56,6 +57,7 @@ struct Preparation {
     web_search: bool,
 }
 struct Turn {
+    host_config: Option<crate::host_config::HostAdoption>,
     id: String,
     opened_at: Option<u64>,
     request: Option<Request>,
@@ -72,6 +74,7 @@ impl Turn {
     fn opening(id: String) -> Self {
         Self {
             id,
+            host_config: None,
             opened_at: None,
             request: None,
             ending: false,
@@ -162,6 +165,7 @@ pub struct AgentLoop {
     claimed: Mutex<HashSet<String>>,
     prepare: Arc<PrepareModelHost>,
     binding: Arc<ToolBinding>,
+    prompt: Arc<crate::prompt::Prompt>,
     history: Arc<HistoryRenderer>,
     preparation: Arc<crate::context_preparation::ContextPreparation>,
     guide: Arc<crate::prompt_guide::GuideEntries>,
@@ -312,13 +316,15 @@ fn start_prepared(
     let Some(reservation) = crate::model_provider::TurnReservation::acquire(&provider) else {
         return Ok(None);
     };
-    let Some(events) =
-        dim_agent_runtime::core::append_at_dispatch(&owner.dispatcher, through, events)?
-    else {
+    let (written, host_config) = owner.binding.start_turn(|| {
+        dim_agent_runtime::core::append_at_dispatch(&owner.dispatcher, through, events)
+    })?;
+    let Some(events) = written else {
         return Ok(None);
     };
     reservation.bind(turn_id.clone(), model, connection);
     let mut turn = Turn::opening(turn_id);
+    turn.host_config = host_config;
     turn.request = Some(Request::preparing(request_id, None, None));
     *slot = Some(turn);
     Ok(Some(dim_agent_runtime::InputWrite {
@@ -476,9 +482,13 @@ impl AgentLoop {
             return Ok(());
         }
         let id = uuid::Uuid::new_v4().to_string();
-        *slot = Some(Turn::opening(id.clone()));
-        self.timeline
-            .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
+        let mut turn = Turn::opening(id.clone());
+        let (_, host_config) = self.binding.start_turn(|| {
+            self.timeline
+                .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())
+        })?;
+        turn.host_config = host_config;
+        *slot = Some(turn);
         Ok(())
     }
     fn end(&self, turn: &mut Turn, outcome: TurnOutcome) -> Result<()> {
@@ -1202,6 +1212,7 @@ impl AgentLoop {
             };
             if kind == "turn/start" {
                 restored = Some(Turn {
+                    host_config: None,
                     id,
                     opened_at: Some(
                         sequence
@@ -1478,6 +1489,7 @@ impl AgentLoop {
             let Preparation {
                 mut through,
                 turn_start,
+                host_config,
                 turn_id,
                 request_id,
                 recovery,
@@ -1486,6 +1498,14 @@ impl AgentLoop {
             } = preparation;
             let previous = owner.projection.lock().unwrap().take();
             let work = AssertUnwindSafe(async {
+                #[cfg(feature = "testing")]
+                crate::prompt::testing::preparing(&owner.session_id,&owner.branch).await;
+                if let Some(snapshot) = host_config {
+                    owner
+                        .binding
+                        .adopt_host(&owner.prompt, &owner.timeline, snapshot, &cancel)
+                        .await?;
+                }
                 let tool_mode = owner.binding.effective_mode();
                 through = through.max(owner.timeline.sequence());
                 if let Some(mut source) = recovery {
@@ -2007,6 +2027,7 @@ impl AgentLoop {
                 }
                 request.preparation = Some(self.start_preparation(Preparation {
                     through: event.sequence,
+                    host_config: turn.host_config.clone(),
                     turn_start: turn.opened_at.expect("only open turns prepare requests"),
                     turn_id: turn.id.clone(),
                     request_id: request.id.clone(),
@@ -2177,6 +2198,7 @@ pub struct LoopPlugin {
     dispatcher: Key<Dispatcher>,
     prepare: Key<PrepareModelHost>,
     binding: Key<ToolBinding>,
+    prompt: Key<crate::prompt::Prompt>,
     history: Key<HistoryRenderer>,
     preparation: Key<crate::context_preparation::ContextPreparation>,
     context: Key<ContextModelHost>,
@@ -2194,6 +2216,7 @@ impl LoopPlugin {
             dispatcher: names.key()?,
             prepare: names.key()?,
             binding: names.key()?,
+            prompt: names.key()?,
             history: names.key()?,
             preparation: rutis::host::Key::of()
                 .instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
@@ -2223,6 +2246,7 @@ impl DynPlugin for LoopPlugin {
             self.dispatcher.erase(),
             self.prepare.erase(),
             self.binding.erase(),
+            self.prompt.erase(),
             self.history.erase(),
             self.preparation.erase(),
             self.context.erase(),
@@ -2255,6 +2279,7 @@ impl DynPlugin for LoopPlugin {
                 claimed: Mutex::new(HashSet::new()),
                 prepare,
                 binding,
+                prompt: ctx.require_at(&self.prompt)?,
                 history,
                 preparation: ctx.require_at(&self.preparation)?,
                 guide,

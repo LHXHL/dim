@@ -1,5 +1,5 @@
 use dim_agent_runtime::{Names, Registrations};
-use dim_agent_types::{SystemPrompt, SystemPromptPart};
+use dim_agent_types::{SystemPrompt, SystemPromptPart, ToolDefinition};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::sync::{Arc, Mutex};
@@ -99,6 +99,8 @@ pub struct GuideComposeRequest {
 }
 
 struct GuideRegistration {
+    required: Vec<String>,
+    initial: bool,
     scope: GuideScope,
     entry: GuideEntry,
 }
@@ -119,53 +121,37 @@ impl GuideEntries {
         }
     }
 
-    fn compose_text(&self, branch: &str) -> String {
-        let mut in_force = self.entries.all();
-        in_force.retain(|registration| match &registration.value.scope {
-            GuideScope::Session => true,
-            GuideScope::Branch(id) => id == branch,
-        });
-        in_force.sort_by(|a, b| {
-            a.value
-                .entry
-                .order
-                .cmp(&b.value.entry.order)
-                .then_with(|| a.value.entry.markers[0].cmp(&b.value.entry.markers[0]))
-        });
-        let mut parts: Vec<&str> = FRAME_HEAD.to_vec();
-        parts.extend(
-            in_force
-                .iter()
-                .map(|registration| registration.value.entry.text.as_str()),
-        );
-        parts.extend(FRAME_TAIL);
-        parts.join("\n\n")
+    pub fn register_for_tools(
+        guide: &Self,
+        ctx: &Ctx,
+        entry: GuideEntry,
+        required: &[&str],
+        initial: bool,
+    ) -> Result<(), GuideEntryError> {
+        guide.insert(
+            ctx,
+            GuideScope::Session,
+            entry,
+            required.iter().map(|name| (*name).to_owned()).collect(),
+            initial,
+        )
     }
 
-    fn compose_over(&self, branch: &str, base: Option<SystemPrompt>) -> SystemPrompt {
-        let guide = self.compose_text(branch);
-        match base {
-            None => SystemPrompt::Text(guide),
-            Some(SystemPrompt::Text(text)) if text.is_empty() => SystemPrompt::Text(guide),
-            Some(SystemPrompt::Text(text)) => SystemPrompt::Text(format!("{text}\n\n{guide}")),
-            Some(SystemPrompt::Parts(mut parts)) => {
-                parts.push(SystemPromptPart::Text {
-                    text: guide,
-                    cache_control: None,
-                });
-                SystemPrompt::Parts(parts)
-            }
-        }
+    pub(crate) fn compose_for_tools(
+        guide: &Self,
+        request: GuideComposeRequest,
+        tools: Option<&[ToolDefinition]>,
+    ) -> SystemPrompt {
+        guide.compose_over(&request.branch, request.base, tools)
     }
-}
 
-#[rutis::service]
-impl GuideEntries {
-    pub fn register(
+    fn insert(
         &self,
         ctx: &Ctx,
         scope: GuideScope,
         entry: GuideEntry,
+        required: Vec<String>,
+        initial: bool,
     ) -> Result<(), GuideEntryError> {
         if self.closed.is_cancelled() {
             return Err(GuideEntryError::Closed {
@@ -215,15 +201,89 @@ impl GuideEntries {
         }
         let name = format!("{}|{first}", scope_name(&scope));
         self.entries
-            .register(ctx, name, GuideRegistration { scope, entry })
+            .register(
+                ctx,
+                name,
+                GuideRegistration {
+                    scope,
+                    entry,
+                    required,
+                    initial,
+                },
+            )
             .map(|_| ())
             .map_err(|error| GuideEntryError::Closed {
                 message: error.to_string(),
             })
     }
 
+    fn compose_text(&self, branch: &str, tools: Option<&[ToolDefinition]>) -> String {
+        let mut in_force = self.entries.all();
+        in_force.retain(|registration| match &registration.value.scope {
+            GuideScope::Session => true,
+            GuideScope::Branch(id) => id == branch,
+        });
+        in_force.retain(|registration| {
+            let guide = &registration.value;
+            tools.map_or(guide.initial, |tools| {
+                guide
+                    .required
+                    .iter()
+                    .all(|name| tools.iter().any(|tool| tool.name == *name))
+            })
+        });
+        in_force.sort_by(|a, b| {
+            a.value
+                .entry
+                .order
+                .cmp(&b.value.entry.order)
+                .then_with(|| a.value.entry.markers[0].cmp(&b.value.entry.markers[0]))
+        });
+        let mut parts: Vec<&str> = FRAME_HEAD.to_vec();
+        parts.extend(
+            in_force
+                .iter()
+                .map(|registration| registration.value.entry.text.as_str()),
+        );
+        parts.extend(FRAME_TAIL);
+        parts.join("\n\n")
+    }
+
+    fn compose_over(
+        &self,
+        branch: &str,
+        base: Option<SystemPrompt>,
+        tools: Option<&[ToolDefinition]>,
+    ) -> SystemPrompt {
+        let guide = self.compose_text(branch, tools);
+        match base {
+            None => SystemPrompt::Text(guide),
+            Some(SystemPrompt::Text(text)) if text.is_empty() => SystemPrompt::Text(guide),
+            Some(SystemPrompt::Text(text)) => SystemPrompt::Text(format!("{text}\n\n{guide}")),
+            Some(SystemPrompt::Parts(mut parts)) => {
+                parts.push(SystemPromptPart::Text {
+                    text: guide,
+                    cache_control: None,
+                });
+                SystemPrompt::Parts(parts)
+            }
+        }
+    }
+}
+
+#[rutis::service]
+impl GuideEntries {
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        scope: GuideScope,
+        entry: GuideEntry,
+    ) -> Result<(), GuideEntryError> {
+        self.insert(ctx, scope, entry, Vec::new(), true)
+    }
+
     pub fn compose(&self, request: GuideComposeRequest) -> SystemPrompt {
-        self.compose_over(&request.branch, request.base)
+        self.compose_over(&request.branch, request.base, None)
     }
 
     pub async fn observe(
@@ -242,7 +302,7 @@ impl GuideEntries {
                 return Ok(());
             }
             let _ = changes.borrow_and_update();
-            let system = self.compose_over(&request.branch, request.base.clone());
+            let system = self.compose_over(&request.branch, request.base.clone(), None);
             let delivery = callback(system);
             tokio::select! {
                 biased;

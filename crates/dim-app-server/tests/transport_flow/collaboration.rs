@@ -10855,3 +10855,108 @@ async fn a_client_cancel_on_a_closing_member_branch_reports_member_closed() {
     let _ = server.join().await;
     std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_config_routes_member_approval_from_the_delegating_branch() {
+    use dim_agent_capabilities::host_config::{get, update};
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (server, agent) = approval_team(runs.clone(), ServerConfig::default()).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":std::env::temp_dir(),
+                "tools":["agent","echo","danger"],
+                "permissionPolicy":{"preset":"workspace-write","allowedTools":["agent"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let leader = agent.get_session(id).unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let delegate = || {
+        tool(json!({"action":"request",
+            "profile":{"name":"review-worker","description":"approval fixture",
+                       "systemPrompt":"work","tools":["agent","danger"]},
+            "prompt":"tool:danger {\"command\":\"cargo test\"}"
+        }))
+    };
+    let enabled = update(
+        &leader,
+        get(&leader).unwrap(),
+        0,
+        Some(
+            [
+                "agent",
+                "echo",
+                "danger",
+                "member_approval_allow",
+                "member_approval_reject",
+            ]
+            .map(String::from)
+            .to_vec(),
+        ),
+        None,
+    )
+    .await
+    .unwrap();
+    say(&mut client, id, delegate(), "queue").await;
+    let request = client.notice("approval.request").await;
+    assert_eq!(request["params"]["call"]["name"], "member_approval_allow");
+    let has_guide = |timeline: &[Arc<dim_agent_types::AgentEvent>]| {
+        timeline
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::ContextConfigured(data) => Some(
+                    serde_json::to_string(&data.system)
+                        .unwrap()
+                        .contains("<dim-agent-approval>:"),
+                ),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(has_guide(&events(&leader).await));
+    let version = enabled.version;
+    update(
+        &leader,
+        enabled,
+        version,
+        Some(vec!["agent".into(), "echo".into(), "danger".into()]),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({"sessionId":id,"branchId":"main",
+        "requestId":request["params"]["requestId"],"decision":"allow"}),
+            )
+            .await,
+    );
+    returned(&mut client, id, &leader, 1).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    say(&mut client, id, delegate(), "queue").await;
+    returned(&mut client, id, &leader, 2).await;
+    idle(&mut client, id).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    let timeline = events(&leader).await;
+    assert!(!has_guide(&timeline));
+    let forwarded = timeline.iter().filter(|event| match &event.kind {
+        EventKind::InputMessage(input) => input
+            .submission_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("collaboration-approval:")),
+        _ => false,
+    });
+    assert_eq!(forwarded.count(), 1);
+    let socket = server.unix_path.clone().unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+}

@@ -2794,3 +2794,143 @@ async fn node_dim_account_search_matches_native_results_and_errors() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_config_adds_and_removes_search_without_replacing_its_provider() {
+    use dim_agent_capabilities::host_config::{get, update};
+    disable_system_proxy();
+    let home = private_temp_dir("dh-");
+    let (base, stop, http) = brave_fixture().await;
+    let (server, mut requests, _) = super::session_typescript::start(ServerConfig {
+        product_home: Some(home.path().to_owned()),
+        target_home: Some(home.path().join("rust")),
+        ..Default::default()
+    })
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    provider_ready(&mut client).await;
+    configure(
+        &mut client,
+        json!({"searchService":{
+            "kind":"brave","endpoint":format!("{base}/search"),"apiKey":uuid::Uuid::new_v4().to_string()
+        }}),
+    )
+    .await;
+    let id = create_with_tools(&mut client, Some(json!(["web_fetch"]))).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let first = text_turn(&mut client, &id, &mut requests, "before").await;
+    assert!(!first.iter().any(|name| name == "web_search"));
+    let enabled = update(
+        &session,
+        get(&session).unwrap(),
+        0,
+        Some(vec!["web_search".into()]),
+        None,
+    )
+    .await
+    .unwrap();
+    let (names, result) = tool_turn(
+        &mut client,
+        &session,
+        &id,
+        &mut requests,
+        "web_search",
+        json!({"query":"mounted"}),
+    )
+    .await;
+    assert!(names.iter().any(|name| name == "web_search"));
+    assert!(!names.iter().any(|name| name == "web_fetch"));
+    assert!(text(&result).contains("https://example.com/"), "{result:?}");
+    let version = enabled.version;
+    update(&session, enabled, version, Some(vec![]), None)
+        .await
+        .unwrap();
+    let last = text_turn(&mut client, &id, &mut requests, "after").await;
+    assert!(!last.iter().any(|name| name == "web_search"));
+    stop.cancel();
+    http.await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_config_activates_signed_in_search_on_the_first_selected_turn() {
+    use dim_agent_capabilities::host_config::{get, update};
+    disable_system_proxy();
+    let home = private_temp_dir("dh-");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let config = ServerConfig {
+        product_home: Some(home.path().into()),
+        target_home: Some(home.path().join("rust")),
+        managed_provider: Some(ManagedProviderRow(Arc::new(move |builtins, _| {
+            let observed = observed.clone();
+            builtins
+                .builtins
+                .register::<Value, _, _>("SearchProviderFixture", move |_| {
+                    Ok(
+                        SearchProviderPlugin::new(watch::Sender::new(Some(true)), observed.clone())
+                            .observing(observed.clone()),
+                    )
+                });
+            "SearchProviderFixture".to_owned()
+        }))),
+        ..Default::default()
+    };
+    let (server, mut requests, _) = super::session_typescript::start(config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    provider_ready(&mut client).await;
+    let id = create_with_tools(&mut client, Some(json!(["web_fetch"]))).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let before = text_turn(&mut client, &id, &mut requests, "before").await;
+    assert!(before.iter().any(|name| name == "web_fetch"));
+    assert!(!before.iter().any(|name| name == "web_search"));
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    let enabled = update(
+        &session,
+        get(&session).unwrap(),
+        0,
+        Some(vec!["web_search".into()]),
+        None,
+    )
+    .await
+    .unwrap();
+    let (names, hit) = tool_turn(
+        &mut client,
+        &session,
+        &id,
+        &mut requests,
+        "web_search",
+        json!({"query":"selected"}),
+    )
+    .await;
+    assert!(reads.load(Ordering::SeqCst) > 0);
+    assert!(names.iter().any(|name| name == "web_search"));
+    assert_ne!(hit.is_error, Some(true), "{hit:?}");
+    assert!(text(&hit).contains("Managed selected"), "{hit:?}");
+    let version = enabled.version;
+    update(
+        &session,
+        enabled,
+        version,
+        Some(vec!["web_fetch".into()]),
+        None,
+    )
+    .await
+    .unwrap();
+    let (names, rejected) = tool_turn(
+        &mut client,
+        &session,
+        &id,
+        &mut requests,
+        "web_search",
+        json!({"query":"removed"}),
+    )
+    .await;
+    assert!(!names.iter().any(|name| name == "web_search"));
+    assert_eq!(rejected.is_error, Some(true), "{rejected:?}");
+    assert!(text(&rejected).contains("Unknown tool"), "{rejected:?}");
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

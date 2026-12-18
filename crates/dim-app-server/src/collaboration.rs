@@ -1091,6 +1091,7 @@ struct Request {
     carrying_out: bool,
     leader_reason: Option<String>,
     approvals_open: bool,
+    approval_tools: bool,
     settle: Option<CollaborationOutcome>,
     done: watch::Sender<bool>,
 }
@@ -1182,7 +1183,7 @@ impl CollaborationSession {
             delegation_id: request.op.clone(),
             agent_id: request.agent_id.clone(),
             interactive: self.interactive,
-            approval_tools: self.approval_tools,
+            approval_tools: request.approval_tools,
         })
     }
 }
@@ -1857,10 +1858,7 @@ impl CollaborationSession {
         request: bool,
     ) {
         let adopted = match &event.kind {
-            EventKind::CollaborationRequest(CollaborationRequestData {
-                target: CollaborationTarget::Agent { .. } | CollaborationTarget::Temporary { .. },
-                ..
-            }) => self.adopted_model(branch_id),
+            EventKind::CollaborationRequest(_) => self.adopted_configuration(branch_id),
             _ => None,
         };
         let permission = match &event.kind {
@@ -2044,14 +2042,20 @@ impl CollaborationSession {
         }
     }
 
-    fn adopted_model(&self, branch_id: &str) -> Option<ModelSelection> {
+    fn adopted_configuration(
+        &self,
+        branch_id: &str,
+    ) -> Option<dim_agent_types::ModelConfiguration> {
         let (_, session) = self.collaboration.index.session(&self.session_id)?;
-        let adopted = session
+        session
             .line(branch_id)
             .map(|owner| owner.get::<PromptSnapshot>())
             .ok()??
-            .configuration?;
-        Some(ModelSelection {
+            .configuration
+    }
+
+    fn adopted_model(adopted: dim_agent_types::ModelConfiguration) -> ModelSelection {
+        ModelSelection {
             provider_id: adopted.provider_id,
             model_id: adopted.model_id,
             capability_snapshot: adopted.capability_snapshot,
@@ -2067,7 +2071,7 @@ impl CollaborationSession {
                 agent_id: None,
                 extensions: metadata.extensions,
             }),
-        })
+        }
     }
 
     async fn deliver(
@@ -2075,7 +2079,7 @@ impl CollaborationSession {
         branch_id: &str,
         event: &AgentEvent,
         cancel: CollaborationCancelOutcome,
-        adopted: Option<ModelSelection>,
+        adopted: Option<dim_agent_types::ModelConfiguration>,
         permission: Option<PermissionPolicy>,
     ) -> Result<CollaborationDelivery, Failure> {
         let delivered = |peer: &Peer, input: Option<String>, outcome| CollaborationDelivery::Ok {
@@ -2213,10 +2217,19 @@ impl CollaborationSession {
         branch_id: &str,
         event: &AgentEvent,
         data: &CollaborationRequestData,
-        adopted: Option<ModelSelection>,
+        adopted: Option<dim_agent_types::ModelConfiguration>,
         permission: Option<PermissionPolicy>,
     ) -> Result<CollaborationDelivery, Failure> {
         let sender = self.sender()?;
+        let approval_tools = adopted
+            .as_ref()
+            .and_then(|config| config.tools.as_ref())
+            .map_or(self.approval_tools, |tools| {
+                [MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_REJECT]
+                    .into_iter()
+                    .all(|name| tools.iter().any(|tool| tool.name == name))
+            });
+        let adopted = adopted.map(Self::adopted_model);
         let (peer, new) = match &data.target {
             CollaborationTarget::Agent { agent_id } => (
                 self.collaboration
@@ -2328,6 +2341,7 @@ impl CollaborationSession {
                         carrying_out: false,
                         leader_reason: None,
                         approvals_open: true,
+                        approval_tools,
                         settle: None,
                         done: watch::channel(false).0,
                     },

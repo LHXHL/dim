@@ -6645,3 +6645,101 @@ async fn multi_step_turn_invalidates_incremental_fold_after_automatic_compaction
         .unwrap();
     agent.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_root_binding_restart_recovers_a_pending_update_in_the_same_registry() {
+    use dim_agent_capabilities::{
+        host_config::{UpdateError, get, update},
+        prompt::testing::hold_host_restore,
+        tool_registry::ToolRegistry,
+    };
+    tokio::time::timeout(FLOW_GUARD, async {
+        let (publication, mut events) =
+            tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        let publisher = tokio::spawn(async move {
+            let mut hold = Some((entered, resume));
+            while let Some((batch, publish, result)) = events.recv().await {
+                if batch
+                    .iter()
+                    .any(|stored| stored.event.kind.key() == "host-config/updated")
+                    && let Some((entered, resume)) = hold.take()
+                {
+                    entered.send(()).unwrap();
+                    resume.await.unwrap();
+                }
+                publish(result);
+            }
+        });
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install(&mut builder);
+        defaults::mock_hosts(&mut builder);
+        builder.timeline_store(TimelineStoreBinding::new(Arc::new(CountContextReads {
+            publication: Some(publication),
+            ..Default::default()
+        })));
+        let host = MinimalHost::start(&builder).await.unwrap();
+        let session = host
+            .create_session(SessionConfig::default(), Default::default())
+            .await
+            .unwrap();
+        let registry = || session.session_service::<ToolRegistry>().unwrap();
+        let initial_registry = registry();
+        let initial = get(&session).unwrap();
+        let first = update(
+            &session,
+            initial.clone(),
+            0,
+            Some(vec!["echo".into()]),
+            None,
+        );
+        tokio::pin!(first);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        waiting.await.unwrap();
+        let mut held = hold_host_restore(session.id(), "main");
+        let during = async {
+            while get(&session).is_ok() {
+                tokio::task::yield_now().await;
+            }
+            release.send(()).unwrap();
+            assert!(matches!(first.await, Err(UpdateError::Runtime(_))));
+            held.arrived().await;
+            assert!(Arc::ptr_eq(&initial_registry, &registry()));
+            assert!(matches!(get(&session), Err(AgentError::Reloading(_))));
+            let refused = update(&session, initial, 0, Some(vec![]), None).await;
+            assert!(matches!(refused, Err(UpdateError::Runtime(_))));
+            held.release();
+        };
+        let (restart, ()) = tokio::join!(host.loader().restart("ToolExecution"), during);
+        restart.unwrap();
+        let restored = loop {
+            if let Ok(state) = get(&session) {
+                break state;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(Arc::ptr_eq(&initial_registry, &registry()));
+        let version = restored.version;
+        assert!(version > 0);
+        assert_eq!(restored.settings.tools.as_ref().unwrap(), &["echo"]);
+        let next = update(&session, restored, version, Some(vec![]), None)
+            .await
+            .unwrap();
+        assert!(next.version > version);
+        assert_eq!(get(&session).unwrap().version, next.version);
+        let history = chain_events(&session, "main", ..).await.unwrap();
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| event.kind.key() == "host-config/updated")
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            [version, next.version]
+        );
+        host.close().await.unwrap();
+        publisher.abort();
+    })
+    .await
+    .expect("root binding reload and the next update must complete");
+}

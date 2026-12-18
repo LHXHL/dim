@@ -1103,8 +1103,9 @@ impl Connection {
                 dim_agent_types::BRANCH_TITLE_LIMIT
             )));
         }
-        if !session
-            .config()
+        if !dim_agent_capabilities::host_config::get(&session)
+            .map_err(RpcError::from)?
+            .settings
             .tools
             .as_ref()
             .is_none_or(|tools| tools.iter().any(|name| name == "branch"))

@@ -165,6 +165,8 @@ mod agents;
 
 #[path = "transport_flow/agent_get.rs"]
 mod agent_get;
+#[path = "transport_flow/host_config.rs"]
+mod host_config;
 
 #[path = "transport_flow/collaboration.rs"]
 mod collaboration;

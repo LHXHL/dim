@@ -5,6 +5,7 @@ pub mod testing;
 use crate::{
     context_block,
     context_preparation::{ConfigurationPublisher, ToolSetAdoption},
+    host_config::HostAdoption,
     prompt_guide::{GuideComposeRequest, GuideEntries},
     prompt_sources::{PromptLoadError, PromptSources},
     prompt_state::PromptSnapshot,
@@ -68,6 +69,7 @@ enum Adoption {
     Guide,
     Tools {
         tools: ToolSetAdoption,
+        host: Option<HostAdoption>,
         cancel: CancellationToken,
         reply: oneshot::Sender<Result<ToolAdoptOutcome>>,
     },
@@ -439,12 +441,14 @@ impl Prompt {
     async fn adopt_tools_inner(
         &self,
         tools: ToolSetAdoption,
+        host: Option<HostAdoption>,
         cancel: CancellationToken,
     ) -> Result<ToolAdoptOutcome> {
         let (reply, result) = oneshot::channel();
         self.adoption
             .send(Adoption::Tools {
                 tools,
+                host,
                 cancel,
                 reply,
             })
@@ -457,19 +461,40 @@ impl Prompt {
     async fn publish_tools(
         &self,
         tools: ToolSetAdoption,
+        host: Option<HostAdoption>,
         cancel: &CancellationToken,
     ) -> Result<ToolAdoptOutcome> {
         if cancel.is_cancelled() {
             return Ok(ToolAdoptOutcome::Superseded);
         }
-        self.advance(self.timeline.sequence()).await?;
+        let through = self.timeline.sequence();
+        self.advance(through).await?;
+        let (changes, model) = if let Some(host) = &host {
+            let config = &host.config;
+            let split_root = host.split_creation
+                && recovery::root_uses_creation_profile(&self.timeline, through, config).await?;
+            let current = self.projection.lock().unwrap();
+            (
+                host.snapshot
+                    .changes(config, &current.snapshot, split_root)?,
+                current
+                    .configuration
+                    .is_none()
+                    .then(|| config.model.clone()),
+            )
+        } else {
+            (Vec::new(), None)
+        };
         let published = self
             .adopt(
-                Vec::new(),
-                None,
+                changes,
+                model,
                 Some(tools),
                 |_, _| Vec::new(),
-                |drafts| {
+                |mut drafts| {
+                    if let Some(host) = &host {
+                        drafts.push(host.mount.draft());
+                    }
                     if cancel.is_cancelled() {
                         Err(AgentError::Cancelled("tool adoption superseded".into()))
                     } else {
@@ -1160,15 +1185,17 @@ impl DynPlugin for PromptPlugin {
                         Some(Adoption::Guide) => owner.adopt_guide().await,
                         Some(Adoption::Tools {
                             tools,
+                            host,
                             cancel,
                             reply,
                         }) => {
-                            let result = AssertUnwindSafe(owner.publish_tools(tools, &cancel))
-                                .catch_unwind()
-                                .await
-                                .unwrap_or_else(|panic| {
-                                    Err(AgentError::fault("Prompt", panic_message(panic)))
-                                });
+                            let result =
+                                AssertUnwindSafe(owner.publish_tools(tools, host, &cancel))
+                                    .catch_unwind()
+                                    .await
+                                    .unwrap_or_else(|panic| {
+                                        Err(AgentError::fault("Prompt", panic_message(panic)))
+                                    });
                             let _ = reply.send(result.clone());
                             result.map(|_| ())
                         }
@@ -1553,9 +1580,10 @@ fn scope_text(scope: &PromptScope) -> String {
 pub(crate) fn adopt_tools<'a>(
     prompt: &'a Prompt,
     tools: ToolSetAdoption,
+    host: Option<HostAdoption>,
     cancel: CancellationToken,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolAdoptOutcome>> + Send + 'a>> {
-    Box::pin(prompt.adopt_tools_inner(tools, cancel))
+    Box::pin(prompt.adopt_tools_inner(tools, host, cancel))
 }
 
 pub async fn initial_completion(prompt: &Prompt) -> Result<()> {

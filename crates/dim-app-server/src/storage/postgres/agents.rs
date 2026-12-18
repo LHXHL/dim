@@ -2,7 +2,9 @@ use super::{PostgresStorage, db_error};
 use crate::{
     agent_records::{AgentRecord, SessionOwner, UnfinishedOwned},
     protocol::PROTOCOL_VERSION,
-    storage::{LaunchKeyInput, LaunchKeyRecord, SessionStore, timeline::SessionBackend},
+    storage::{
+        LaunchKeyInput, LaunchKeyLookup, LaunchKeyRecord, SessionStore, timeline::SessionBackend,
+    },
 };
 use dim_agent_runtime::{AgentError, Result};
 use dim_agent_types::AgentProfile;
@@ -272,15 +274,26 @@ impl SessionStore {
         }
     }
 
-    pub(crate) async fn launch_key(&self, launch_id: String) -> Result<Option<LaunchKeyRecord>> {
+    pub(crate) async fn launch_key(
+        &self,
+        lookup: LaunchKeyLookup,
+    ) -> Result<Option<LaunchKeyRecord>> {
         let db = match &self.backend {
-            SessionBackend::Sqlite(store) => return store.db.launch_key(launch_id).await,
+            SessionBackend::Sqlite(store) => return store.db.launch_key(lookup).await,
             SessionBackend::Postgres(store) => &store.db,
+        };
+        let (query, id) = match lookup {
+            LaunchKeyLookup::Launch(id) => (LAUNCH_KEY, id),
+            LaunchKeyLookup::PublishedSession(id) => (
+                "SELECT launch_id, fingerprint, session_id, policy, worktree, published, created_at_ms \
+                 FROM session_launch_keys WHERE session_id=$1 AND published",
+                id,
+            ),
         };
         Ok(db
             .client()
             .await?
-            .query_opt(LAUNCH_KEY, &[&launch_id])
+            .query_opt(query, &[&id])
             .await
             .map_err(db_error)?
             .map(launch_record))

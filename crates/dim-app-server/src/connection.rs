@@ -32,6 +32,7 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
 };
 mod attention;
+mod host_config;
 mod mcp;
 mod subscription;
 mod tree;
@@ -1605,6 +1606,8 @@ impl Connection {
             Call::ApprovalRespond(p) => (Some(&p.session_id), Some(&p.branch_id)),
             Call::PermissionGet(p) | Call::SessionSkills(p) => (Some(&p.session_id), None),
             Call::PromptRefresh(p) => (Some(&p.session_id), None),
+            Call::HostConfigGet(p) => (Some(&p.session_id), None),
+            Call::HostConfigUpdate(p) => (Some(&p.session_id), None),
             Call::PermissionUpdate(p) => (Some(&p.session_id), None),
             Call::ExecStop(p) => (Some(&p.session_id), None),
             Call::ModelUpdate(p) => (Some(&p.session_id), None),
@@ -1925,6 +1928,12 @@ impl Connection {
                     duration_ms = started.elapsed().as_millis() as u64,
                 );
                 Reply::McpAppCall(outcome.map_err(mcp::app_error)?)
+            }
+            Call::HostConfigGet(_) => {
+                Reply::HostConfig(host_config::get(&rpc.index, session).await?)
+            }
+            Call::HostConfigUpdate(p) => {
+                Reply::HostConfig(host_config::update(&rpc.index, session, p).await?)
             }
             Call::PermissionGet(p) => {
                 let state = session
@@ -2483,12 +2492,10 @@ impl Connection {
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;
         }
-        if let Some(prompt) = params.append_system_prompt {
-            if !config.system_prompt.is_empty() {
-                config.system_prompt.push_str("\n\n");
-            }
-            config.system_prompt.push_str(&prompt);
-        }
+        let creation = dim_agent_capabilities::host_config::Creation::capture(
+            &mut config.system_prompt,
+            params.append_system_prompt.as_deref(),
+        );
         if let Some(tools) = params.tools {
             config.tools = Some(tools);
         }
@@ -2604,7 +2611,14 @@ impl Connection {
                             origin,
                             worktree,
                             launch_input.clone(),
-                            |_| Box::pin(async { Ok(()) }),
+                            move |session| {
+                                Box::pin(async move {
+                                    creation
+                                        .record(&session)
+                                        .await
+                                        .map_err(crate::agents::CreateSessionError::Agent)
+                                })
+                            },
                         )
                         .await
                     {
@@ -2785,6 +2799,10 @@ impl Connection {
                 Box::pin(async move {
                     let _source = source;
                     let _admission = startup_admission;
+                    creation
+                        .record(&session)
+                        .await
+                        .map_err(crate::agents::CreateSessionError::Agent)?;
                     if retain {
                         let provider = provider.ok_or_else(|| {
                             crate::agents::CreateSessionError::Rpc(RpcError::reloading())
@@ -4066,6 +4084,8 @@ impl RpcService {
             Call::ApprovalRespond(p) => Some(&p.session_id),
             Call::PermissionGet(p) | Call::SessionSkills(p) => Some(&p.session_id),
             Call::PromptRefresh(p) => Some(&p.session_id),
+            Call::HostConfigGet(p) => Some(&p.session_id),
+            Call::HostConfigUpdate(p) => Some(&p.session_id),
             Call::PermissionUpdate(p) => Some(&p.session_id),
             Call::ExecStop(p) => Some(&p.session_id),
             Call::ModelUpdate(p) => Some(&p.session_id),

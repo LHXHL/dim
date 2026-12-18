@@ -3,7 +3,7 @@ use crate::{
     ProcessActivity, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::Settings,
-    storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore},
+    storage::{LaunchKeyInput, LaunchKeyLookup, LaunchKeyRecord, PreparedWorktree, SessionStore},
     worktrees::{
         CreateError as WorktreeCreateError, CreatedWorktreeReply, ManagedWorktrees, WorktreeError,
     },
@@ -2172,7 +2172,7 @@ impl AgentIndex {
             .records
             .as_ref()
             .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
-        store.launch_key(launch_id).await
+        store.launch_key(LaunchKeyLookup::Launch(launch_id)).await
     }
 
     pub(crate) async fn reserve_launch_key(
@@ -2689,12 +2689,13 @@ impl AgentIndex {
                 AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
             );
         }
-        let checked =
-            async { fork::validate_cut(&self.line(source, ROOT_BRANCH_ID)?, at).await }.await;
+        let root = self.line(source, ROOT_BRANCH_ID)?;
+        let checked = fork::validate_cut(&root, at).await;
         if session.is_closing() {
             return Err(AgentError::Closed(source.into()).into());
         }
         checked?;
+        let missing = fork::missing_creation(&root, at).await?;
         let version = self
             .version_of(source)
             .ok_or_else(|| AgentError::Closed(source.into()))?;
@@ -2740,6 +2741,7 @@ impl AgentIndex {
                 .map_err(|error| AgentError::Storage(format!("the fork configuration: {error}")))?;
         }
         let source = source.to_owned();
+        let timeline = store.timeline_store();
         let (id, options, ownership) = self.prepared(
             local_project_cwd(&config),
             &usage.host.agent_id,
@@ -2747,7 +2749,20 @@ impl AgentIndex {
                 Box::pin(async move { store.fork_session(&source, &fork, at, &record).await })
             },
         );
-        let creation = usage.host.agent.create_session(config, options);
+        let creation = async {
+            let fork = usage.host.agent.create_session(config, options).await?;
+            if let Some(boundary) = missing
+                && let Err(error) = boundary.record(&fork).await
+            {
+                use dim_agent_runtime::TimelineStore;
+                if let Err(close) = fork.close().await {
+                    tracing::error!(%close, session_id = %id, "Fork cleanup failed");
+                }
+                timeline.rollback_session(&id).await?;
+                return Err(error);
+            }
+            Ok(fork)
+        };
         let fork = self
             .admit(&id, &usage.host.agent_id, version, creation, ownership)
             .await?;

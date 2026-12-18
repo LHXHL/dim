@@ -56,6 +56,11 @@ pub use sqlite::{
     DatabaseLease, FORMAT as STORE_FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, SqliteStorage,
     SqliteStoragePlugin, StorageReport, Vacuumed, vacuum_store,
 };
+pub(crate) enum LaunchKeyLookup {
+    Launch(String),
+    PublishedSession(String),
+}
+
 pub(crate) use sqlite::{
     ImportUser, LaunchKeyInput, LaunchKeyRecord, ReplaceUser, UserDecision, UserDocument,
     UserWriteError,

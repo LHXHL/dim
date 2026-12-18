@@ -113,6 +113,39 @@ async fn last(timeline: &Timeline, mut query: TimelineQuery) -> Result<Option<Ve
     Ok(rows.pop().map(|row| row.values))
 }
 
+pub(super) async fn root_uses_creation_profile(
+    timeline: &Timeline,
+    through: u64,
+    config: &SessionConfig,
+) -> Result<bool> {
+    let mut query = request(
+        TimelineQueryScope::Chain,
+        through,
+        &["context/configured"],
+        &["data.settings.metadata.agentId"],
+    );
+    query.query.filter = Some(QueryFilter::And {
+        conditions: vec![
+            query.query.filter.take().unwrap(),
+            eq("position.branch_id", json!(ROOT_BRANCH_ID)),
+        ],
+    });
+    let Some(row) = last(timeline, query).await? else {
+        return Ok(true);
+    };
+    let [profile] = <[_; 1]>::try_from(row).expect("root profile");
+    let profile: Option<String> = match profile {
+        QueryValue::Missing => None,
+        value => Some(decode(value)?),
+    };
+    Ok(profile.as_ref()
+        == config
+            .model
+            .metadata
+            .as_ref()
+            .and_then(|model| model.agent_id.as_ref()))
+}
+
 async fn source_kind(
     timeline: &Timeline,
     scope: TimelineQueryScope,

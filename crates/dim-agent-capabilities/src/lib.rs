@@ -55,6 +55,7 @@ pub mod timestamp;
 pub mod tool_binding;
 pub mod tool_executor;
 pub mod tool_registry;
+pub use tool_registry::host_config;
 pub mod toolchain;
 pub mod wait;
 pub mod workspace_tools;

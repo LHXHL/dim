@@ -465,14 +465,19 @@ async fn node_branch_typescript_writes_and_follows_extension_events() {
     let session = agent.get_session(&id).unwrap();
     let local = branch_events(&session, "main", ..).await.unwrap();
     let written = extensions(&local);
-    assert_eq!(written.len(), 1, "{written:?}");
+    let [boundary, fixture] = written.as_slice() else {
+        panic!("expected two extension events, got {written:?}");
+    };
+    assert_eq!(boundary.key(), "host-config/created");
+    assert_eq!(boundary.data(), &json!({"appendBytes": null}));
+    assert_eq!(fixture.key(), "fixture/turn-seen");
     assert_eq!(
-        (written[0].domain(), written[0].name()),
+        (written[1].domain(), written[1].name()),
         ("fixture", "turn-seen")
     );
-    let close = written[0].data()["close"].as_str().unwrap();
+    let close = written[1].data()["close"].as_str().unwrap();
     assert!(close.starts_with("rejected"), "{close}");
-    let malformed = written[0].data()["malformed"].as_str().unwrap();
+    let malformed = written[1].data()["malformed"].as_str().unwrap();
     assert!(
         malformed.contains("unknown variant `forged`"),
         "{malformed}"

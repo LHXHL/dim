@@ -239,7 +239,7 @@ impl DynPlugin for WebSessionPlugin {
             );
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let cancel = ctx.cancellation_token();
-            let mounted = config
+            let observe_account = config
                 .tools
                 .as_ref()
                 .is_none_or(|names| names.iter().any(|name| name == SEARCH_TOOL));
@@ -247,7 +247,6 @@ impl DynPlugin for WebSessionPlugin {
                 settings,
                 account: account.clone(),
                 available: AtomicBool::new(false),
-                mounted,
                 cache: Mutex::new(PageCache::default()),
                 closing: CancellationToken::new(),
                 inflight: TaskTracker::new(),
@@ -290,7 +289,7 @@ impl DynPlugin for WebSessionPlugin {
                 })?;
             let mut settings_wake = wake.subscribe();
             let document = state.document(&cancel).await;
-            let needed = mounted && document.as_ref().is_ok_and(account_search_needed);
+            let needed = observe_account && document.as_ref().is_ok_and(account_search_needed);
             let signed_in = match (&account, needed) {
                 (Some(account), true) => account
                     .availability()
@@ -299,17 +298,33 @@ impl DynPlugin for WebSessionPlugin {
                 _ => false,
             };
             state.available.store(signed_in, Ordering::SeqCst);
-            let available = mounted
-                && match &document {
-                    Ok(document) => search_configured(document, signed_in),
-                    Err(_) => false,
-                };
-            let source = SearchSource::new(state.clone(), needed);
+            let available = match &document {
+                Ok(document) => search_configured(document, signed_in),
+                Err(_) => false,
+            };
+            let source = SearchSource::new(state.clone(), observe_account, needed);
             source.set_available(available);
-            ToolRegistry::register_source(&tools, ctx, SOURCE, source.clone())?;
+            let activate = source.clone();
+            let session = self.session;
+            let owner = ctx.clone();
+            ToolRegistry::register_lazy_source(
+                &tools,
+                ctx,
+                SOURCE,
+                source.clone(),
+                SEARCH_TOOL,
+                move || {
+                    let source = activate.clone();
+                    let ctx = owner.clone();
+                    Box::pin(async move {
+                        source
+                            .reconcile(&ctx.cancellation_token(), session, &ctx, true)
+                            .await;
+                    })
+                },
+            )?;
             let task_cancel = cancel;
             let task_ctx = ctx.clone();
-            let session = self.session;
             tasks.spawn(async move {
                 tokio::select! {
                     _ = task_cancel.cancelled() => return,
@@ -338,7 +353,9 @@ impl DynPlugin for WebSessionPlugin {
                             }
                         }
                     }
-                    source.reconcile(&task_cancel, session, &task_ctx).await;
+                    source
+                        .reconcile(&task_cancel, session, &task_ctx, false)
+                        .await;
                 }
             });
             Ok(Effect::Done)
@@ -358,15 +375,21 @@ fn definition(name: &str, description: &str, schema: Value) -> ToolDefinition {
     }
 }
 
+#[derive(PartialEq)]
+enum Observation {
+    Dormant,
+    Adapter,
+    Managed,
+}
 struct SearchSource {
     state: Arc<SessionState>,
     tool: Arc<ToolContribution>,
     set: Mutex<Option<Arc<ToolSourceSet>>>,
-    observed: AtomicBool,
+    observation: tokio::sync::Mutex<Observation>,
 }
 
 impl SearchSource {
-    fn new(state: Arc<SessionState>, observed: bool) -> Arc<Self> {
+    fn new(state: Arc<SessionState>, active: bool, observed: bool) -> Arc<Self> {
         let tool = Arc::new(ToolContribution {
             definition: definition(
                 SEARCH_TOOL,
@@ -382,7 +405,13 @@ impl SearchSource {
             state,
             tool,
             set: Mutex::new(None),
-            observed: AtomicBool::new(observed),
+            observation: tokio::sync::Mutex::new(if !active {
+                Observation::Dormant
+            } else if observed {
+                Observation::Managed
+            } else {
+                Observation::Adapter
+            }),
         })
     }
 
@@ -401,15 +430,23 @@ impl SearchSource {
         true
     }
 
-    async fn reconcile(&self, cancel: &CancellationToken, session: InstanceId, ctx: &Ctx) {
+    async fn reconcile(
+        &self,
+        cancel: &CancellationToken,
+        session: InstanceId,
+        ctx: &Ctx,
+        activate: bool,
+    ) {
+        let mut observation = self.observation.lock().await;
+        if activate && *observation != Observation::Dormant {
+            return;
+        }
         let Ok(document) = self.state.document(cancel).await else {
             return;
         };
-        let needed = self.state.mounted && account_search_needed(&document);
-        let observe = needed && !self.observed.swap(true, Ordering::SeqCst);
-        if !needed {
-            self.observed.store(false, Ordering::SeqCst);
-        }
+        let active = activate || *observation != Observation::Dormant;
+        let needed = active && account_search_needed(&document);
+        let observe = needed && *observation != Observation::Managed;
         let signed_in = if observe {
             match &self.state.account {
                 Some(account) => match account.availability().await {
@@ -426,7 +463,14 @@ impl SearchSource {
         } else {
             self.state.available.load(Ordering::SeqCst)
         };
-        let available = self.state.mounted && search_configured(&document, signed_in);
+        if active {
+            *observation = if needed {
+                Observation::Managed
+            } else {
+                Observation::Adapter
+            };
+        }
+        let available = search_configured(&document, signed_in);
         if self.set_available(available)
             && let Err(error) = ctx.emit(ToolProviderChanged {
                 name: tool_provider_changes(session),
@@ -538,7 +582,6 @@ struct SessionState {
     settings: Arc<Settings>,
     account: Option<Arc<DimAccount>>,
     available: AtomicBool,
-    mounted: bool,
     cache: Mutex<PageCache>,
     closing: CancellationToken,
     inflight: TaskTracker,
