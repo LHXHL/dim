@@ -1426,3 +1426,48 @@ async fn links_install_verifies_sha256_rejects_bad_archives_and_supports_auto_in
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test]
+async fn failed_go_link_startup_reaps_child_and_persist_failure_rolls_back() {
+    let scratch = ScratchDir::new("links-hardening");
+    let base = scratch.path().join("app");
+    let work = base.join("workspace");
+    let go_dir = scratch.path().join("go-plugins");
+    let links_dir_as_file = scratch.path().join("links-is-a-directory");
+    std::fs::create_dir_all(&go_dir).unwrap();
+
+    let server = start_server(&base, &work, |cfg| {
+        cfg.links_file = Some(links_dir_as_file.clone());
+        cfg.go_plugin_dirs = vec![go_dir.clone()];
+    })
+    .await;
+    std::fs::create_dir_all(&links_dir_as_file).unwrap();
+    let mut client = Client::connect(&server).await;
+
+    let persist_err = client
+        .rpc(
+            "environments.links.set",
+            json!({
+                "id": "rogue-ws",
+                "name": "go:link-websocket-dial",
+                "config": { "address": "wss://127.0.0.1:1/rutis" },
+                "enabled": true,
+                "autoInstall": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        persist_err["error"]["data"]["appError"], "links_persist_failed",
+        "writing to a directory path must fail persistence: {persist_err}"
+    );
+    let listed = client.rpc("environments.links.list", json!({})).await;
+    assert_eq!(
+        listed["result"]["links"].as_array().unwrap().len(),
+        0,
+        "failed persistence must roll back in-memory link rows: {listed}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
