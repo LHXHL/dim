@@ -24,6 +24,7 @@ pub const LINKS_LAYER: &str = "links";
 pub const RUTIS_SESSIONS_SERVICE: &str = "rutis/sessions";
 pub const LINK_ROW_ID_PREFIX: &str = "link-";
 const MAX_LINK_ID_LEN: usize = 64;
+const MAX_STDERR_LINE_BYTES: usize = 4096;
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn default_config_object() -> Value {
@@ -210,6 +211,244 @@ pub fn go_spawner() -> Spawn {
     })
 }
 
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut saw_any = false;
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(saw_any.then_some(truncated));
+        }
+        saw_any = true;
+        let newline = available.iter().position(|&byte| byte == b'\n');
+        let take = newline.map(|index| index + 1).unwrap_or(available.len());
+        let payload = &available[..newline.unwrap_or(take)];
+        if buf.len() < max_bytes {
+            let remaining = max_bytes - buf.len();
+            if payload.len() <= remaining {
+                buf.extend_from_slice(payload);
+            } else {
+                buf.extend_from_slice(&payload[..remaining]);
+                truncated = true;
+            }
+        } else if !payload.is_empty() {
+            truncated = true;
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(Some(truncated));
+        }
+    }
+}
+
+fn strip_control_and_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b {
+            index += 1;
+            if index < bytes.len() && bytes[index] == b'[' {
+                index += 1;
+                while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
+                    index += 1;
+                }
+                if index < bytes.len() {
+                    index += 1;
+                }
+            } else if index < bytes.len() && bytes[index] == b']' {
+                index += 1;
+                while index < bytes.len() && bytes[index] != 0x07 {
+                    if bytes[index] == 0x1b && index + 1 < bytes.len() && bytes[index + 1] == b'\\'
+                    {
+                        index += 2;
+                        break;
+                    }
+                    index += 1;
+                }
+                if index < bytes.len() && bytes[index] == 0x07 {
+                    index += 1;
+                }
+            }
+            continue;
+        }
+        let ch = input[index..].chars().next().unwrap_or(' ');
+        index += ch.len_utf8();
+        if ch == '\t' || ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn redact_url_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    while let Some(rel) = text[cursor..].find("://") {
+        let after_scheme = cursor + rel + 3;
+        out.push_str(&text[cursor..after_scheme]);
+        let rest = &text[after_scheme..];
+        let authority_end = rest
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '"' | '\''))
+            .unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("[REDACTED]@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        cursor = after_scheme + authority_end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+fn is_secret_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "api_key"
+            | "apikey"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "authorization"
+            | "cookie"
+            | "private_key"
+    )
+}
+
+fn is_value_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ',' | ';' | '&' | ')' | ']' | '}')
+}
+
+fn redact_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    let bytes = text.as_bytes();
+    while cursor < bytes.len() {
+        let rest = &text[cursor..];
+        let lower_prefix_6 = rest.get(..6).map(str::to_ascii_lowercase);
+        let lower_prefix_7 = rest.get(..7).map(str::to_ascii_lowercase);
+        let prev_is_word = cursor > 0
+            && text[..cursor]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if !prev_is_word && matches!(lower_prefix_7.as_deref(), Some("bearer ")) {
+            out.push_str(&rest[..7]);
+            let after = &rest[7..];
+            let trimmed_ws = after.len() - after.trim_start().len();
+            out.push_str(&after[..trimmed_ws]);
+            let value = &after[trimmed_ws..];
+            let end = value.find(is_value_boundary).unwrap_or(value.len());
+            if end > 0 {
+                out.push_str("[REDACTED]");
+            }
+            cursor += 7 + trimmed_ws + end;
+            continue;
+        }
+        if !prev_is_word && matches!(lower_prefix_6.as_deref(), Some("basic ")) {
+            out.push_str(&rest[..6]);
+            let after = &rest[6..];
+            let trimmed_ws = after.len() - after.trim_start().len();
+            out.push_str(&after[..trimmed_ws]);
+            let value = &after[trimmed_ws..];
+            let end = value.find(is_value_boundary).unwrap_or(value.len());
+            if end > 0 {
+                out.push_str("[REDACTED]");
+            }
+            cursor += 6 + trimmed_ws + end;
+            continue;
+        }
+        if !prev_is_word {
+            let key_len = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                .count();
+            if key_len > 0 && is_secret_key(&rest[..key_len]) {
+                let after_key = &rest[key_len..];
+                let has_sep = after_key.starts_with('=')
+                    || (after_key.starts_with(':') && !after_key.starts_with("://"));
+                if has_sep {
+                    let sep_len = 1;
+                    out.push_str(&rest[..key_len + sep_len]);
+                    let after_sep = &after_key[sep_len..];
+                    let ws_len = after_sep.len() - after_sep.trim_start().len();
+                    out.push_str(&after_sep[..ws_len]);
+                    let value = &after_sep[ws_len..];
+                    let scheme_len = value
+                        .get(..7)
+                        .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+                        .map(|_| 7)
+                        .or_else(|| {
+                            value
+                                .get(..6)
+                                .filter(|prefix| prefix.eq_ignore_ascii_case("basic "))
+                                .map(|_| 6)
+                        })
+                        .unwrap_or(0);
+                    let extra_ws = if scheme_len > 0 {
+                        out.push_str(&value[..scheme_len]);
+                        let after_scheme = &value[scheme_len..];
+                        let ws = after_scheme.len() - after_scheme.trim_start().len();
+                        out.push_str(&after_scheme[..ws]);
+                        ws
+                    } else {
+                        0
+                    };
+                    let secret_part = &value[scheme_len + extra_ws..];
+                    let end = if let Some(quoted) = secret_part.strip_prefix('"') {
+                        quoted
+                            .find('"')
+                            .map(|idx| idx + 2)
+                            .unwrap_or(secret_part.len())
+                    } else {
+                        secret_part
+                            .find(is_value_boundary)
+                            .unwrap_or(secret_part.len())
+                    };
+                    if end > 0 {
+                        out.push_str("[REDACTED]");
+                    }
+                    cursor += key_len + sep_len + ws_len + scheme_len + extra_ws + end;
+                    continue;
+                }
+            }
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        out.push(ch);
+        cursor += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_stderr_line(raw: &str, truncated: bool) -> String {
+    let cleaned = strip_control_and_ansi(raw);
+    let redacted = redact_tokens(&redact_url_userinfo(&cleaned));
+    let trimmed = redacted.trim();
+    if truncated {
+        if trimmed.is_empty() {
+            "[truncated]".to_owned()
+        } else {
+            format!("{trimmed} ...[truncated]")
+        }
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn log_stderr(name: String) -> Stdio {
     Stdio::Pipe(Arc::new(move || {
         let (reader, writer) = std::io::pipe()?;
@@ -219,10 +458,14 @@ fn log_stderr(name: String) -> Stdio {
             .spawn(move || {
                 let mut reader = std::io::BufReader::new(reader);
                 let mut line = Vec::new();
-                while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
+                while let Ok(Some(truncated)) =
+                    read_bounded_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES)
+                {
                     let text = String::from_utf8_lossy(&line);
-                    tracing::info!(runtime = %label, "{}", text.trim_end());
-                    line.clear();
+                    let sanitized = sanitize_stderr_line(&text, truncated);
+                    if !sanitized.is_empty() {
+                        tracing::debug!(runtime = %label, "{sanitized}");
+                    }
                 }
             })?;
         Ok(writer.into())
@@ -261,6 +504,13 @@ impl GoBinaryRuntime {
     fn processes(&self) -> Processes {
         self.processes.clone()
     }
+
+    async fn fail_startup(&self, why: String) -> rutis::Error {
+        self.processes.kill();
+        self.processes.ended().await;
+        self.states.failed(why.clone());
+        rutis::Error::from(ErrorKind::PluginFailed(why.into()))
+    }
 }
 
 impl DynPlugin for GoBinaryRuntime {
@@ -274,14 +524,13 @@ impl DynPlugin for GoBinaryRuntime {
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let failed = |why: String| {
-                self.states.failed(why.clone());
-                rutis::Error::from(ErrorKind::PluginFailed(why.into()))
-            };
             ctx.mark_row(&self.row)?;
             self.states.announce(ctx);
             self.states.starting();
-            let peer = PeerId::new(&self.row).map_err(|error| failed(error.to_string()))?;
+            let peer = match PeerId::new(&self.row) {
+                Ok(peer) => peer,
+                Err(error) => return Err(self.fail_startup(error.to_string()).await),
+            };
             let channel = tokio::select! {
                 started = async {
                     let channel = self
@@ -290,7 +539,10 @@ impl DynPlugin for GoBinaryRuntime {
                         .await
                         .map_err(|error| error.to_string())?;
                     rutis_bridge::pipe::greeted(channel, GREETING).await
-                } => started.map_err(failed)?,
+                } => match started {
+                    Ok(channel) => channel,
+                    Err(error) => return Err(self.fail_startup(error).await),
+                },
                 () = ctx.cancelled() => {
                     self.processes.kill();
                     self.processes.ended().await;
@@ -305,19 +557,23 @@ impl DynPlugin for GoBinaryRuntime {
                 match snapshot.state {
                     FiberState::Active => break,
                     FiberState::Failed | FiberState::Disposed => {
-                        return Err(failed(
-                            snapshot
-                                .error
-                                .map(|error| error.to_string())
-                                .unwrap_or_else(|| "the Go runtime ended as it started".into()),
-                        ));
+                        return Err(self
+                            .fail_startup(
+                                snapshot
+                                    .error
+                                    .map(|error| error.to_string())
+                                    .unwrap_or_else(|| "the Go runtime ended as it started".into()),
+                            )
+                            .await);
                     }
                     _ => {}
                 }
                 tokio::select! {
                     changed = watch.changed() => {
                         if changed.is_err() {
-                            return Err(failed("the Go runtime ended as it started".into()));
+                            return Err(self
+                                .fail_startup("the Go runtime ended as it started".into())
+                                .await);
                         }
                     }
                     () = ctx.cancelled() => {
@@ -328,10 +584,14 @@ impl DynPlugin for GoBinaryRuntime {
                     }
                 }
             }
-            let process = ctx
+            let Some(process) = ctx
                 .get_at(&session_key(&self.row))
                 .and_then(|handle| handle.process())
-                .ok_or_else(|| failed(format!("{} runs no plugins", self.row)))?;
+            else {
+                return Err(self
+                    .fail_startup(format!("{} runs no plugins", self.row))
+                    .await);
+            };
             self.states.ready(process.clone());
             let (states, owner, processes) =
                 (self.states.clone(), ctx.clone(), self.processes.clone());
@@ -348,8 +608,11 @@ impl DynPlugin for GoBinaryRuntime {
                 }
             });
             let states = self.states.clone();
+            let processes = self.processes.clone();
             ctx.effect(move || async move {
                 watcher.abort();
+                processes.kill();
+                processes.ended().await;
                 if !matches!(states.handle().state(), RuntimeState::Down(_)) {
                     states.stopped();
                 }
@@ -357,5 +620,103 @@ impl DynPlugin for GoBinaryRuntime {
             })?;
             Ok(Effect::Done)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_stderr_strips_ansi_and_redacts_secrets() {
+        let raw = "\x1b[31merror\x1b[0m Authorization: Bearer super-secret-tok https://alice:hunter2@host.example/rutis?token=abc123&api_key=\"k-99\" Basic dXNlcjpwYXNz";
+        let sanitized = sanitize_stderr_line(raw, false);
+        assert!(!sanitized.contains("super-secret-tok"), "{sanitized}");
+        assert!(!sanitized.contains("hunter2"), "{sanitized}");
+        assert!(!sanitized.contains("abc123"), "{sanitized}");
+        assert!(!sanitized.contains("k-99"), "{sanitized}");
+        assert!(!sanitized.contains("dXNlcjpwYXNz"), "{sanitized}");
+        assert!(!sanitized.contains('\x1b'), "{sanitized}");
+        assert!(sanitized.contains("Bearer [REDACTED]"), "{sanitized}");
+        assert!(
+            sanitized.contains("https://[REDACTED]@host.example/rutis"),
+            "{sanitized}"
+        );
+        assert!(sanitized.contains("token=[REDACTED]"), "{sanitized}");
+        assert!(sanitized.contains("Basic [REDACTED]"), "{sanitized}");
+    }
+
+    #[test]
+    fn bounded_line_reader_caps_memory_and_drains_long_lines() {
+        let mut input = vec![b'a'; 100];
+        input.push(b'\n');
+        input.extend_from_slice(b"second-line\n");
+        let mut cursor = std::io::Cursor::new(input);
+        let mut buf = Vec::new();
+        let first = read_bounded_line(&mut cursor, &mut buf, 16).unwrap();
+        assert_eq!(first, Some(true));
+        assert_eq!(buf.len(), 16);
+        assert_eq!(
+            sanitize_stderr_line(&String::from_utf8_lossy(&buf), true),
+            "aaaaaaaaaaaaaaaa ...[truncated]"
+        );
+        let second = read_bounded_line(&mut cursor, &mut buf, 16).unwrap();
+        assert_eq!(second, Some(false));
+        assert_eq!(buf, b"second-line");
+        assert_eq!(read_bounded_line(&mut cursor, &mut buf, 16).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn go_binary_runtime_reaps_child_process_when_greeting_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "dim-go-reap-{}-{}",
+            std::process::id(),
+            NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("rogue.pid");
+        let script_path = dir.join("rogue-plugin.sh");
+        let script = format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nprintf 'not-a-valid-frame\\n' >&3\nexec sleep 30\n",
+            pid_file.display()
+        );
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let root = Ctx::root().unwrap();
+        let runtime =
+            GoBinaryRuntime::new("rogue-go", Launcher::new(&script_path).inherit_fd(), &dir);
+        let view = root.plugin(runtime);
+        let mut states = view.watch();
+        let snapshot = tokio::time::timeout(
+            Duration::from_secs(10),
+            states.wait_for(|state| matches!(state.state, FiberState::Failed | FiberState::Active)),
+        )
+        .await
+        .expect("runtime startup settled")
+        .expect("watch open")
+        .clone();
+        assert_eq!(snapshot.state, FiberState::Failed, "{snapshot:?}");
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("rogue script wrote its pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let exited = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .expect("probe pid");
+        assert!(
+            !exited.success(),
+            "rogue child process {pid} must be killed and reaped on startup failure"
+        );
+
+        let _ = root.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

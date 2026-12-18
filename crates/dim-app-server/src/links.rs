@@ -3,14 +3,16 @@ mod install;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
 };
 use dim_agent_runtime::Names;
 pub use dim_endpoint::links::{
-    LINKS_LAYER, LinkRow, LinksFile, RUTIS_SESSIONS_SERVICE, go_resolver, go_spawner, links_layer,
-    read_links_file, validate_link_id, validate_link_rows, write_links_file,
+    LINK_ROW_ID_PREFIX, LINKS_LAYER, LinkRow, LinksFile, RUTIS_SESSIONS_SERVICE, go_resolver,
+    go_spawner, links_layer, read_links_file, validate_link_id, validate_link_rows,
+    write_links_file,
 };
 pub use install::{
     AvailableLinkPluginEntry, DEFAULT_RELEASE_HOST_BASE, LinkInstallReply, OFFICIAL_LINK_PLUGINS,
@@ -20,7 +22,7 @@ pub use install::{
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, Key, TypeKey};
 use rutis_loader::Loader;
-use rutis_loader::report::EntryStatus;
+use rutis_loader::report::{EntryStatus, Failure};
 use rutis_loader::runtime::binary::{BinaryRuntimeState, BinaryRuntimesHandle};
 use rutis_loader::runtime::go::Go;
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,8 @@ use tokio::sync::Mutex;
 
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
+
+const LINKS_RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -257,15 +261,13 @@ impl LinksService {
         };
         let mut rows = self.rows.lock().await;
         let previous = rows.clone();
-        match rows.iter_mut().find(|existing| existing.id == row.id) {
+        let mut next = previous.clone();
+        match next.iter_mut().find(|existing| existing.id == row.id) {
             Some(existing) => *existing = row.clone(),
-            None => rows.push(row.clone()),
+            None => next.push(row.clone()),
         }
-        if let Err(error) = self.apply(&rows).await {
-            *rows = previous;
-            let _ = self.apply(&rows).await;
-            return Err(error);
-        }
+        let new_failures = self.commit_rows(&previous, &next).await?;
+        *rows = next;
         drop(rows);
         let mut reload_error = None;
         if installed_plugin.is_some()
@@ -284,9 +286,14 @@ impl LinksService {
             );
             reload_error = Some(error.to_string());
         }
+        let loader_id = row.loader_row_id();
+        let failure_error = new_failures
+            .into_iter()
+            .find(|failure| failure.id == loader_id)
+            .map(|failure| failure.error);
         let mut entry = self.describe(row);
         if entry.error.is_none() {
-            entry.error = reload_error;
+            entry.error = reload_error.or(failure_error);
         }
         Ok(entry)
     }
@@ -295,41 +302,84 @@ impl LinksService {
         validate_link_id(&id).map_err(RpcError::invalid)?;
         let mut rows = self.rows.lock().await;
         let previous = rows.clone();
-        let Some(index) = rows.iter().position(|existing| existing.id == id) else {
+        let Some(index) = previous.iter().position(|existing| existing.id == id) else {
             return Err(RpcError::service(
                 "link_not_found",
                 format!("link {id:?} is not configured"),
             ));
         };
-        rows.remove(index);
-        if let Err(error) = self.apply(&rows).await {
-            *rows = previous;
-            let _ = self.apply(&rows).await;
-            return Err(error);
-        }
+        let mut next = previous.clone();
+        next.remove(index);
+        self.commit_rows(&previous, &next).await?;
+        *rows = next;
         Ok(LinkRemoveReply { removed: true, id })
     }
 
-    async fn apply(&self, rows: &[LinkRow]) -> Result<(), RpcError> {
-        if let Some(path) = &self.storage_path {
-            write_links_file(path, rows)
-                .map_err(|error| RpcError::service("links_persist_failed", error))?;
-        }
+    async fn reconcile_rows(&self, rows: &[LinkRow]) -> Result<Vec<Failure>, RpcError> {
         let next = links_layer(rows);
         let mut layers = self.loader.layers();
         match layers.iter_mut().find(|layer| layer.name == LINKS_LAYER) {
             Some(layer) => layer.patches = next.patches,
             None => layers.push(next),
         }
-        let report = self
-            .loader
-            .reconcile(layers, None)
-            .await
-            .map_err(|error| RpcError::service("links_reconcile_failed", error.to_string()))?;
+        let report =
+            tokio::time::timeout(LINKS_RECONCILE_TIMEOUT, self.loader.reconcile(layers, None))
+                .await
+                .map_err(|_| {
+                    RpcError::service(
+                        "links_reconcile_timeout",
+                        format!(
+                            "reconciling links layer timed out after {}s",
+                            LINKS_RECONCILE_TIMEOUT.as_secs()
+                        ),
+                    )
+                })?
+                .map_err(|error| RpcError::service("links_reconcile_failed", error.to_string()))?;
         if let Some(issue) = report.issues.first() {
             return Err(RpcError::service("links_invalid", format!("{issue:?}")));
         }
-        Ok(())
+        if let Some(non_link_failure) = report
+            .new_failures
+            .iter()
+            .find(|failure| !failure.id.starts_with(LINK_ROW_ID_PREFIX))
+        {
+            return Err(RpcError::service(
+                "links_reconcile_failed",
+                format!(
+                    "link change broke host row {}: {}",
+                    non_link_failure.id, non_link_failure.error
+                ),
+            ));
+        }
+        for failure in &report.new_failures {
+            tracing::warn!(
+                row = %failure.id,
+                error = %failure.error,
+                "link row failed during reconcile"
+            );
+        }
+        Ok(report.new_failures)
+    }
+
+    async fn commit_rows(
+        &self,
+        previous: &[LinkRow],
+        next: &[LinkRow],
+    ) -> Result<Vec<Failure>, RpcError> {
+        let new_failures = match self.reconcile_rows(next).await {
+            Ok(failures) => failures,
+            Err(error) => {
+                let _ = self.reconcile_rows(previous).await;
+                return Err(error);
+            }
+        };
+        if let Some(path) = &self.storage_path
+            && let Err(error) = write_links_file(path, next)
+        {
+            let _ = self.reconcile_rows(previous).await;
+            return Err(RpcError::service("links_persist_failed", error));
+        }
+        Ok(new_failures)
     }
 
     fn describe(&self, row: LinkRow) -> LinkStatusEntry {
