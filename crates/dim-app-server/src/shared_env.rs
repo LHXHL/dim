@@ -45,6 +45,7 @@ const BRIDGE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const BRIDGE_MOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_CHANNEL_CAPACITY: usize = 32;
 const MAX_PREAMBLE_BYTES: usize = 64 * 1024;
+const MAX_HELPER_STDERR_BYTES: usize = 4096;
 
 pub fn env_bridge_endpoint(endpoint: &Path) -> PathBuf {
     endpoint.with_extension("env")
@@ -198,7 +199,7 @@ struct EnvBridgeReady {
     manifest: EnvironmentManifest,
 }
 
-async fn read_bounded_json_line<R>(reader: &mut R) -> Result<String, String>
+async fn read_bounded_json_line<R>(reader: &mut R) -> Result<Option<String>, String>
 where
     R: AsyncBufRead + Unpin,
 {
@@ -207,20 +208,23 @@ where
         let available = reader
             .fill_buf()
             .await
-            .map_err(|error| format!("failed reading bridge preamble: {error}"))?;
+            .map_err(|error| format!("failed reading line: {error}"))?;
         if available.is_empty() {
-            return Err("bridge closed before preamble completed".into());
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            return Err("stream closed before newline".into());
         }
         if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
             if bytes.len() + newline > MAX_PREAMBLE_BYTES {
-                return Err("bridge preamble exceeds size limit".into());
+                return Err("line exceeds size limit".into());
             }
             bytes.extend_from_slice(&available[..newline]);
             reader.consume(newline + 1);
             break;
         }
         if bytes.len() + available.len() > MAX_PREAMBLE_BYTES {
-            return Err("bridge preamble exceeds size limit".into());
+            return Err("line exceeds size limit".into());
         }
         bytes.extend_from_slice(available);
         let consumed = available.len();
@@ -229,7 +233,33 @@ where
     if bytes.last() == Some(&b'\r') {
         bytes.pop();
     }
-    String::from_utf8(bytes).map_err(|error| format!("bridge preamble is not UTF-8: {error}"))
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| format!("line is not UTF-8: {error}"))
+}
+
+fn spawn_stderr_drain(
+    stderr: Option<tokio::process::ChildStderr>,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let Some(mut pipe) = stderr else {
+            return String::new();
+        };
+        let mut captured = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match pipe.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if captured.len() < MAX_HELPER_STDERR_BYTES {
+                        let remaining = MAX_HELPER_STDERR_BYTES - captured.len();
+                        captured.extend_from_slice(&buf[..n.min(remaining)]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&captured).trim().to_owned()
+    })
 }
 
 struct DuplexCloser {
@@ -752,7 +782,7 @@ async fn serve_one_way_host_connection<S>(
             read_bounded_json_line(&mut reader),
         ) => res,
     };
-    let Ok(Ok(hello_raw)) = hello_line else {
+    let Ok(Ok(Some(hello_raw))) = hello_line else {
         return;
     };
     let Ok(hello) = serde_json::from_str::<EnvBridgeHello>(hello_raw.trim()) else {
@@ -1154,35 +1184,64 @@ impl SharedEnvService {
         let next_target = MountTarget::remote(&next_target_name)
             .map_err(|error| RpcError::invalid(error.to_string()))?;
 
-        let mut activated_new = false;
-        if request.enabled {
-            let already_same = state
-                .active
-                .as_ref()
-                .is_some_and(|active| active.target == next_target);
-            if !already_same {
-                if let Some(old) = state.active.take() {
-                    old.stop().await;
-                }
-                let active = self
-                    .activate_exposure(next_target)
-                    .await
-                    .map_err(|error| RpcError::service("exposure_failed", error))?;
-                state.active = Some(active);
-                activated_new = true;
+        if !request.enabled {
+            if let Some(path) = &self.exposure_storage_path {
+                let persisted = ExposureConfigFile {
+                    enabled: false,
+                    target: next_target_name.clone(),
+                };
+                write_exposure_config(path, &persisted)
+                    .map_err(|error| RpcError::service("exposure_persist_failed", error))?;
             }
-        } else if let Some(old) = state.active.take() {
-            old.stop().await;
+            if let Some(old) = state.active.take() {
+                old.stop().await;
+            }
+            state.target = next_target_name;
+            drop(state);
+            return Ok(self.exposure_status().await);
+        }
+
+        let already_same = state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.target == next_target);
+        let previous_target = state.active.as_ref().map(|active| active.target.clone());
+        let mut activated_new = false;
+        if !already_same {
+            if let Some(old) = state.active.take() {
+                old.stop().await;
+            }
+            match self.activate_exposure(next_target).await {
+                Ok(active) => {
+                    state.active = Some(active);
+                    activated_new = true;
+                }
+                Err(error) => {
+                    if let Some(prev) = previous_target
+                        && let Ok(restored) = self.activate_exposure(prev).await
+                    {
+                        state.active = Some(restored);
+                    }
+                    return Err(RpcError::service("exposure_failed", error));
+                }
+            }
         }
 
         if let Some(path) = &self.exposure_storage_path {
             let persisted = ExposureConfigFile {
-                enabled: request.enabled,
+                enabled: true,
                 target: next_target_name.clone(),
             };
             if let Err(error) = write_exposure_config(path, &persisted) {
-                if activated_new && let Some(active) = state.active.take() {
-                    active.stop().await;
+                if activated_new {
+                    if let Some(active) = state.active.take() {
+                        active.stop().await;
+                    }
+                    if let Some(prev) = previous_target
+                        && let Ok(restored) = self.activate_exposure(prev).await
+                    {
+                        state.active = Some(restored);
+                    }
                 }
                 return Err(RpcError::service("exposure_persist_failed", error));
             }
@@ -1330,7 +1389,7 @@ impl SharedEnvService {
             .stdout
             .take()
             .ok_or_else(|| RpcError::service("shared_tunnel_failed", "missing helper stdout"))?;
-        let stderr = child.stderr.take();
+        let stderr_task = spawn_stderr_drain(child.stderr.take());
 
         let tunnel_request = serde_json::to_string(&HelperTunnelRequest {
             identity: request.identity.unwrap_or_default(),
@@ -1342,55 +1401,61 @@ impl SharedEnvService {
             .write_all(format!("{tunnel_request}\n").as_bytes())
             .await
         {
+            stderr_task.abort();
             stop_child(&mut child).await;
             return Err(RpcError::service("shared_tunnel_failed", error.to_string()));
         }
         if let Err(error) = stdin.flush().await {
+            stderr_task.abort();
             stop_child(&mut child).await;
             return Err(RpcError::service("shared_tunnel_failed", error.to_string()));
         }
 
         let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        let read_res = tokio::time::timeout(SHARING_TUNNEL_TIMEOUT, reader.read_line(&mut line))
-            .await
-            .map_err(|_| {
-                RpcError::service(
-                    "shared_tunnel_timeout",
-                    format!("timed out connecting shared computer {address:?}"),
-                )
-            });
-        let read_bytes = match read_res {
-            Ok(Ok(bytes)) => bytes,
+        let read_res =
+            tokio::time::timeout(SHARING_TUNNEL_TIMEOUT, read_bounded_json_line(&mut reader))
+                .await
+                .map_err(|_| {
+                    RpcError::service(
+                        "shared_tunnel_timeout",
+                        format!("timed out connecting shared computer {address:?}"),
+                    )
+                });
+        let line = match read_res {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => {
+                drop(stdin);
+                let _ = child.wait().await;
+                let err_text = tokio::time::timeout(Duration::from_secs(2), stderr_task)
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .unwrap_or_default();
+                return Err(RpcError::service(
+                    "shared_tunnel_failed",
+                    if err_text.is_empty() {
+                        "dim-sharing tunnel exited before becoming ready".to_owned()
+                    } else {
+                        err_text
+                    },
+                ));
+            }
             Ok(Err(error)) => {
+                stderr_task.abort();
                 stop_child(&mut child).await;
-                return Err(RpcError::service("shared_tunnel_failed", error.to_string()));
+                return Err(RpcError::service("shared_tunnel_failed", error));
             }
             Err(error) => {
+                stderr_task.abort();
                 stop_child(&mut child).await;
                 return Err(error);
             }
         };
-        if read_bytes == 0 {
-            let mut err_text = String::new();
-            if let Some(mut err_pipe) = stderr {
-                let _ = err_pipe.read_to_string(&mut err_text).await;
-            }
-            let _ = child.wait().await;
-            let trimmed = err_text.trim();
-            return Err(RpcError::service(
-                "shared_tunnel_failed",
-                if trimmed.is_empty() {
-                    "dim-sharing tunnel exited before becoming ready".to_owned()
-                } else {
-                    trimmed.to_owned()
-                },
-            ));
-        }
 
         let reply: HelperTunnelReply = match serde_json::from_str(line.trim()) {
             Ok(parsed) => parsed,
             Err(error) => {
+                stderr_task.abort();
                 stop_child(&mut child).await;
                 return Err(RpcError::service(
                     "shared_tunnel_failed",
@@ -1399,6 +1464,7 @@ impl SharedEnvService {
             }
         };
         if let Some(pairing) = reply.pairing {
+            stderr_task.abort();
             stop_child(&mut child).await;
             return Err(RpcError::service(
                 "shared_pairing_required",
@@ -1406,6 +1472,7 @@ impl SharedEnvService {
             ));
         }
         let Some(rpc_endpoint) = reply.endpoint.filter(|value| !value.trim().is_empty()) else {
+            stderr_task.abort();
             stop_child(&mut child).await;
             return Err(RpcError::service(
                 "shared_tunnel_failed",
@@ -1417,6 +1484,7 @@ impl SharedEnvService {
         let stream = match connect_private_env_bridge(&env_socket_path).await {
             Ok(stream) => stream,
             Err(error) => {
+                stderr_task.abort();
                 stop_child(&mut child).await;
                 return Err(RpcError::service("shared_env_connect_failed", error));
             }
@@ -1438,6 +1506,7 @@ impl SharedEnvService {
         match wrote_hello {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
+                stderr_task.abort();
                 stop_child(&mut child).await;
                 return Err(RpcError::service(
                     "shared_env_unavailable",
@@ -1447,6 +1516,7 @@ impl SharedEnvService {
                 ));
             }
             Err(_) => {
+                stderr_task.abort();
                 stop_child(&mut child).await;
                 return Err(RpcError::service(
                     "shared_env_timeout",
@@ -1460,8 +1530,17 @@ impl SharedEnvService {
         )
         .await
         {
-            Ok(Ok(line)) => line,
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => {
+                stderr_task.abort();
+                stop_child(&mut child).await;
+                return Err(RpcError::service(
+                    "shared_env_unavailable",
+                    "remote computer closed execution bridge before handshake (is remote execution exposure enabled on the target?)",
+                ));
+            }
             Ok(Err(error)) => {
+                stderr_task.abort();
                 stop_child(&mut child).await;
                 return Err(RpcError::service(
                     "shared_env_unavailable",
@@ -1471,6 +1550,7 @@ impl SharedEnvService {
                 ));
             }
             Err(_) => {
+                stderr_task.abort();
                 stop_child(&mut child).await;
                 return Err(RpcError::service(
                     "shared_env_timeout",
@@ -1481,6 +1561,7 @@ impl SharedEnvService {
         let ready: EnvBridgeReady = match serde_json::from_str(ready_line.trim()) {
             Ok(ready) => ready,
             Err(error) => {
+                stderr_task.abort();
                 stop_child(&mut child).await;
                 return Err(RpcError::service(
                     "shared_env_describe_failed",
@@ -1495,6 +1576,7 @@ impl SharedEnvService {
                 .iter()
                 .any(|s| s == SERVICE_HOST_PLATFORM)
         {
+            stderr_task.abort();
             stop_child(&mut child).await;
             return Err(RpcError::service(
                 "shared_env_incompatible",
@@ -1507,6 +1589,7 @@ impl SharedEnvService {
         let local_target = match MountTarget::remote(&ready.mount_target) {
             Ok(target) => target,
             Err(error) => {
+                stderr_task.abort();
                 stop_child(&mut child).await;
                 return Err(RpcError::service(
                     "shared_env_incompatible",
@@ -1517,6 +1600,7 @@ impl SharedEnvService {
         if let Some(requested) = &requested_target
             && requested != &local_target
         {
+            stderr_task.abort();
             stop_child(&mut child).await;
             return Err(RpcError::service(
                 "shared_env_incompatible",
@@ -1533,6 +1617,7 @@ impl SharedEnvService {
             .unwrap_or_else(|| ready.remote_target.clone());
 
         if let Err(error) = self.ensure_target_free(&local_target).await {
+            stderr_task.abort();
             stop_child(&mut child).await;
             return Err(error);
         }
@@ -1541,6 +1626,7 @@ impl SharedEnvService {
         let session_fiber = self.root.plugin(BridgeSession::new(channel));
         if let Err(error) = wait_fiber_active(&session_fiber).await {
             let _ = session_fiber.dispose().await;
+            stderr_task.abort();
             stop_child(&mut child).await;
             return Err(RpcError::service("shared_env_mount_failed", error));
         }
@@ -1554,6 +1640,7 @@ impl SharedEnvService {
             .await
         {
             let _ = session_fiber.dispose().await;
+            stderr_task.abort();
             stop_child(&mut child).await;
             return Err(RpcError::service(
                 "shared_env_mount_failed",
@@ -1574,6 +1661,7 @@ impl SharedEnvService {
         if guard.contains_key(&entry.target) {
             drop(guard);
             let _ = session_fiber.dispose().await;
+            stderr_task.abort();
             stop_child(&mut child).await;
             return Err(RpcError::service(
                 "shared_env_exists",
@@ -1593,6 +1681,7 @@ impl SharedEnvService {
                 _ = wait_fiber_ended(&watch_fiber) => {}
                 _ = child.wait() => {}
             }
+            stderr_task.abort();
             stop_child(&mut child).await;
             let _ = watch_fiber.dispose().await;
             if !watch_stop.is_cancelled() {

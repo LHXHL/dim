@@ -1519,7 +1519,7 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
         "address": "rcp://comp-b"
     });
     let helper_script = format!(
-        "#!/bin/sh\nif [ \"$3\" = \"known\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$3\" = \"tunnel\" ]; then\n  IFS= read -r _req || true\n  printf '%s\\n' '{}'\n  cat >/dev/null\n  exit 0\nfi\nexit 1\n",
+        "#!/bin/sh\nif [ \"$3\" = \"known\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$3\" = \"tunnel\" ]; then\n  IFS= read -r _req || true\n  dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\\0' 'x' >&2\n  printf '%s\\n' '{}'\n  cat >/dev/null\n  exit 0\nfi\nexit 1\n",
         known_json, tunnel_json
     );
     std::fs::write(&helper_path, helper_script).unwrap();
@@ -1682,6 +1682,26 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
         envs_a.is_online(&target_b),
         "disconnecting alias must leave primary mount intact"
     );
+
+    let exposure_file = dim_app_server::shared_env::default_exposure_file(&b_base.join("native"));
+    std::fs::remove_file(&exposure_file).unwrap();
+    std::fs::create_dir_all(&exposure_file).unwrap();
+    let disable_persist_err = client_b
+        .rpc("environments.exposure.set", json!({ "enabled": false }))
+        .await;
+    assert_eq!(
+        disable_persist_err["error"]["data"]["appError"], "exposure_persist_failed",
+        "failed disable persistence must error before stopping runtime: {disable_persist_err}"
+    );
+    let still_enabled_b = client_b
+        .rpc("environments.exposure.status", json!({}))
+        .await;
+    assert_eq!(still_enabled_b["result"]["enabled"], true);
+    assert!(
+        b_env_sock.exists(),
+        "failed disable persistence must keep env-bridge socket active"
+    );
+    std::fs::remove_dir(&exposure_file).unwrap();
 
     let disabled_b = client_b
         .rpc("environments.exposure.set", json!({ "enabled": false }))
