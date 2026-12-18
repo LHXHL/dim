@@ -1683,7 +1683,7 @@ pub(crate) fn project(
     let delegated = if mode == ToolMode::Codemode {
         declared
             .iter()
-            .filter(|tool| tool.name != "codemode")
+            .filter(|tool| !matches!(tool.name.as_str(), "codemode" | "execute"))
             .cloned()
             .collect()
     } else {
@@ -1966,17 +1966,10 @@ mod tests {
                     .into_iter()
                     .map(String::from)
                     .collect(),
-                vec![
-                    "read",
-                    "skill",
-                    "ask_user",
-                    "goal_update",
-                    "recall",
-                    "execute"
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+                vec!["read", "skill", "ask_user", "goal_update", "recall"]
+                    .into_iter()
+                    .map(String::from)
+                    .collect(),
             )
         );
         assert_eq!(
