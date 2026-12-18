@@ -658,6 +658,11 @@ async fn web_entry_exposes_remote_links_and_blocks_custom_release_url() {
         "environments.links.set",
         "environments.links.remove",
         "environments.links.install",
+        "environments.exposure.status",
+        "environments.exposure.set",
+        "environments.shared.peers",
+        "environments.shared.connect",
+        "environments.shared.disconnect",
     ] {
         assert!(
             web_features.contains(&json!(method)),
@@ -739,6 +744,14 @@ async fn web_entry_exposes_remote_links_and_blocks_custom_release_url() {
         .await;
     assert_ok(&removed);
     assert_eq!(removed["result"]["removed"], true);
+
+    let exposure = web.rpc("environments.exposure.status", json!({})).await;
+    assert_ok(&exposure);
+    assert_eq!(exposure["result"]["enabled"], false);
+
+    let shared_peers = web.rpc("environments.shared.peers", json!({})).await;
+    assert_ok(&shared_peers);
+    assert!(shared_peers["result"]["mounted"].is_array());
 
     server.shutdown();
     server.join().await.unwrap();

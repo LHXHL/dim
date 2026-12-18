@@ -153,6 +153,7 @@ func (s *terminalSessions) open(far tcp.Far, limit int, accountAdmitted bool) (t
 			if runtime.GOOS != "windows" {
 				os.Remove(cfg.Endpoint)
 				os.Remove(strings.TrimSuffix(cfg.Endpoint, filepath.Ext(cfg.Endpoint)) + ".leaf")
+				os.Remove(strings.TrimSuffix(cfg.Endpoint, filepath.Ext(cfg.Endpoint)) + ".env")
 			}
 		}
 		return nil

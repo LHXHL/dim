@@ -131,7 +131,17 @@ func run(ctx context.Context, args []string) error {
 		go func() { _, _ = io.Copy(io.Discard, os.Stdin); stop() }()
 		return sharing(ctx, dir, rest[0])
 	case "known", "discover":
-		return listDevices(ctx, dir, op == "discover", len(rest) == 1 && rest[0] == "--picker")
+		picker := false
+		includeAccount := op == "discover"
+		for _, arg := range rest {
+			switch arg {
+			case "--picker":
+				picker = true
+			case "--with-account":
+				includeAccount = true
+			}
+		}
+		return listDevices(ctx, dir, op == "discover", picker, includeAccount)
 	case "forget":
 		if len(rest) != 1 || rest[0] == "" {
 			return errors.New("use share forget TARGET with a remembered address or computer name")

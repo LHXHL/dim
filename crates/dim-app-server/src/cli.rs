@@ -687,6 +687,7 @@ pub fn run_with(
             collaboration::install(&mut builder);
         }
         let sharing_home = config.target_home.clone();
+        config.sharing_helper = sharing_helper.clone();
         let server = serve(builder, config).await?;
         let endpoint = server
             .unix_path

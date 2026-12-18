@@ -336,6 +336,11 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "environments.links.set",
     "environments.links.remove",
     "environments.links.install",
+    "environments.exposure.status",
+    "environments.exposure.set",
+    "environments.shared.peers",
+    "environments.shared.connect",
+    "environments.shared.disconnect",
 ];
 
 pub const WEB_SETTINGS_SOURCES: &[&str] = &["model-log", "execution", "sandbox"];
