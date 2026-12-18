@@ -862,11 +862,12 @@ async fn codemode_description_names_the_only_top_level_entry_and_computed_aggreg
     let description = &tools[0].description;
     for rule in [
         "All tools (except `skill`, when present) are discovered and called through `codemode`.",
+        "search may miss tools whose wording differs",
+        "inspect parameters with `tools.schema`, then call them with `tools.call`",
         "tools.search(query, { type?, cursor? })",
         "tools.list({ type?, cursor? })",
         "tools.schema(name | names[])",
         "tools.call(name, args)",
-        "A missed or partial search does not mean a tool is absent",
         "return (await tools.call(name, args)).content",
         "compute the result in JavaScript",
         "named object whose fields keep each value with its source",

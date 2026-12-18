@@ -17,14 +17,11 @@ const DESCRIPTION: &str = "Run a raw JavaScript async function body in a fresh c
 Give every program a title: one short line, at most 20 characters, saying what it does. The transcript shows it instead of `Ran code`, so write it for the person watching.
 
 All tools (except `skill`, when present) are discovered and called through `codemode`.
-
-Workflow:
-1. Find tools with `tools.search(query, { type?, cursor? })`. A missed or partial search does not mean a tool is absent—check `tools.list({ type?, cursor? })` (follow `nextCursor` while `hasMore` is true) before concluding a capability is unavailable. Filter with `type`: \"builtin\", \"extension\", or \"mcp\" (or an array of them).
-2. Inspect parameters with `tools.schema(name | names[])` before calling any tool.
-3. Call tools with `tools.call(name, args)`.
+Find the tools you need with `tools.list` or `tools.search` (search may miss tools whose wording differs, so check `tools.list` before assuming something is unavailable), inspect parameters with `tools.schema`, then call them with `tools.call`.
 
 tools.search(query, { type?, cursor? }) -> Page
 tools.list({ type?, cursor? }) -> Page
+  type: \"builtin\" | \"extension\" | \"mcp\" (or array); pass nextCursor as cursor while hasMore is true
   Page: {tools: [{name, type, server?, originalName?, temporary?, description}], total, returned, hasMore, nextCursor}
 tools.schema(name | names[]) -> [{name, inputSchema}]
 tools.call(name, args) -> tool result
