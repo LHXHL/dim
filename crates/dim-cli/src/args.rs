@@ -129,6 +129,16 @@ Commands:
                    [--ready-timeout SECONDS] [--json]
                                   Start and mount an E2B sandbox environment
   env disconnect NAME [--json]    Disconnect and terminate an E2B environment
+  env expose [status|on [NAME]|off] [--json]
+                                  Toggle exposing this machine as a remote
+                                  execution environment over Remote Access
+  env share list [--json]         List paired Remote Access computers and
+                                  mounted shared environments
+  env share connect ADDRESS [--name TARGET] [--identity ID] [--json]
+                                  Mount a paired computer as an execution
+                                  environment (reusing Remote Access auth)
+  env share disconnect TARGET [--json]
+                                  Unmount a paired computer environment
   env link list [--json]          List configured rutis-network links and Go
                                   link plugins
   env link install PLUGIN [--force] [--release-url URL] [--json]
@@ -1615,9 +1625,117 @@ impl Options {
                                 }
                             }
                         }
+                        Some("expose") => {
+                            use crate::env_command::ExposeCommand;
+                            match args.next().as_deref() {
+                                None | Some("status") => {
+                                    Action::Env(Command::Expose(ExposeCommand::Status))
+                                }
+                                Some("on") | Some("enable") => {
+                                    let mut target = None;
+                                    while let Some(flag) = args.next() {
+                                        match flag.as_str() {
+                                            "--name" | "--target" => {
+                                                target = Some(value(&mut args)?)
+                                            }
+                                            "--json" => options.json = true,
+                                            "--home" => {
+                                                options.home = PathBuf::from(value(&mut args)?);
+                                                options.home_explicit = true;
+                                            }
+                                            "--server" => {
+                                                options.server =
+                                                    Some(PathBuf::from(value(&mut args)?));
+                                            }
+                                            other
+                                                if !other.starts_with('-') && target.is_none() =>
+                                            {
+                                                target = Some(other.to_owned());
+                                            }
+                                            other => {
+                                                return Err(format!(
+                                                    "Unknown env expose on option: {other}"
+                                                )
+                                                .into());
+                                            }
+                                        }
+                                    }
+                                    Action::Env(Command::Expose(ExposeCommand::Set {
+                                        enabled: true,
+                                        target,
+                                    }))
+                                }
+                                Some("off") | Some("disable") => {
+                                    Action::Env(Command::Expose(ExposeCommand::Set {
+                                        enabled: false,
+                                        target: None,
+                                    }))
+                                }
+                                Some(other) => {
+                                    return Err(format!(
+                                        "Use env expose status, env expose on [NAME] or env expose off; {other} is not an env expose command"
+                                    )
+                                    .into());
+                                }
+                            }
+                        }
+                        Some("share") | Some("shared") => {
+                            use crate::env_command::ShareCommand;
+                            match args.next().as_deref() {
+                                None | Some("list") | Some("peers") => {
+                                    Action::Env(Command::Share(ShareCommand::List))
+                                }
+                                Some("connect") => {
+                                    let address = value(&mut args)?;
+                                    let mut target = None;
+                                    let mut identity = None;
+                                    while let Some(flag) = args.next() {
+                                        match flag.as_str() {
+                                            "--name" => target = Some(value(&mut args)?),
+                                            "--identity" => identity = Some(value(&mut args)?),
+                                            "--json" => options.json = true,
+                                            "--home" => {
+                                                options.home = PathBuf::from(value(&mut args)?);
+                                                options.home_explicit = true;
+                                            }
+                                            "--target" => {
+                                                let named = value(&mut args)?;
+                                                options.named_target = Some((named, 0));
+                                            }
+                                            "--server" => {
+                                                options.server =
+                                                    Some(PathBuf::from(value(&mut args)?));
+                                            }
+                                            other => {
+                                                return Err(format!(
+                                                    "Unknown env share connect option: {other}"
+                                                )
+                                                .into());
+                                            }
+                                        }
+                                    }
+                                    Action::Env(Command::Share(ShareCommand::Connect {
+                                        address,
+                                        target,
+                                        identity,
+                                    }))
+                                }
+                                Some("disconnect") | Some("rm") => {
+                                    Action::Env(Command::Share(ShareCommand::Disconnect {
+                                        target: value(&mut args)?,
+                                    }))
+                                }
+                                Some(other) => {
+                                    return Err(format!(
+                                        "Use env share list, env share connect ADDRESS [--name TARGET] or env share disconnect TARGET; {other} is not an env share command"
+                                    )
+                                    .into());
+                                }
+                            }
+                        }
                         Some(other) => {
                             return Err(format!(
-                                "Use env list, env connect NAME [...], env disconnect NAME or env link ...; {other} is not an env command"
+                                "Use env list, env connect NAME [...], env disconnect NAME, env expose ..., env share ... or env link ...; {other} is not an env command"
                             )
                             .into());
                         }
@@ -3295,6 +3413,70 @@ mod worktree_tests {
             Action::Env(crate::env_command::Command::Link(
                 crate::env_command::LinkCommand::Remove { ref id }
             )) if id == "vps-1"
+        ));
+
+        let expose_on = parse(&["env", "expose", "on", "mac-studio", "--json"]).unwrap();
+        assert!(expose_on.json);
+        assert!(matches!(
+            expose_on.action,
+            Action::Env(crate::env_command::Command::Expose(
+                crate::env_command::ExposeCommand::Set {
+                    enabled: true,
+                    ref target,
+                }
+            )) if target.as_deref() == Some("mac-studio")
+        ));
+
+        let expose_off = parse(&["env", "expose", "off"]).unwrap();
+        assert!(matches!(
+            expose_off.action,
+            Action::Env(crate::env_command::Command::Expose(
+                crate::env_command::ExposeCommand::Set {
+                    enabled: false,
+                    target: None,
+                }
+            ))
+        ));
+
+        let share_list = parse(&["env", "share", "list", "--json"]).unwrap();
+        assert!(share_list.json);
+        assert!(matches!(
+            share_list.action,
+            Action::Env(crate::env_command::Command::Share(
+                crate::env_command::ShareCommand::List
+            ))
+        ));
+
+        let share_connect = parse(&[
+            "env",
+            "share",
+            "connect",
+            "rcp://comp-1",
+            "--name",
+            "studio",
+            "--identity",
+            "pin-abc",
+        ])
+        .unwrap();
+        assert!(matches!(
+            share_connect.action,
+            Action::Env(crate::env_command::Command::Share(
+                crate::env_command::ShareCommand::Connect {
+                    ref address,
+                    ref target,
+                    ref identity,
+                }
+            )) if address == "rcp://comp-1"
+                && target.as_deref() == Some("studio")
+                && identity.as_deref() == Some("pin-abc")
+        ));
+
+        let share_disconnect = parse(&["env", "share", "disconnect", "studio"]).unwrap();
+        assert!(matches!(
+            share_disconnect.action,
+            Action::Env(crate::env_command::Command::Share(
+                crate::env_command::ShareCommand::Disconnect { ref target }
+            )) if target == "studio"
         ));
 
         assert_eq!(

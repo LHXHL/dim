@@ -40,6 +40,28 @@ pub enum LinkCommand {
 }
 
 #[derive(Clone, Debug)]
+pub enum ExposeCommand {
+    Status,
+    Set {
+        enabled: bool,
+        target: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum ShareCommand {
+    List,
+    Connect {
+        address: String,
+        target: Option<String>,
+        identity: Option<String>,
+    },
+    Disconnect {
+        target: String,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub enum Command {
     List,
     Connect {
@@ -54,6 +76,8 @@ pub enum Command {
     Disconnect {
         name: String,
     },
+    Expose(ExposeCommand),
+    Share(ShareCommand),
     Link(LinkCommand),
 }
 
@@ -146,6 +170,8 @@ pub async fn run(client: &mut Client, options: &Options, command: Command) -> Re
             .await
         }
         Command::Disconnect { name } => disconnect(client, options, &name).await,
+        Command::Expose(expose) => run_expose(client, options, expose).await,
+        Command::Share(share) => run_share(client, options, share).await,
         Command::Link(link) => run_link(client, options, link).await,
     }
 }
@@ -581,4 +607,280 @@ async fn link_remove(client: &mut Client, options: &Options, id: &str) -> Result
         println!("Removed link {}", crate::sanitize::safe(&reply.id));
     }
     Ok(0)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExposureSetRequest<'a> {
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExposureStatusReply {
+    available: bool,
+    enabled: bool,
+    target: String,
+    active_connections: usize,
+    cli_override: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedPeerRoute {
+    #[serde(rename = "type")]
+    kind: String,
+    address: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedPeerEntry {
+    label: String,
+    identity: String,
+    verified: bool,
+    routes: Vec<SharedPeerRoute>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MountedSharedEnvEntry {
+    target: String,
+    address: String,
+    name: String,
+    remote_target: String,
+    link_type: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedPeersReply {
+    available: bool,
+    peers: Vec<SharedPeerEntry>,
+    mounted: Vec<MountedSharedEnvEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedConnectRequest<'a> {
+    address: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedDisconnectRequest<'a> {
+    target: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SharedDisconnectReply {
+    disconnected: bool,
+    target: String,
+}
+
+async fn run_expose(client: &mut Client, options: &Options, command: ExposeCommand) -> Result<i32> {
+    match command {
+        ExposeCommand::Status => {
+            if !client.supports(&["environments.exposure.status"]) {
+                return Err(
+                    "This daemon does not provide remote execution exposure controls".into(),
+                );
+            }
+            let raw: Value = client
+                .typed(
+                    "environments.exposure.status",
+                    serde_json::to_value(EmptyRequest {})?,
+                )
+                .await?;
+            if options.json {
+                println!("{}", serde_json::to_string_pretty(&raw)?);
+                return Ok(0);
+            }
+            let status: ExposureStatusReply = serde_json::from_value(raw)?;
+            print_exposure_status(&status);
+            Ok(0)
+        }
+        ExposeCommand::Set { enabled, target } => {
+            if !client.supports(&["environments.exposure.set"]) {
+                return Err(
+                    "This daemon does not provide remote execution exposure controls".into(),
+                );
+            }
+            let raw: Value = client
+                .typed(
+                    "environments.exposure.set",
+                    serde_json::to_value(ExposureSetRequest {
+                        enabled,
+                        target: target.as_deref(),
+                    })?,
+                )
+                .await?;
+            if options.json {
+                println!("{}", serde_json::to_string_pretty(&raw)?);
+                return Ok(0);
+            }
+            let status: ExposureStatusReply = serde_json::from_value(raw)?;
+            print_exposure_status(&status);
+            Ok(0)
+        }
+    }
+}
+
+fn print_exposure_status(status: &ExposureStatusReply) {
+    let state = if !status.available {
+        "unavailable"
+    } else if status.enabled {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let override_note = if status.cli_override {
+        " (CLI --expose-env override)"
+    } else {
+        ""
+    };
+    println!(
+        "Remote execution exposure: {state} (target: {}, active connections: {}){override_note}",
+        crate::sanitize::safe(&status.target),
+        status.active_connections,
+    );
+}
+
+async fn run_share(client: &mut Client, options: &Options, command: ShareCommand) -> Result<i32> {
+    match command {
+        ShareCommand::List => {
+            if !client.supports(&["environments.shared.peers"]) {
+                return Err(
+                    "This daemon does not provide paired Remote Access environments".into(),
+                );
+            }
+            let raw: Value = client
+                .typed(
+                    "environments.shared.peers",
+                    serde_json::to_value(EmptyRequest {})?,
+                )
+                .await?;
+            if options.json {
+                println!("{}", serde_json::to_string_pretty(&raw)?);
+                return Ok(0);
+            }
+            let reply: SharedPeersReply = serde_json::from_value(raw)?;
+            if !reply.mounted.is_empty() {
+                println!("{:<20} {:<12} {:<24} ADDRESS", "TARGET", "LINK", "COMPUTER");
+                for env in reply.mounted {
+                    println!(
+                        "{:<20} {:<12} {:<24} {}",
+                        crate::sanitize::safe(&env.target),
+                        crate::sanitize::safe(&env.link_type),
+                        crate::sanitize::safe(&env.name),
+                        crate::sanitize::safe(&env.address),
+                    );
+                }
+            } else {
+                println!("No paired computer environments currently mounted.");
+            }
+            if !reply.available {
+                println!("\nRemote Access helper (dim-sharing) is unavailable on this server.");
+            } else if reply.peers.is_empty() {
+                println!(
+                    "\nNo paired Remote Access computers found (pair first via `dimcode share`)."
+                );
+            } else {
+                println!("\nPaired Remote Access computers:");
+                println!("{:<20} {:<10} ROUTES", "COMPUTER", "PAIRED");
+                for peer in reply.peers {
+                    let routes: Vec<String> = peer
+                        .routes
+                        .iter()
+                        .map(|route| format!("{} ({})", route.address, route.kind))
+                        .collect();
+                    let status = if peer.verified { "yes" } else { "unverified" };
+                    let id_hint = if peer.identity.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", crate::sanitize::safe(&peer.identity))
+                    };
+                    println!(
+                        "{:<20} {:<10} {}{}",
+                        crate::sanitize::safe(&peer.label),
+                        status,
+                        crate::sanitize::safe(&routes.join(", ")),
+                        id_hint,
+                    );
+                }
+            }
+            Ok(0)
+        }
+        ShareCommand::Connect {
+            address,
+            target,
+            identity,
+        } => {
+            if !client.supports(&["environments.shared.connect"]) {
+                return Err(
+                    "This daemon does not provide paired Remote Access environments".into(),
+                );
+            }
+            let raw: Value = client
+                .typed(
+                    "environments.shared.connect",
+                    serde_json::to_value(SharedConnectRequest {
+                        address: &address,
+                        target: target.as_deref(),
+                        identity: identity.as_deref(),
+                    })?,
+                )
+                .await?;
+            if options.json {
+                println!("{}", serde_json::to_string_pretty(&raw)?);
+                return Ok(0);
+            }
+            let mounted: MountedSharedEnvEntry = serde_json::from_value(raw)?;
+            println!(
+                "Mounted paired computer {} as {} (remote target: {}, via {})",
+                crate::sanitize::safe(&mounted.name),
+                crate::sanitize::safe(&mounted.target),
+                crate::sanitize::safe(&mounted.remote_target),
+                crate::sanitize::safe(&mounted.link_type),
+            );
+            Ok(0)
+        }
+        ShareCommand::Disconnect { target } => {
+            if !client.supports(&["environments.shared.disconnect"]) {
+                return Err(
+                    "This daemon does not provide paired Remote Access environments".into(),
+                );
+            }
+            let raw: Value = client
+                .typed(
+                    "environments.shared.disconnect",
+                    serde_json::to_value(SharedDisconnectRequest { target: &target })?,
+                )
+                .await?;
+            if options.json {
+                println!("{}", serde_json::to_string_pretty(&raw)?);
+                return Ok(0);
+            }
+            let reply: SharedDisconnectReply = serde_json::from_value(raw)?;
+            if reply.disconnected {
+                println!(
+                    "Disconnected shared environment {}",
+                    crate::sanitize::safe(&reply.target)
+                );
+            } else {
+                println!(
+                    "Shared environment {} was not mounted",
+                    crate::sanitize::safe(&reply.target)
+                );
+            }
+            Ok(0)
+        }
+    }
 }

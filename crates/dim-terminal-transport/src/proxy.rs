@@ -67,6 +67,13 @@ async fn serve_rpc(face: Face, stream: impl Duplex) -> Result<(), Error> {
     result
 }
 
+async fn serve_env(face: Face, stream: impl Duplex) -> Result<(), Error> {
+    let id: String = call(&face, "openEnv", Vec::<()>::new()).await?;
+    let result = relay(&face, &id, stream, cfg!(windows)).await;
+    let _ = call::<()>(&face, "close", [id]).await;
+    result
+}
+
 #[cfg(unix)]
 async fn local_leaf(address: &str) -> Result<Box<dyn Duplex>, Error> {
     let path = address
@@ -165,12 +172,14 @@ impl Listener {
 pub async fn serve(face: Face, endpoint: &Path, ready: &Path) -> Result<(), Error> {
     let mut rpc = Listener::bind(endpoint.to_owned())?;
     let mut leaf = Listener::bind(endpoint.with_extension("leaf"))?;
+    let mut env = Listener::bind(endpoint.with_extension("env"))?;
     std::fs::write(ready, b"ready\n")?;
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             stream=rpc.accept()=>{tasks.spawn(serve_rpc(face.clone(),stream?));}
             stream=leaf.accept()=>{tasks.spawn(serve_leaf(face.clone(),stream?));}
+            stream=env.accept()=>{tasks.spawn(serve_env(face.clone(),stream?));}
             Some(_)=tasks.join_next()=>{}
         }
     }

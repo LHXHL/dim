@@ -181,7 +181,7 @@ type pickerResult struct {
 	Methods []string `json:"methods"`
 }
 
-func listDevices(ctx context.Context, dir string, discover, picker bool) error {
+func listDevices(ctx context.Context, dir string, discover, picker, includeAccount bool) error {
 	k, err := readKnown(dir)
 	if err != nil {
 		return err
@@ -198,7 +198,7 @@ func listDevices(ctx context.Context, dir string, discover, picker bool) error {
 		result.Devices[i].Routes = slices.DeleteFunc(slices.Clone(d.Routes), func(r route) bool { return !slices.Contains(result.Methods, r.Type) })
 	}
 	result.Devices = slices.DeleteFunc(result.Devices, func(d device) bool { return len(d.Routes) == 0 })
-	if discover {
+	if includeAccount {
 		window, cancel := context.WithTimeout(ctx, 5*time.Second)
 		account, err := savedController(window, dir, "paired-computers", "", "", "")
 		cancel()

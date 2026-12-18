@@ -4,9 +4,13 @@ import {
   buildLinkSetRequest,
   buildSandboxDocument,
   defaultRemoteLinkDraft,
+  readExposureStatus,
   readLinkInstall,
   readLinksList,
+  readMountedSharedEnv,
   readSandboxSettings,
+  readSharedDisconnect,
+  readSharedPeers,
 } from "./environments"
 import type { ApprovalRequest } from "./protocol"
 
@@ -144,4 +148,48 @@ it("decodes remote links list/install replies and builds link set requests", () 
     preset: "go:link-ssh-dial",
     configJson: "[]",
   })).toThrow(/JSON object/)
+})
+
+it("decodes paired-computer exposure and shared environment replies", () => {
+  const exposure = readExposureStatus({
+    available: true,
+    enabled: true,
+    target: "mac-studio",
+    activeConnections: 1,
+    roots: ["/Users/alice/workspace"],
+    cliOverride: false,
+  })
+  expect(exposure.enabled).toBe(true)
+  expect(exposure.target).toBe("mac-studio")
+  expect(exposure.activeConnections).toBe(1)
+
+  const shared = readSharedPeers({
+    available: true,
+    peers: [
+      {
+        name: "Mac Studio",
+        label: "Mac Studio",
+        identity: "pin-123",
+        verified: true,
+        routes: [{ type: "rcp", endpoint: "comp-1", address: "rcp://comp-1" }],
+      },
+    ],
+    mounted: [
+      {
+        target: "mac-studio",
+        address: "rcp://comp-1",
+        identity: "pin-123",
+        name: "Mac Studio",
+        remoteTarget: "mac-studio",
+        linkType: "rcp",
+      },
+    ],
+  })
+  expect(shared.peers).toHaveLength(1)
+  expect(shared.peers[0]?.routes[0]?.address).toBe("rcp://comp-1")
+  expect(shared.mounted[0]?.target).toBe("mac-studio")
+
+  const mounted = readMountedSharedEnv(shared.mounted[0])
+  expect(mounted.linkType).toBe("rcp")
+  expect(readSharedDisconnect({ disconnected: true, target: "mac-studio" })).toBe(true)
 })

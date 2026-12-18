@@ -388,3 +388,101 @@ export function buildLinkSetRequest(draft: RemoteLinkDraft): {
     autoInstall: true,
   }
 }
+
+export const SHARED_ENV_CONNECT_TIMEOUT_MS = 45_000
+
+export type ExposureStatus = {
+  available: boolean
+  enabled: boolean
+  target: string
+  activeConnections: number
+  roots: string[]
+  cliOverride: boolean
+}
+
+export type SharedPeerRoute = {
+  type: string
+  endpoint: string
+  address: string
+}
+
+export type SharedPeerEntry = {
+  name: string
+  label: string
+  identity: string
+  verified: boolean
+  routes: SharedPeerRoute[]
+}
+
+export type MountedSharedEnvEntry = {
+  target: string
+  address: string
+  identity: string
+  name: string
+  remoteTarget: string
+  linkType: string
+}
+
+export type SharedPeersReply = {
+  available: boolean
+  peers: SharedPeerEntry[]
+  mounted: MountedSharedEnvEntry[]
+}
+
+export function readExposureStatus(value: unknown): ExposureStatus {
+  const source = object(value, "environments.exposure")
+  return {
+    available: boolean(source.available, "environments.exposure.available"),
+    enabled: boolean(source.enabled, "environments.exposure.enabled"),
+    target: string(source.target, "environments.exposure.target"),
+    activeConnections: integer(source.activeConnections, "environments.exposure.activeConnections"),
+    roots: array(source.roots, "environments.exposure.roots", string),
+    cliOverride: boolean(source.cliOverride, "environments.exposure.cliOverride"),
+  }
+}
+
+function readSharedPeerRoute(value: unknown, at: string): SharedPeerRoute {
+  const source = object(value, at)
+  return {
+    type: string(source.type, `${at}.type`),
+    endpoint: string(source.endpoint, `${at}.endpoint`),
+    address: string(source.address, `${at}.address`),
+  }
+}
+
+function readSharedPeerEntry(value: unknown, at: string): SharedPeerEntry {
+  const source = object(value, at)
+  return {
+    name: string(source.name, `${at}.name`),
+    label: string(source.label, `${at}.label`),
+    identity: string(source.identity, `${at}.identity`),
+    verified: boolean(source.verified, `${at}.verified`),
+    routes: array(source.routes, `${at}.routes`, readSharedPeerRoute),
+  }
+}
+
+export function readMountedSharedEnv(value: unknown, at = "environments.shared.connect"): MountedSharedEnvEntry {
+  const source = object(value, at)
+  return {
+    target: string(source.target, `${at}.target`),
+    address: string(source.address, `${at}.address`),
+    identity: string(source.identity, `${at}.identity`),
+    name: string(source.name, `${at}.name`),
+    remoteTarget: string(source.remoteTarget, `${at}.remoteTarget`),
+    linkType: string(source.linkType, `${at}.linkType`),
+  }
+}
+
+export function readSharedPeers(value: unknown): SharedPeersReply {
+  const source = object(value, "environments.shared.peers")
+  return {
+    available: boolean(source.available, "environments.shared.peers.available"),
+    peers: array(source.peers, "environments.shared.peers.peers", readSharedPeerEntry),
+    mounted: array(source.mounted, "environments.shared.peers.mounted", readMountedSharedEnv),
+  }
+}
+
+export function readSharedDisconnect(value: unknown): boolean {
+  const source = object(value, "environments.shared.disconnect")
+  return boolean(source.disconnected, "environments.shared.disconnect.disconnected")
+}

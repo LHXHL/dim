@@ -824,14 +824,23 @@ pub struct ExposedEnvironmentPlugin {
 
 impl ExposedEnvironmentPlugin {
     pub fn new(names: &Names<'_>, target: MountTarget, roots: Vec<String>) -> rutis::Result<Self> {
+        Ok(Self::from_keys(target, names.key()?, names.key()?, roots))
+    }
+
+    pub(crate) fn from_keys(
+        target: MountTarget,
+        platform: Key<HostPlatform>,
+        files: Key<FileStorage>,
+        roots: Vec<String>,
+    ) -> Self {
         let plugin_name = target.plugin_name("ExposedEnvironment");
-        Ok(Self {
+        Self {
             target,
             plugin_name,
-            platform: names.key()?,
-            files: names.key()?,
+            platform,
+            files,
             roots,
-        })
+        }
     }
 }
 

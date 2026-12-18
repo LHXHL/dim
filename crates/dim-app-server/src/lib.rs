@@ -53,6 +53,7 @@ mod session_tree;
 pub mod session_typescript;
 pub mod settings;
 pub mod settings_methods;
+pub mod shared_env;
 mod skills_management;
 pub mod storage;
 mod storage_methods;
@@ -147,6 +148,7 @@ pub struct ServerConfig {
     pub go_plugin_dirs: Vec<PathBuf>,
     pub links_file: Option<PathBuf>,
     pub link_rows: Vec<links::LinkRow>,
+    pub sharing_helper: Option<PathBuf>,
     #[cfg(feature = "testing")]
     pub publication_hold: Option<Arc<PublicationHold>>,
     #[cfg(feature = "testing")]
@@ -198,6 +200,7 @@ impl Default for ServerConfig {
             go_plugin_dirs: Vec::new(),
             links_file: None,
             link_rows: Vec::new(),
+            sharing_helper: None,
             #[cfg(feature = "testing")]
             publication_hold: None,
             #[cfg(feature = "testing")]
@@ -1074,7 +1077,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         dim_agent_capabilities::file_storage::FileStoragePlugin::new(config.file_roots.clone());
     if let Some(boundary) = &config.workspace_boundary {
         let mut boundary = boundary.clone();
-        if expose_target.is_some() {
+        if execution_root.is_some() {
             let home = config.platform_home.as_ref().unwrap_or(&boundary.home);
             if home.is_absolute() {
                 let dim_dir = home.join(".dim");
@@ -1229,6 +1232,40 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     go_plugin_dirs.clone(),
                     initial_rows.clone(),
                     go_runtimes.clone(),
+                )?))
+            },
+        )?);
+    }
+    {
+        let can_expose = execution_root.is_some();
+        let exposed_roots: Vec<String> = config
+            .file_roots
+            .iter()
+            .map(|root| root.to_string_lossy().into_owned())
+            .collect();
+        let server_endpoint = config
+            .unix_path
+            .clone()
+            .or_else(|| config.pipe_name.as_ref().map(PathBuf::from));
+        let exposure_storage_path = plugin_home
+            .as_ref()
+            .map(|home| shared_env::default_exposure_file(home));
+        let sharing_home = config.target_home.clone().or_else(|| plugin_home.clone());
+        let sharing_helper = config.sharing_helper.clone();
+        let cli_override = expose_target.clone();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(shared_env::SharedEnvironmentsPlugin::new(
+                    names,
+                    can_expose,
+                    exposed_roots.clone(),
+                    server_endpoint.clone(),
+                    exposure_storage_path.clone(),
+                    sharing_home.clone(),
+                    sharing_helper.clone(),
+                    cli_override.clone(),
                 )?))
             },
         )?);
@@ -1451,7 +1488,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             .iter()
             .map(|root| root.to_string_lossy().into_owned())
             .collect();
-        let exposed_roots = local_roots.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1462,20 +1498,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 )?))
             },
         )?);
-        if let Some(target) = &expose_target {
-            let target = target.clone();
-            rows.push(register_part(
-                &mut builtins,
-                builder.catalog(),
-                move |names| {
-                    Ok(Box::new(environment::ExposedEnvironmentPlugin::new(
-                        names,
-                        target.clone(),
-                        exposed_roots.clone(),
-                    )?))
-                },
-            )?);
-        }
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(exec_shell_settings::ExecShellSettingsPlugin::new(
                 names,
