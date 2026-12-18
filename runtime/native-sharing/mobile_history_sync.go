@@ -150,7 +150,7 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 	}
 
 	var page v4MobilePage
-	if err := b.readTranscript(ctx, request, &page); err != nil {
+	if err := b.call(ctx, "session.history.display", request, &page); err != nil {
 		if errors.Is(err, errMobileBackendInvalidParams) {
 			return mobileHistoryReset{"reset", "checkpoint_invalid"}, nil
 		}

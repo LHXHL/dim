@@ -19,7 +19,6 @@ type mobileBackend struct {
 	conn          io.ReadWriteCloser
 	frames        *bufio.Scanner
 	instanceID    string
-	legacy        bool
 	mobileRead    bool
 	modelQuery    bool
 	features      []string
@@ -77,34 +76,6 @@ func mobileBackendDialer(lifetime context.Context, endpoint string) func(context
 }
 
 func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadWriteCloser, error), authorization *v4ExecutionAuthorization) (*mobileBackend, error) {
-	probe, err := dialMobileBackend(ctx, dial, nil)
-	if err != nil || authorization == nil {
-		return probe, err
-	}
-	if probe.legacy {
-		probe.authorization = authorization
-		probe.iosInput = !authorization.ReadOnly && slices.Contains(probe.features, legacyStoreSubmit)
-		if !slices.Contains(probe.features, legacyStoreAttachments) {
-			probe.features = slices.DeleteFunc(probe.features, func(name string) bool { return name == mobileNativeUploadMethod })
-		}
-		return probe, nil
-	}
-	probe.conn.Close()
-	if !slices.Contains(probe.features, mobileBindingFeature) {
-		return nil, errIOSMobilePolicy
-	}
-	bound, err := dialMobileBackend(ctx, dial, authorization)
-	if err != nil {
-		return nil, err
-	}
-	if bound.instanceID != probe.instanceID {
-		bound.conn.Close()
-		return nil, errIOSMobilePolicy
-	}
-	return bound, nil
-}
-
-func dialMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadWriteCloser, error), authorization *v4ExecutionAuthorization) (*mobileBackend, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -166,13 +137,6 @@ func dialMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		authorization.ReadOnly && slices.Contains(features, mobileAuthorizedSubmitFeature)) {
 		return nil, errIOSMobilePolicy
 	}
-	legacy := slices.Contains(features, legacyHistory) &&
-		!slices.Contains(features, "session.history.display.portable") &&
-		!slices.Contains(features, mobileBindingFeature) &&
-		!slices.Contains(features, mobileAuthorizedSubmitFeature)
-	if legacy {
-		translateLegacyFeatures(features)
-	}
 	if !stop() {
 		return nil, ctx.Err()
 	}
@@ -180,7 +144,7 @@ func dialMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 	canRead := mobileBackendCanRead(features)
 	return &mobileBackend{
 		conn: conn, frames: reader, instanceID: reply.Result.InstanceID,
-		legacy: legacy, mobileRead: canRead,
+		mobileRead: canRead,
 		modelQuery: slices.Contains(features, mobileModelQuery),
 		mobileInput: canRead && slices.Contains(features, "session.create") &&
 			slices.Contains(features, "session.submit") && slices.Contains(features, "session.input_lookup"),

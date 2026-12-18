@@ -264,7 +264,7 @@ func (p *mobilePlugin) Open(ctx context.Context, request mobilePluginOpen) (mobi
 		frames, _ := backend.readFrames(wire)
 		business := mobileBusiness{
 			reader: frames, writer: json.NewEncoder(backend.conn), closer: backend.conn, requestID: 1,
-			legacy: backend.legacy, mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, controls: controls,
+			mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, controls: controls,
 			endpointID: "native-" + request.ComputerID, input: input, eligibility: identity, readOnly: !canWrite,
 			historyTokens:    historyTokens,
 			historyAuthorize: historyAuthorize, inputAuthorize: inputAuthorize,

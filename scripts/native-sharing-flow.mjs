@@ -1448,8 +1448,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   }
   const initialApp = await startAppServer();
   let native = initialApp.client;
-  const legacy = native.hello.features.includes('session.history.mobile');
-  assert.equal(native.hello.features.includes('session.submit.authorization.binding'), !legacy);
+  assert.ok(native.hello.features.includes('session.submit.authorization.binding'));
   assert.equal(native.hello.features.includes('session.model.update.expectedModel'), product);
 
   if (product) {
@@ -1580,7 +1579,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   assert.equal(firstLink.ping.capabilities.includes('worktree_group_read_v1'),
     ['worktree.list', 'session.catalog.workspaces'].every(feature => native.hello.features.includes(feature)));
   assert.equal(firstLink.ping.capabilities.includes('approval_withdraw_v1'),
-    native.hello.features.includes(legacy ? 'session.attach.mobile.approvals' : 'session.attach.approvalReplay'));
+    native.hello.features.includes('session.attach.approvalReplay'));
   assert.ok(firstLink.ping.capabilities.includes('history_resume_v1'));
   assert.ok(firstLink.ping.capabilities.includes('question_replay_v1'));
   assert.ok(firstLink.ping.capabilities.includes('session_fork_v1'));
@@ -1625,8 +1624,8 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const copy = await reply(first, firstLink.connectionId,
     await receive(first, firstLink.connectionId, 'session.fork', { sessionId }));
   assert.ok(copy.session.id && copy.session.id !== sessionId);
-  const copiedHistory = await native.call(legacy ? 'session.history.mobile' : 'session.history.display', {
-    portableBytes: legacy ? undefined : 512 * 1024,
+  const copiedHistory = await native.call('session.history.display', {
+    portableBytes: 512 * 1024,
     sessionId: copy.session.id, branchId: actualBranch,
   });
   assert.ifError(copiedHistory.error);
@@ -1910,16 +1909,12 @@ async function exerciseStandaloneMobilePlugin(t, product) {
     writesAllowed = true;
     const storeWithInput = await second.call('open', { ...storeAdmission, input: true });
     assert.ok(!native.hello.features.includes('session.submit.authorization'));
-    let authorized = native.hello.features.includes('session.submit.store');
-    if (!legacy) {
-      const { providerId, owner, clientPolicy } = storePolicy;
-      const probe = await rpc(appSocket, ['session.submit.authorization'], { providerId, claims: { owner, clientPolicy } });
-      probe.stream.destroy();
-      authorized = probe.hello.features.includes('session.submit.authorization');
-    }
+    const { providerId, owner, clientPolicy } = storePolicy;
+    const bound = await rpc(appSocket, ['session.submit.authorization'], { providerId, claims: { owner, clientPolicy } });
+    bound.stream.destroy();
+    const authorized = bound.hello.features.includes('session.submit.authorization');
     assert.equal(storeWithInput.ping.capabilities.includes('input_accepted_v1'), authorized);
-    assert.equal(storeWithInput.ping.capabilities.includes('attachment_slot_resume_v1'),
-      authorized && (!legacy || native.hello.features.includes('session.submit.store.attachments')));
+    assert.equal(storeWithInput.ping.capabilities.includes('attachment_slot_resume_v1'), authorized);
     assert.equal(storeWithInput.ping.capabilities.includes('permission_preset_read_v1'), authorized);
     await reply(second, storeWithInput.connectionId,
       await receive(second, storeWithInput.connectionId, 'session.load', { sessionId }));

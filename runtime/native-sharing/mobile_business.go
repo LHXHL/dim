@@ -34,7 +34,6 @@ type mobileBusiness struct {
 	closer           io.Closer
 	requestID        uint64
 	directory        mobileDirectory
-	legacy           bool
 	mobileRead       bool
 	modelQuery       bool
 	controls         []string

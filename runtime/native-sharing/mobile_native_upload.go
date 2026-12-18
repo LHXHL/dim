@@ -49,16 +49,12 @@ func (h mobileNativeUploadHeader) rejectedBeforeImport(raw json.RawMessage) bool
 func (b *mobileBackend) importFile(dial func(context.Context) (io.ReadWriteCloser, error)) mobileFileImport {
 	return func(ctx context.Context, header mobileNativeUploadHeader, body io.Reader, authorize func(context.Context) error) (mobileNativeFile, bool, error) {
 		var receipt mobileNativeFile
-		open := dialMobileBackend
-		if b.legacy {
-			open = openMobileBackend
-		}
-		channel, err := open(ctx, dial, b.authorization)
+		channel, err := openMobileBackend(ctx, dial, b.authorization)
 		if err != nil {
 			return receipt, false, err
 		}
 		defer channel.conn.Close()
-		if channel.instanceID != b.instanceID || channel.legacy != b.legacy ||
+		if channel.instanceID != b.instanceID ||
 			(b.authorization != nil && (!b.iosInput || !channel.iosInput || !slices.Contains(b.features, mobileNativeUploadMethod))) ||
 			!slices.Contains(channel.features, mobileNativeUploadMethod) {
 			return receipt, false, errors.New("the attachment target changed before upload")
