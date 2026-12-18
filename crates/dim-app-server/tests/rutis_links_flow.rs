@@ -1471,3 +1471,283 @@ async fn failed_go_link_startup_reaps_child_and_persist_failure_rolls_back() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test]
+async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = ScratchDir::new("shared-env");
+    let a_base = scratch.path().join("app-a");
+    let b_base = scratch.path().join("app-b");
+    let a_work = a_base.join("workspace");
+    let b_work = b_base.join("workspace");
+    std::fs::create_dir_all(&a_work).unwrap();
+    std::fs::create_dir_all(&b_work).unwrap();
+    std::fs::write(a_work.join("marker.txt"), "from-laptop-a").unwrap();
+    std::fs::write(b_work.join("marker.txt"), "from-workstation-b").unwrap();
+
+    let server_b = start_server(&b_base, &b_work, |_| {}).await;
+    let b_unix = server_b.unix_path.clone().unwrap();
+    let b_env_sock = dim_app_server::shared_env::env_bridge_endpoint(&b_unix);
+    let mut client_b = Client::connect(&server_b).await;
+
+    let initial_status = client_b
+        .rpc("environments.exposure.status", json!({}))
+        .await;
+    assert!(initial_status.get("error").is_none(), "{initial_status}");
+    assert_eq!(initial_status["result"]["available"], true);
+    assert_eq!(initial_status["result"]["enabled"], false);
+    assert!(
+        !b_env_sock.exists(),
+        "env-bridge socket must not exist when disabled"
+    );
+
+    let helper_path = scratch.path().join("fake-dim-sharing.sh");
+    let known_json = json!([{
+        "name": "Workstation B",
+        "label": "Workstation B",
+        "identity": "pin-workstation-b",
+        "verified": true,
+        "routes": [{ "type": "rcp", "endpoint": "comp-b" }]
+    }]);
+    let tunnel_json = json!({
+        "name": "Workstation B",
+        "workingDirectory": b_work.to_string_lossy(),
+        "link": "rcp",
+        "endpoint": b_unix.to_string_lossy(),
+        "identity": "pin-workstation-b",
+        "address": "rcp://comp-b"
+    });
+    let helper_script = format!(
+        "#!/bin/sh\nif [ \"$3\" = \"known\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$3\" = \"tunnel\" ]; then\n  IFS= read -r _req || true\n  dd if=/dev/zero bs=1024 count=80 2>/dev/null | tr '\\0' 'x' >&2\n  printf '%s\\n' '{}'\n  cat >/dev/null\n  exit 0\nfi\nexit 1\n",
+        known_json, tunnel_json
+    );
+    std::fs::write(&helper_path, helper_script).unwrap();
+    std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let server_a = start_server(&a_base, &a_work, |cfg| {
+        cfg.sharing_helper = Some(helper_path.clone());
+    })
+    .await;
+    let mut client_a = Client::connect(&server_a).await;
+
+    let refused_while_off = client_a
+        .rpc(
+            "environments.shared.connect",
+            json!({ "address": "rcp://comp-b" }),
+        )
+        .await;
+    assert!(
+        refused_while_off.get("error").is_some(),
+        "connecting while target exposure is disabled must fail: {refused_while_off}"
+    );
+
+    let enabled_b = client_b
+        .rpc(
+            "environments.exposure.set",
+            json!({ "enabled": true, "target": "workstation-b" }),
+        )
+        .await;
+    assert!(enabled_b.get("error").is_none(), "{enabled_b}");
+    assert_eq!(enabled_b["result"]["enabled"], true);
+    assert_eq!(enabled_b["result"]["target"], "workstation-b");
+    assert!(
+        b_env_sock.exists(),
+        "env-bridge socket must exist when enabled"
+    );
+    let mode = std::fs::metadata(&b_env_sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let enabled_a = client_a
+        .rpc(
+            "environments.exposure.set",
+            json!({ "enabled": true, "target": "laptop-a" }),
+        )
+        .await;
+    assert!(enabled_a.get("error").is_none(), "{enabled_a}");
+    assert_eq!(enabled_a["result"]["enabled"], true);
+
+    let peers = client_a.rpc("environments.shared.peers", json!({})).await;
+    assert!(peers.get("error").is_none(), "{peers}");
+    assert_eq!(peers["result"]["available"], true);
+    assert_eq!(peers["result"]["peers"][0]["label"], "Workstation B");
+    assert_eq!(
+        peers["result"]["peers"][0]["routes"][0]["address"],
+        "rcp://comp-b"
+    );
+
+    let connected = client_a
+        .rpc(
+            "environments.shared.connect",
+            json!({ "address": "rcp://comp-b", "identity": "pin-workstation-b" }),
+        )
+        .await;
+    assert!(connected.get("error").is_none(), "{connected}");
+    assert_eq!(connected["result"]["target"], "workstation-b");
+    assert_eq!(connected["result"]["linkType"], "rcp");
+
+    let links_a = client_a.rpc("environments.links.list", json!({})).await;
+    assert_eq!(
+        links_a["result"]["links"].as_array().unwrap().len(),
+        0,
+        "Tier 1 paired mounts must not appear in Tier 3 environments.links.list: {links_a}"
+    );
+
+    let envs_a = server_a.service::<ExecutionEnvironments>().unwrap();
+    let envs_b = server_b.service::<ExecutionEnvironments>().unwrap();
+    let target_b = MountTarget::remote("workstation-b").unwrap();
+    let target_a = MountTarget::remote("laptop-a").unwrap();
+
+    let read_remote: ReadReply = envs_a
+        .call(
+            &target_b,
+            SERVICE_FS_HOST,
+            "read",
+            (json!({ "path": b_work.join("marker.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("server A reads server B over one-way shared bridge");
+    assert_eq!(
+        String::from_utf8(read_remote.data.unwrap().decode().unwrap()).unwrap(),
+        "from-workstation-b"
+    );
+
+    let read_local: ReadReply = envs_a
+        .call(
+            &MountTarget::Local,
+            SERVICE_FS_HOST,
+            "read",
+            (json!({ "path": a_work.join("marker.txt").to_string_lossy() }),),
+        )
+        .await
+        .expect("server A local stays intact");
+    assert_eq!(
+        String::from_utf8(read_local.data.unwrap().decode().unwrap()).unwrap(),
+        "from-laptop-a"
+    );
+
+    assert!(
+        !envs_b.is_online(&target_a),
+        "strict one-way bridge must never expose controller A to host B"
+    );
+
+    let status_b_connected = client_b
+        .rpc("environments.exposure.status", json!({}))
+        .await;
+    assert_eq!(status_b_connected["result"]["activeConnections"], 1);
+
+    let collision = client_a
+        .rpc(
+            "environments.shared.connect",
+            json!({ "address": "rcp://comp-b" }),
+        )
+        .await;
+    assert_eq!(
+        collision["error"]["data"]["appError"], "shared_env_exists",
+        "duplicate mount without alias must fail: {collision}"
+    );
+
+    let aliased = client_a
+        .rpc(
+            "environments.shared.connect",
+            json!({
+                "address": "rcp://comp-b",
+                "target": "workstation-alias",
+                "identity": "pin-workstation-b"
+            }),
+        )
+        .await;
+    assert!(aliased.get("error").is_none(), "{aliased}");
+    assert_eq!(aliased["result"]["target"], "workstation-alias");
+    assert_eq!(aliased["result"]["remoteTarget"], "workstation-b");
+    let alias_target = MountTarget::remote("workstation-alias").unwrap();
+    assert!(envs_a.is_online(&alias_target));
+
+    let disconnected_alias = client_a
+        .rpc(
+            "environments.shared.disconnect",
+            json!({ "target": "workstation-alias" }),
+        )
+        .await;
+    assert!(
+        disconnected_alias.get("error").is_none(),
+        "{disconnected_alias}"
+    );
+    assert_eq!(disconnected_alias["result"]["disconnected"], true);
+    envs_a
+        .wait_removed(&alias_target, WAIT_TIMEOUT)
+        .await
+        .expect("aliased shared environment unmounted on disconnect");
+    assert!(
+        envs_a.is_online(&target_b),
+        "disconnecting alias must leave primary mount intact"
+    );
+
+    let exposure_file = dim_app_server::shared_env::default_exposure_file(&b_base.join("native"));
+    std::fs::remove_file(&exposure_file).unwrap();
+    std::fs::create_dir_all(&exposure_file).unwrap();
+    let disable_persist_err = client_b
+        .rpc("environments.exposure.set", json!({ "enabled": false }))
+        .await;
+    assert_eq!(
+        disable_persist_err["error"]["data"]["appError"], "exposure_persist_failed",
+        "failed disable persistence must error before stopping runtime: {disable_persist_err}"
+    );
+    let still_enabled_b = client_b
+        .rpc("environments.exposure.status", json!({}))
+        .await;
+    assert_eq!(still_enabled_b["result"]["enabled"], true);
+    assert!(
+        b_env_sock.exists(),
+        "failed disable persistence must keep env-bridge socket active"
+    );
+    std::fs::remove_dir(&exposure_file).unwrap();
+
+    let disabled_b = client_b
+        .rpc("environments.exposure.set", json!({ "enabled": false }))
+        .await;
+    assert!(disabled_b.get("error").is_none(), "{disabled_b}");
+    assert_eq!(disabled_b["result"]["enabled"], false);
+    assert_eq!(disabled_b["result"]["activeConnections"], 0);
+    assert!(
+        !b_env_sock.exists(),
+        "disabling exposure must remove env-bridge socket"
+    );
+
+    envs_a
+        .wait_removed(&target_b, WAIT_TIMEOUT)
+        .await
+        .expect("disabling host exposure must immediately unmount on controller A");
+
+    let reenabled_b = client_b
+        .rpc(
+            "environments.exposure.set",
+            json!({ "enabled": true, "target": "workstation-b" }),
+        )
+        .await;
+    assert!(reenabled_b.get("error").is_none(), "{reenabled_b}");
+
+    drop(client_b);
+    server_b.shutdown();
+    server_b.join().await.unwrap();
+
+    let restarted_b = start_server(&b_base, &b_work, |_| {}).await;
+    let mut client_b2 = Client::connect(&restarted_b).await;
+    let persisted_status = client_b2
+        .rpc("environments.exposure.status", json!({}))
+        .await;
+    assert_eq!(persisted_status["result"]["enabled"], true);
+    assert_eq!(persisted_status["result"]["target"], "workstation-b");
+    assert!(
+        dim_app_server::shared_env::env_bridge_endpoint(restarted_b.unix_path.as_ref().unwrap())
+            .exists(),
+        "restarted server must re-bind env-bridge socket from persisted exposure config"
+    );
+
+    drop(client_a);
+    drop(client_b2);
+    server_a.shutdown();
+    restarted_b.shutdown();
+    server_a.join().await.unwrap();
+    restarted_b.join().await.unwrap();
+}

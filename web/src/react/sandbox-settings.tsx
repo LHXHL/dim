@@ -5,26 +5,34 @@ import { FieldSelect } from "./field-select"
 import { useConfirmation } from "./confirmation"
 import {
   LINK_INSTALL_TIMEOUT_MS,
+  SHARED_ENV_CONNECT_TIMEOUT_MS,
   buildLinkSetRequest,
   buildSandboxDocument,
   defaultRemoteLinkDraft,
   defaultSandboxE2bDraft,
   readE2bDisconnect,
   readEnvironmentsList,
+  readExposureStatus,
   readLinkInstall,
   readLinkRemove,
   readLinkStatusEntry,
   readLinksList,
+  readMountedSharedEnv,
   readSandboxSettings,
+  readSharedDisconnect,
+  readSharedPeers,
   type ApiKeyChange,
   type EndpointPlatform,
   type EnvironmentHost,
+  type ExposureStatus,
   type LinkStatusEntry,
   type LinksListReply,
   type RemoteLinkDraft,
   type RemoteLinkPreset,
   type SandboxE2bDraft,
   type SandboxSettingsView,
+  type SharedPeerEntry,
+  type SharedPeersReply,
 } from "../rpc/environments"
 import { RpcError } from "../rpc/client"
 import { connection, errorMessage, readPhase, useDirtyGuard, useStoreValue } from "./stores"
@@ -77,6 +85,14 @@ export function SandboxSettings({ text, onDirty }: {
   const [apiKeyAction, setApiKeyAction] = useState<ApiKeyChange>({ mode: "keep" })
   const [environments, setEnvironments] = useState<EnvironmentHost[]>([])
   const [linksView, setLinksView] = useState<LinksListReply>()
+  const [exposure, setExposure] = useState<ExposureStatus>()
+  const [exposureTarget, setExposureTarget] = useState("")
+  const [exposureBusy, setExposureBusy] = useState(false)
+  const [sharedView, setSharedView] = useState<SharedPeersReply>()
+  const [connectingPeer, setConnectingPeer] = useState<string>()
+  const [disconnectingShared, setDisconnectingShared] = useState<string>()
+  const [sharedError, setSharedError] = useState("")
+  const [sharedStatus, setSharedStatus] = useState("")
   const [linkDraft, setLinkDraft] = useState<RemoteLinkDraft>(defaultRemoteLinkDraft)
   const [linkBusy, setLinkBusy] = useState(false)
   const [installingPlugin, setInstallingPlugin] = useState<string>()
@@ -93,6 +109,11 @@ export function SandboxSettings({ text, onDirty }: {
   const canSave = connected && connection.supports("settings.update")
   const canListEnvs = connected && connection.supports("environments.list")
   const canDisconnectE2b = connected && connection.supports("environments.e2b.disconnect")
+  const canReadExposure = connected && connection.supports("environments.exposure.status")
+  const canSetExposure = connected && connection.supports("environments.exposure.set")
+  const canListShared = connected && connection.supports("environments.shared.peers")
+  const canConnectShared = connected && connection.supports("environments.shared.connect")
+  const canDisconnectShared = connected && connection.supports("environments.shared.disconnect")
   const canListLinks = connected && connection.supports("environments.links.list")
   const canSetLinks = connected && connection.supports("environments.links.set")
   const canRemoveLinks = connected && connection.supports("environments.links.remove")
@@ -130,6 +151,32 @@ export function SandboxSettings({ text, onDirty }: {
     }
   }
 
+  async function loadShared(clearError = true) {
+    if (!canReadExposure && !canListShared) {
+      setExposure(undefined)
+      setSharedView(undefined)
+      return
+    }
+    if (clearError) setSharedError("")
+    try {
+      const [nextExposure, nextShared] = await Promise.all([
+        canReadExposure
+          ? connection.client.call("environments.exposure.status", {}, readExposureStatus)
+          : Promise.resolve(undefined),
+        canListShared
+          ? connection.client.call("environments.shared.peers", {}, readSharedPeers)
+          : Promise.resolve(undefined),
+      ])
+      if (nextExposure) {
+        setExposure(nextExposure)
+        setExposureTarget(nextExposure.target)
+      }
+      if (nextShared) setSharedView(nextShared)
+    } catch (cause) {
+      if (clearError) setSharedError(errorMessage(cause))
+    }
+  }
+
   async function refresh() {
     if (busy || !connected) return
     if (dirty && !await confirm(text("Discard unsaved sandbox settings?", "放弃未保存的沙箱设置？"))) return
@@ -151,7 +198,7 @@ export function SandboxSettings({ text, onDirty }: {
         setView(undefined)
         setError(text("Sandbox settings are unavailable on this server.", "当前服务器不支持沙箱设置。"))
       }
-      await Promise.all([loadEnvironments(), loadLinks()])
+      await Promise.all([loadEnvironments(), loadLinks(), loadShared()])
     } catch (cause) {
       setError(errorMessage(cause))
     } finally {
@@ -204,6 +251,75 @@ export function SandboxSettings({ text, onDirty }: {
       setEnvError(errorMessage(cause))
     } finally {
       setDisconnecting(undefined)
+    }
+  }
+
+  async function toggleExposure(nextEnabled: boolean) {
+    if (!canSetExposure || exposureBusy) return
+    setExposureBusy(true)
+    setSharedError("")
+    setSharedStatus("")
+    try {
+      const trimmedTarget = exposureTarget.trim()
+      const next = await connection.client.call(
+        "environments.exposure.set",
+        trimmedTarget ? { enabled: nextEnabled, target: trimmedTarget } : { enabled: nextEnabled },
+        readExposureStatus,
+      )
+      setExposure(next)
+      setExposureTarget(next.target)
+      setSharedStatus(next.enabled
+        ? text(`Exposing this machine as "${next.target}".`, `已允许配对设备将本机作为 "${next.target}" 执行环境使用。`)
+        : text("Remote execution exposure disabled.", "已关闭本机远程执行暴露。"))
+      await Promise.all([loadShared(false), loadEnvironments()])
+    } catch (cause) {
+      setSharedError(errorMessage(cause))
+      await loadShared(false)
+    } finally {
+      setExposureBusy(false)
+    }
+  }
+
+  async function connectSharedPeer(peer: SharedPeerEntry) {
+    const primary = peer.routes[0]
+    if (!canConnectShared || !primary || connectingPeer !== undefined) return
+    setConnectingPeer(primary.address)
+    setSharedError("")
+    setSharedStatus("")
+    try {
+      const mounted = await connection.client.call(
+        "environments.shared.connect",
+        peer.identity ? { address: primary.address, identity: peer.identity } : { address: primary.address },
+        readMountedSharedEnv,
+        SHARED_ENV_CONNECT_TIMEOUT_MS,
+      )
+      setSharedStatus(text(
+        `Mounted "${mounted.name}" as "${mounted.target}".`,
+        `已挂载配对电脑 "${mounted.name}" 为 "${mounted.target}"。`,
+      ))
+      await Promise.all([loadShared(false), loadEnvironments()])
+    } catch (cause) {
+      setSharedError(errorMessage(cause))
+      await Promise.all([loadShared(false), loadEnvironments()])
+    } finally {
+      setConnectingPeer(undefined)
+    }
+  }
+
+  async function disconnectSharedEnv(target: string) {
+    if (!canDisconnectShared || disconnectingShared !== undefined) return
+    if (!await confirm(text(`Unmount paired environment "${target}"?`, `断开配对执行环境 "${target}"？`))) return
+    setDisconnectingShared(target)
+    setSharedError("")
+    setSharedStatus("")
+    try {
+      await connection.client.call("environments.shared.disconnect", { target }, readSharedDisconnect)
+      await Promise.all([loadShared(false), loadEnvironments()])
+    } catch (cause) {
+      setSharedError(errorMessage(cause))
+      await Promise.all([loadShared(false), loadEnvironments()])
+    } finally {
+      setDisconnectingShared(undefined)
     }
   }
 
@@ -481,6 +597,82 @@ export function SandboxSettings({ text, onDirty }: {
       <Button size="sm" variant="secondary" isDisabled={busy || !connected} onPress={() => void loadEnvironments()}>
         <RefreshCw size={15} /> {text("Refresh environments", "刷新环境列表")}
       </Button>
+    </section>}
+    {(canReadExposure || canListShared) && <section className="rw-settings-card">
+      <h2>{text("Paired computers (Remote Access)", "已配对电脑（远控复用）")}</h2>
+      <p>{text(
+        "Reuse your existing Remote Access pairing or Dim Account authorization across paired dim-app-server machines without configuring extra certificates or links.",
+        "直接复用已配对的远控连接或 Dim 账号授权，在两台 dim-app-server 之间挂载执行环境，无需额外配置证书或链路。",
+      )}</p>
+      {sharedError && <p className="rw-error" role="alert">{sharedError}</p>}
+      {sharedStatus && <p role="status">{sharedStatus}</p>}
+      {exposure && exposure.available && <div className="rw-sandbox-grid">
+        <div className="rw-sandbox-field">
+          <Label htmlFor="exposure-target">{text("This machine target name", "本机暴露目标名")}</Label>
+          <Input id="exposure-target" type="text" value={exposureTarget} disabled={exposureBusy || !canSetExposure}
+            placeholder="mac-studio"
+            onChange={(event) => { setExposureTarget(event.target.value); setSharedStatus("") }} />
+        </div>
+        <div className="rw-sandbox-actions">
+          <Button type="button" size="sm" variant={exposure.enabled ? "secondary" : "primary"}
+            isPending={exposureBusy} isDisabled={exposureBusy || !canSetExposure}
+            onPress={() => void toggleExposure(!exposure.enabled)}>
+            <Power size={14} aria-hidden="true" /> {exposure.enabled
+              ? text("Disable exposure", "关闭暴露")
+              : text("Allow paired devices to run here", "允许配对设备在此执行")}
+          </Button>
+          {exposure.enabled && <span className="rw-muted">
+            {text(
+              `Active (${exposure.activeConnections} connected)`,
+              `已开启（${exposure.activeConnections} 个活跃连接）`,
+            )}
+          </span>}
+        </div>
+      </div>}
+      {sharedView && sharedView.mounted.length > 0 && <>
+        <h3>{text("Mounted paired computers", "已挂载的配对电脑")}</h3>
+        <ul className="rw-sandbox-env-list">
+          {sharedView.mounted.map((env) => <li key={env.target} className="rw-sandbox-env-row">
+            <span className="rw-env-dot" data-online={true} aria-hidden="true">●</span>
+            <span className="rw-sandbox-env-meta">
+              <strong>{env.target}</strong>
+              <small>{[env.name, env.linkType, env.address].filter(Boolean).join(" · ")}</small>
+            </span>
+            {canDisconnectShared && <Button size="sm" variant="tertiary"
+              isPending={disconnectingShared === env.target} isDisabled={disconnectingShared !== undefined}
+              onPress={() => void disconnectSharedEnv(env.target)}>
+              <Trash2 size={14} aria-hidden="true" /> {text("Disconnect", "断开")}
+            </Button>}
+          </li>)}
+        </ul>
+      </>}
+      {sharedView && <>
+        <h3>{text("Available paired computers", "可挂载的已配对电脑")}</h3>
+        {!sharedView.available
+          ? <p className="rw-muted">{text("Remote Access helper (dim-sharing) is unavailable on this server.", "当前服务器未提供 Remote Access 助手（dim-sharing）。")}</p>
+          : sharedView.peers.length === 0
+            ? <p className="rw-muted">{text("No paired computers found. Pair another machine via Remote Access first.", "暂未找到已配对电脑，请先通过远控完成设备配对。")}</p>
+            : <ul className="rw-sandbox-env-list">
+              {sharedView.peers.map((peer) => {
+                const primary = peer.routes[0]
+                return <li key={`${peer.identity}:${peer.label}`} className="rw-sandbox-env-row">
+                  <span className="rw-env-dot" data-online={peer.verified} aria-hidden="true">{peer.verified ? "●" : "○"}</span>
+                  <span className="rw-sandbox-env-meta">
+                    <strong>{peer.label}</strong>
+                    <small>{peer.routes.map((route) => route.address).join(", ")}</small>
+                  </span>
+                  {canConnectShared && primary && <Button size="sm" variant="secondary"
+                    isPending={connectingPeer === primary.address} isDisabled={connectingPeer !== undefined}
+                    onPress={() => void connectSharedPeer(peer)}>
+                    <Plus size={14} aria-hidden="true" /> {text("Mount", "挂载")}
+                  </Button>}
+                </li>
+              })}
+            </ul>}
+        <Button size="sm" variant="secondary" isDisabled={exposureBusy || !connected} onPress={() => void loadShared()}>
+          <RefreshCw size={15} /> {text("Refresh paired computers", "刷新配对电脑")}
+        </Button>
+      </>}
     </section>}
     {canListLinks && <section className="rw-settings-card">
       <h2>{text("Custom remote links (rutis-network)", "自定义远程连接（rutis-network）")}</h2>

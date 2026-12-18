@@ -160,6 +160,24 @@ impl TerminalTransport {
         self.insert(id.clone(), socket, cfg!(windows));
         Ok(id)
     }
+    pub async fn open_env(&self) -> io::Result<String> {
+        let env_endpoint = self.endpoint.with_extension("env");
+        let socket = open_private_app_server(&env_endpoint)
+            .await
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "remote execution exposure is disabled on this machine",
+                    )
+                } else {
+                    error
+                }
+            })?;
+        let id = Uuid::new_v4().to_string();
+        self.insert(id.clone(), socket, cfg!(windows));
+        Ok(id)
+    }
     pub async fn prepare_leaf(&self) -> io::Result<ReturnAddress> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let token = Uuid::new_v4().simple().to_string();
