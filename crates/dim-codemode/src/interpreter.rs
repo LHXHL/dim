@@ -1,23 +1,21 @@
 use crate::{
+    CODEMODE_TOOL,
     branch::CodeModeError,
     config::CodeModeConfig,
-    discovery::{
-        ListOptions, SearchOptions, list_tools, looks_like_argument_error, schema_entries,
-        search_tools,
-    },
+    discovery::{DiscoveryOptions, list_tools, schema_entries, search_tools, should_remind_schema},
 };
 use dim_agent_capabilities::{
     host::ToolExecutionContext,
     tool_executor::{NestedGate, ToolExecutor},
 };
 use dim_agent_types::{
-    JsonObject, ToolCall, ToolContent, ToolContentBlock, ToolEffect, ToolResult,
+    JsonObject, ToolCall, ToolContent, ToolContentBlock, ToolDefinition, ToolEffect, ToolResult,
 };
-use rquickjs::{AsyncContext, AsyncRuntime, Function, Object, Promise, prelude::*};
+use rquickjs::{AsyncContext, AsyncRuntime, Exception, Function, Object, Promise, prelude::*};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, Write},
     sync::{
         Arc, Mutex,
@@ -31,7 +29,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-const CODEMODE_TOOL: &str = "codemode";
 const EFFECTS_WARNING: &str =
     "Some child calls may have completed; check their effects before retrying.";
 
@@ -48,17 +45,10 @@ const RUN_PROGRAM: &str = r#"
     }
     return "";
   };
-  const parseDiscovery = (raw) => {
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && typeof parsed.error === "string") {
-      throw new Error(parsed.error);
-    }
-    return parsed;
-  };
   const tools = {
-    list: (options) => parseDiscovery(__host.list(stringify(options ?? {}))),
+    list: (options) => JSON.parse(__host.list(stringify(options ?? {}))),
     search: (query, options) =>
-      parseDiscovery(__host.search(query === undefined || query === null ? "" : String(query), stringify(options ?? {}))),
+      JSON.parse(__host.search(query === undefined || query === null ? "" : String(query), stringify(options ?? {}))),
     schema: (names) => {
       const requested = Array.isArray(names)
         ? names.map((item) => String(item))
@@ -122,11 +112,11 @@ pub(crate) async fn run_program(
             .collect::<Vec<_>>(),
         Err(message) => return Ok(ToolResult::error(message)),
     };
-    let allowed = Arc::new(
+    let definitions_by_name = Arc::new(
         definitions
             .iter()
-            .map(|tool| tool.name.clone())
-            .collect::<HashSet<_>>(),
+            .map(|tool| (tool.name.clone(), tool.clone()))
+            .collect::<HashMap<_, _>>(),
     );
     let definitions = Arc::new(definitions);
     let calls = Arc::new(AtomicU64::new(0));
@@ -173,19 +163,11 @@ pub(crate) async fn run_program(
         let list_config = config.clone();
         let list = Function::new(
             ctx.clone(),
-            move |options_json: String| -> rquickjs::Result<String> {
-                let response = match serde_json::from_str::<ListOptions>(&options_json) {
-                    Ok(options) => match list_tools(&list_definitions, options, &list_config) {
-                        Ok(page) => {
-                            serde_json::to_string(&page).expect("discovery page serializes")
-                        }
-                        Err(message) => json!({"error": message}).to_string(),
-                    },
-                    Err(error) => {
-                        json!({"error": format!("invalid list options: {error}")}).to_string()
-                    }
-                };
-                Ok(response)
+            move |js_ctx: rquickjs::Ctx<'_>, options_json: String| -> rquickjs::Result<String> {
+                let options = parse_options(&js_ctx, "list", &options_json)?;
+                let page = list_tools(&list_definitions, options, &list_config)
+                    .map_err(|message| Exception::throw_message(&js_ctx, &message))?;
+                Ok(serde_json::to_string(&page).expect("discovery page serializes"))
             },
         )
         .map_err(js_error)?;
@@ -195,21 +177,14 @@ pub(crate) async fn run_program(
         let search_config = config.clone();
         let search = Function::new(
             ctx.clone(),
-            move |query: String, options_json: String| -> rquickjs::Result<String> {
-                let response = match serde_json::from_str::<SearchOptions>(&options_json) {
-                    Ok(options) => {
-                        match search_tools(&search_definitions, &query, options, &search_config) {
-                            Ok(page) => {
-                                serde_json::to_string(&page).expect("discovery page serializes")
-                            }
-                            Err(message) => json!({"error": message}).to_string(),
-                        }
-                    }
-                    Err(error) => {
-                        json!({"error": format!("invalid search options: {error}")}).to_string()
-                    }
-                };
-                Ok(response)
+            move |js_ctx: rquickjs::Ctx<'_>,
+                  query: String,
+                  options_json: String|
+                  -> rquickjs::Result<String> {
+                let options = parse_options(&js_ctx, "search", &options_json)?;
+                let page = search_tools(&search_definitions, &query, options, &search_config)
+                    .map_err(|message| Exception::throw_message(&js_ctx, &message))?;
+                Ok(serde_json::to_string(&page).expect("discovery page serializes"))
             },
         )
         .map_err(js_error)?;
@@ -218,9 +193,12 @@ pub(crate) async fn run_program(
         let schema_definitions = definitions.clone();
         let schema = Function::new(
             ctx.clone(),
-            move |names_json: String| -> rquickjs::Result<String> {
-                let names = serde_json::from_str::<Vec<String>>(&names_json).unwrap_or_default();
-                let entries = schema_entries(&schema_definitions, &names);
+            move |js_ctx: rquickjs::Ctx<'_>, names_json: String| -> rquickjs::Result<String> {
+                let names = serde_json::from_str::<Vec<String>>(&names_json).map_err(|error| {
+                    Exception::throw_message(&js_ctx, &format!("invalid schema names: {error}"))
+                })?;
+                let entries = schema_entries(&schema_definitions, &names)
+                    .map_err(|message| Exception::throw_message(&js_ctx, &message))?;
                 Ok(serde_json::to_string(&entries).expect("schema entries serialize"))
             },
         )
@@ -232,7 +210,7 @@ pub(crate) async fn run_program(
             cancel: child_cancel.clone(),
             count: calls.clone(),
             parallel: parallel.clone(),
-            allowed: allowed.clone(),
+            definitions: definitions_by_name.clone(),
             deadline,
             max_calls,
             single_limit: config.max_single_result_bytes,
@@ -310,7 +288,7 @@ struct CallScope {
     cancel: CancellationToken,
     count: Arc<AtomicU64>,
     parallel: Arc<Semaphore>,
-    allowed: Arc<HashSet<String>>,
+    definitions: Arc<HashMap<String, ToolDefinition>>,
     deadline: Instant,
     max_calls: u64,
     single_limit: usize,
@@ -329,14 +307,14 @@ async fn call_nested_tool(
             "the program exceeded its nested-call budget",
         ));
     }
-    if !scope.allowed.contains(&name) {
+    let Some(definition) = scope.definitions.get(&name) else {
         return Ok(error_json(
             "not_allowed",
             &format!(
                 "Tool \"{name}\" is not in this request's Code Mode tool list. Call tools.list() or tools.search() to fetch available tools before calling."
             ),
         ));
-    }
+    };
     let permit = tokio::select! {
         biased;
         _ = scope.cancel.cancelled() => {
@@ -376,7 +354,7 @@ async fn call_nested_tool(
         Ok(result) => result,
         Err(error) => return Ok(error_json("tool_error", &error.to_string())),
     };
-    if looks_like_argument_error(&result) {
+    if should_remind_schema(definition, &arguments, &result) {
         append_schema_reminder(&mut result, &tool_name);
     }
     let mut writer = LimitedWriter {
@@ -498,6 +476,16 @@ fn failure(message: impl Into<String>, effects: Vec<ToolEffect>, warn: bool) -> 
 
 fn instant_passed(deadline: Instant) -> bool {
     Instant::now() >= deadline
+}
+
+fn parse_options(
+    ctx: &rquickjs::Ctx<'_>,
+    operation: &str,
+    raw: &str,
+) -> rquickjs::Result<DiscoveryOptions> {
+    serde_json::from_str::<DiscoveryOptions>(raw).map_err(|error| {
+        Exception::throw_message(ctx, &format!("invalid {operation} options: {error}"))
+    })
 }
 
 fn js_error(error: rquickjs::Error) -> String {

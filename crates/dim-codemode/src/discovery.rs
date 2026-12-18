@@ -1,6 +1,7 @@
 use crate::config::CodeModeConfig;
 use dim_agent_types::{
     JsonSchema, ToolContent, ToolContentBlock, ToolDefinition, ToolResult, ToolSource,
+    temporary_mcp_server,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -57,19 +58,10 @@ impl TypeFilter {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ListOptions {
+pub(crate) struct DiscoveryOptions {
     #[serde(rename = "type")]
     pub tool_type: Option<TypeFilter>,
     pub cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct SearchOptions {
-    #[serde(rename = "type")]
-    pub tool_type: Option<TypeFilter>,
-    pub cursor: Option<String>,
-    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -110,25 +102,15 @@ struct ClassifiedTool<'a> {
     rank: u8,
 }
 
-fn parse_temporary_server(server_id: &str) -> Option<&str> {
-    let rest = server_id.strip_prefix("temporary:")?;
-    let (binding, display) = rest.split_once(':')?;
-    if uuid::Uuid::parse_str(binding).is_ok() && !display.is_empty() {
-        Some(display)
-    } else {
-        None
-    }
-}
-
 fn classify(definition: &ToolDefinition) -> ClassifiedTool<'_> {
     if let Some(raw_server) = definition
         .metadata
         .as_ref()
         .and_then(|meta| meta.mcp_server_id.as_deref())
     {
-        let (server, temporary, rank) = match parse_temporary_server(raw_server) {
-            Some(display) => (display.to_owned(), true, 2),
-            None => (raw_server.to_owned(), false, 3),
+        let (server, temporary, rank) = match temporary_mcp_server(raw_server) {
+            Some((_, display)) if !display.is_empty() => (display.to_owned(), true, 2),
+            _ => (raw_server.to_owned(), false, 3),
         };
         let original_name = definition
             .metadata
@@ -148,9 +130,9 @@ fn classify(definition: &ToolDefinition) -> ClassifiedTool<'_> {
         };
     }
     let (tool_type, rank) = match definition.source {
-        ToolSource::Extension => (DiscoveryToolType::Extension, 1),
-        ToolSource::Builtin | ToolSource::Static | ToolSource::Dynamic => {
-            (DiscoveryToolType::Builtin, 0)
+        ToolSource::Builtin => (DiscoveryToolType::Builtin, 0),
+        ToolSource::Extension | ToolSource::Static | ToolSource::Dynamic => {
+            (DiscoveryToolType::Extension, 1)
         }
     };
     ClassifiedTool {
@@ -219,16 +201,10 @@ fn parse_cursor(cursor: Option<&str>) -> Result<usize, String> {
 fn paginate(
     items: Vec<DiscoveryToolItem>,
     cursor: Option<&str>,
-    limit: Option<usize>,
     config: &CodeModeConfig,
 ) -> Result<DiscoveryPage, String> {
     let offset = parse_cursor(cursor)?;
     let max_tools = config.max_discovery_page_tools.max(1);
-    let page_tool_limit = match limit {
-        Some(0) => return Err("limit must be at least 1".into()),
-        Some(value) => value.min(max_tools),
-        None => max_tools,
-    };
     let byte_budget = config.max_discovery_page_bytes.max(1);
     let total = items.len();
     if offset >= total {
@@ -243,7 +219,7 @@ fn paginate(
     let mut page = Vec::new();
     let mut used_bytes = 0usize;
     for item in items.into_iter().skip(offset) {
-        if page.len() >= page_tool_limit {
+        if page.len() >= max_tools {
             break;
         }
         let item_bytes = serde_json::to_string(&item)
@@ -270,12 +246,12 @@ fn paginate(
 
 pub(crate) fn list_tools(
     definitions: &[ToolDefinition],
-    options: ListOptions,
+    options: DiscoveryOptions,
     config: &CodeModeConfig,
 ) -> Result<DiscoveryPage, String> {
     let ordered = ordered_tools(definitions, options.tool_type)?;
     let items = ordered.into_iter().map(|entry| entry.item).collect();
-    paginate(items, options.cursor.as_deref(), None, config)
+    paginate(items, options.cursor.as_deref(), config)
 }
 
 fn collect_schema_terms(value: &Value, terms: &mut Vec<String>) {
@@ -284,6 +260,7 @@ fn collect_schema_terms(value: &Value, terms: &mut Vec<String>) {
             if let Some(Value::Object(props)) = map.get("properties") {
                 for (key, prop) in props {
                     terms.push(key.to_ascii_lowercase());
+                    terms.extend(tokenize(key));
                     collect_schema_terms(prop, terms);
                 }
             }
@@ -291,11 +268,13 @@ fn collect_schema_terms(value: &Value, terms: &mut Vec<String>) {
                 for variant in variants {
                     if let Value::String(text) = variant {
                         terms.push(text.to_ascii_lowercase());
+                        terms.extend(tokenize(text));
                     }
                 }
             }
             if let Some(Value::String(text)) = map.get("const") {
                 terms.push(text.to_ascii_lowercase());
+                terms.extend(tokenize(text));
             }
             for key in ["items", "additionalProperties"] {
                 if let Some(nested) = map.get(key) {
@@ -320,11 +299,29 @@ fn collect_schema_terms(value: &Value, terms: &mut Vec<String>) {
 }
 
 fn tokenize(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|part| !part.is_empty())
-        .map(str::to_owned)
-        .collect()
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for ch in text.chars() {
+        if !ch.is_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            prev_lower = false;
+            continue;
+        }
+        if prev_lower && ch.is_uppercase() && !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+        for lowered in ch.to_lowercase() {
+            current.push(lowered);
+        }
+        prev_lower = ch.is_lowercase();
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
 }
 
 fn score_tool(entry: &ClassifiedTool<'_>, normalized_query: &str, tokens: &[String]) -> u32 {
@@ -349,9 +346,16 @@ fn score_tool(entry: &ClassifiedTool<'_>, normalized_query: &str, tokens: &[Stri
     }
     let schema_joined = schema_terms.join(" ");
 
-    let name_tokens: HashSet<String> = tokenize(&name_lower)
+    let name_tokens: HashSet<String> = tokenize(&entry.item.name)
         .into_iter()
-        .chain(tokenize(&original_lower))
+        .chain(
+            entry
+                .item
+                .original_name
+                .as_deref()
+                .into_iter()
+                .flat_map(tokenize),
+        )
         .collect();
 
     let mut score = 0u32;
@@ -415,16 +419,16 @@ fn score_tool(entry: &ClassifiedTool<'_>, normalized_query: &str, tokens: &[Stri
 pub(crate) fn search_tools(
     definitions: &[ToolDefinition],
     query: &str,
-    options: SearchOptions,
+    options: DiscoveryOptions,
     config: &CodeModeConfig,
 ) -> Result<DiscoveryPage, String> {
     let ordered = ordered_tools(definitions, options.tool_type)?;
     let normalized = query.trim().to_lowercase();
     if normalized.is_empty() {
         let items = ordered.into_iter().map(|entry| entry.item).collect();
-        return paginate(items, options.cursor.as_deref(), options.limit, config);
+        return paginate(items, options.cursor.as_deref(), config);
     }
-    let tokens = tokenize(&normalized);
+    let tokens = tokenize(query.trim());
     let mut scored: Vec<(u32, usize, DiscoveryToolItem)> = ordered
         .into_iter()
         .enumerate()
@@ -435,28 +439,43 @@ pub(crate) fn search_tools(
         .collect();
     scored.sort_by_key(|(score, index, _)| (Reverse(*score), *index));
     let items = scored.into_iter().map(|(_, _, item)| item).collect();
-    paginate(items, options.cursor.as_deref(), options.limit, config)
+    paginate(items, options.cursor.as_deref(), config)
 }
 
-pub(crate) fn schema_entries(definitions: &[ToolDefinition], names: &[String]) -> Vec<SchemaEntry> {
+pub(crate) fn schema_entries(
+    definitions: &[ToolDefinition],
+    names: &[String],
+) -> Result<Vec<SchemaEntry>, String> {
     let by_name: HashMap<&str, &ToolDefinition> = definitions
         .iter()
         .map(|tool| (tool.name.as_str(), tool))
         .collect();
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
+    let mut missing = Vec::new();
     for name in names {
         if !seen.insert(name.as_str()) {
             continue;
         }
-        if let Some(tool) = by_name.get(name.as_str()) {
-            entries.push(SchemaEntry {
+        match by_name.get(name.as_str()) {
+            Some(tool) => entries.push(SchemaEntry {
                 name: tool.name.clone(),
                 input_schema: tool.input_schema.clone(),
-            });
+            }),
+            None => missing.push(name.as_str()),
         }
     }
-    entries
+    if !missing.is_empty() {
+        let formatted = missing
+            .iter()
+            .map(|name| format!("\"{name}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Unknown tool(s): {formatted}. Call tools.list() or tools.search() to check available tool names."
+        ));
+    }
+    Ok(entries)
 }
 
 pub(crate) fn delegated_fingerprint(tools: &[ToolDefinition]) -> [u8; 32] {
@@ -473,9 +492,21 @@ pub(crate) fn delegated_fingerprint(tools: &[ToolDefinition]) -> [u8; 32] {
     digest.finalize().into()
 }
 
-pub(crate) fn looks_like_argument_error(result: &ToolResult) -> bool {
+pub(crate) fn should_remind_schema(
+    definition: &ToolDefinition,
+    arguments_json: &str,
+    result: &ToolResult,
+) -> bool {
     if result.is_error != Some(true) {
         return false;
+    }
+    if let (Ok(schema_value), Ok(args_value)) = (
+        serde_json::to_value(&definition.input_schema),
+        serde_json::from_str::<Value>(arguments_json),
+    ) && let Ok(validator) = jsonschema::validator_for(&schema_value)
+        && !validator.is_valid(&args_value)
+    {
+        return true;
     }
     let mut text = String::new();
     match &result.content {
@@ -491,19 +522,14 @@ pub(crate) fn looks_like_argument_error(result: &ToolResult) -> bool {
     }
     let lower = text.to_ascii_lowercase();
     [
+        "invalid_params",
         "invalid input",
         "invalid argument",
-        "invalid_arguments",
-        "invalid_params",
         "missing field",
         "unknown field",
         "unknown variant",
         "invalid type:",
-        "expected a json object",
-        "required parameter",
         "missing required",
-        "must be one of",
-        "expected one of",
     ]
     .iter()
     .any(|needle| lower.contains(needle))

@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const DESCRIPTION: &str = "Manage scheduled jobs across this host, including other workspaces. Use it to inspect saved jobs, create or update schedules (cron, fixed interval, or one-shot timestamp), pause or re-enable jobs, delete jobs, trigger a job immediately, or review past run history. A job delivers its saved prompt to the branch that saved it, on its schedule. Delivery follows the job's configured mode (queueing after the current turn, steering an active turn, or appending passively). A job saved by a client may launch a new Session instead. A Session may save at most 16 jobs.";
+pub(crate) const DESCRIPTION: &str = "Manage scheduled jobs across this host, including other workspaces. Supports recurring (cron or interval) and one-shot schedules, toggling, immediate runs, and run history. A job delivers its saved prompt to the branch that saved it, on its schedule. Delivery can queue, steer an active turn, or append passively. A job saved by a client may launch a new Session instead. A Session may save at most 16 jobs.";
 
 const UNAVAILABLE: &str = "schedule is available only in interactive leader Sessions.";
 const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this call was not made. The tool is offered again once its provider is active; a later request uses the current provider.";

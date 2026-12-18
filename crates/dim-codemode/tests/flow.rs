@@ -2352,9 +2352,18 @@ impl ToolHandler for StrictHandler {
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async move {
             if call.input.get("action").and_then(serde_json::Value::as_str) == Some("run_now") {
-                Ok(ToolResult::text("triggered"))
+                if call
+                    .input
+                    .get("failRuntime")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                {
+                    Ok(ToolResult::error("job target not found"))
+                } else {
+                    Ok(ToolResult::text("triggered"))
+                }
             } else {
-                Ok(ToolResult::error("Invalid input: missing field `action`"))
+                Ok(ToolResult::error("参数不对"))
             }
         })
     }
@@ -2450,9 +2459,19 @@ async fn discovery_lists_filters_paginates_searches_and_fetches_pure_schema() {
                     "type": "object",
                     "required": ["action"],
                     "properties": {
-                        "action": { "type": "string", "enum": ["list", "run_now", "history"] }
-                    }
+                        "action": { "type": "string", "enum": ["list", "run_now", "history"] },
+                        "outputMode": { "type": "string", "enum": ["summary", "detail"] },
+                        "failRuntime": { "type": "boolean" }
+                    },
+                    "additionalProperties": false
                 }),
+                None,
+            ),
+            dynamic_tool(
+                "dyn_plugin_helper",
+                "Non-MCP dynamic plugin helper.",
+                ToolSource::Dynamic,
+                json!({ "type": "object", "properties": {} }),
                 None,
             ),
             dynamic_tool(
@@ -2523,24 +2542,35 @@ async fn discovery_lists_filters_paginates_searches_and_fetches_pure_schema() {
         const mcpOnly = tools.list({{ type: "mcp" }});
         const extAndMcp = tools.list({{ type: ["extension", "mcp"] }});
         const enumHit = tools.search("run_now");
-        const browserHit = tools.search("dim-desktop-browser", {{ type: "mcp", limit: 1 }});
+        const camelHit = tools.search("output mode");
+        const browserHit = tools.search("dim-desktop-browser", {{ type: "mcp" }});
         const miss = tools.search("definitely_nonexistent_capability_xyz");
-        const schemas = tools.schema(["ext_schedule", "{temp_nav}", "ext_schedule", "unknown_name"]);
+        const schemas = tools.schema(["ext_schedule", "{temp_nav}", "ext_schedule"]);
+        let unknownSchemaErr = null;
+        try {{ tools.schema(["ext_schedule", "unknown_name"]); }} catch (e) {{ unknownSchemaErr = e.message; }}
         let badTypeErr = null;
         try {{ tools.list({{ type: "bogus" }}); }} catch (e) {{ badTypeErr = e.message; }}
+        let badLimitErr = null;
+        try {{ tools.search("dim", {{ limit: 1 }}); }} catch (e) {{ badLimitErr = e.message; }}
         let badArgErr = null;
         try {{ await tools.call("ext_schedule", {{}}); }} catch (e) {{ badArgErr = e.message; }}
+        let runtimeErr = null;
+        try {{ await tools.call("ext_schedule", {{ action: "run_now", failRuntime: true }}); }} catch (e) {{ runtimeErr = e.message; }}
         return {{
             all,
             pageSizes,
             mcpOnly,
             extAndMcpTotal: extAndMcp.total,
             enumHit,
+            camelHit,
             browserHit,
             miss,
             schemas,
+            unknownSchemaErr,
             badTypeErr,
+            badLimitErr,
             badArgErr,
+            runtimeErr,
         }};
         "#
     );
@@ -2562,6 +2592,14 @@ async fn discovery_lists_filters_paginates_searches_and_fetches_pure_schema() {
         .find(|item| item["name"] == "ext_huge")
         .expect("oversized single tool is still returned whole");
     assert_eq!(huge_item["description"].as_str().unwrap().len(), 700);
+    let dyn_plugin_item = all
+        .iter()
+        .find(|item| item["name"] == "dyn_plugin_helper")
+        .expect("non-MCP dynamic tool is listed");
+    assert_eq!(
+        dyn_plugin_item["type"], "extension",
+        "non-MCP dynamic tools classify as extension, not builtin"
+    );
 
     let first_ext_idx = all
         .iter()
@@ -2586,6 +2624,7 @@ async fn discovery_lists_filters_paginates_searches_and_fetches_pure_schema() {
     assert_eq!(mcp_tools[1]["temporary"], false);
 
     assert_eq!(value["enumHit"]["tools"][0]["name"], "ext_schedule");
+    assert_eq!(value["camelHit"]["tools"][0]["name"], "ext_schedule");
     assert_eq!(value["browserHit"]["returned"], 1);
     assert_eq!(value["browserHit"]["tools"][0]["name"], temp_nav);
     assert_eq!(value["miss"]["total"], 0);
@@ -2602,15 +2641,35 @@ async fn discovery_lists_filters_paginates_searches_and_fetches_pure_schema() {
     assert!(schemas[1].get("inputSchema").is_some());
 
     assert!(
+        value["unknownSchemaErr"].as_str().is_some_and(|msg| {
+            msg.contains("unknown_name")
+                && msg.contains("tools.list()")
+                && msg.contains("tools.search()")
+        }),
+        "{value}"
+    );
+    assert!(
         value["badTypeErr"]
             .as_str()
             .is_some_and(|msg| msg.contains("invalid tool type")),
         "{value}"
     );
     assert!(
+        value["badLimitErr"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("unknown field `limit`")),
+        "{value}"
+    );
+    assert!(
         value["badArgErr"]
             .as_str()
             .is_some_and(|msg| msg.contains("tools.schema(\"ext_schedule\")")),
+        "{value}"
+    );
+    assert!(
+        value["runtimeErr"].as_str().is_some_and(
+            |msg| msg.contains("job target not found") && !msg.contains("tools.schema(")
+        ),
         "{value}"
     );
 
@@ -2661,6 +2720,59 @@ async fn mid_session_tool_changes_emit_dim_state_and_retire_when_leaving_codemod
     );
 
     let (ctx, session_instance, registry) = session_registry_and_ctx(&fixture, &session);
+    let startup_sets = Arc::new(Mutex::new(vec![Arc::new(ToolSourceSet {
+        key: "startup_mcp".into(),
+        version: "v1".into(),
+        tools: vec![dynamic_tool(
+            "mcp_startup_ping_h001122334455",
+            "Startup MCP tool arriving before the first turn.",
+            ToolSource::Dynamic,
+            json!({ "type": "object", "properties": {} }),
+            Some(ToolMetadata {
+                mcp_server_id: Some(
+                    "temporary:11111111-2222-3333-4444-555555555555:startup".into(),
+                ),
+                mcp_original_tool_name: Some("ping".into()),
+                ..Default::default()
+            }),
+        )],
+    })]));
+    ToolRegistry::register_source(
+        &registry,
+        &ctx,
+        "startup_mcp",
+        Arc::new(DynamicToolsProvider { sets: startup_sets }),
+    )
+    .unwrap();
+    ctx.emit(ToolProviderChanged {
+        name: tool_provider_changes(session_instance),
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let pre_turn_events = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        codemode_state_blocks(&pre_turn_events).is_empty(),
+        "async MCP attaching before the first model call must not emit a change notice"
+    );
+
+    fixture.model.push(&[]);
+    session
+        .submit("first turn".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let turn_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = branch_events(&session, "main", ..).await.unwrap();
+        if events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::TurnEnd(_)))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < turn_deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
     let sets = Arc::new(Mutex::new(vec![Arc::new(ToolSourceSet {
         key: "live_mcp".into(),
         version: "v1".into(),
@@ -2688,16 +2800,14 @@ async fn mid_session_tool_changes_emit_dim_state_and_retire_when_leaving_codemod
     })
     .unwrap();
 
+    let expected_body = "<dim-state source=\"dim/codemode/tools\">Available Code Mode tools changed. Re-check with tools.list() or tools.search() and tools.schema() before calling tools.</dim-state>";
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let events = branch_events(&session, "main", ..).await.unwrap();
         let blocks = codemode_state_blocks(&events);
         if !blocks.is_empty() {
             assert_eq!(blocks.len(), 1);
-            assert_eq!(
-                blocks[0].0,
-                "<dim-state source=\"dim/codemode/tools\">Code Mode available tools changed; you need to query/refetch tool info via codemode before calling them.</dim-state>"
-            );
+            assert_eq!(blocks[0].0, expected_body);
             assert!(!blocks[0].1);
             break;
         }
@@ -2896,36 +3006,10 @@ async fn resume_after_offline_tool_change_emits_dim_state_once() {
         .unwrap();
     let events_b = branch_events(&session_b, "main", ..).await.unwrap();
     let blocks_b = codemode_state_blocks(&events_b);
-    let summary: Vec<_> = events_b
-        .iter()
-        .map(|event| match &event.kind {
-            EventKind::ContextConfigured(data) => format!(
-                "seq={} kind=context/configured tools={:?}",
-                event.sequence,
-                data.settings.tools.as_ref().map(|tools| tools
-                    .iter()
-                    .map(|tool| tool.name.as_str())
-                    .collect::<Vec<_>>())
-            ),
-            EventKind::ModelCall(data) => format!(
-                "seq={} kind=model/call tools={:?}",
-                event.sequence,
-                data.request.tools.as_deref().map(|tools| tools
-                    .iter()
-                    .map(|tool| tool.name.as_str())
-                    .collect::<Vec<_>>())
-            ),
-            other => format!("seq={} kind={}", event.sequence, other.key()),
-        })
-        .collect();
-    assert_eq!(
-        blocks_b.len(),
-        1,
-        "resume with added tool emits one notice; events={summary:?}"
-    );
+    assert_eq!(blocks_b.len(), 1, "resume with added tool emits one notice");
     assert_eq!(
         blocks_b[0].0,
-        "<dim-state source=\"dim/codemode/tools\">Code Mode available tools changed; you need to query/refetch tool info via codemode before calling them.</dim-state>"
+        "<dim-state source=\"dim/codemode/tools\">Available Code Mode tools changed. Re-check with tools.list() or tools.search() and tools.schema() before calling tools.</dim-state>"
     );
     assert!(!blocks_b[0].1);
     session_b.close().await.unwrap();

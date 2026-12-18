@@ -10,6 +10,7 @@ description = "Code Mode: a bounded QuickJS program that calls the branch's pinn
 dim-agent-capabilities.workspace = true
 dim-agent-runtime.workspace = true
 dim-agent-types.workspace = true
+jsonschema = { version = "0.50.1", default-features = false }
 rutis.workspace = true
 rutis-bridge.workspace = true
 rquickjs.workspace = true
