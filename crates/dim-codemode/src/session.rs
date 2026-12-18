@@ -16,7 +16,7 @@ const DESCRIPTION: &str = "Run a raw JavaScript async function body in a fresh c
 
 Give every program a title: one short line, at most 20 characters, saying what it does. The transcript shows it instead of `Ran code`, so write it for the person watching.
 
-All tools (except `skill`, when present) are discovered and called through `codemode`.
+All tools are discovered and called through `codemode`.
 Find the tools you need with `tools.list` or `tools.search` (search may miss tools whose wording differs, so check `tools.list` before assuming something is unavailable), inspect parameters with `tools.schema`, then call them with `tools.call`.
 
 tools.search(query, { type?, cursor? }) -> Page
