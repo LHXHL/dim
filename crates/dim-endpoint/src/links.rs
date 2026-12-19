@@ -1423,6 +1423,31 @@ mod tests {
     }
 
     #[test]
+    fn plugin_stderr_reserves_the_warning_for_complete_upgrade_fields() {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
+        let input = b"link-websocket-dial edge:443: too many transfer encodings: [\"a\" \"b\"] request_id=\"unfinished\n\
+            link-websocket-dial edge:443: too many transfer encodings: [\"a\" \"b\"] request_id=\"done\"\n";
+        let logs = capture_plugin_logs(|| {
+            endpoint.forward("go-link-websocket", &input[..], Instant::now);
+        });
+        let lines: Vec<_> = logs.lines().collect();
+        assert_eq!(lines.len(), 3, "{logs}");
+        assert!(
+            lines[0].contains("DEBUG") && lines[0].contains("unfinished"),
+            "{logs}"
+        );
+        assert!(
+            lines[1].contains("DEBUG") && lines[1].contains("done"),
+            "{logs}"
+        );
+        assert!(lines[2].contains("WARN"), "{logs}");
+        assert!(
+            lines[2].ends_with("destination=edge:443 reason=unknown"),
+            "{logs}"
+        );
+    }
+
+    #[test]
     fn plugin_stderr_redacts_secrets_inside_quoted_responses() {
         let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
         for raw in [
