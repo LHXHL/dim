@@ -1196,6 +1196,17 @@ impl Worker {
         Some(reply.into())
     }
 
+    async fn report_sandbox_backend(&mut self) {
+        if self.client.supports(&["host.execution.backend"]) {
+            let backend = self
+                .client
+                .typed::<SandboxBackend>("host.execution.backend", json!({}))
+                .await
+                .map_err(|error| error.to_string());
+            self.send(Update::IsolationBackend(backend));
+        }
+    }
+
     async fn read_session_envs(&mut self) {
         let envs = self.fetch_session_envs().await;
         self.send(Update::SessionEnvironments(envs));
@@ -1713,6 +1724,7 @@ impl Worker {
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
         self.send(Update::SuggestionMethods(offered));
+        self.report_sandbox_backend().await;
         self.suggestion_throttle_noted = false;
         self.session_cwd = attached.cwd;
         if register {
@@ -2321,6 +2333,7 @@ impl Worker {
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
         self.send(Update::SuggestionMethods(offered));
+        self.report_sandbox_backend().await;
         self.read_session_envs().await;
         if self.client.supports(&["session.branches"]) {
             let directory: dim_client::wire::BranchDirectory = self

@@ -76,7 +76,7 @@ impl ApprovalsPanel {
             ),
             Some("isolation") => (
                 t("open"),
-                t("Opens Settings; user-wide, for new processes; independent of permission mode.")
+                t("Opens Settings; host sandbox options for bounded modes; does not restrict Full access.")
                     .to_owned(),
             ),
             name => {
@@ -152,10 +152,10 @@ fn consequence(preset: PermissionPreset) -> &'static str {
     t(match preset {
         PermissionPreset::ReadOnly => "Writes and commands denied; external reads may ask.",
         PermissionPreset::WorkspaceWrite => {
-            "Workspace writes allowed; commands, network and ungranted outside access usually ask."
+            "Workspace and granted paths writable (enforced for files and commands); other risks usually ask."
         }
         PermissionPreset::FullAccess => {
-            "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain."
+            "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain."
         }
     })
 }

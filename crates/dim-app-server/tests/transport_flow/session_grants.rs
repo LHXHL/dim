@@ -272,7 +272,8 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
                     REQUEST_RESOURCE_ACCESS_TOOL.into(),
                 ]),
                 permission_policy: PermissionPolicy {
-                    preset: PermissionPreset::FullAccess,
+                    preset: PermissionPreset::WorkspaceWrite,
+                    allowed_tools: vec!["exec".into()],
                     ..Default::default()
                 },
                 ..Default::default()
@@ -358,7 +359,7 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
     );
     assert!(
         !dim_hooks.exists(),
-        "DIMCODE_HOME write must be hard-denied even under FullAccess"
+        "DIMCODE_HOME write must be hard-denied under WorkspaceWrite"
     );
 
     let wt_created = client.rpc("session.create", json!({"cwd":worktree})).await;
@@ -485,22 +486,7 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
     let current_perm = client.rpc("session.permission.get", branch.clone()).await;
     assert_ok(&current_perm);
     let perm_v = current_perm["result"]["version"].as_u64().unwrap();
-    let to_ws = client
-        .rpc(
-            "session.permission.update",
-            json!({
-                "sessionId": sid,
-                "branchId": "main",
-                "expectedVersion": perm_v,
-                "policy": {"preset": "workspace-write"}
-            }),
-        )
-        .await;
-    assert_ok(&to_ws);
-    let current_perm = client.rpc("session.permission.get", branch.clone()).await;
-    assert_ok(&current_perm);
-    let perm_v = current_perm["result"]["version"].as_u64().unwrap();
-    let back_to_full = client
+    let to_full = client
         .rpc(
             "session.permission.update",
             json!({
@@ -511,7 +497,7 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
             }),
         )
         .await;
-    assert_ok(&back_to_full);
+    assert_ok(&to_full);
     assert!(
         branch_approval
             .pending()
@@ -583,6 +569,23 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
         .await;
     assert_ok(&listed_after_late);
     assert_eq!(listed_after_late["result"]["grants"], json!([]));
+
+    let current_perm = client.rpc("session.permission.get", branch.clone()).await;
+    assert_ok(&current_perm);
+    let perm_v = current_perm["result"]["version"].as_u64().unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.permission.update",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "expectedVersion": perm_v,
+                    "policy": {"preset": "workspace-write", "allowedTools": ["exec"]}
+                }),
+            )
+            .await,
+    );
 
     let backend = client.rpc("host.execution.backend", json!({})).await;
     assert_ok(&backend);
@@ -813,6 +816,106 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
             "removing a workspace grant must refresh the idle persistent shell: {shell_denied:?}"
         );
         assert!(!shell_revoked.exists());
+
+        let branch2 = json!({"sessionId": sid2, "branchId": "main"});
+        let perm2 = client.rpc("session.permission.get", branch2.clone()).await;
+        assert_ok(&perm2);
+        let perm2_v = perm2["result"]["version"].as_u64().unwrap();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.permission.update",
+                    json!({
+                        "sessionId": sid2,
+                        "branchId": "main",
+                        "expectedVersion": perm2_v,
+                        "policy": {"preset": "full-access"}
+                    }),
+                )
+                .await,
+        );
+        let shell_full_file = outside_dir.join("shell-full-access.txt");
+        let shell_full = shell_session
+            .run_command(dim_agent_capabilities::shell_session::ShellCommandRequest {
+                command: format!("printf full-shell > '{}'", shell_full_file.display()),
+                title: Some("Shell write under FullAccess".into()),
+                context: dim_agent_capabilities::shell_session::CallContext {
+                    turn_id: "t-shell-3".into(),
+                    request_id: "r-shell-3".into(),
+                    call_id: "c-shell-3".into(),
+                },
+                timeout_ms: 15_000,
+                run_in_background: false,
+                env: None,
+                expected_cwd: None,
+            })
+            .await
+            .unwrap();
+        assert_ne!(
+            shell_full.is_error,
+            Some(true),
+            "switching to FullAccess must refresh idle persistent shell out of sandbox: {shell_full:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&shell_full_file).unwrap(),
+            "full-shell"
+        );
+        let full_dim_file = product_home.join("full-access-direct.txt");
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":sid2,"branchId":"main","text":format!("tool:write {}", json!({"path":full_dim_file,"content":"full-dim-ok"}))}),
+                )
+                .await,
+        );
+        assert_ok(&client.rpc("session.idle", branch2.clone()).await);
+        let full_dim_res = latest_tool_result(&session2).await;
+        assert_ne!(full_dim_res.is_error, Some(true), "{full_dim_res:?}");
+        assert_eq!(
+            std::fs::read_to_string(&full_dim_file).unwrap(),
+            "full-dim-ok"
+        );
+
+        let perm2 = client.rpc("session.permission.get", branch2.clone()).await;
+        assert_ok(&perm2);
+        let perm2_v = perm2["result"]["version"].as_u64().unwrap();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.permission.update",
+                    json!({
+                        "sessionId": sid2,
+                        "branchId": "main",
+                        "expectedVersion": perm2_v,
+                        "policy": {"preset": "workspace-write", "allowedTools": ["exec"]}
+                    }),
+                )
+                .await,
+        );
+        let shell_back_file = outside_dir.join("shell-back-sandboxed.txt");
+        let shell_back = shell_session
+            .run_command(dim_agent_capabilities::shell_session::ShellCommandRequest {
+                command: format!("printf nope > '{}'", shell_back_file.display()),
+                title: Some("Shell write after returning to WorkspaceWrite".into()),
+                context: dim_agent_capabilities::shell_session::CallContext {
+                    turn_id: "t-shell-4".into(),
+                    request_id: "r-shell-4".into(),
+                    call_id: "c-shell-4".into(),
+                },
+                timeout_ms: 15_000,
+                run_in_background: false,
+                env: None,
+                expected_cwd: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            shell_back.is_error,
+            Some(true),
+            "switching back to WorkspaceWrite must refresh idle persistent shell into sandbox: {shell_back:?}"
+        );
+        assert!(!shell_back_file.exists());
         server_task.abort();
     }
 

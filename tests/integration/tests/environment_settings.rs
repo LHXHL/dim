@@ -103,7 +103,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "<dim-state source=\"dim/settings/execution\">Execution sandbox: on (workspace-write isolation with protected credential paths); network: off. New processes only; a running shell keeps its original boundary until refreshed on grant changes.</dim-state>"
+            "<dim-state source=\"dim/settings/execution\">Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: off. New processes only; an idle local shell refreshes on grant or mode changes.</dim-state>"
         ),
         "{text}"
     );
@@ -125,7 +125,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     run(&session, "after-network").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
-        text.contains("Execution sandbox: on (workspace-write isolation with protected credential paths); network: on."),
+        text.contains("Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: on."),
         "{text}"
     );
 
@@ -256,7 +256,7 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     held.release();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on (workspace-write isolation with protected credential paths); network: off.",
+        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: off.",
     )
     .await;
     assert_eq!(
@@ -298,7 +298,7 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     held.release();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on (workspace-write isolation with protected credential paths); network: off.",
+        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: off.",
     )
     .await;
     assert_eq!(

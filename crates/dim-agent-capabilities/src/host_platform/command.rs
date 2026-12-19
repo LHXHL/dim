@@ -214,7 +214,7 @@ impl HostPlatform {
                 )
                 .await?
             }
-            SpawnConfine::None => (spec, None, None),
+            SpawnConfine::Unsandboxed | SpawnConfine::None => (spec, None, None),
         };
         tokio::select! {
             biased;

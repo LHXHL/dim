@@ -603,6 +603,8 @@ pub struct ShellRequest {
     pub output_dir: String,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default)]
+    pub confine: SpawnConfine,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -730,6 +732,7 @@ pub struct SpawnWithStdinReply {
 pub enum SpawnConfine {
     #[default]
     Settings,
+    Unsandboxed,
     None,
 }
 
@@ -1377,7 +1380,7 @@ impl HostPlatform {
                     .any(|prefix| env_name_has_prefix(OsStr::new("PATH"), prefix)));
         let policy_storage;
         let policy = match request.confine {
-            SpawnConfine::Settings => {
+            SpawnConfine::Settings | SpawnConfine::Unsandboxed => {
                 policy_storage = self
                     .execution_settings()
                     .await
@@ -1722,6 +1725,7 @@ impl HostPlatform {
                 &grant_read_paths,
                 &grant_write_paths,
                 &output_dir,
+                request.confine,
                 PtySize {
                     cols: request.cols,
                     rows: request.rows,
@@ -4945,6 +4949,7 @@ pub(crate) mod shell {
             grant_read_paths: &[PathBuf],
             grant_write_paths: &[PathBuf],
             directory: &Path,
+            confine: super::SpawnConfine,
             size: PtySize,
         ) -> Result<(Arc<ShellTask>, ExecShellRuntime), ProcessSpecError> {
             if !tokio::fs::metadata(cwd)
@@ -4968,9 +4973,15 @@ pub(crate) mod shell {
                 }
                 _ => &["-i"],
             };
-            let settings = self.execution_settings().await?;
-            let mut env =
-                super::build_env_with_policy(self, super::EnvPolicy::Allowlist(&settings.env));
+            let policy_storage;
+            let env_policy = match confine {
+                super::SpawnConfine::Settings | super::SpawnConfine::Unsandboxed => {
+                    policy_storage = self.execution_settings().await?;
+                    super::EnvPolicy::Allowlist(&policy_storage.env)
+                }
+                super::SpawnConfine::None => super::EnvPolicy::Inherit,
+            };
+            let mut env = super::build_env_with_policy(self, env_policy);
             let runtime_entries =
                 super::runtime_path_entries(&self.env, runtime.edition == ShellEdition::GitBash);
             let toolchain: Vec<PathBuf> = self
@@ -5008,15 +5019,19 @@ pub(crate) mod shell {
                 cwd: cwd.into(),
                 env,
             };
-            let (spec, temporary, _) = self
-                .prepare_isolated_process(
-                    spec,
-                    roots,
-                    Some(directory),
-                    grant_read_paths,
-                    grant_write_paths,
-                )
-                .await?;
+            let (spec, temporary, _) = match confine {
+                super::SpawnConfine::Settings => {
+                    self.prepare_isolated_process(
+                        spec,
+                        roots,
+                        Some(directory),
+                        grant_read_paths,
+                        grant_write_paths,
+                    )
+                    .await?
+                }
+                super::SpawnConfine::Unsandboxed | super::SpawnConfine::None => (spec, None, None),
+            };
             let (shell, record, mut file) = {
                 let mut commands = self.commands.lock().unwrap();
                 if self.command_shutdown.is_cancelled() {

@@ -257,6 +257,7 @@ struct Inner {
     cwd: Option<PathBuf>,
     generation: u64,
     grants_revision: u64,
+    confine: crate::host_platform::SpawnConfine,
     dialect: ShellDialect,
     shell_exe: Option<PathBuf>,
     queue: VecDeque<QueuedCommand>,
@@ -269,6 +270,7 @@ struct Inner {
 pub struct ShellSession {
     facts: Option<(Ctx, Key<crate::file_access::FileAccessFacts>)>,
     grants: Option<(Ctx, Key<crate::session_grants::SessionGrantsHost>)>,
+    permission: Option<(Ctx, Key<crate::permission::Permission>)>,
     env_routing: Option<(
         Ctx,
         Option<Key<SessionEnvironments>>,
@@ -317,12 +319,14 @@ impl ShellSession {
         Self {
             facts: None,
             grants: None,
+            permission: None,
             env_routing: None,
             inner: tokio::sync::Mutex::new(Inner {
                 shell: None,
                 cwd: None,
                 generation: 0,
                 grants_revision: 0,
+                confine: crate::host_platform::SpawnConfine::Settings,
                 dialect: ShellDialect::Posix,
                 shell_exe: None,
                 queue: VecDeque::new(),
@@ -875,6 +879,24 @@ impl ShellSession {
             .await;
     }
 
+    fn current_local_confine(&self) -> crate::host_platform::SpawnConfine {
+        if !self.host.is_local() {
+            return crate::host_platform::SpawnConfine::Settings;
+        }
+        let full_access = self
+            .permission
+            .as_ref()
+            .and_then(|(ctx, key)| ctx.get_at(key))
+            .is_some_and(|permission| {
+                permission.state().policy.preset == dim_agent_types::PermissionPreset::FullAccess
+            });
+        if full_access {
+            crate::host_platform::SpawnConfine::Unsandboxed
+        } else {
+            crate::host_platform::SpawnConfine::Settings
+        }
+    }
+
     fn current_grants_revision(&self) -> u64 {
         if !self.host.is_local() {
             return 0;
@@ -911,7 +933,12 @@ impl ShellSession {
                 .await
                 .map_err(|error| HostError::failed(format!("Shell output directory: {error}")))?;
         }
-        let live_grants_revision = self.current_grants_revision();
+        let live_confine = self.current_local_confine();
+        let live_grants_revision = match live_confine {
+            crate::host_platform::SpawnConfine::Settings => self.current_grants_revision(),
+            crate::host_platform::SpawnConfine::Unsandboxed
+            | crate::host_platform::SpawnConfine::None => 0,
+        };
         let (previous, stale_shell) = {
             let mut inner = self.inner.lock().await;
             if self.lifecycle.is_cancelled() {
@@ -923,6 +950,7 @@ impl ShellSession {
                 .is_some_and(|id| self.host.task_alive(id));
             if alive
                 && inner.cwd.as_ref() == Some(&desired_cwd)
+                && inner.confine == live_confine
                 && inner.grants_revision == live_grants_revision
             {
                 return Ok(ShellReady::Ready(None));
@@ -986,8 +1014,11 @@ impl ShellSession {
                     .ok_or_else(|| HostError::failed("a shell workspace root is not UTF-8"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (grants_revision, grant_read_paths, grant_write_paths) =
-            self.local_sandbox_grants().await?;
+        let (grants_revision, grant_read_paths, grant_write_paths) = match live_confine {
+            crate::host_platform::SpawnConfine::Settings => self.local_sandbox_grants().await?,
+            crate::host_platform::SpawnConfine::Unsandboxed
+            | crate::host_platform::SpawnConfine::None => (0, Vec::new(), Vec::new()),
+        };
         if let Err(refused) = self.verify_scope(scope) {
             return Ok(ShellReady::Refused(refused));
         }
@@ -1003,6 +1034,7 @@ impl ShellSession {
                 output_dir,
                 cols: 500,
                 rows: 50,
+                confine: live_confine,
             })
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
@@ -1056,6 +1088,7 @@ impl ShellSession {
             }
             inner.generation += 1;
             inner.grants_revision = grants_revision;
+            inner.confine = live_confine;
             inner.shell_exe = Some(PathBuf::from(exe));
             inner.dialect = dialect;
             inner.shell_exit = None;
@@ -1687,6 +1720,7 @@ pub struct ShellSessionPlugin {
     background: Key<BackgroundExec>,
     facts: Key<crate::file_access::FileAccessFacts>,
     grants: Option<Key<crate::session_grants::SessionGrantsHost>>,
+    permission: Option<Key<crate::permission::Permission>>,
     environments: Option<Key<SessionEnvironments>>,
     session: Key<ShellSession>,
     host: Key<HostPlatform>,
@@ -1710,6 +1744,10 @@ impl ShellSessionPlugin {
             grants: names
                 .registered::<crate::session_grants::SessionGrantsHost>()
                 .then(|| names.key::<crate::session_grants::SessionGrantsHost>())
+                .transpose()?,
+            permission: names
+                .registered::<crate::permission::Permission>()
+                .then(|| names.key::<crate::permission::Permission>())
                 .transpose()?,
             environments: names
                 .registered::<SessionEnvironments>()
@@ -1774,6 +1812,7 @@ impl DynPlugin for ShellSessionPlugin {
             );
             session.facts = Some((ctx.clone(), self.facts.clone()));
             session.grants = self.grants.clone().map(|key| (ctx.clone(), key));
+            session.permission = self.permission.clone().map(|key| (ctx.clone(), key));
             session.env_routing = Some((
                 ctx.clone(),
                 self.environments.clone(),

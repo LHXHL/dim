@@ -43,7 +43,8 @@ async fn execution_settings_decide_the_next_process_boundary() {
             session_defaults: SessionConfig {
                 tools: Some(vec!["exec".into()]),
                 permission_policy: PermissionPolicy {
-                    preset: PermissionPreset::FullAccess,
+                    preset: PermissionPreset::WorkspaceWrite,
+                    allowed_tools: vec!["exec".into()],
                     ..Default::default()
                 },
                 ..Default::default()
@@ -239,6 +240,44 @@ async fn execution_settings_decide_the_next_process_boundary() {
         assert!(!work.join("networked.txt").exists());
         let allowed = run!(json!({"command":"printf inside > networked.txt"}));
         assert_eq!(allowed.is_error, None);
+
+        let current_perm = client.rpc("session.permission.get", branch.clone()).await;
+        assert_ok(&current_perm);
+        let perm_v = current_perm["result"]["version"].as_u64().unwrap();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.permission.update",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "expectedVersion": perm_v,
+                        "policy": {"preset": "full-access"}
+                    }),
+                )
+                .await,
+        );
+        let full_outside = home.join("full-access-outside.txt");
+        let full_written =
+            run!(json!({"command": format!("printf full > {}", full_outside.display())}));
+        assert_eq!(full_written.is_error, None, "{full_written:?}");
+        assert_eq!(std::fs::read_to_string(&full_outside).unwrap(), "full");
+        let current_perm = client.rpc("session.permission.get", branch.clone()).await;
+        assert_ok(&current_perm);
+        let perm_v = current_perm["result"]["version"].as_u64().unwrap();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.permission.update",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "expectedVersion": perm_v,
+                        "policy": {"preset": "workspace-write", "allowedTools": ["exec"]}
+                    }),
+                )
+                .await,
+        );
     } else {
         let degraded = run!(json!({"command":"printf x"}));
         assert_eq!(degraded.is_error, None, "{degraded:?}");

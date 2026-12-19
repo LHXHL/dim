@@ -622,7 +622,7 @@ export type HostInfo = {
   execShell: ShellStatus
 }
 
-export type SpawnConfine = "settings" | "none"
+export type SpawnConfine = "settings" | "unsandboxed" | "none"
 
 export type SpawnStdin = "null" | "pipe"
 
@@ -701,6 +701,7 @@ export type ShellRequest = {
   outputDir: string
   cols: number
   rows: number
+  confine?: SpawnConfine
 }
 
 export type ShellCommandStart = {
@@ -1132,6 +1133,11 @@ export interface PermissionRules {
   rules(cancelled: () => void | Promise<void>): Promise<PermissionRulesReply>
 }
 
+export type PermissionState = {
+  version: number | bigint
+  policy: import('./plugin.js').PermissionPolicy
+}
+
 export type DecisionRequest = {
   call: ApprovalCallData
   risk?: string | null
@@ -1171,6 +1177,7 @@ export type AdviceReply =
 export type PermissionUpdateError = { conflict: { current: number | bigint } } | "closed" | { failed: string }
 
 export interface Permission {
+  state(): Promise<PermissionState>
   /** @throws {DecisionErrorThrown} */
   decide(request: DecisionRequest, cancelled: () => void | Promise<void>): Promise<Decision>
   /** @throws {DecisionErrorThrown} */
@@ -3001,11 +3008,6 @@ export interface DimAccount {
 export type SessionRef = {
   sessionId: string
   branchId: string
-}
-
-export type PermissionState = {
-  version: number | bigint
-  policy: import('./plugin.js').PermissionPolicy
 }
 
 export type SessionsError =

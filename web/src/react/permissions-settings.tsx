@@ -193,8 +193,8 @@ export function PermissionsSettings({ text, onDirty }: {
     {execution && <form className="rw-settings-card" onSubmit={(event) => { event.preventDefault(); void saveIsolation() }}>
       <h2>{text("Process isolation", "进程隔离")}</h2>
       <p>{text(
-        "User setting for new commands on this execution host, independent of the session permission preset. Running processes and persistent shells keep their boundary. Default is workspace-write sandbox with network allowed; on hosts without a sandbox backend, default mode degrades visibly unless strict mode is enabled.",
-        "此执行主机上新命令的用户设置，独立于会话权限预设。已运行的进程和持久 Shell 保留原边界。默认为工作区可写沙盒并允许网络；在无沙盒后端的主机上，默认模式会明确降级，除非开启严格模式。",
+        "Host-level local sandbox options for bounded permission modes (Workspace write and Auto review). Full access runs local commands directly on the host without the local sandbox. Running processes keep their boundary; idle local shells refresh when permission mode or grants change. Default is workspace-write sandbox with network allowed; on hosts without a sandbox backend, default mode degrades visibly unless strict mode is enabled.",
+        "用于受限权限模式（工作区读写与智能审批）的主机级本地沙盒选项。完全访问模式下本地命令不经沙盒直接本机运行。已运行的进程保留原边界；空闲本地 Shell 会在权限模式或授权变化时自动重建。默认为工作区可写沙盒并允许网络；在无沙盒后端的主机上，默认模式会明确降级，除非开启严格模式。",
       )}</p>
       {backend?.available === false && <p className="rw-error">
         {text("Sandbox unavailable on this host", "此主机上沙盒不可用")} · {backend.reason}

@@ -2185,6 +2185,7 @@ async fn a_shell_burst_completes_without_a_private_subscriber() {
             output_dir: path_string(&dir),
             cols: 80,
             rows: 24,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -2298,6 +2299,7 @@ async fn a_shell_command_capture_is_owned_by_the_host() {
             output_dir: path_string(&dir),
             cols: 80,
             rows: 24,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -2529,6 +2531,7 @@ async fn a_job_write_terminalizes_and_reads_its_output() {
             output_dir: path_string(&dir),
             cols: 80,
             rows: 24,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -2656,6 +2659,7 @@ async fn a_job_without_a_pid_stays_running_until_the_shell_sweep() {
             output_dir: path_string(&dir),
             cols: 80,
             rows: 24,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -4522,6 +4526,7 @@ async fn agent_persistent_shell_filters_host_environment_with_sandbox_off() {
             output_dir: path_string(&dir),
             cols: 80,
             rows: 24,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -4820,6 +4825,7 @@ async fn sandbox_temporary_storage_follows_the_tree_and_fails_closed() {
                 output_dir: path_string(&dir),
                 cols: 120,
                 rows: 40,
+                confine: SpawnConfine::Settings,
             })
             .await
             .unwrap();
@@ -4919,6 +4925,7 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
             output_dir: path_string(dir),
             cols: 500,
             rows: 50,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();

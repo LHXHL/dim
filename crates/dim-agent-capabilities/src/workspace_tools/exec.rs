@@ -132,6 +132,20 @@ pub(super) async fn stop(
     }
 }
 
+fn local_confine(tools: &WorkspaceTools, branch_id: &str) -> SpawnConfine {
+    let full_access =
+        dim_agent_runtime::line_owner::<crate::permission::Permission>(&tools.scope, branch_id)
+            .ok()
+            .is_some_and(|permission| {
+                permission.state().policy.preset == PermissionPreset::FullAccess
+            });
+    if full_access {
+        SpawnConfine::Unsandboxed
+    } else {
+        SpawnConfine::Settings
+    }
+}
+
 fn failed(message: impl Into<String>, code: &str) -> ToolResult {
     ToolResult {
         structured_content: Some(object(json!({ "code": code }))),
@@ -1833,7 +1847,11 @@ pub(super) async fn execute(
         Some(facts) => facts.0.workspace_roots(&cwd, cancel.clone()).await?,
         None => vec![tools.cwd.clone()],
     };
-    let (grant_read_paths, grant_write_paths) = tools.local_sandbox_grants(cancel.clone()).await?;
+    let confine = local_confine(tools, &context.branch_id);
+    let (grant_read_paths, grant_write_paths) = match confine {
+        SpawnConfine::Settings => tools.local_sandbox_grants(cancel.clone()).await?,
+        SpawnConfine::Unsandboxed | SpawnConfine::None => (Vec::new(), Vec::new()),
+    };
     let spawn = match platform
         .spawn(
             SpawnRequest {
@@ -1849,7 +1867,7 @@ pub(super) async fn execute(
                 grant_write_paths,
                 output_dir: tools.output_dir.to_string_lossy().into_owned(),
                 timeout_ms: effective_timeout,
-                confine: SpawnConfine::Settings,
+                confine,
                 program: None,
                 args: Vec::new(),
                 stdin: SpawnStdin::Null,

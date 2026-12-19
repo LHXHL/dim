@@ -220,6 +220,10 @@ fn legacy_alias(binding: Option<&Arc<ToolBinding>>, name: &str) -> LegacyAlias {
 }
 #[rutis::service]
 impl Permission {
+    pub fn state(&self) -> PermissionState {
+        self.state.get()
+    }
+
     pub async fn decide(
         &self,
         request: DecisionRequest,
@@ -521,57 +525,46 @@ impl Permission {
             });
         }
         if write
+            && access != FileAccess::Unrestricted
             && remote_env.is_none()
             && let Some(platform) = self.ctx.get_at(&self.platform)
+            && let Some(Ok((workspace, resolved))) = &target
+            && crate::host_platform::is_protected_product_home_path(&platform, resolved)
         {
-            let check_pair = match &target {
-                Some(Ok((workspace, resolved))) => {
-                    Some((Some(workspace.as_path()), resolved.clone()))
-                }
-                _ if access == FileAccess::Unrestricted => path
-                    .map(PathBuf::from)
-                    .filter(|candidate| candidate.is_absolute())
-                    .map(|candidate| (None, candidate)),
-                _ => None,
-            };
-            if let Some((workspace, resolved)) = check_pair
-                && crate::host_platform::is_protected_product_home_path(&platform, &resolved)
-            {
-                let in_workspace = if workspace.is_some_and(|root| resolved.starts_with(root)) {
-                    true
-                } else if let Some(facts) = self.ctx.get_at(&self.facts) {
-                    let result = tokio::select! {
-                        result = facts.0.facts(
-                            &self.session_id,
-                            FileAccess::WorkspaceReadWrite,
-                            &resolved,
-                            GrantMode::Write,
-                            cancel.clone(),
-                        ) => result,
-                        _ = cancel.cancelled() => {
-                            return Err(DecisionError::Cancelled {
-                                reason: CANCELLED.into(),
-                            });
-                        }
-                    };
-                    match result {
-                        Ok(facts) => facts.workspace,
-                        Err(HostError::Cancelled(reason)) => {
-                            return Err(DecisionError::Cancelled { reason });
-                        }
-                        Err(_) => false,
+            let in_workspace = if resolved.starts_with(workspace) {
+                true
+            } else if let Some(facts) = self.ctx.get_at(&self.facts) {
+                let result = tokio::select! {
+                    result = facts.0.facts(
+                        &self.session_id,
+                        FileAccess::WorkspaceReadWrite,
+                        resolved,
+                        GrantMode::Write,
+                        cancel.clone(),
+                    ) => result,
+                    _ = cancel.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
                     }
-                } else {
-                    false
                 };
-                if !in_workspace {
-                    return Ok(Decision::Deny {
-                        reason: format!(
-                            "Writing to Dim's product home directory is not allowed: {}",
-                            resolved.display()
-                        ),
-                    });
+                match result {
+                    Ok(facts) => facts.workspace,
+                    Err(HostError::Cancelled(reason)) => {
+                        return Err(DecisionError::Cancelled { reason });
+                    }
+                    Err(_) => false,
                 }
+            } else {
+                false
+            };
+            if !in_workspace {
+                return Ok(Decision::Deny {
+                    reason: format!(
+                        "Writing to Dim's product home directory is not allowed: {}",
+                        resolved.display()
+                    ),
+                });
             }
         }
         if write && access != FileAccess::Unrestricted {

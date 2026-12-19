@@ -41,7 +41,7 @@ fn body(settings: &Switches, available: bool) -> String {
         "Execution sandbox: unavailable on this host (running with permission and filtered environment).".into()
     } else {
         format!(
-            "Execution sandbox: on (workspace-write isolation with protected credential paths); network: {}. New processes only; a running shell keeps its original boundary until refreshed on grant changes.",
+            "Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: {}. New processes only; an idle local shell refreshes on grant or mode changes.",
             if settings.network { "on" } else { "off" }
         )
     }
@@ -70,14 +70,14 @@ fn settings_view(settings: &Switches) -> Value {
         "settings": [
             {
                 "name": "execution.sandbox",
-                "description": "Run shell commands inside the sandbox.",
+                "description": "Enable the local sandbox for bounded permission modes (workspace-write / auto-review); full-access runs unsandboxed.",
                 "type": "boolean",
                 "value": settings.sandbox,
                 "writable": false
             },
             {
                 "name": "execution.network",
-                "description": "Allow network access for new processes. Only meaningful when the sandbox is on.",
+                "description": "Allow network access for sandboxed processes.",
                 "type": "boolean",
                 "value": settings.network,
                 "writable": false
