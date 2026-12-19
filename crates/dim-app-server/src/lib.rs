@@ -76,6 +76,7 @@ pub use agents::{
     LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
     SessionRequest, Sessions, SessionsError, SessionsErrorKind,
 };
+pub use collaboration::CollaborationMembers;
 use collaboration::CollaborationPlugin;
 pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
@@ -1673,6 +1674,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             move |names| Ok(Box::new(CollaborationPlugin::new(names, local_execution)?)),
         )?);
     }
+    rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+        Ok(Box::new(
+            collaboration::remote::RemoteCollaborationMembersPlugin::new(names)?,
+        ))
+    })?);
     rows.push(register_part(&mut builtins, builder.catalog(), |_| {
         Ok(Box::new(ui_leaf::UiHostPlugin))
     })?);
@@ -1996,6 +2002,8 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<sandbox_settings::SandboxSettings>(catalog, None);
     register::<e2b_environment::E2bEnvironments>(catalog, None);
     register::<runtime_manager::RuntimeService>(catalog, None);
+    register::<collaboration::CollaborationMembers>(catalog, None);
+    catalog.register_shared(collaboration::SERVICE_COLLABORATION_MEMBERS);
     register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));

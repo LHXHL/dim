@@ -153,6 +153,10 @@ export type BranchEvent = Omit<AgentEvent, 'sequence' | 'data'> & {
 export type {
   AgentErrorThrown, AgentLoop, LoopPhase, LoopSnapshot, LoopOperationError, LoopOperationErrorThrown,
   AgentDescriptionsReply, ApprovalDestination, CollaborationSession, DestinationRequest,
+  CollaborationMembers, PeerMemberService, CollaborationMessageMode, CollaborationOutcome,
+  AgentProfile, MemberReadQuery, MemberCall, MemberCatalogEntry, MemberStatus,
+  MemberParticipant, MemberReply, MemberError, MemberErrorThrown,
+  MemberRegistrationError, MemberRegistrationErrorThrown,
   ModelProvider, ModelProgress, ModelFailureKind, RetryProgress, ToolProgress,
   BranchLifecycle, Dispatcher, PartRegistry, PartScope,
   ProcessActivity, ProcessActivityError, ProcessActivityErrorThrown, ProcessFault,
