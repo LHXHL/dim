@@ -40,9 +40,45 @@ pub struct SessionEnvironmentsConfig {
     pub default_env: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", try_from = "String")]
+pub enum InstructionMode {
+    #[default]
+    Auto,
+    Off,
+}
+
+impl TryFrom<String> for InstructionMode {
+    type Error = &'static str;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "auto" => Ok(Self::Auto),
+            "off" => Ok(Self::Off),
+            _ => Err("instruction mode must be auto or off"),
+        }
+    }
+}
+
+impl InstructionMode {
+    fn is_auto(&self) -> bool {
+        *self == Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstructionSources {
+    #[serde(default, skip_serializing_if = "InstructionMode::is_auto")]
+    pub project_instructions: InstructionMode,
+    #[serde(default, skip_serializing_if = "InstructionMode::is_auto")]
+    pub user_instructions: InstructionMode,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionConfig {
+    #[serde(flatten)]
+    pub instructions: InstructionSources,
     #[serde(default)]
     pub permission_policy: crate::PermissionPolicy,
     pub cwd: String,
@@ -184,6 +220,7 @@ impl Default for SessionConfig {
             language: None,
             initial_title: None,
             environments: None,
+            instructions: InstructionSources::default(),
         }
     }
 }
