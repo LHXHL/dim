@@ -330,7 +330,60 @@ fn dial_failure_reason(error: &str) -> Option<&'static str> {
         }
         cause = rest;
     }
+    let confirmed = confirmed || is_upgrade_parse_error(cause);
     classify_dial_error(cause).or(confirmed.then_some("unknown"))
+}
+
+fn is_upgrade_parse_error(cause: &str) -> bool {
+    let Some((description, value)) = cause.split_once('"') else {
+        return false;
+    };
+    let Some((_, tail)) = value.rsplit_once('"') else {
+        return false;
+    };
+    let tail = if matches!(
+        description,
+        "too many transfer encodings: ["
+            | "http: message cannot contain multiple content-length headers; got ["
+    ) {
+        let Some(tail) = tail.strip_prefix(']') else {
+            return false;
+        };
+        tail
+    } else {
+        let Some((problem, field)) = description
+            .strip_suffix(' ')
+            .and_then(|s| s.split_once(' '))
+        else {
+            return false;
+        };
+        if !matches!(problem, "malformed" | "invalid" | "bad" | "unsupported")
+            || !matches!(
+                field.split(':').next(),
+                Some(
+                    "http response"
+                        | "http status code"
+                        | "http version"
+                        | "http header"
+                        | "mime header"
+                        | "mime header line"
+                        | "mime header initial line"
+                        | "content-length"
+                        | "empty content-length"
+                        | "transfer encoding"
+                        | "trailer key"
+                )
+            )
+        {
+            return false;
+        }
+        tail
+    };
+    tail.trim().is_empty()
+        || tail
+            .strip_prefix(char::is_whitespace)
+            .and_then(|fields| fields.split_once('='))
+            .is_some_and(|(key, _)| key.split_whitespace().count() == 1)
 }
 
 fn is_network_operation(context: &str) -> bool {
@@ -1052,6 +1105,70 @@ mod tests {
             assert_eq!(warnings.len(), 1, "{logs}");
             assert!(warnings[0].ends_with(&expected), "{logs}");
         }
+    }
+
+    fn check_dial_diagnostics(cases: &[(&str, Option<&str>)]) {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
+        for &(message, reason) in cases {
+            let input = (1..=3)
+                .map(|n| format!("link-websocket-dial edge:443: {message} attempt={n}\n"))
+                .collect::<String>();
+            let logs = capture_plugin_logs(|| {
+                endpoint.forward("go-link-websocket", input.as_bytes(), Instant::now);
+            });
+            assert_eq!(logs.matches("DEBUG").count(), 3, "{logs}");
+            let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+            assert_eq!(warnings.len(), usize::from(reason.is_some()), "{logs}");
+            if let Some(reason) = reason {
+                let expected = format!(
+                    "link dial failed runtime=go-link-websocket destination=edge:443 reason={reason}"
+                );
+                assert!(warnings[0].ends_with(&expected), "{logs}");
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_stderr_reports_upgrade_response_parse_errors() {
+        check_dial_diagnostics(&[
+            (r#"malformed HTTP status code "OK""#, Some("unknown")),
+            (r#"malformed HTTP response "+OK""#, Some("unknown")),
+            (
+                r#"malformed MIME header: missing colon: "Broken Header""#,
+                Some("unknown"),
+            ),
+            (r#"bad Content-Length "invalid""#, Some("unknown")),
+            (r#"invalid HTTP header "private""#, Some("unknown")),
+            (r#"malformed MIME header line: "private""#, Some("unknown")),
+            (r#"malformed HTTP version "private=1""#, Some("unknown")),
+            (
+                r#"malformed MIME header initial line: "x: connection refused""#,
+                Some("unknown"),
+            ),
+            (
+                r#"unsupported transfer encoding: "private""#,
+                Some("unknown"),
+            ),
+            (
+                r#"too many transfer encodings: ["one" "two"]"#,
+                Some("unknown"),
+            ),
+            (
+                r#"http: message cannot contain multiple Content-Length headers; got ["1" "2"]"#,
+                Some("unknown"),
+            ),
+            (r#"bad trailer key "private""#, Some("unknown")),
+            (r#"invalid empty Content-Length """#, Some("unknown")),
+            (r#"malformed HTTP response "private" ready"#, None),
+            (r#"too many transfer encodings: ["one" "two""#, None),
+            ("malformed HTTP response", None),
+            (r#"malformed HTTP response "unterminated"#, None),
+            (r#"ready: malformed HTTP response "private""#, None),
+            (r#"last=malformed HTTP status code "private""#, None),
+            (r#"malformed HTTP response count="1""#, None),
+            (r#"bad Content-Length setting "private""#, None),
+            (r#"malformed private detail "private""#, None),
+        ]);
     }
 
     #[test]
