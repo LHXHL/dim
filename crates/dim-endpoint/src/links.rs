@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState};
@@ -201,14 +202,72 @@ pub fn go_resolver(dirs: &[PathBuf], catalog: &ServiceCatalog) -> Arc<BinaryReso
 }
 
 pub fn go_spawner() -> Spawn {
-    Arc::new(|name: &str, launcher: Launcher, anchor: &Path| {
-        let runtime = GoBinaryRuntime::new(name, launcher, anchor);
-        Spawned {
-            handle: runtime.handle(),
-            processes: runtime.processes(),
-            plugin: Box::new(runtime),
+    PluginStderr::DebugOnly.spawner()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PluginStderr {
+    DebugOnly,
+    Endpoint,
+}
+
+impl PluginStderr {
+    pub(super) fn spawner(self) -> Spawn {
+        Arc::new(move |name: &str, launcher: Launcher, anchor: &Path| {
+            let launcher = launcher.stderr(self.pipe(name.to_owned()));
+            let runtime = GoBinaryRuntime::new(name, launcher, anchor);
+            Spawned {
+                handle: runtime.handle(),
+                processes: runtime.processes(),
+                plugin: Box::new(runtime),
+            }
+        })
+    }
+
+    fn pipe(self, name: String) -> Stdio {
+        Stdio::Pipe(Arc::new(move || {
+            let (reader, writer) = std::io::pipe()?;
+            let label = name.clone();
+            std::thread::Builder::new()
+                .name(format!("{label} stderr"))
+                .spawn(move || {
+                    self.forward(&label, std::io::BufReader::new(reader), Instant::now)
+                })?;
+            Ok(writer.into())
+        }))
+    }
+
+    fn forward(self, label: &str, mut reader: impl BufRead, mut now: impl FnMut() -> Instant) {
+        const WINDOW: Duration = Duration::from_secs(30);
+        const MAX_WARNINGS: usize = 64;
+
+        let mut recent = VecDeque::<(Instant, String)>::new();
+        let mut line = Vec::new();
+        while let Ok(Some(truncated)) =
+            read_bounded_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES)
+        {
+            let sanitized = sanitize_stderr_line(&String::from_utf8_lossy(&line), truncated);
+            if sanitized.is_empty() {
+                continue;
+            }
+            tracing::debug!(runtime = %label, "{sanitized}");
+            if matches!(self, Self::DebugOnly) || !tracing::enabled!(tracing::Level::WARN) {
+                continue;
+            }
+            let now = now();
+            while recent
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
+            {
+                recent.pop_front();
+            }
+            if recent.len() == MAX_WARNINGS || recent.iter().any(|(_, text)| *text == sanitized) {
+                continue;
+            }
+            tracing::warn!(runtime = %label, "{sanitized}");
+            recent.push_back((now, sanitized));
         }
-    })
+    }
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -450,29 +509,6 @@ fn sanitize_stderr_line(raw: &str, truncated: bool) -> String {
     }
 }
 
-fn log_stderr(name: String) -> Stdio {
-    Stdio::Pipe(Arc::new(move || {
-        let (reader, writer) = std::io::pipe()?;
-        let label = name.clone();
-        std::thread::Builder::new()
-            .name(format!("{label} stderr"))
-            .spawn(move || {
-                let mut reader = std::io::BufReader::new(reader);
-                let mut line = Vec::new();
-                while let Ok(Some(truncated)) =
-                    read_bounded_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES)
-                {
-                    let text = String::from_utf8_lossy(&line);
-                    let sanitized = sanitize_stderr_line(&text, truncated);
-                    if !sanitized.is_empty() {
-                        tracing::debug!(runtime = %label, "{sanitized}");
-                    }
-                }
-            })?;
-        Ok(writer.into())
-    }))
-}
-
 struct GoBinaryRuntime {
     row: String,
     launcher: Launcher,
@@ -485,10 +521,7 @@ impl GoBinaryRuntime {
     fn new(name: &str, launcher: Launcher, anchor: &Path) -> Self {
         let processes = Processes::default();
         let states = RuntimeStates::new(name, anchor).processes(processes.clone());
-        let launcher = launcher
-            .stdin(Stdio::Null)
-            .stdout(Stdio::Null)
-            .stderr(log_stderr(name.to_owned()));
+        let launcher = launcher.stdin(Stdio::Null).stdout(Stdio::Null);
         Self {
             row: name.to_owned(),
             launcher,
@@ -627,6 +660,57 @@ impl DynPlugin for GoBinaryRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_stderr_warns_per_process_and_sanitized_line_only_for_endpoints() {
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || Capture(sink.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let start = Instant::now();
+            let mut offsets = [0, 1, 2, 3, 29_999, 29_999, 30_000].into_iter();
+            let attempts = b"host-a refused token=first\nhost-a refused token=second\n\
+                host-a timeout\nhost-b refused\nhost-a refused token=third\n\
+                host-c refused\nhost-a refused token=fourth\n";
+            PluginStderr::Endpoint.forward("link", &attempts[..], || {
+                start + Duration::from_millis(offsets.next().unwrap())
+            });
+            let repeated = b"host-a refused token=first\n";
+            PluginStderr::Endpoint.forward("link", &repeated[..], || start);
+            PluginStderr::DebugOnly.forward("server", &repeated[..], || start);
+        });
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(logs.matches("DEBUG").count(), 9, "{logs}");
+        assert_eq!(logs.matches("token=[REDACTED]").count(), 9, "{logs}");
+        assert_eq!(warnings.len(), 6, "{logs}");
+        assert!(warnings[0].contains("host-a refused"), "{logs}");
+        assert!(warnings[1].contains("host-a timeout"), "{logs}");
+        assert!(warnings[2].contains("host-b refused"), "{logs}");
+        assert!(warnings[3].contains("host-c refused"), "{logs}");
+        assert!(
+            warnings[4..]
+                .iter()
+                .all(|line| line.contains("host-a refused"))
+        );
+        assert!(warnings.iter().all(|line| !line.contains("server")));
+    }
 
     #[test]
     fn plugin_diagnostics_redact_hyphenated_credentials() {
