@@ -56,12 +56,17 @@ impl PeerMemberService {
     ) -> Result<SessionUse, MemberError> {
         let (known, foreign_owner) = {
             let guard = self.bindings.lock().unwrap();
-            let known = guard
-                .get(&(leader_session_id.to_owned(), session_id.to_owned()))
-                .is_some();
-            let foreign = guard
-                .iter()
-                .any(|((leader, sid), _)| sid == session_id && leader != leader_session_id);
+            let mut known = false;
+            let mut foreign = false;
+            for (leader, sid) in guard.keys() {
+                if sid == session_id {
+                    if leader == leader_session_id {
+                        known = true;
+                    } else {
+                        foreign = true;
+                    }
+                }
+            }
             (known, foreign)
         };
         if foreign_owner {
@@ -288,18 +293,6 @@ impl PeerMemberService {
             }
         };
         let sid = usage.session.id().to_owned();
-        let line = match crate::session_tree::default_line(&usage.session) {
-            Ok(line) => line,
-            Err(_) => {
-                drop(usage);
-                if created_new {
-                    let _ = self.index.delete(&sid).await;
-                }
-                return Err(MemberError::MemberClosed {
-                    message: "remote session branch is unavailable".into(),
-                });
-            }
-        };
         let mut input = format_agent_message(
             &sender_agent_id,
             &leader_session_id,
@@ -309,16 +302,24 @@ impl PeerMemberService {
             InputMode::Queue,
         );
         input.submission_id = Some(request_id);
-        let written = match line_input(self.sessions.as_ref(), &usage.session, &line, input).await {
+        let written = match crate::session_tree::default_line(&usage.session) {
+            Ok(line) => line_input(self.sessions.as_ref(), &usage.session, &line, input)
+                .await
+                .map_err(|error| MemberError::Failed {
+                    message: error.to_string(),
+                }),
+            Err(_) => Err(MemberError::MemberClosed {
+                message: "remote session branch is unavailable".into(),
+            }),
+        };
+        let written = match written {
             Ok(written) => written,
             Err(error) => {
                 drop(usage);
                 if created_new {
                     let _ = self.index.delete(&sid).await;
                 }
-                return Err(MemberError::Failed {
-                    message: error.to_string(),
-                });
+                return Err(error);
             }
         };
         self.bindings
@@ -588,23 +589,16 @@ impl PeerMemberService {
                     .await;
                 }
                 drop(usage);
-                self.bindings
-                    .lock()
-                    .unwrap()
-                    .remove(&(leader_session_id, session_id.clone()));
-                let _ = self.index.close_session(&session_id).await;
-                Ok(MemberReply::Ack)
             }
-            Err(MemberError::MemberClosed { .. }) => {
-                self.bindings
-                    .lock()
-                    .unwrap()
-                    .remove(&(leader_session_id, session_id.clone()));
-                let _ = self.index.close_session(&session_id).await;
-                Ok(MemberReply::Ack)
-            }
-            Err(error) => Err(error),
+            Err(MemberError::MemberClosed { .. }) => {}
+            Err(error) => return Err(error),
         }
+        self.bindings
+            .lock()
+            .unwrap()
+            .remove(&(leader_session_id, session_id.clone()));
+        let _ = self.index.close_session(&session_id).await;
+        Ok(MemberReply::Ack)
     }
 }
 
