@@ -24,6 +24,8 @@ impl Bridge {
     pub(crate) async fn connect(
         mut command: Command,
     ) -> io::Result<(ChildStdout, ChildStdin, Self)> {
+        #[cfg(windows)]
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -195,7 +197,7 @@ mod tests {
         #[cfg(windows)]
         {
             let mut command = Command::new("cmd");
-            command.args(["/C", script]);
+            command.raw_arg("/C").raw_arg(script);
             command
         }
     }
