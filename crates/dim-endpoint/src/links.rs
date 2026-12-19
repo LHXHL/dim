@@ -317,6 +317,18 @@ impl PluginStderr {
 
 fn dial_failure_reason(error: &str) -> Option<&'static str> {
     let error = error.to_ascii_lowercase();
+    let message = error.trim_end();
+    if message.starts_with("read tokenfile: ")
+        || matches!(
+            message,
+            "tokenfile must contain one bearer token"
+                | "bearer unavailable"
+                | "tls credentials unavailable"
+                | "invalid tls trust roots"
+        )
+    {
+        return Some("credentials unavailable");
+    }
     let mut cause = error.as_str();
     let mut confirmed = false;
     let mut network_operation = false;
@@ -1244,6 +1256,44 @@ mod tests {
                 assert!(warnings[0].ends_with(&expected), "{logs}");
             }
         }
+    }
+
+    #[test]
+    fn plugin_stderr_reports_credential_failures_without_plugin_details() {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
+        for error in [
+            "read tokenFile: open /private file=name: access denied",
+            "tokenFile must contain one bearer token",
+            "bearer unavailable",
+            "TLS credentials unavailable",
+            "invalid TLS trust roots",
+        ] {
+            let input = format!("link-websocket-dial edge:443: {error}\n").repeat(2);
+            let logs = capture_plugin_logs(|| {
+                endpoint.forward("go-link-websocket", input.as_bytes(), Instant::now);
+            });
+            assert_eq!(logs.matches("DEBUG").count(), 2, "{logs}");
+            let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+            assert_eq!(warnings.len(), 1, "{logs}");
+            assert!(
+                warnings[0].ends_with(
+                    "link dial failed runtime=go-link-websocket \
+                     destination=edge:443 reason=credentials unavailable"
+                ),
+                "{logs}"
+            );
+        }
+        let input = b"link-websocket-dial edge:443: read tokenFile:\n\
+            link-websocket-dial edge:443: read tokenFile:  \t\n\
+            link-websocket-dial edge:443: bearer unavailable count=0\n\
+            link-websocket-dial edge:443: TLS credentials unavailable check in progress\n\
+            link-websocket-dial edge:443: invalid TLS trust roots count=0\n\
+            link-websocket-dial edge:443: tokenFile must contain one bearer token policy\n";
+        let logs = capture_plugin_logs(|| {
+            endpoint.forward("go-link-websocket", &input[..], Instant::now);
+        });
+        assert_eq!(logs.matches("DEBUG").count(), 6, "{logs}");
+        assert!(!logs.contains("WARN"), "{logs}");
     }
 
     #[test]
