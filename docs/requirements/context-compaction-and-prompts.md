@@ -53,6 +53,8 @@ All model-visible text enters through eight closed channels: (1) static system p
 - **`/models` and Home preview:** `/models` supports inline effort cycling and saves per-model and workspace/global defaults. Pre-creation preview resolves identically without creating a Session or leaking credentials; Home holds `/effort`/`/fast` choices for the first Session without persisting defaults.
 - **Thinking-budget answer floor:** for explicit thinking-budget protocols, at least 25% of output allowance (min 4,096, max 50%) is reserved for the final answer.
 - **`/agent` profile adoption:** adopts a profile's system prompt and optional model on `main` while preserving workspace, tools, permissions, and branches, persisting the adopted profile ID on branch metadata across reconnects and forks.
+- **Existing-session host configuration:** an existing Session may independently replace, clear, or retain its eligible tool list and appended system prompt. A new turn uses the latest committed configuration, while the active turn and its retry or tool continuation keep the configuration captured at turn start. Concurrent updates use optimistic version checks and reject stale writes rather than overwriting a newer configuration.
+- **Fork and legacy boundaries:** a fork inherits the configuration at its cut and can change it independently. Changing an appended system prompt in an older Session is allowed only when the original creation boundary can be verified; otherwise the update is rejected instead of guessing or rewriting historical prompt content.
 - Changing the host's tool list or appended system prompt can cause the first request with the new configuration to miss the prompt cache.
 
 ### 3.2 Temporary Startup Overrides and Auxiliary Models
