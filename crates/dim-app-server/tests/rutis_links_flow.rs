@@ -5,16 +5,26 @@ use std::time::Duration;
 
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
+    adapters::EchoModel,
     defaults,
     environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM},
     file_storage::ReadReply,
     history::HistoryRenderer,
-    host::{HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream},
+    host::{
+        HostError, HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
+        ModelStream,
+    },
     model_provider::ModelProviderPlugin,
     workspace_tools::{FileToolBoundary, WorkspaceToolsConfig},
 };
-use dim_agent_runtime::{AgentBuilder, AgentConfig};
-use dim_agent_types::{ModelRequest, ToolMode};
+use dim_agent_runtime::{
+    AgentBuilder, AgentConfig, CollaborationRole, Session as RuntimeSession, testing::chain_events,
+};
+use dim_agent_types::{
+    AgentEvent, CollaborationOutcome, EventKind, MessageContent, MessagePart, ModelRequest, Role,
+    ToolContent, ToolMode,
+};
+use dim_app_server::CollaborationMembers;
 use dim_app_server::endpoint::{
     EndpointConfig, EndpointLinksConfig, mount_endpoint_plugins, start_links,
 };
@@ -188,6 +198,15 @@ async fn start_server(
     workspace: &Path,
     customize: impl FnOnce(&mut ServerConfig),
 ) -> RunningServer {
+    start_server_with_model(base, workspace, Arc::new(IdleModel), customize).await
+}
+
+async fn start_server_with_model(
+    base: &Path,
+    workspace: &Path,
+    model: Arc<dyn ModelDriver>,
+    customize: impl FnOnce(&mut ServerConfig),
+) -> RunningServer {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(base).unwrap();
     std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -204,11 +223,7 @@ async fn start_server(
         },
         Default::default(),
     );
-    defaults::mock_model_hosts_with_model(
-        &mut builder,
-        HistoryRenderer::default(),
-        Arc::new(IdleModel),
-    );
+    defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
     dim_agent_capabilities::file_access::install(&mut builder);
@@ -1750,4 +1765,731 @@ async fn shared_env_one_way_mount_and_runtime_exposure_toggle() {
     restarted_b.shutdown();
     server_a.join().await.unwrap();
     restarted_b.join().await.unwrap();
+}
+
+fn last_user_text(request: &ModelRequest) -> Option<String> {
+    let message = EchoModel::last_message(request)?;
+    if message.role != Role::User {
+        return None;
+    }
+    match &message.content {
+        MessageContent::Text(text) => Some(text.clone()),
+        MessageContent::Parts(parts) => Some(
+            parts
+                .iter()
+                .filter_map(|part| match part {
+                    MessagePart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+    }
+}
+
+#[derive(Default)]
+struct PeerScriptedState {
+    prompts: std::sync::Mutex<Vec<String>>,
+    block_started: tokio::sync::Notify,
+    block_release: tokio::sync::Notify,
+    block_cancelled: std::sync::atomic::AtomicBool,
+}
+
+struct PeerScriptedModel {
+    state: Arc<PeerScriptedState>,
+}
+
+impl PeerScriptedModel {
+    fn new(state: Arc<PeerScriptedState>) -> Self {
+        Self { state }
+    }
+}
+
+impl ModelDriver for PeerScriptedModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            let prompt = last_user_text(&request).unwrap_or_default();
+            state.prompts.lock().unwrap().push(prompt.clone());
+            let reply = if prompt.contains("block-on-peer-b") {
+                state.block_started.notify_waiters();
+                let released = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        state.block_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Err(HostError::Cancelled("peer turn cancelled".into()));
+                    }
+                    _ = state.block_release.notified() => true,
+                };
+                assert!(released);
+                "peer-b-released-after-block"
+            } else if prompt.contains("follow-up-check") {
+                "peer-b-followup: received follow-up on workstation-b"
+            } else {
+                "peer-b-reply: handled on workstation-b"
+            };
+            let message_id = format!("peer-{}", uuid::Uuid::new_v4());
+            let chunks = vec![
+                Ok(ModelChunk::MessageStart {
+                    message_id: message_id.clone(),
+                }),
+                Ok(ModelChunk::Text(reply.into())),
+                Ok(ModelChunk::TextEnd),
+                Ok(ModelChunk::MessageStop {
+                    message_id,
+                    reason: ModelStopReason::EndTurn,
+                }),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+async fn wait_member_namespace(
+    members: &CollaborationMembers,
+    namespace: &str,
+    expected_present: bool,
+) {
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let present = members.registered().iter().any(|entry| entry == namespace);
+        if present == expected_present {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for namespace {namespace:?} present={expected_present}; registered={:?}",
+            members.registered()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn submit_agent_tool(client: &mut Client, session_id: &str, input: Value) {
+    let reply = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "text": format!("tool:agent {input}"),
+                "mode": "queue",
+            }),
+        )
+        .await;
+    assert!(
+        reply.get("error").is_none(),
+        "session.submit failed: {reply}"
+    );
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({ "sessionId": session_id, "branchId": "main" }),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "session.idle failed: {idle}");
+}
+
+async fn leader_events(session: &RuntimeSession) -> Vec<Arc<AgentEvent>> {
+    chain_events(session, "main", ..).await.unwrap()
+}
+
+fn tool_result_texts(events: &[Arc<AgentEvent>]) -> Vec<(bool, String)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(data.results.clone()),
+            _ => None,
+        })
+        .flatten()
+        .map(|entry| match entry.result.content {
+            ToolContent::Text(text) => (entry.result.is_error == Some(true), text),
+            other => panic!("unexpected tool content: {other:?}"),
+        })
+        .collect()
+}
+
+async fn wait_collaboration_result(
+    session: &RuntimeSession,
+    op_event_id: &str,
+) -> (String, String, CollaborationOutcome, String) {
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let events = leader_events(session).await;
+        for event in &events {
+            if let EventKind::CollaborationResult(data) = &event.kind
+                && data.request_event_id == op_event_id
+            {
+                return (
+                    event.id.clone(),
+                    data.session_id.clone(),
+                    data.outcome.clone(),
+                    data.text.clone(),
+                );
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for CollaborationResult for op {op_event_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn last_collaboration_request_op(events: &[Arc<AgentEvent>]) -> String {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::CollaborationRequest(_) => Some(event.id.clone()),
+            _ => None,
+        })
+        .expect("expected CollaborationRequest event")
+}
+
+#[tokio::test]
+async fn cross_app_server_members_over_rutis_bridge_link_and_recursion_guard() {
+    let scratch = ScratchDir::new("remote-members-tier3");
+    let a_base = scratch.path().join("app-a");
+    let b_base = scratch.path().join("app-b");
+    let a_work = a_base.join("workspace");
+    let b_work = b_base.join("workspace");
+
+    let peer_state = Arc::new(PeerScriptedState::default());
+    let server_b = start_server_with_model(
+        &b_base,
+        &b_work,
+        Arc::new(PeerScriptedModel::new(peer_state.clone())),
+        |cfg| {
+            cfg.peer_id = Some("app-b".into());
+            cfg.expose_env = Some("peer-b".into());
+        },
+    )
+    .await;
+    let members_b = server_b
+        .service::<CollaborationMembers>()
+        .expect("server B CollaborationMembers");
+    assert!(
+        members_b.registered().is_empty(),
+        "host B must never mount its own locally exposed collaborationMember service: {:?}",
+        members_b.registered()
+    );
+
+    let server_a = start_server_with_model(&a_base, &a_work, Arc::new(EchoModel), |cfg| {
+        cfg.peer_id = Some("app-a".into());
+    })
+    .await;
+    let members_a = server_a
+        .service::<CollaborationMembers>()
+        .expect("server A CollaborationMembers");
+    assert!(members_a.registered().is_empty());
+
+    let (ch_a, ch_b) = memory::pair();
+    let session_b_fiber = server_b.root().plugin(Session::new(ch_b));
+    let session_a_fiber = server_a.root().plugin(Session::new(ch_a));
+    wait_fiber_active(&session_b_fiber).await;
+    wait_fiber_active(&session_a_fiber).await;
+
+    wait_member_namespace(&members_a, "external-agent:peer-b", true).await;
+    assert!(
+        members_b.registered().is_empty(),
+        "server B must remain clean when server A does not expose itself"
+    );
+
+    let mut client_a = Client::connect(&server_a).await;
+    let created = client_a
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": a_work.to_string_lossy(),
+                "tools": ["agent"],
+                "permissionPolicy": { "allowedTools": ["agent"] },
+            }),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "create session: {created}");
+    let leader_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let leader_session = server_a.agent().unwrap().get_session(&leader_id).unwrap();
+
+    submit_agent_tool(&mut client_a, &leader_id, json!({ "action": "list" })).await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, list_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(list) failed: {list_text}");
+    let list_json: Value = serde_json::from_str(&list_text).unwrap();
+    let remote_agent_id = list_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|entry| {
+            let id = entry["agentId"].as_str()?;
+            id.starts_with("external-agent:peer-b:")
+                .then(|| id.to_owned())
+        })
+        .unwrap_or_else(|| panic!("missing remote peer-b agent in list: {list_json}"));
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "request",
+            "agentId": remote_agent_id,
+            "prompt": "analyze-workstation",
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, req_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(request) failed: {req_text}");
+    let op_id = last_collaboration_request_op(&events);
+
+    let (result_id, remote_session_id, outcome, report_text) =
+        wait_collaboration_result(&leader_session, &op_id).await;
+    assert_eq!(outcome, CollaborationOutcome::Completed);
+    assert!(
+        report_text.contains("peer-b-reply: handled on workstation-b"),
+        "unexpected report text: {report_text}"
+    );
+
+    let remote_session = server_b
+        .agent()
+        .unwrap()
+        .get_session(&remote_session_id)
+        .expect("remote session created on server B");
+    assert_eq!(
+        remote_session.config().collaboration_role,
+        CollaborationRole::Member,
+        "remote member on B must run as Member to prevent cross-server delegation recursion"
+    );
+    assert!(
+        !remote_session.config().interactive,
+        "remote member on B must run non-interactively (fail-closed approvals)"
+    );
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({ "action": "result", "resultId": result_id }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, readback) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(result) failed: {readback}");
+    assert!(
+        readback.contains("peer-b-reply: handled on workstation-b"),
+        "agent(result) did not return remote report from A's local timeline: {readback}"
+    );
+
+    let _ = session_a_fiber.dispose().await;
+    let _ = session_b_fiber.dispose().await;
+    wait_member_namespace(&members_a, "external-agent:peer-b", false).await;
+
+    drop(client_a);
+    server_a.shutdown();
+    server_b.shutdown();
+    server_a.join().await.unwrap();
+    server_b.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn cross_app_server_members_over_shared_bridge_full_lifecycle() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = ScratchDir::new("remote-members-tier1");
+    let a_base = scratch.path().join("app-a");
+    let b_base = scratch.path().join("app-b");
+    let a_work = a_base.join("workspace");
+    let b_work = b_base.join("workspace");
+
+    let peer_state = Arc::new(PeerScriptedState::default());
+    let server_b = start_server_with_model(
+        &b_base,
+        &b_work,
+        Arc::new(PeerScriptedModel::new(peer_state.clone())),
+        |_| {},
+    )
+    .await;
+    let b_unix = server_b.unix_path.clone().unwrap();
+    let mut client_b = Client::connect(&server_b).await;
+
+    let helper_path = scratch.path().join("fake-dim-sharing.sh");
+    let known_json = json!([{
+        "name": "Workstation B",
+        "label": "Workstation B",
+        "identity": "pin-workstation-b",
+        "verified": true,
+        "routes": [{ "type": "rcp", "endpoint": "comp-b" }]
+    }]);
+    let tunnel_json = json!({
+        "name": "Workstation B",
+        "workingDirectory": b_work.to_string_lossy(),
+        "link": "rcp",
+        "endpoint": b_unix.to_string_lossy(),
+        "identity": "pin-workstation-b",
+        "address": "rcp://comp-b"
+    });
+    let helper_script = format!(
+        "#!/bin/sh\nif [ \"$3\" = \"known\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$3\" = \"tunnel\" ]; then\n  IFS= read -r _req || true\n  printf '%s\\n' '{}'\n  cat >/dev/null\n  exit 0\nfi\nexit 1\n",
+        known_json, tunnel_json
+    );
+    std::fs::write(&helper_path, helper_script).unwrap();
+    std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let server_a = start_server_with_model(&a_base, &a_work, Arc::new(EchoModel), |cfg| {
+        cfg.sharing_helper = Some(helper_path.clone());
+    })
+    .await;
+    let mut client_a = Client::connect(&server_a).await;
+
+    let enabled_b = client_b
+        .rpc(
+            "environments.exposure.set",
+            json!({ "enabled": true, "target": "workstation-b" }),
+        )
+        .await;
+    assert!(enabled_b.get("error").is_none(), "{enabled_b}");
+
+    let enabled_a = client_a
+        .rpc(
+            "environments.exposure.set",
+            json!({ "enabled": true, "target": "laptop-a" }),
+        )
+        .await;
+    assert!(enabled_a.get("error").is_none(), "{enabled_a}");
+
+    let members_a = server_a.service::<CollaborationMembers>().unwrap();
+    let members_b = server_b.service::<CollaborationMembers>().unwrap();
+    assert!(
+        members_a.registered().is_empty() && members_b.registered().is_empty(),
+        "local exposure must never self-mount into CollaborationMembers"
+    );
+
+    let connected = client_a
+        .rpc(
+            "environments.shared.connect",
+            json!({ "address": "rcp://comp-b", "identity": "pin-workstation-b" }),
+        )
+        .await;
+    assert!(connected.get("error").is_none(), "{connected}");
+    let aliased = client_a
+        .rpc(
+            "environments.shared.connect",
+            json!({
+                "address": "rcp://comp-b",
+                "target": "workstation-alias",
+                "identity": "pin-workstation-b"
+            }),
+        )
+        .await;
+    assert!(aliased.get("error").is_none(), "{aliased}");
+
+    wait_member_namespace(&members_a, "external-agent:workstation-b", true).await;
+    wait_member_namespace(&members_a, "external-agent:workstation-alias", true).await;
+    assert!(
+        members_b.registered().is_empty(),
+        "one-way shared bridge must not expose controller A to host B"
+    );
+
+    let created = client_a
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": a_work.to_string_lossy(),
+                "tools": ["agent"],
+                "permissionPolicy": { "allowedTools": ["agent"] },
+            }),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    let leader_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let leader_session = server_a.agent().unwrap().get_session(&leader_id).unwrap();
+
+    submit_agent_tool(&mut client_a, &leader_id, json!({ "action": "list" })).await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, list_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "{list_text}");
+    let list_json: Value = serde_json::from_str(&list_text).unwrap();
+    let primary_agent = list_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|entry| {
+            let id = entry["agentId"].as_str()?;
+            id.starts_with("external-agent:workstation-b:")
+                .then(|| id.to_owned())
+        })
+        .unwrap_or_else(|| panic!("missing workstation-b agent: {list_json}"));
+    let alias_agent = list_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|entry| {
+            let id = entry["agentId"].as_str()?;
+            id.starts_with("external-agent:workstation-alias:")
+                .then(|| id.to_owned())
+        })
+        .unwrap_or_else(|| panic!("missing workstation-alias agent: {list_json}"));
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({ "action": "inspect", "agentId": alias_agent }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, inspect_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(inspect) failed: {inspect_text}");
+    let inspect_json: Value = serde_json::from_str(&inspect_text).unwrap();
+    assert_eq!(inspect_json["agentId"], alias_agent);
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "request",
+            "agentId": alias_agent,
+            "prompt": "analyze-workstation",
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let op_id = last_collaboration_request_op(&events);
+    let (_, remote_sid, outcome, text) = wait_collaboration_result(&leader_session, &op_id).await;
+    assert_eq!(outcome, CollaborationOutcome::Completed);
+    assert!(
+        text.contains("peer-b-reply: handled on workstation-b"),
+        "{text}"
+    );
+
+    submit_agent_tool(&mut client_a, &leader_id, json!({ "action": "list" })).await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, list_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "{list_text}");
+    let list_json: Value = serde_json::from_str(&list_text).unwrap();
+    assert!(
+        list_json["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| {
+                p["agentId"] == alias_agent && p["sessionId"] == remote_sid && p["status"] == "idle"
+            }),
+        "remote participant missing from list: {list_json}"
+    );
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "read",
+            "agentId": alias_agent,
+            "sessionId": remote_sid,
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, read_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(read) failed: {read_text}");
+    assert!(
+        read_text.contains("analyze-workstation") && read_text.contains("completed"),
+        "agent(read) did not return remote narrative turn index: {read_text}"
+    );
+    let remote_turn_id = read_text
+        .lines()
+        .find_map(|line| {
+            let mut parts = line.split_whitespace();
+            let _time = parts.next()?;
+            let id = parts.next()?;
+            let label = parts.next()?;
+            (label == "turn:").then(|| id.to_owned())
+        })
+        .unwrap_or_else(|| panic!("expected turn id in narrative index: {read_text}"));
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "read",
+            "agentId": alias_agent,
+            "sessionId": remote_sid,
+            "open": remote_turn_id,
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, open_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(read open) failed: {open_text}");
+    assert!(
+        open_text.contains("peer-b-reply: handled on workstation-b"),
+        "agent(read open) did not return remote turn body: {open_text}"
+    );
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "message",
+            "agentId": alias_agent,
+            "sessionId": remote_sid,
+            "content": "extra context from leader",
+            "mode": "append",
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, msg_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(message) failed: {msg_text}");
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "request",
+            "agentId": alias_agent,
+            "sessionId": remote_sid,
+            "prompt": "follow-up-check",
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let op_id = last_collaboration_request_op(&events);
+    let (_, reused_sid, outcome, text) = wait_collaboration_result(&leader_session, &op_id).await;
+    assert_eq!(reused_sid, remote_sid);
+    assert_eq!(outcome, CollaborationOutcome::Completed);
+    assert!(
+        text.contains("peer-b-followup: received follow-up on workstation-b"),
+        "{text}"
+    );
+
+    let cancel_started = peer_state.block_started.notified();
+    tokio::pin!(cancel_started);
+    cancel_started.as_mut().enable();
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "request",
+            "agentId": alias_agent,
+            "sessionId": remote_sid,
+            "prompt": "block-on-peer-b",
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let cancel_op_id = last_collaboration_request_op(&events);
+    tokio::time::timeout(WAIT_TIMEOUT, cancel_started)
+        .await
+        .expect("peer B started blocking turn for cancel test");
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "cancel",
+            "agentId": alias_agent,
+            "sessionId": remote_sid,
+        }),
+    )
+    .await;
+    let (_, _, cancel_outcome, _) = wait_collaboration_result(&leader_session, &cancel_op_id).await;
+    assert!(
+        matches!(cancel_outcome, CollaborationOutcome::Cancelled { .. }),
+        "expected Cancelled outcome, got {cancel_outcome:?}"
+    );
+    assert!(
+        peer_state
+            .block_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "cancel on A must stop the running model turn on B"
+    );
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "close",
+            "agentId": alias_agent,
+            "sessionId": remote_sid,
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, close_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(close) failed: {close_text}");
+    assert!(
+        server_b.agent().unwrap().get_session(&remote_sid).is_none(),
+        "agent(close) must close active remote session on B"
+    );
+
+    peer_state
+        .block_cancelled
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let disconnect_started = peer_state.block_started.notified();
+    tokio::pin!(disconnect_started);
+    disconnect_started.as_mut().enable();
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "request",
+            "agentId": primary_agent,
+            "prompt": "block-on-peer-b",
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let disconnect_op_id = last_collaboration_request_op(&events);
+    tokio::time::timeout(WAIT_TIMEOUT, disconnect_started)
+        .await
+        .expect("peer B started blocking turn for disconnect test");
+
+    let disabled_b = client_b
+        .rpc("environments.exposure.set", json!({ "enabled": false }))
+        .await;
+    assert!(disabled_b.get("error").is_none(), "{disabled_b}");
+
+    wait_member_namespace(&members_a, "external-agent:workstation-b", false).await;
+    wait_member_namespace(&members_a, "external-agent:workstation-alias", false).await;
+
+    let (_, surviving_sid, disconnect_outcome, _) =
+        wait_collaboration_result(&leader_session, &disconnect_op_id).await;
+    assert!(
+        matches!(disconnect_outcome, CollaborationOutcome::Failed { .. }),
+        "disconnect mid-turn must settle A's request as Failed, got {disconnect_outcome:?}"
+    );
+    assert!(
+        !peer_state
+            .block_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "disconnecting link must not forcibly kill peer B's running turn"
+    );
+    peer_state.block_release.notify_waiters();
+    let surviving_session = server_b
+        .agent()
+        .unwrap()
+        .get_session(&surviving_sid)
+        .expect("peer B session survives disconnect");
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let b_events = leader_events(&surviving_session).await;
+        if b_events.iter().any(|event| {
+            matches!(&event.kind, EventKind::Text(data) if data.delta.contains("peer-b-released-after-block"))
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for peer B surviving turn to finish"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    drop(client_a);
+    drop(client_b);
+    server_a.shutdown();
+    server_b.shutdown();
+    server_a.join().await.unwrap();
+    server_b.join().await.unwrap();
 }

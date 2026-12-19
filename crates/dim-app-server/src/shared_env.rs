@@ -34,6 +34,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
+use crate::agents::{AgentIndex, Sessions};
+use crate::collaboration::SERVICE_COLLABORATION_MEMBER;
+use crate::collaboration::remote::PeerMemberPlugin;
 use crate::environment::{ExecutionEnvironments, ExposedEnvironmentPlugin};
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
@@ -424,6 +427,8 @@ struct ExposedHostBundle {
     fs_shape: serde_json::Value,
     host_platform: Arc<dyn HostDispatch>,
     platform_shape: serde_json::Value,
+    peer_member: Arc<dyn HostDispatch>,
+    peer_member_shape: serde_json::Value,
 }
 
 struct HostOffersDispatch {
@@ -889,7 +894,20 @@ async fn serve_one_way_host_connection<S>(
         ));
         return;
     };
+    let Ok(peer_member_record) =
+        service_callback_record(&bundle.peer_member, &bundle.peer_member_shape, None)
+    else {
+        connection.close(SessionError::Transport(
+            "failed encoding collaborationMember service".into(),
+        ));
+        return;
+    };
     let announced = [
+        (
+            mount_target.service_name(SERVICE_COLLABORATION_MEMBER),
+            peer_member_record,
+            bundle.peer_member_shape.clone(),
+        ),
         (
             mount_target.manifest_name(),
             env_record,
@@ -955,6 +973,7 @@ async fn stop_child(child: &mut tokio::process::Child) {
 struct ActiveExposure {
     target: MountTarget,
     exposed_fiber: FiberView,
+    peer_member_fiber: FiberView,
     cancel: CancellationToken,
     bridge_task: Option<tokio::task::JoinHandle<()>>,
     bridge_path: Option<PathBuf>,
@@ -971,6 +990,7 @@ impl ActiveExposure {
         if let Some(path) = &self.bridge_path {
             let _ = std::fs::remove_file(path);
         }
+        let _ = self.peer_member_fiber.dispose().await;
         let _ = self.exposed_fiber.dispose().await;
     }
 }
@@ -996,6 +1016,8 @@ struct SharedEnvService {
     local_execution: bool,
     platform_key: Key<HostPlatform>,
     files_key: Key<FileStorage>,
+    index_key: Key<AgentIndex>,
+    sessions_key: Key<Sessions>,
     roots: Vec<String>,
     server_endpoint: Option<PathBuf>,
     exposure_storage_path: Option<PathBuf>,
@@ -1069,23 +1091,67 @@ impl SharedEnvService {
             let _ = exposed_fiber.dispose().await;
             return Err(error);
         }
-        let env_dispatch = self
+        let peer_member_plugin = PeerMemberPlugin::from_keys(
+            target.clone(),
+            self.index_key.clone(),
+            self.sessions_key.clone(),
+        );
+        let peer_member_fiber = self.root.plugin(peer_member_plugin);
+        if let Err(error) = wait_fiber_active(&peer_member_fiber).await {
+            let _ = peer_member_fiber.dispose().await;
+            let _ = exposed_fiber.dispose().await;
+            return Err(error);
+        }
+        let env_dispatch = match self
             .root
             .get_at::<dyn HostDispatch>(&host_key(&target.manifest_name()))
-            .ok_or_else(|| "exposed env manifest service unavailable".to_owned())?;
-        let fs_dispatch = self
+        {
+            Some(dispatch) => dispatch,
+            None => {
+                let _ = peer_member_fiber.dispose().await;
+                let _ = exposed_fiber.dispose().await;
+                return Err("exposed env manifest service unavailable".to_owned());
+            }
+        };
+        let fs_dispatch = match self
             .root
             .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_FS_HOST)))
-            .ok_or_else(|| "exposed fsHost service unavailable".to_owned())?;
-        let platform_dispatch = self
+        {
+            Some(dispatch) => dispatch,
+            None => {
+                let _ = peer_member_fiber.dispose().await;
+                let _ = exposed_fiber.dispose().await;
+                return Err("exposed fsHost service unavailable".to_owned());
+            }
+        };
+        let platform_dispatch = match self
             .root
             .get_at::<dyn HostDispatch>(&host_key(&target.service_name(SERVICE_HOST_PLATFORM)))
-            .ok_or_else(|| "exposed hostPlatform service unavailable".to_owned())?;
-        let (Some(env_shape), Some(fs_shape), Some(platform_shape)) = (
+        {
+            Some(dispatch) => dispatch,
+            None => {
+                let _ = peer_member_fiber.dispose().await;
+                let _ = exposed_fiber.dispose().await;
+                return Err("exposed hostPlatform service unavailable".to_owned());
+            }
+        };
+        let peer_member_dispatch = match self.root.get_at::<dyn HostDispatch>(&host_key(
+            &target.service_name(SERVICE_COLLABORATION_MEMBER),
+        )) {
+            Some(dispatch) => dispatch,
+            None => {
+                let _ = peer_member_fiber.dispose().await;
+                let _ = exposed_fiber.dispose().await;
+                return Err("exposed collaborationMember service unavailable".to_owned());
+            }
+        };
+        let (Some(env_shape), Some(fs_shape), Some(platform_shape), Some(peer_member_shape)) = (
             env_dispatch.methods(),
             fs_dispatch.methods(),
             platform_dispatch.methods(),
+            peer_member_dispatch.methods(),
         ) else {
+            let _ = peer_member_fiber.dispose().await;
             let _ = exposed_fiber.dispose().await;
             return Err("exposed environment services lack method shapes".into());
         };
@@ -1093,6 +1159,7 @@ impl SharedEnvService {
             match call_service(&self.root, &target.manifest_name(), "describe", ()).await {
                 Ok(manifest) => manifest,
                 Err(error) => {
+                    let _ = peer_member_fiber.dispose().await;
                     let _ = exposed_fiber.dispose().await;
                     return Err(format!("failed describing exposed environment: {error}"));
                 }
@@ -1106,6 +1173,8 @@ impl SharedEnvService {
             fs_shape,
             host_platform: platform_dispatch,
             platform_shape,
+            peer_member: peer_member_dispatch,
+            peer_member_shape,
         });
         let cancel = CancellationToken::new();
         let active_connections = Arc::new(AtomicUsize::new(0));
@@ -1120,6 +1189,7 @@ impl SharedEnvService {
                 ) {
                     Ok(task) => (Some(path), Some(task)),
                     Err(error) => {
+                        let _ = peer_member_fiber.dispose().await;
                         let _ = exposed_fiber.dispose().await;
                         return Err(error);
                     }
@@ -1130,6 +1200,7 @@ impl SharedEnvService {
         Ok(ActiveExposure {
             target,
             exposed_fiber,
+            peer_member_fiber,
             cancel,
             bridge_task,
             bridge_path,
@@ -1767,6 +1838,8 @@ pub(crate) struct SharedEnvironmentsPlugin {
     environments: Key<ExecutionEnvironments>,
     platform: Key<HostPlatform>,
     files: Key<FileStorage>,
+    index: Key<AgentIndex>,
+    sessions: Key<Sessions>,
     local_execution: bool,
     roots: Vec<String>,
     server_endpoint: Option<PathBuf>,
@@ -1796,6 +1869,8 @@ impl SharedEnvironmentsPlugin {
             environments: names.key()?,
             platform: names.key()?,
             files: names.key()?,
+            index: names.key()?,
+            sessions: names.key()?,
             local_execution,
             roots,
             server_endpoint,
@@ -1817,6 +1892,8 @@ impl DynPlugin for SharedEnvironmentsPlugin {
         if self.local_execution {
             keys.push(self.platform.erase());
             keys.push(self.files.erase());
+            keys.push(self.index.erase());
+            keys.push(self.sessions.erase());
         }
         keys
     }
@@ -1825,6 +1902,8 @@ impl DynPlugin for SharedEnvironmentsPlugin {
         let local_execution = self.local_execution;
         let platform_key = self.platform.clone();
         let files_key = self.files.clone();
+        let index_key = self.index.clone();
+        let sessions_key = self.sessions.clone();
         let roots = self.roots.clone();
         let server_endpoint = self.server_endpoint.clone();
         let exposure_storage_path = self.exposure_storage_path.clone();
@@ -1837,6 +1916,8 @@ impl DynPlugin for SharedEnvironmentsPlugin {
             if local_execution {
                 let _ = ctx.require_at(&platform_key)?;
                 let _ = ctx.require_at(&files_key)?;
+                let _ = ctx.require_at(&index_key)?;
+                let _ = ctx.require_at(&sessions_key)?;
             }
             let initial_target = cli_override
                 .as_ref()
@@ -1848,6 +1929,8 @@ impl DynPlugin for SharedEnvironmentsPlugin {
                 local_execution,
                 platform_key,
                 files_key,
+                index_key,
+                sessions_key,
                 roots,
                 server_endpoint,
                 exposure_storage_path,

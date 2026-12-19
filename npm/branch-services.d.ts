@@ -3149,6 +3149,89 @@ export interface CollaborationSession {
   approvalDestination(request: DestinationRequest): Promise<ApprovalDestination | null>
 }
 
+export type CollaborationMessageMode = "append" | "steer"
+
+export type MemberReadQuery = {
+  about?: string | null
+  tool?: string | null
+  before?: string | null
+  open?: string | null
+  offset?: number | bigint | null
+}
+
+export type MemberCall =
+  | { op: "catalog"; leaderSessionId: string }
+  | { op: "members"; leaderSessionId: string }
+  | { op: "start"; leaderSessionId: string; requestId: string; agentId: string; sessionId?: string | null; cwd: string; senderAgentId: string; senderName: string; prompt: string }
+  | { op: "wait"; leaderSessionId: string; agentId: string; sessionId: string; inputId: string }
+  | { op: "cancel"; leaderSessionId: string; agentId: string; sessionId: string; inputId?: string | null; reason: string }
+  | { op: "message"; leaderSessionId: string; senderAgentId: string; senderName: string; relation: string; agentId: string; sessionId: string; content: string; mode: CollaborationMessageMode }
+  | { op: "read"; leaderSessionId: string; agentId: string; sessionId: string; query: MemberReadQuery }
+  | { op: "close"; leaderSessionId: string; agentId: string; sessionId: string }
+
+export type AgentProfile = {
+  name: string
+  description: string
+  systemPrompt?: string
+  tools?: string[] | null
+  model?: ModelId | null
+}
+
+export type MemberCatalogEntry = {
+  agentId: string
+  name: string
+  description: string
+  profile: AgentProfile
+}
+
+export type MemberStatus = "working" | "idle" | "closed"
+
+export type MemberParticipant = {
+  agentId: string
+  sessionId: string
+  name: string
+  status: MemberStatus
+}
+
+export type CollaborationOutcome =
+  | { status: "completed" }
+  | { status: "failed"; reason: string }
+  | { status: "cancelled"; reason: string }
+
+export type MemberReply =
+  | { kind: "catalog"; agents: MemberCatalogEntry[] }
+  | { kind: "members"; members: MemberParticipant[] }
+  | { kind: "started"; agentId: string; sessionId: string; inputId: string }
+  | { kind: "settled"; lastTurnId?: string | null; text: string; outcome: CollaborationOutcome }
+  | { kind: "delivered"; inputId: string }
+  | { kind: "read"; text: string }
+  | { kind: "ack" }
+
+export type MemberRegistrationError =
+  | { code: "invalid"; message: string }
+  | { code: "duplicate"; message: string }
+  | { code: "closed"; message: string }
+
+export interface CollaborationMembers {
+  /** @throws {MemberRegistrationErrorThrown} */
+  register(namespace: string, dispatch: (arg0: MemberCall) => MemberReply | Promise<MemberReply>): Promise<void>
+  registered(): Promise<string[]>
+}
+
+export type MemberError =
+  | { code: "agent_not_found"; message: string }
+  | { code: "member_not_found"; message: string }
+  | { code: "busy"; message: string }
+  | { code: "member_closed"; message: string }
+  | { code: "unavailable"; message: string }
+  | { code: "invalid_input"; message: string }
+  | { code: "failed"; message: string }
+
+export interface PeerMemberService {
+  /** @throws {MemberErrorThrown} */
+  call(request: MemberCall): Promise<MemberReply>
+}
+
 export type NotifyRequest = {
   connectionId: string
   callId: string
@@ -4338,6 +4421,12 @@ export type McpErrorThrown = RustError<"McpError", "Settings" | "InvalidId" | "U
 /** What a method returning `Err(McpFaceError)` throws. */
 export type McpFaceErrorThrown = RustError<"McpFaceError", "mcp_invalid_config" | "mcp_settings_conflict" | "mcp_settings_read" | "service_reloading" | "operation_interrupted" | "mcp_unavailable", McpFaceError>
 
+/** What a method returning `Err(MemberError)` throws. */
+export type MemberErrorThrown = RustError<"MemberError", "agent_not_found" | "member_not_found" | "busy" | "member_closed" | "unavailable" | "invalid_input" | "failed", MemberError>
+
+/** What a method returning `Err(MemberRegistrationError)` throws. */
+export type MemberRegistrationErrorThrown = RustError<"MemberRegistrationError", "invalid" | "duplicate" | "closed", MemberRegistrationError>
+
 /** What a method returning `Err(MetadataError)` throws. */
 export type MetadataErrorThrown = RustError<"MetadataError", "conflict" | "not_found" | "storage", MetadataError>
 
@@ -4510,6 +4599,8 @@ export interface Services {
   sessionPermissions: SessionPermissions
   sessions: Sessions
   collaborationSession: CollaborationSession
+  collaborationMembers: CollaborationMembers
+  collaborationMember: PeerMemberService
   callChannel: CallChannel
   processActivity: ProcessActivity
   hooksService: HooksService
