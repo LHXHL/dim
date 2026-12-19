@@ -317,16 +317,39 @@ impl PluginStderr {
 
 fn dial_failure_reason(error: &str) -> Option<&'static str> {
     let error = error.to_ascii_lowercase();
-    let mut cause = match error.split_once('=') {
-        Some((before_value, _)) => before_value.trim_end().rsplit_once(char::is_whitespace)?.0,
+    let message = match error.split_once('=') {
+        Some((before_value, _)) => {
+            let key = before_value.split_whitespace().next_back()?;
+            before_value.trim_end().strip_suffix(key)?
+        }
         None => &error,
+    };
+    match message.split_once(": ") {
+        Some(("dial failed" | "handshake failed", detail)) => {
+            Some(classify_dial_error(detail).unwrap_or("unknown"))
+        }
+        _ => classify_dial_error(message),
     }
-    .trim_end();
+}
+
+fn classify_dial_error(mut cause: &str) -> Option<&'static str> {
     while let Some((context, rest)) = cause.split_once(": ") {
         match context {
             "dial tcp" | "lookup" | "connect" | "connectex" | "wsaconnect" | "read"
             | "remote error" | "websocket" => {}
-            "tls" | "net/http" => break,
+            "tls" => {
+                let message = rest.split_once(": ").map_or(rest, |(message, _)| message);
+                return match message.trim_end() {
+                    "bad certificate"
+                    | "failed to verify certificate"
+                    | "first record does not look like a tls handshake"
+                    | "handshake failed"
+                    | "handshake failure"
+                    | "unknown certificate authority" => Some("TLS failure"),
+                    _ => None,
+                };
+            }
+            "net/http" => break,
             _ => {
                 let address = context
                     .strip_prefix("dial tcp ")
@@ -347,7 +370,7 @@ fn dial_failure_reason(error: &str) -> Option<&'static str> {
         }
         cause = rest;
     }
-    Some(match cause {
+    Some(match cause.trim_end() {
         "connection refused"
         | "target machine actively refused it"
         | "no connection could be made because the target machine actively refused it." => {
@@ -360,14 +383,12 @@ fn dial_failure_reason(error: &str) -> Option<&'static str> {
         | "net/http: tls handshake timeout" => "timeout",
         "no such host" => "DNS lookup failed",
         "network is unreachable" | "no route to host" => "network unreachable",
-        "tls: bad certificate"
-        | "tls: handshake failure"
-        | "tls: unknown certificate authority" => "TLS failure",
-        _ if cause.starts_with("tls: failed to verify certificate: ") => "TLS failure",
         "401 unauthorized" | "unauthorized" => "authentication failed",
         "403 forbidden" | "forbidden" => "access denied",
         "connection reset" | "connection reset by peer" => "connection reset",
-        "bad handshake" | "unexpected eof" | "eof" | "dial failed" => "unknown",
+        "bad handshake" | "unexpected eof" | "eof" | "dial failed" | "handshake failed" => {
+            "unknown"
+        }
         _ => return None,
     })
 }
@@ -949,6 +970,37 @@ mod tests {
     }
 
     #[test]
+    fn plugin_stderr_distinguishes_tls_failures_from_handshake_progress() {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
+        let input = b"link-websocket-dial edge:443: tls: handshake in progress\n\
+            link-websocket-dial edge:443: tls: first record received\n\
+            link-websocket-dial edge:443: tls: first record does not look like a TLS handshake\n\
+            link-websocket-dial edge:443: remote error: tls: handshake failure\n\
+            link-websocket-dial edge:443: dial failed: private diagnostic\n";
+        let logs = capture_plugin_logs(|| {
+            endpoint.forward("go-link-websocket", &input[..], Instant::now);
+        });
+        let lines: Vec<_> = logs.lines().collect();
+        assert_eq!(logs.matches("DEBUG").count(), 5, "{logs}");
+        assert_eq!(logs.matches("WARN").count(), 2, "{logs}");
+        assert!(
+            lines[2].contains("first record does not look like a TLS handshake"),
+            "{logs}"
+        );
+        assert!(lines[3].contains("WARN"), "{logs}");
+        assert!(
+            lines[3].ends_with("destination=edge:443 reason=TLS failure"),
+            "{logs}"
+        );
+        assert!(lines[6].contains("WARN"), "{logs}");
+        assert!(
+            lines[6].ends_with("destination=edge:443 reason=unknown"),
+            "{logs}"
+        );
+        assert_eq!(logs.matches("private diagnostic").count(), 1, "{logs}");
+    }
+
+    #[test]
     fn plugin_stderr_ignores_status_and_fields_even_for_the_dial_target() {
         let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
         let input = b"link-websocket-dial edge:443: ready\n\
@@ -1005,6 +1057,14 @@ mod tests {
                 "TLS failure",
             ),
             ("net/http: TLS handshake timeout", "timeout"),
+            (
+                "dial failed: dial tcp: lookup timeout.example: no such host",
+                "DNS lookup failed",
+            ),
+            ("handshake failed: private: detail", "unknown"),
+            ("dial failed: clientSession = private", "unknown"),
+            ("tls: handshake failed: private detail", "TLS failure"),
+            ("tls: handshake failed: ticket=private", "TLS failure"),
             ("401 Unauthorized", "authentication failed"),
             ("403 Forbidden", "access denied"),
             ("websocket: bad handshake timeout=30s", "unknown"),
