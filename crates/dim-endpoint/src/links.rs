@@ -390,101 +390,74 @@ fn secret_value_start(text: &str) -> Option<usize> {
         "api-key",
         "private-key",
     ];
-    KEYS.iter().find_map(|key| {
-        let prefix = text.get(..key.len())?;
-        if !prefix.eq_ignore_ascii_case(key) {
+    let after_key = KEYS.iter().find_map(|key| {
+        if !text.get(..key.len())?.eq_ignore_ascii_case(key) {
             return None;
         }
-        let tail = text[key.len()..].trim_start_matches('"').trim_start();
-        (tail.starts_with('=') || (tail.starts_with(':') && !tail.starts_with("://")))
-            .then_some(text.len() - tail.len() + 1)
-    })
+        let tail = text[key.len()..]
+            .trim_start_matches(['"', '\''])
+            .trim_start();
+        if tail.starts_with("://") {
+            return None;
+        }
+        tail.strip_prefix(['=', ':']).map(str::trim_start)
+    });
+    let value = after_key.unwrap_or(text);
+    for scheme in ["bearer ", "basic "] {
+        if value
+            .get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+        {
+            return Some(text.len() - value[scheme.len()..].trim_start().len());
+        }
+    }
+    after_key.map(|value| text.len() - value.len())
 }
 
-fn is_value_boundary(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, ',' | ';' | '&' | ')' | ']' | '}')
+fn secret_value_len(value: &str) -> usize {
+    if !value.starts_with(['"', '\'', '[']) {
+        return value
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '&' | ')' | ']' | '}'))
+            .unwrap_or(value.len());
+    }
+    let mut quote = None;
+    let mut depth = 0;
+    let mut bytes = value.bytes().enumerate();
+    while let Some((index, byte)) = bytes.next() {
+        match byte {
+            b'\\' => {
+                bytes.next();
+            }
+            _ if quote == Some(byte) => quote = None,
+            _ if quote.is_some() => continue,
+            b'\'' | b'"' => quote = Some(byte),
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => continue,
+        }
+        if quote.is_none() && depth == 0 {
+            return index + 1;
+        }
+    }
+    value.len()
 }
 
 fn redact_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    let bytes = text.as_bytes();
-    while cursor < bytes.len() {
+    while cursor < text.len() {
         let rest = &text[cursor..];
-        let lower_prefix_6 = rest.get(..6).map(str::to_ascii_lowercase);
-        let lower_prefix_7 = rest.get(..7).map(str::to_ascii_lowercase);
-        let prev_is_word = cursor > 0
-            && text[..cursor]
-                .chars()
-                .next_back()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-        if !prev_is_word && matches!(lower_prefix_7.as_deref(), Some("bearer ")) {
-            out.push_str(&rest[..7]);
-            let after = &rest[7..];
-            let trimmed_ws = after.len() - after.trim_start().len();
-            out.push_str(&after[..trimmed_ws]);
-            let value = &after[trimmed_ws..];
-            let end = value.find(is_value_boundary).unwrap_or(value.len());
-            if end > 0 {
-                out.push_str("[REDACTED]");
-            }
-            cursor += 7 + trimmed_ws + end;
-            continue;
-        }
-        if !prev_is_word && matches!(lower_prefix_6.as_deref(), Some("basic ")) {
-            out.push_str(&rest[..6]);
-            let after = &rest[6..];
-            let trimmed_ws = after.len() - after.trim_start().len();
-            out.push_str(&after[..trimmed_ws]);
-            let value = &after[trimmed_ws..];
-            let end = value.find(is_value_boundary).unwrap_or(value.len());
-            if end > 0 {
-                out.push_str("[REDACTED]");
-            }
-            cursor += 6 + trimmed_ws + end;
-            continue;
-        }
+        let prev_is_word = text[..cursor]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
         if !prev_is_word && let Some(start) = secret_value_start(rest) {
             out.push_str(&rest[..start]);
-            let after_sep = &rest[start..];
-            let ws_len = after_sep.len() - after_sep.trim_start().len();
-            out.push_str(&after_sep[..ws_len]);
-            let value = &after_sep[ws_len..];
-            let scheme_len = value
-                .get(..7)
-                .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
-                .map(|_| 7)
-                .or_else(|| {
-                    value
-                        .get(..6)
-                        .filter(|prefix| prefix.eq_ignore_ascii_case("basic "))
-                        .map(|_| 6)
-                })
-                .unwrap_or(0);
-            let extra_ws = if scheme_len > 0 {
-                out.push_str(&value[..scheme_len]);
-                let after_scheme = &value[scheme_len..];
-                let ws = after_scheme.len() - after_scheme.trim_start().len();
-                out.push_str(&after_scheme[..ws]);
-                ws
-            } else {
-                0
-            };
-            let secret_part = &value[scheme_len + extra_ws..];
-            let end = if let Some(quoted) = secret_part.strip_prefix('"') {
-                quoted
-                    .find('"')
-                    .map(|idx| idx + 2)
-                    .unwrap_or(secret_part.len())
-            } else {
-                secret_part
-                    .find(is_value_boundary)
-                    .unwrap_or(secret_part.len())
-            };
-            if end > 0 {
+            let len = secret_value_len(&rest[start..]);
+            if len > 0 {
                 out.push_str("[REDACTED]");
             }
-            cursor += start + ws_len + scheme_len + extra_ws + end;
+            cursor += start + len;
             continue;
         }
         let ch = rest.chars().next().unwrap_or(' ');
@@ -660,6 +633,35 @@ impl DynPlugin for GoBinaryRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_diagnostics_keep_context_after_quoted_and_list_credentials() {
+        for (raw, expected) in [
+            ("X-API-Key='sample TEST_QUOTED'", "X-API-Key=[REDACTED]"),
+            ("{'x-api-key': 'TEST_HEADER'}", "{'x-api-key': [REDACTED]}"),
+            (
+                r#"{"api-key":"sample\"TEST_ESCAPED"}"#,
+                r#"{"api-key":[REDACTED]}"#,
+            ),
+            (r"token='sample\' TEST_SINGLE'", "token=[REDACTED]"),
+            (r#"Bearer "sample TEST_BEARER""#, "Bearer [REDACTED]"),
+            ("Basic 'sample TEST_BASIC'", "Basic [REDACTED]"),
+            (
+                "map[Authorization:[Bearer TEST_AUTH] X-Api-Key:[TEST_KEY]]",
+                "map[Authorization:[REDACTED] X-Api-Key:[REDACTED]]",
+            ),
+            (
+                "map[Authorization:[Basic TEST_BASIC]]",
+                "map[Authorization:[REDACTED]]",
+            ),
+            (r#"token=["a]b", "TEST_LIST"]"#, "token=[REDACTED]"),
+        ] {
+            assert_eq!(
+                sanitize_stderr_line(&format!("{raw} host-b refused"), false),
+                format!("{expected} host-b refused"),
+            );
+        }
+    }
 
     #[test]
     fn plugin_stderr_warns_per_process_and_sanitized_line_only_for_endpoints() {
