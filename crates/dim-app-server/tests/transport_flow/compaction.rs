@@ -828,3 +828,71 @@ async fn an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_repla
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_keeps_only_enabled_instructions() {
+    let provider = Arc::new(Provider::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(completion))
+        .with_state(provider.clone());
+    let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join("AGENTS.md"), "COMPACT_PROJECT_2986").unwrap();
+    std::fs::write(root.join("AGENTS.md"), "COMPACT_USER_2986").unwrap();
+    let config = root.join("models.json");
+    let settings = json!({
+        "defaultModel":{"providerId":"local","modelId":"small"},
+        "providers":[{
+            "id":"local","kind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),
+            "models":[{"id":"small","contextWindow":16000,"maxOutputTokens":200,
+                "config":{"maxTokens":200}}]
+        }]
+    });
+    std::fs::write(&config, settings.to_string()).unwrap();
+    let mut server = launch_configured(&root, &config).await;
+    let mut client = connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":work,"tools":[],"projectInstructions":"off"}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = &created["result"]["sessionId"];
+    let last = || {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string()
+    };
+    turn(&mut client, sid, "initial").await;
+    assert!(!last().contains("COMPACT_PROJECT_2986") && last().contains("COMPACT_USER_2986"));
+    for n in 0..5 {
+        turn(&mut client, sid, &big(n, 1200.)).await;
+    }
+    let compact = client
+        .rpc(
+            "session.context.compact",
+            json!({"sessionId":sid,"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(compact["result"]["status"], "completed", "{compact}");
+    turn(&mut client, sid, "after compaction").await;
+    let final_request = last();
+    assert!(final_request.contains("SUMMARY OF EARLIER TURNS"));
+    assert!(final_request.contains("COMPACT_USER_2986"));
+    assert!(!final_request.contains("COMPACT_PROJECT_2986"));
+    assert_ok(&client.rpc("daemon.shutdown", json!({"force":true})).await);
+    settled("server shutdown", server.child.wait())
+        .await
+        .unwrap();
+    http.abort();
+}
