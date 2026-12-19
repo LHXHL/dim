@@ -275,7 +275,7 @@ impl PluginStderr {
 
     fn forward(&self, label: &str, mut reader: impl BufRead, mut now: impl FnMut() -> Instant) {
         const WINDOW: Duration = Duration::from_secs(30);
-        const MAX_RECENT_WARNINGS: usize = 64;
+        const MAX_WARNINGS_PER_WINDOW: usize = 64;
 
         let mut recent = VecDeque::<(Instant, &str, &str)>::new();
         let mut line = Vec::new();
@@ -302,14 +302,12 @@ impl PluginStderr {
             {
                 recent.pop_front();
             }
-            if recent
-                .iter()
-                .any(|&(_, host, cause)| host == destination && cause == reason)
+            if recent.len() == MAX_WARNINGS_PER_WINDOW
+                || recent
+                    .iter()
+                    .any(|&(_, host, cause)| host == destination && cause == reason)
             {
                 continue;
-            }
-            if recent.len() == MAX_RECENT_WARNINGS {
-                recent.pop_front();
             }
             tracing::warn!(runtime = %label, %destination, reason = %reason, "link dial failed");
             recent.push_back((now, destination, reason));
@@ -890,6 +888,37 @@ mod tests {
             "host-a reason=connection refused",
         ]) {
             assert!(warning.ends_with(expected), "{logs}");
+        }
+    }
+
+    #[test]
+    fn plugin_stderr_bounds_total_dial_warnings_in_a_rolling_window() {
+        use std::fmt::Write;
+
+        let mut rows = Vec::new();
+        let mut burst = String::new();
+        for port in 1..=65 {
+            rows.push(websocket_row(&format!("wss://host:{port}")));
+            writeln!(burst, "link-websocket-dial host:{port}: timeout").unwrap();
+        }
+        burst.push_str(
+            "link-websocket-dial host:1: timeout\n\
+             link-websocket-dial host:65: timeout\n\
+             link-websocket-dial host:66: timeout\n",
+        );
+        rows.push(websocket_row("wss://host:66"));
+        let logs = capture_plugin_logs(|| {
+            let start = Instant::now();
+            let mut offsets = (0..64).chain([29_999, 29_999, 30_000, 30_000]);
+            PluginStderr::endpoint(&rows).forward("go-link-websocket", burst.as_bytes(), || {
+                start + Duration::from_millis(offsets.next().unwrap())
+            });
+        });
+        let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(logs.matches("DEBUG").count(), 68);
+        assert_eq!(warnings.len(), 65);
+        for (port, warning) in (1..=65).zip(warnings) {
+            assert!(warning.ends_with(&format!("host:{port} reason=timeout")));
         }
     }
 
