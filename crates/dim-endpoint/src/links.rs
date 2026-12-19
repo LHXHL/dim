@@ -319,18 +319,33 @@ fn dial_failure_reason(error: &str) -> Option<&'static str> {
     let error = error.to_ascii_lowercase();
     let mut cause = error.as_str();
     let mut confirmed = false;
+    let mut network_operation = false;
     while let Some((context, rest)) = cause.split_once(": ") {
         match context {
             "remote error" if rest.starts_with("tls:") => return Some("TLS failure"),
             "remote error" | "dial failed" | "handshake failed" => confirmed = true,
-            "dial tcp" | "lookup" | "connect" | "connectex" | "wsaconnect" | "read" | "write"
-            | "websocket" => {}
-            _ if !context.contains('=') && is_network_operation(context) => {}
+            "websocket" => {}
+            _ if !context.contains('=') && is_network_operation(context) => {
+                network_operation = true
+            }
             _ => break,
         }
         cause = rest;
     }
-    let confirmed = confirmed || is_upgrade_parse_error(cause);
+    if is_upgrade_parse_error(cause) {
+        return Some("unknown");
+    }
+    if let Some((before_value, _)) = cause.split_once('=') {
+        cause = before_value
+            .trim_end()
+            .trim_end_matches(|c: char| !c.is_whitespace());
+    }
+    if network_operation && is_operation_failure(cause.trim()) {
+        confirmed = true;
+        if cause.trim_end().ends_with(" timed out") {
+            return Some("timeout");
+        }
+    }
     classify_dial_error(cause).or(confirmed.then_some("unknown"))
 }
 
@@ -387,6 +402,12 @@ fn is_upgrade_parse_error(cause: &str) -> bool {
 }
 
 fn is_network_operation(context: &str) -> bool {
+    if matches!(
+        context,
+        "dial tcp" | "lookup" | "connect" | "connectex" | "wsaconnect" | "read" | "write"
+    ) {
+        return true;
+    }
     let Some(address) = context
         .strip_prefix("dial tcp ")
         .or_else(|| context.strip_prefix("read tcp "))
@@ -408,14 +429,29 @@ fn is_network_operation(context: &str) -> bool {
     !address.is_empty() && !address.contains(char::is_whitespace)
 }
 
-fn classify_dial_error(error: &str) -> Option<&'static str> {
-    let cause = match error.split_once('=') {
-        Some((before_value, _)) => {
-            let key = before_value.split_whitespace().next_back()?;
-            before_value.trim_end().strip_suffix(key)?
-        }
-        None => error,
-    };
+fn is_operation_failure(detail: &str) -> bool {
+    if detail.contains(':') {
+        return false;
+    }
+    if let Some(code) = detail.strip_prefix("errno ") {
+        return code.parse::<u32>().is_ok_and(|n| n != 0);
+    }
+    detail.starts_with("cannot ")
+        || [
+            " denied",
+            " not permitted",
+            " timed out",
+            " failed",
+            " unavailable",
+            " already in use",
+            " aborted",
+            " not supported",
+        ]
+        .iter()
+        .any(|predicate| detail.ends_with(predicate))
+}
+
+fn classify_dial_error(cause: &str) -> Option<&'static str> {
     if let Some(detail) = cause.strip_prefix("tls: ") {
         let message = detail
             .split_once(": ")
@@ -1168,6 +1204,65 @@ mod tests {
             (r#"malformed HTTP response count="1""#, None),
             (r#"bad Content-Length setting "private""#, None),
             (r#"malformed private detail "private""#, None),
+        ]);
+    }
+
+    #[test]
+    fn plugin_stderr_reports_network_operation_failures() {
+        check_dial_diagnostics(&[
+            (
+                "dial tcp 127.0.0.1:443: connect: permission denied",
+                Some("unknown"),
+            ),
+            (
+                "dial tcp 127.0.0.1:443: connect: operation not permitted",
+                Some("unknown"),
+            ),
+            (
+                "read tcp 127.0.0.1:1->127.0.0.1:443: read: operation timed out",
+                Some("timeout"),
+            ),
+            (
+                "write tcp [::1]:1->[::1]:443: write: socket operation failed",
+                Some("unknown"),
+            ),
+            (
+                "dial tcp edge:443: connectex: access denied",
+                Some("unknown"),
+            ),
+            (
+                "dial tcp edge:443: connect: cannot assign requested address",
+                Some("unknown"),
+            ),
+            (
+                "dial tcp edge:443: connect: address already in use",
+                Some("unknown"),
+            ),
+            ("dial tcp edge:443: connect: errno 999", Some("unknown")),
+            ("dial tcp edge:443: connect: errno 0", None),
+            ("connect: request timed out", Some("timeout")),
+            ("read: connection aborted", Some("unknown")),
+            ("write: operation not supported", Some("unknown")),
+            (
+                "lookup edge on [::1]:53: resolver unavailable",
+                Some("unknown"),
+            ),
+            ("dial tcp edge:443: connect: ready", None),
+            ("dial tcp edge:443: connect: cannot", None),
+            ("dial tcp edge:443: connect: failed count=1", None),
+            (
+                "dial tcp edge:443: connect: handshake in progress: operation failed",
+                None,
+            ),
+            ("dial tcp edge:443: connect: request=operation failed", None),
+            ("dial tcp edge:443: connect: private detail", None),
+            ("dial tcp edge:443: connect: handshake in progress", None),
+            ("dial tcp edge:443: connect: timeout = 30s", None),
+            ("dial tcp edge:443: connect: last=permission denied", None),
+            ("dial tcp edge:443: connect: ready: permission denied", None),
+            ("dial tcp edge:443: connect: errno configured", None),
+            ("ready: operation not permitted", None),
+            ("private operation failed", None),
         ]);
     }
 
