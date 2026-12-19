@@ -351,22 +351,16 @@ fn dial_failure_reason(error: &str) -> Option<&'static str> {
 }
 
 fn is_upgrade_parse_error(cause: &str) -> bool {
-    let Some((description, value)) = cause.split_once('"') else {
+    let Some(start) = cause.find('"') else {
         return false;
     };
-    let Some((_, tail)) = value.rsplit_once('"') else {
-        return false;
-    };
-    let tail = if matches!(
+    let (description, mut values) = cause.split_at(start);
+    let list = matches!(
         description,
         "too many transfer encodings: ["
             | "http: message cannot contain multiple content-length headers; got ["
-    ) {
-        let Some(tail) = tail.strip_prefix(']') else {
-            return false;
-        };
-        tail
-    } else {
+    );
+    if !list {
         let Some((problem, field)) = description
             .strip_suffix(' ')
             .and_then(|s| s.split_once(' '))
@@ -375,31 +369,42 @@ fn is_upgrade_parse_error(cause: &str) -> bool {
         };
         if !matches!(problem, "malformed" | "invalid" | "bad" | "unsupported")
             || !matches!(
-                field.split(':').next(),
-                Some(
-                    "http response"
-                        | "http status code"
-                        | "http version"
-                        | "http header"
-                        | "mime header"
-                        | "mime header line"
-                        | "mime header initial line"
-                        | "content-length"
-                        | "empty content-length"
-                        | "transfer encoding"
-                        | "trailer key"
-                )
+                field.strip_suffix(':').unwrap_or(field),
+                "http response"
+                    | "http status code"
+                    | "http version"
+                    | "http header"
+                    | "mime header"
+                    | "mime header: missing colon"
+                    | "mime header line"
+                    | "mime header initial line"
+                    | "content-length"
+                    | "empty content-length"
+                    | "transfer encoding"
+                    | "trailer key"
             )
         {
             return false;
         }
-        tail
-    };
-    tail.trim().is_empty()
-        || tail
-            .strip_prefix(char::is_whitespace)
-            .and_then(|fields| fields.split_once('='))
-            .is_some_and(|(key, _)| key.split_whitespace().count() == 1)
+    }
+    let mut count = 0;
+    loop {
+        let Some(len) = quoted_len(values) else {
+            return false;
+        };
+        count += 1;
+        let tail = &values[len..];
+        if !list {
+            return diagnostic_fields(tail);
+        }
+        if let Some(fields) = tail.strip_prefix(']') {
+            return count >= 2 && diagnostic_fields(fields);
+        }
+        let Some(next) = tail.strip_prefix(' ').filter(|s| s.starts_with('"')) else {
+            return false;
+        };
+        values = next;
+    }
 }
 
 fn is_network_operation(context: &str) -> bool {
@@ -1362,6 +1367,50 @@ mod tests {
             "{logs}"
         );
         assert!(lines[3].contains("operation not permitted"), "{logs}");
+    }
+
+    #[test]
+    fn plugin_stderr_separates_rejected_values_from_protocol_fields() {
+        check_dial_diagnostics(&[
+            (r#"malformed HTTP response: count = "0""#, None),
+            (
+                r#"malformed HTTP response "private" ready detail="ok""#,
+                None,
+            ),
+            (
+                r#"malformed HTTP response "private" detail="ok" ready"#,
+                None,
+            ),
+            (r#"malformed MIME header: count: "0""#, None),
+            (
+                r#"malformed HTTP response "a \"value\"" request_id="ok now""#,
+                Some("unknown"),
+            ),
+            (
+                r#"too many transfer encodings: ["one" "two"] request_id="ok""#,
+                Some("unknown"),
+            ),
+            (
+                r#"http: message cannot contain multiple Content-Length headers; got ["1" "2"] attempt="1""#,
+                Some("unknown"),
+            ),
+            (
+                r#"too many transfer encodings: ["one\"]" "two"] request_id = "a \"b\"""#,
+                Some("unknown"),
+            ),
+            (
+                r#"too many transfer encodings: ["one" ready "two"] request_id="ok""#,
+                None,
+            ),
+            (
+                r#"too many transfer encodings: ["one"] request_id="ok""#,
+                None,
+            ),
+            (
+                r#"malformed HTTP response "unterminated\" request_id="ok""#,
+                None,
+            ),
+        ]);
     }
 
     #[test]
