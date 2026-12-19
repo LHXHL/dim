@@ -1,5 +1,6 @@
 use dim_agent_capabilities::methods::{RpcError, params};
 use dim_agent_runtime::{ModelId, PermissionPolicy};
+pub use dim_agent_types::portable::{PORTABLE_ARCHIVE_VERSION, PortableSessionArchive};
 pub use dim_agent_types::{ClearPreference, ModelPreferenceUpdate, PreferenceUpdate};
 use dim_agent_types::{InputMode, JS_MAX_SAFE_INTEGER, JsonObject, UserInput, v1};
 use serde::{Deserialize, Serialize};
@@ -119,6 +120,8 @@ pub enum Call {
     Delete(Delete),
     Fork(Fork),
     ForkPoint(ForkPoint),
+    Export(SessionExport),
+    Import(Box<SessionImport>),
     ApprovalRespond(ApprovalRespond),
     BranchCreate(BranchCreate),
     BranchEnd(BranchEnd),
@@ -557,12 +560,20 @@ pub struct Shutdown {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub drain_timeout_ms: Option<u64>,
 }
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelSelection {
-    #[serde(default, deserialize_with = "optional_non_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
     pub provider: Option<String>,
-    #[serde(default, deserialize_with = "optional_non_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
     pub model_id: Option<String>,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -878,6 +889,101 @@ pub enum ForkAnchor {
     Assistant { id: String },
     Result { id: String },
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionExport {
+    pub session_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub branch_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_cursor"
+    )]
+    pub through_seq: Option<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionImport {
+    pub cwd: String,
+    pub archive: PortableSessionArchive,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub model: Option<ModelSelection>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub system_prompt: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub tools: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub permission_policy: Option<PermissionPolicy>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub agent_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub interactive: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub origin: Option<SessionOrigin>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub language: Option<dim_agent_runtime::ReplyLanguage>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub tool_mode: Option<dim_agent_runtime::ToolMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub import_key: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub launch_key: Option<String>,
+}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attach {
@@ -1048,7 +1154,7 @@ pub struct BranchCreate {
     pub title: Option<String>,
 }
 
-const BUILTIN_METHODS: [&str; 49] = [
+const BUILTIN_METHODS: [&str; 51] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1088,6 +1194,8 @@ const BUILTIN_METHODS: [&str; 49] = [
     "session.delete",
     "session.fork",
     "session.fork.resolve",
+    "session.export",
+    "session.import",
     "approval.respond",
     "session.branch_create",
     "session.branch_end",
@@ -1230,6 +1338,8 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.delete" => Call::Delete(params(raw_params)?),
             "session.fork" => Call::Fork(params(raw_params)?),
             "session.fork.resolve" => Call::ForkPoint(params(raw_params)?),
+            "session.export" => Call::Export(params(raw_params)?),
+            "session.import" => Call::Import(Box::new(params(raw_params)?)),
             "approval.respond" => Call::ApprovalRespond(params(raw_params)?),
             "session.branch_create" => Call::BranchCreate(params(raw_params)?),
             "session.branch_end" => Call::BranchEnd(params(raw_params)?),
@@ -1484,6 +1594,21 @@ pub struct ForkResult {
 pub struct ForkPointResult {
     pub at: u64,
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionExportResult {
+    pub archive: PortableSessionArchive,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionImportResult {
+    pub session_id: String,
+    pub model: ModelId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_preferences: Option<dim_agent_types::ModelPreferences>,
+    pub imported_events: u64,
+    pub sequence: u64,
+}
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteResult {
@@ -1724,6 +1849,8 @@ pub enum Reply {
     AccountExpiration(AccountExpiration),
     Fork(ForkResult),
     ForkPoint(ForkPointResult),
+    Export(SessionExportResult),
+    Import(SessionImportResult),
     Deleted(DeleteResult),
     Attach(AttachResult),
     Summaries(Vec<SessionSummary>),

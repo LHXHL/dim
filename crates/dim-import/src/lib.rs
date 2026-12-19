@@ -11,10 +11,18 @@ use serde::{Deserialize, Serialize};
 
 pub mod face;
 pub use face::{FaceError, SessionImport};
+pub mod portable;
+pub use portable::{
+    MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION, PortableArchiveError,
+    PortableExportMetadata, PortableSessionArchive, build_portable_archive,
+    build_portable_archive_from_chain, portable_import_facts, portable_import_facts_at,
+    sanitize_portable_chain, sanitize_portable_events, validate_portable_archive,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 
 pub const TRANSCRIPT_VERSION: u32 = 1;
+pub(crate) const MAX_EVENT_BYTES: usize = MAX_PORTABLE_EVENT_BYTES;
 
 fn in_context_default() -> bool {
     true
@@ -532,7 +540,7 @@ pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, Import
 fn oversized(fact: &Fact) -> Result<bool, ImportError> {
     let bytes =
         serde_json::to_vec(&fact.event).map_err(|e| ImportError::Encoding(e.to_string()))?;
-    Ok(bytes.len() > 8 * 1024 * 1024)
+    Ok(bytes.len() > MAX_EVENT_BYTES)
 }
 
 fn push(events: &mut Vec<Fact>, kind: EventKind, create_at: u64, tags: Vec<String>) -> String {
@@ -571,7 +579,7 @@ fn close_batch(events: &mut [Fact], first: usize) {
     }
 }
 
-fn unix_millis() -> u64 {
+pub(crate) fn unix_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)

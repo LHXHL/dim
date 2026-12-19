@@ -35,6 +35,7 @@ pub mod permission_rules;
 mod pipe_client;
 pub mod plugin_files;
 pub mod plugin_manager;
+pub mod portable;
 #[cfg(test)]
 #[path = "../tests/fixtures/postgres_request.rs"]
 mod postgres_request_fixture;
@@ -89,6 +90,7 @@ pub use control::{
     ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication, ShutdownError,
     ShutdownReply, ShutdownRequest,
 };
+use dim_agent_capabilities::methods::RpcError;
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
     wait_active,
@@ -405,6 +407,18 @@ impl RunningServer {
     }
     pub fn root(&self) -> &Ctx {
         &self.root
+    }
+    pub async fn export_session(
+        &self,
+        params: protocol::SessionExport,
+    ) -> std::result::Result<protocol::SessionExportResult, RpcError> {
+        portable::export_session(self, params).await
+    }
+    pub async fn import_session(
+        &self,
+        params: protocol::SessionImport,
+    ) -> std::result::Result<protocol::SessionImportResult, RpcError> {
+        portable::import_session(self, params).await
     }
     pub fn host_dispatch(
         &self,

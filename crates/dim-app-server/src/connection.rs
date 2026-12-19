@@ -856,6 +856,7 @@ impl Connection {
                                                 "session.input_lookup",
                                                 "session.create",
                                                 "session.delete",
+                                                "session.export",
                                                 "session.model.progress",
                                                 dim_agent_types::SESSION_LAGGED_FEATURE,
                                                 "session.methods",
@@ -920,6 +921,7 @@ impl Connection {
                                             if self.hub.config().database_path.is_some() {
                                                 features.push("session.fork");
                                                 features.push("session.fork.expectedConfig");
+                                                features.push("session.import");
                                                 features.push("session.history.latestTurn");
                                                 if params.protocol_version >= 3 {
                                                     features
@@ -1468,6 +1470,7 @@ impl Connection {
                 call,
                 Call::Create(_)
                     | Call::Fork(_)
+                    | Call::Import(_)
                     | Call::AgentCreate(_)
                     | Call::Attach(_)
                     | Call::Submit(..)
@@ -1566,6 +1569,8 @@ impl Connection {
                     | Call::AccountExpiration(_)
                     | Call::Delete(_)
                     | Call::Fork(_)
+                    | Call::Export(_)
+                    | Call::Import(_)
                     | Call::BranchEnd(_)
                     | Call::BranchSetDefault(_)
             )
@@ -1714,6 +1719,22 @@ impl Connection {
                     ));
                 }
                 (Some(&p.session_id), None)
+            }
+            Call::Export(p) => {
+                if p.branch_id.as_deref().is_some_and(str::is_empty) {
+                    return Err(RpcError::invalid("branchId must not be empty"));
+                }
+                (Some(&p.session_id), None)
+            }
+            Call::Import(_) => {
+                if !rpc.index.has_session_store() {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Method requires native storage",
+                    ));
+                }
+                (None, None)
             }
             Call::ForkPoint(p) => {
                 if rpc.config.database_path.is_none()
@@ -3898,7 +3919,7 @@ impl DynPlugin for ConnectionPlugin {
 }
 
 pub(crate) struct RpcService {
-    index: Arc<AgentIndex>,
+    pub(crate) index: Arc<AgentIndex>,
     ctx: Ctx,
     pub(crate) management: Arc<crate::methods::ManagementMethods>,
     pub(crate) loader: rutis_loader::Loader,
@@ -4073,7 +4094,8 @@ impl RpcService {
             | Call::SessionMethods(_)
             | Call::History(_)
             | Call::HistoryDisplay(..)
-            | Call::HistoryDetail(_) => error.for_failed_read(),
+            | Call::HistoryDetail(_)
+            | Call::Export(_) => error.for_failed_read(),
             _ => error,
         };
         if let Err(error) = connection.validate_call(self, &call) {
@@ -4700,6 +4722,17 @@ impl RpcService {
                 .resolve_fork_point(&params.session_id, params.anchor.as_ref())
                 .await
                 .map(|at| Reply::ForkPoint(ForkPointResult { at })),
+            Call::Export(params) => crate::portable::rpc_export(self, params)
+                .await
+                .map(Reply::Export),
+            Call::Import(params) => crate::portable::rpc_import(
+                self,
+                connection.protocol_version(),
+                Some(&connection.id),
+                *params,
+            )
+            .await
+            .map(Reply::Import),
             Call::ApprovalRespond(params) => {
                 let branch = params
                     .branch_id
@@ -4817,7 +4850,7 @@ impl RpcService {
         }))
     }
 
-    async fn session_model(
+    pub(crate) async fn session_model(
         &self,
         config: &mut dim_agent_runtime::SessionConfig,
         profile: &crate::agents::AgentProfile,
