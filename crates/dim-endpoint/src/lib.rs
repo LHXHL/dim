@@ -298,7 +298,7 @@ pub async fn start_links(config: EndpointLinksConfig) -> Result<RunningEndpoint,
         let go_runtimes = root.plugin(BinaryRuntimes::<Go>::new(
             go_resolver,
             &config.project_dir,
-            links::PluginStderr::Endpoint.spawner(),
+            links::PluginStderr::endpoint(&config.link_rows).spawner(),
         ));
         wait_fiber_active(&go_runtimes, PLUGIN_WAIT_TIMEOUT).await?;
 

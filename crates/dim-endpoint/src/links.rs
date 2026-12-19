@@ -205,16 +205,40 @@ pub fn go_spawner() -> Spawn {
     PluginStderr::DebugOnly.spawner()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum PluginStderr {
     DebugOnly,
-    Endpoint,
+    Endpoint(Arc<HashSet<String>>),
 }
 
 impl PluginStderr {
+    pub(super) fn endpoint(rows: &[LinkRow]) -> Self {
+        const MAX_HOST_PORT_BYTES: usize = 253 + ":65535".len();
+        let targets = rows
+            .iter()
+            .filter(|row| row.enabled && row.name == "go:link-websocket-dial")
+            .filter_map(|row| {
+                let address = row.config.get("address")?.as_str()?;
+                let (scheme, rest) = address.split_once("://")?;
+                if !matches!(scheme, "ws" | "wss") {
+                    return None;
+                }
+                let authority = rest.split(['/', '?', '#']).next()?;
+                let host = authority.rsplit('@').next()?;
+                (!host.is_empty()
+                    && host.len() <= MAX_HOST_PORT_BYTES
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)))
+                .then(|| host.to_owned())
+            })
+            .collect();
+        Self::Endpoint(Arc::new(targets))
+    }
+
     pub(super) fn spawner(self) -> Spawn {
         Arc::new(move |name: &str, launcher: Launcher, anchor: &Path| {
-            let launcher = launcher.stderr(self.pipe(name.to_owned()));
+            let launcher = launcher.stderr(self.clone().pipe(name.to_owned()));
             let runtime = GoBinaryRuntime::new(name, launcher, anchor);
             Spawned {
                 handle: runtime.handle(),
@@ -228,49 +252,93 @@ impl PluginStderr {
         Stdio::Pipe(Arc::new(move || {
             let (reader, writer) = std::io::pipe()?;
             let label = name.clone();
+            let stderr = self.clone();
             std::thread::Builder::new()
                 .name(format!("{label} stderr"))
                 .spawn(move || {
-                    self.forward(&label, std::io::BufReader::new(reader), Instant::now)
+                    stderr.forward(&label, std::io::BufReader::new(reader), Instant::now)
                 })?;
             Ok(writer.into())
         }))
     }
 
-    fn forward(self, label: &str, mut reader: impl BufRead, mut now: impl FnMut() -> Instant) {
+    fn dial_failure(&self, label: &str, line: &str) -> Option<(&str, &'static str)> {
+        let (Self::Endpoint(targets), "go-link-websocket") = (self, label) else {
+            return None;
+        };
+        let (host, error) = line
+            .strip_prefix("link-websocket-dial ")?
+            .split_once(": ")?;
+        let destination = targets.get(host)?;
+        Some((destination, dial_failure_reason(error)))
+    }
+
+    fn forward(&self, label: &str, mut reader: impl BufRead, mut now: impl FnMut() -> Instant) {
         const WINDOW: Duration = Duration::from_secs(30);
         const MAX_RECENT_WARNINGS: usize = 64;
 
-        let mut recent = VecDeque::<(Instant, String)>::new();
+        let mut recent = VecDeque::<(Instant, &str, &str)>::new();
         let mut line = Vec::new();
         while let Ok(Some(truncated)) =
             read_bounded_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES)
         {
-            let sanitized = sanitize_stderr_line(&String::from_utf8_lossy(&line), truncated);
-            if sanitized.is_empty() {
+            let raw = String::from_utf8_lossy(&line);
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                let sanitized = sanitize_stderr_line(&raw, truncated);
+                if !sanitized.is_empty() {
+                    tracing::debug!(runtime = %label, "{sanitized}");
+                }
+            }
+            if !tracing::enabled!(tracing::Level::WARN) {
                 continue;
             }
-            tracing::debug!(runtime = %label, "{sanitized}");
-            if matches!(self, Self::DebugOnly) || !tracing::enabled!(tracing::Level::WARN) {
+            let Some((destination, reason)) = self.dial_failure(label, &raw) else {
                 continue;
-            }
+            };
             let now = now();
             while recent
                 .front()
-                .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
+                .is_some_and(|(at, ..)| now.duration_since(*at) >= WINDOW)
             {
                 recent.pop_front();
             }
-            if recent.iter().any(|(_, text)| *text == sanitized) {
+            if recent
+                .iter()
+                .any(|&(_, host, cause)| host == destination && cause == reason)
+            {
                 continue;
             }
             if recent.len() == MAX_RECENT_WARNINGS {
                 recent.pop_front();
             }
-            tracing::warn!(runtime = %label, "{sanitized}");
-            recent.push_back((now, sanitized));
+            tracing::warn!(runtime = %label, %destination, reason = %reason, "link dial failed");
+            recent.push_back((now, destination, reason));
         }
     }
+}
+
+fn dial_failure_reason(error: &str) -> &'static str {
+    let error = error.to_ascii_lowercase();
+    for (pattern, reason) in [
+        ("connection refused", "connection refused"),
+        ("actively refused", "connection refused"),
+        ("timeout", "timeout"),
+        ("timed out", "timeout"),
+        ("deadline exceeded", "timeout"),
+        ("no such host", "DNS lookup failed"),
+        ("network is unreachable", "network unreachable"),
+        ("no route to host", "network unreachable"),
+        ("tls:", "TLS failure"),
+        ("x509:", "TLS failure"),
+        ("unauthorized", "authentication failed"),
+        ("forbidden", "access denied"),
+        ("connection reset", "connection reset"),
+    ] {
+        if error.contains(pattern) {
+            return reason;
+        }
+    }
+    "unknown"
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -729,59 +797,100 @@ mod tests {
         String::from_utf8(logs.lock().unwrap().clone()).unwrap()
     }
 
-    #[test]
-    fn plugin_stderr_warns_per_process_and_sanitized_line_only_for_endpoints() {
-        let logs = capture_plugin_logs(|| {
-            let start = Instant::now();
-            let mut offsets = [0, 1, 2, 3, 29_999, 29_999, 30_000].into_iter();
-            let attempts = b"host-a refused token=first\nhost-a refused token=second\n\
-                host-a timeout\nhost-b refused\nhost-a refused token=third\n\
-                host-c refused\nhost-a refused token=fourth\n";
-            PluginStderr::Endpoint.forward("link", &attempts[..], || {
-                start + Duration::from_millis(offsets.next().unwrap())
-            });
-            let repeated = b"host-a refused token=first\n";
-            PluginStderr::Endpoint.forward("link", &repeated[..], || start);
-            PluginStderr::DebugOnly.forward("server", &repeated[..], || start);
-        });
-        let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
-        assert_eq!(logs.matches("DEBUG").count(), 9, "{logs}");
-        assert_eq!(logs.matches("token=[REDACTED]").count(), 9, "{logs}");
-        assert_eq!(warnings.len(), 6, "{logs}");
-        assert!(warnings[0].contains("host-a refused"), "{logs}");
-        assert!(warnings[1].contains("host-a timeout"), "{logs}");
-        assert!(warnings[2].contains("host-b refused"), "{logs}");
-        assert!(warnings[3].contains("host-c refused"), "{logs}");
-        assert!(
-            warnings[4..]
-                .iter()
-                .all(|line| line.contains("host-a refused"))
-        );
-        assert!(warnings.iter().all(|line| !line.contains("server")));
+    fn websocket_row(address: &str) -> LinkRow {
+        LinkRow {
+            id: "probe".into(),
+            name: "go:link-websocket-dial".into(),
+            config: json!({ "address": address }),
+            enabled: true,
+        }
     }
 
     #[test]
-    fn plugin_stderr_evicts_only_the_oldest_warning_when_full() {
-        use std::fmt::Write;
-
-        let mut burst = String::new();
-        for i in 0..64 {
-            writeln!(burst, "row-{i} ready").unwrap();
-        }
-        burst.push_str(
-            "row-0 ready\nhost-b refused\nrow-1 ready\nrow-0 ready\n\
-             row-0 ready\nrow-1 ready\nhost-b refused\n",
-        );
+    fn plugin_stderr_warns_only_for_configured_endpoint_dials() {
+        let mut disabled = websocket_row("wss://disabled.example");
+        disabled.enabled = false;
+        let endpoint = PluginStderr::endpoint(&[
+            websocket_row("wss://user:private@edge.example:443/path?ticket=private#part"),
+            websocket_row("wss://[::1]:8080/rutis"),
+            disabled,
+        ]);
+        let unrelated = b"plugin ready\nclientSession=private\n\
+            link-websocket-listen edge.example:443: connection refused\n\
+            link-websocket-dial disabled.example: connection refused\n\
+            link-websocket-dial unconfigured: connection refused\n\
+            link-websocket-dial wss://user@edge.example:443/path?ticket=private: timeout\n";
+        let refused = b"link-websocket-dial edge.example:443: dial tcp 127.0.0.1:443: \
+            connect: connection refused request=private\n";
         let logs = capture_plugin_logs(|| {
-            let now = Instant::now();
-            PluginStderr::Endpoint.forward("link", burst.as_bytes(), || now);
+            endpoint.forward("go-link-websocket", &unrelated[..], Instant::now);
+            endpoint.forward("go-other", &refused[..], Instant::now);
+            PluginStderr::DebugOnly.forward("go-link-websocket", &refused[..], Instant::now);
+        });
+        assert_eq!(logs.matches("DEBUG").count(), 8, "{logs}");
+        assert!(!logs.contains("WARN"), "{logs}");
+
+        let logs = capture_plugin_logs(|| {
+            endpoint.forward("go-link-websocket", &refused[..], Instant::now);
+            let unknown = b"link-websocket-dial [::1]:8080: clientSession=private\n";
+            endpoint.forward("go-link-websocket", &unknown[..], Instant::now);
         });
         let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
-        assert_eq!(logs.matches("DEBUG").count(), 71);
-        assert_eq!(warnings.len(), 67);
-        assert!(warnings[64].contains("host-b refused"));
-        assert!(warnings[65].contains("row-0 ready"));
-        assert!(warnings[66].contains("row-1 ready"));
+        assert_eq!(warnings.len(), 2, "{logs}");
+        assert!(
+            warnings[0].ends_with(
+                "link dial failed runtime=go-link-websocket \
+                 destination=edge.example:443 reason=connection refused"
+            ),
+            "{logs}"
+        );
+        assert!(
+            warnings[1].ends_with(
+                "link dial failed runtime=go-link-websocket destination=[::1]:8080 reason=unknown"
+            ),
+            "{logs}"
+        );
+        assert!(warnings.iter().all(|line| !line.contains("private")));
+    }
+
+    #[test]
+    fn plugin_stderr_limits_each_destination_and_reason_per_process() {
+        let endpoint = PluginStderr::endpoint(&[
+            websocket_row("wss://host-a"),
+            websocket_row("wss://host-b"),
+            websocket_row("wss://host-c"),
+        ]);
+        let logs = capture_plugin_logs(|| {
+            let start = Instant::now();
+            let mut offsets = [0, 1, 2, 3, 29_999, 29_999, 30_000].into_iter();
+            let attempts = b"link-websocket-dial host-a: connection refused attempt=1\n\
+                link-websocket-dial host-a: connection refused attempt=2\n\
+                link-websocket-dial host-a: i/o timeout\n\
+                link-websocket-dial host-b: connection refused\n\
+                link-websocket-dial host-a: connection refused attempt=3\n\
+                link-websocket-dial host-c: connection refused\n\
+                link-websocket-dial host-a: connection refused attempt=4\n";
+            endpoint.forward("go-link-websocket", &attempts[..], || {
+                start + Duration::from_millis(offsets.next().unwrap())
+            });
+            let repeated = b"link-websocket-dial host-a: connection refused token=first\n";
+            endpoint.forward("go-link-websocket", &repeated[..], || start);
+            PluginStderr::DebugOnly.forward("go-link-websocket", &repeated[..], || start);
+        });
+        let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(logs.matches("DEBUG").count(), 9, "{logs}");
+        assert!(!logs.contains("first"), "{logs}");
+        assert_eq!(warnings.len(), 6, "{logs}");
+        for (warning, expected) in warnings.iter().zip([
+            "host-a reason=connection refused",
+            "host-a reason=timeout",
+            "host-b reason=connection refused",
+            "host-c reason=connection refused",
+            "host-a reason=connection refused",
+            "host-a reason=connection refused",
+        ]) {
+            assert!(warning.ends_with(expected), "{logs}");
+        }
     }
 
     #[test]
