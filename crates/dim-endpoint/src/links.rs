@@ -460,17 +460,21 @@ fn operation_failure(detail: &str) -> Option<&'static str> {
 }
 
 fn quoted_len(value: &str) -> Option<usize> {
-    let mut bytes = value.bytes().enumerate();
-    let (_, quote @ (b'"' | b'\'')) = bytes.next()? else {
+    let unescaped = value.trim_start_matches('\\');
+    let quote @ (b'"' | b'\'') = *unescaped.as_bytes().first()? else {
         return None;
     };
-    while let Some((index, byte)) = bytes.next() {
-        if byte == quote {
-            return Some(index + 1);
-        }
+    let delimiter_width = value.len() - unescaped.len() + 1;
+    let mut backslashes = 0;
+    for (index, byte) in unescaped[1..].bytes().enumerate() {
         if byte == b'\\' {
-            bytes.next()?;
+            backslashes += 1;
+            continue;
         }
+        if byte == quote && (backslashes + 1) % (2 * delimiter_width) == delimiter_width {
+            return Some(delimiter_width + index + 1);
+        }
+        backslashes = 0;
     }
     None
 }
@@ -668,6 +672,7 @@ fn secret_value_start(text: &str) -> Option<usize> {
             return None;
         }
         let tail = text[key.len()..]
+            .trim_start_matches('\\')
             .trim_start_matches(['"', '\''])
             .trim_start();
         if tail.starts_with("://") {
@@ -688,28 +693,32 @@ fn secret_value_start(text: &str) -> Option<usize> {
 }
 
 fn secret_value_len(value: &str) -> usize {
-    if !value.starts_with(['"', '\'', '[']) {
+    if value.trim_start_matches('\\').starts_with(['"', '\'']) {
+        return quoted_len(value).unwrap_or(value.len());
+    }
+    if !value.starts_with('[') {
         return value
             .find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '&' | ')' | ']' | '}'))
             .unwrap_or(value.len());
     }
-    let mut quote = None;
     let mut depth = 0;
-    let mut bytes = value.bytes().enumerate();
-    while let Some((index, byte)) = bytes.next() {
+    let mut cursor = 0;
+    while let Some(&byte) = value.as_bytes().get(cursor) {
         match byte {
-            b'\\' => {
-                bytes.next();
+            b'\\' | b'\'' | b'"' => {
+                let Some(len) = quoted_len(&value[cursor..]) else {
+                    return value.len();
+                };
+                cursor += len;
+                continue;
             }
-            _ if quote == Some(byte) => quote = None,
-            _ if quote.is_some() => continue,
-            b'\'' | b'"' => quote = Some(byte),
             b'[' => depth += 1,
             b']' => depth -= 1,
-            _ => continue,
+            _ => {}
         }
-        if quote.is_none() && depth == 0 {
-            return index + 1;
+        cursor += 1;
+        if depth == 0 {
+            return cursor;
         }
     }
     value.len()
@@ -1411,6 +1420,42 @@ mod tests {
                 None,
             ),
         ]);
+    }
+
+    #[test]
+    fn plugin_stderr_redacts_secrets_inside_quoted_responses() {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
+        for raw in [
+            r#"{"token":"TEST_TOKEN","password":"TEST_PASS","access-token":"TEST_ACCESS"}"#,
+            r#"{"api-key":"TEST_JSON"}"#,
+            r#"X-API-Key="TEST_START \" TEST_END""#,
+            r#"Authorization: Bearer "TEST_START TEST_BEARER""#,
+            r#"Authorization: Basic "TEST_START TEST_BASIC""#,
+            r#"token=["TEST_START] TEST_END"]"#,
+        ] {
+            let mut value = raw.to_owned();
+            for _ in 0..3 {
+                value = serde_json::to_string(&value).unwrap();
+                let input = format!(
+                    "link-websocket-dial edge:443: malformed MIME header: missing colon: {value} request=ok\nNEXT-LINE\n"
+                );
+                for stderr in [&endpoint, &PluginStderr::DebugOnly] {
+                    let logs = capture_plugin_logs(|| {
+                        stderr.forward("go-link-websocket", input.as_bytes(), Instant::now);
+                    });
+                    assert!(!logs.contains("TEST_"), "{logs}");
+                    assert!(logs.contains("[REDACTED]"), "{logs}");
+                    assert!(logs.contains("request=ok"), "{logs}");
+                    assert!(logs.contains("NEXT-LINE"), "{logs}");
+                    assert_eq!(logs.matches("DEBUG").count(), 2, "{logs}");
+                    assert_eq!(
+                        logs.matches("WARN").count(),
+                        usize::from(matches!(stderr, PluginStderr::Endpoint(_))),
+                        "{logs}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
