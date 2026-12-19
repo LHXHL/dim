@@ -15,6 +15,7 @@ pub mod defaults;
 pub mod environment;
 pub mod environment_clients;
 pub mod execution_settings;
+pub mod external_agent;
 pub mod file_access;
 pub mod file_storage;
 pub mod history;

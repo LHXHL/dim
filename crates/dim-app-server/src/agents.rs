@@ -225,6 +225,7 @@ pub struct AgentHost {
     pub default: bool,
     pub profile: AgentProfile,
     pub owner: Option<String>,
+    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
     pub(crate) ctx: Ctx,
 }
 
@@ -1137,6 +1138,7 @@ impl AgentIndex {
                 name: host.profile.name.clone(),
                 description: host.profile.description.clone(),
                 sessions: host.agent.sessions().len(),
+                driver: host.driver.clone(),
             })
             .collect()
     }
@@ -1167,10 +1169,10 @@ impl AgentIndex {
                 .await?;
             }
         } else {
-            for record in stored
-                .into_iter()
-                .filter(|record| !self.running(&record.id))
-            {
+            for record in stored.into_iter().filter(|record| {
+                !self.running(&record.id)
+                    && !crate::external_agents::is_external_agent_id(&record.id)
+            }) {
                 let profile = record
                     .profile
                     .and_then(|profile| self.check_profile(&profile).map(|_| profile))
@@ -2712,7 +2714,9 @@ impl AgentIndex {
             };
             check_configuration(session, &config, &line, expected, RpcError::from).await?;
         }
-        if let Some((provider, scope)) = scope {
+        if usage.host.driver.is_none()
+            && let Some((provider, scope)) = scope
+        {
             let adopted = session
                 .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
                 .adopted_configuration(ROOT_BRANCH_ID.into(), Some(at))
@@ -2853,6 +2857,47 @@ impl AgentIndex {
         errors
     }
 
+    pub(crate) async fn register_external(
+        &self,
+        driver_id: String,
+        service_name: String,
+        driver: dim_agent_capabilities::external_agent::DescribeReply,
+    ) -> Result<Arc<AgentHost>, AgentOpError> {
+        let agent_id = crate::external_agents::external_agent_id(&driver_id);
+        if self.running(&agent_id) {
+            let _ = self.unregister_external(&agent_id).await;
+        }
+        let mut builder = self.builder.clone();
+        builder
+            .exclude_part("Loop")
+            .exclude_part("ModelProvider")
+            .exclude_part("ToolExecutor")
+            .require_part(crate::external_agents::EXTERNAL_PROXY_BRANCH_PART)
+            .session_private_value(
+                crate::external_agents::EXTERNAL_DRIVER_BINDING_KEY,
+                Arc::new(crate::external_agents::ExternalDriverBinding {
+                    driver_id,
+                    service_name,
+                }),
+            );
+        let profile = AgentProfile {
+            name: driver.display_name.clone(),
+            description: driver.description.clone(),
+            system_prompt: String::new(),
+            tools: None,
+            model: None,
+        };
+        self.load_with(builder, agent_id, false, profile, None, Some(driver))
+            .await
+    }
+
+    pub(crate) async fn unregister_external(&self, agent_id: &str) -> Result<(), AgentOpError> {
+        match self.close(agent_id).await {
+            Ok(()) | Err(AgentOpError::Unknown(_)) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn load(
         &self,
         agent_id: String,
@@ -2860,17 +2905,38 @@ impl AgentIndex {
         profile: AgentProfile,
         owner: Option<String>,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
+        self.load_with(
+            self.builder.clone(),
+            agent_id,
+            default,
+            profile,
+            owner,
+            None,
+        )
+        .await
+    }
+
+    async fn load_with(
+        &self,
+        builder: AgentBuilder,
+        agent_id: String,
+        default: bool,
+        profile: AgentProfile,
+        owner: Option<String>,
+        driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    ) -> Result<Arc<AgentHost>, AgentOpError> {
         let (loader, root) = self
             .loader
             .get()
             .expect("AgentsPlugin apply sets the loader");
         let root = root.clone();
         let spec = AgentSpec {
-            builder: self.builder.clone(),
+            builder,
             agent_id: agent_id.clone(),
             default,
             profile,
             owner,
+            driver,
         };
         let deadline = tokio::time::Instant::now() + self.startup_timeout;
         let timed_out = || AgentError::Build(format!("agent {agent_id} initialization timed out"));
@@ -3136,6 +3202,7 @@ impl DynPlugin for AgentsPlugin {
                 },
             )?;
             let mut builder = self.builder.clone();
+            builder.exclude_part(crate::external_agents::EXTERNAL_PROXY_BRANCH_PART);
             let (records, session_store) = match stored {
                 Some(store) => {
                     builder.timeline_store(store.timeline_store());
@@ -3269,6 +3336,7 @@ struct AgentSpec {
     default: bool,
     profile: AgentProfile,
     owner: Option<String>,
+    driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
 }
 
 pub(crate) fn register(builtins: &mut Modules) {
@@ -3313,6 +3381,7 @@ impl Plugin for AgentScopePlugin {
             default: spec.default,
             profile: spec.profile.clone(),
             owner: spec.owner.clone(),
+            driver: spec.driver.clone(),
             ctx: sessions,
         });
         let owner = host.clone();
