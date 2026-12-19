@@ -2493,3 +2493,190 @@ async fn cross_app_server_members_over_shared_bridge_full_lifecycle() {
     server_a.join().await.unwrap();
     server_b.join().await.unwrap();
 }
+
+#[tokio::test]
+async fn cross_app_server_members_enforce_peer_isolation_and_leader_close_cancel() {
+    let scratch = ScratchDir::new("remote-members-isolation");
+    let a_base = scratch.path().join("app-a");
+    let b_base = scratch.path().join("app-b");
+    let a_work = a_base.join("workspace");
+    let b_work = b_base.join("workspace");
+
+    let peer_state = Arc::new(PeerScriptedState::default());
+    let server_b = start_server_with_model(
+        &b_base,
+        &b_work,
+        Arc::new(PeerScriptedModel::new(peer_state.clone())),
+        |cfg| {
+            cfg.peer_id = Some("app-b".into());
+            cfg.expose_env = Some("peer-b".into());
+        },
+    )
+    .await;
+    let server_a = start_server_with_model(&a_base, &a_work, Arc::new(EchoModel), |cfg| {
+        cfg.peer_id = Some("app-a".into());
+    })
+    .await;
+
+    let (ch_a, ch_b) = memory::pair();
+    let session_b_fiber = server_b.root().plugin(Session::new(ch_b));
+    let session_a_fiber = server_a.root().plugin(Session::new(ch_a));
+    wait_fiber_active(&session_b_fiber).await;
+    wait_fiber_active(&session_a_fiber).await;
+
+    let members_a = server_a.service::<CollaborationMembers>().unwrap();
+    wait_member_namespace(&members_a, "external-agent:peer-b", true).await;
+
+    let mut client_b = Client::connect(&server_b).await;
+    let b_interactive = client_b
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": b_work.to_string_lossy(),
+                "tools": ["agent"],
+                "permissionPolicy": { "allowedTools": ["agent"] },
+            }),
+        )
+        .await;
+    assert!(b_interactive.get("error").is_none(), "{b_interactive}");
+    let b_interactive_id = b_interactive["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut client_a = Client::connect(&server_a).await;
+    let create_leader = |work: &Path| {
+        json!({
+            "cwd": work.to_string_lossy(),
+            "tools": ["agent"],
+            "permissionPolicy": { "allowedTools": ["agent"] },
+        })
+    };
+    let leader1_created = client_a.rpc("session.create", create_leader(&a_work)).await;
+    let leader1_id = leader1_created["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let leader1 = server_a.agent().unwrap().get_session(&leader1_id).unwrap();
+
+    let leader2_created = client_a.rpc("session.create", create_leader(&a_work)).await;
+    let leader2_id = leader2_created["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let leader2 = server_a.agent().unwrap().get_session(&leader2_id).unwrap();
+
+    submit_agent_tool(&mut client_a, &leader1_id, json!({ "action": "list" })).await;
+    let events = leader_events(&leader1).await;
+    let (_, list_text) = tool_result_texts(&events).pop().unwrap();
+    let list_json: Value = serde_json::from_str(&list_text).unwrap();
+    let remote_agent_id = list_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|entry| {
+            let id = entry["agentId"].as_str()?;
+            id.starts_with("external-agent:peer-b:")
+                .then(|| id.to_owned())
+        })
+        .unwrap();
+
+    for action in [
+        json!({ "action": "read", "agentId": remote_agent_id, "sessionId": b_interactive_id }),
+        json!({ "action": "message", "agentId": remote_agent_id, "sessionId": b_interactive_id, "content": "intrude" }),
+        json!({ "action": "cancel", "agentId": remote_agent_id, "sessionId": b_interactive_id }),
+        json!({ "action": "close", "agentId": remote_agent_id, "sessionId": b_interactive_id }),
+        json!({ "action": "request", "agentId": remote_agent_id, "sessionId": b_interactive_id, "prompt": "hijack" }),
+        json!({ "action": "cancel", "agentId": remote_agent_id, "sessionId": "nonexistent-remote-sid" }),
+        json!({ "action": "close", "agentId": remote_agent_id, "sessionId": "nonexistent-remote-sid" }),
+    ] {
+        submit_agent_tool(&mut client_a, &leader1_id, action.clone()).await;
+        let events = leader_events(&leader1).await;
+        let (is_err, text) = tool_result_texts(&events).pop().unwrap();
+        assert!(
+            is_err && text.contains("team_member_not_found"),
+            "expected team_member_not_found refusal for {action}, got err={is_err} text={text}"
+        );
+    }
+    assert!(
+        server_b
+            .agent()
+            .unwrap()
+            .get_session(&b_interactive_id)
+            .is_some(),
+        "peer B interactive leader session must remain untouched and alive"
+    );
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader1_id,
+        json!({
+            "action": "request",
+            "agentId": remote_agent_id,
+            "prompt": "analyze-workstation",
+        }),
+    )
+    .await;
+    let events = leader_events(&leader1).await;
+    let op_id = last_collaboration_request_op(&events);
+    let (_, member_sid, outcome, _) = wait_collaboration_result(&leader1, &op_id).await;
+    assert_eq!(outcome, CollaborationOutcome::Completed);
+
+    for action in [
+        json!({ "action": "read", "agentId": remote_agent_id, "sessionId": member_sid }),
+        json!({ "action": "message", "agentId": remote_agent_id, "sessionId": member_sid, "content": "cross-leader" }),
+        json!({ "action": "cancel", "agentId": remote_agent_id, "sessionId": member_sid }),
+        json!({ "action": "close", "agentId": remote_agent_id, "sessionId": member_sid }),
+    ] {
+        submit_agent_tool(&mut client_a, &leader2_id, action.clone()).await;
+        let events = leader_events(&leader2).await;
+        let (is_err, text) = tool_result_texts(&events).pop().unwrap();
+        assert!(
+            is_err && text.contains("team_member_not_found"),
+            "second leader must not access first leader's remote member for {action}, got err={is_err} text={text}"
+        );
+    }
+
+    let started = peer_state.block_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    submit_agent_tool(
+        &mut client_a,
+        &leader2_id,
+        json!({
+            "action": "request",
+            "agentId": remote_agent_id,
+            "prompt": "block-on-peer-b",
+        }),
+    )
+    .await;
+    tokio::time::timeout(WAIT_TIMEOUT, started)
+        .await
+        .expect("peer B started blocking turn");
+
+    let closed = client_a
+        .rpc("session.close", json!({ "sessionId": leader2_id }))
+        .await;
+    assert!(closed.get("error").is_none(), "close leader2: {closed}");
+
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    while !peer_state
+        .block_cancelled
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "closing leader2 must cancel in-flight remote turn on peer B"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = session_a_fiber.dispose().await;
+    let _ = session_b_fiber.dispose().await;
+    drop(client_a);
+    drop(client_b);
+    server_a.shutdown();
+    server_b.shutdown();
+    server_a.join().await.unwrap();
+    server_b.join().await.unwrap();
+}

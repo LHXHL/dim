@@ -1696,18 +1696,45 @@ impl CollaborationSession {
             })
             .collect();
         let providers = CollaborationMembers::all(&self.collaboration.members);
-        let mut external_members = Vec::new();
-        for provider in &providers {
-            let reply = tokio::time::timeout(
+        let leader_id = &self.session_id;
+        let query_catalog = self.role == CollaborationRole::Leader;
+        let queried = futures_util::future::join_all(providers.iter().map(|provider| async move {
+            let members_fut = tokio::time::timeout(
                 EXTERNAL_QUERY_TIMEOUT,
                 provider.call(MemberCall::Members {
-                    leader_session_id: self.session_id.clone(),
+                    leader_session_id: leader_id.clone(),
                 }),
-            )
-            .await;
-            if let Ok(Ok(MemberReply::Members { members })) = reply {
-                external_members.extend(members);
-            }
+            );
+            let catalog_fut = async move {
+                if !query_catalog {
+                    return None;
+                }
+                tokio::time::timeout(
+                    EXTERNAL_QUERY_TIMEOUT,
+                    provider.call(MemberCall::Catalog {
+                        leader_session_id: leader_id.clone(),
+                    }),
+                )
+                .await
+                .ok()
+                .and_then(|res| match res {
+                    Ok(MemberReply::Catalog { agents }) => Some(agents),
+                    _ => None,
+                })
+            };
+            let (members_res, catalog_res) = tokio::join!(members_fut, catalog_fut);
+            let members = match members_res {
+                Ok(Ok(MemberReply::Members { members })) => members,
+                _ => Vec::new(),
+            };
+            (members, catalog_res.unwrap_or_default())
+        }))
+        .await;
+        let mut external_members = Vec::new();
+        let mut external_agents = Vec::new();
+        for (members, remote_agents) in queried {
+            external_members.extend(members);
+            external_agents.extend(remote_agents);
         }
         if !external_members.is_empty() {
             if participants.is_empty()
@@ -1756,23 +1783,12 @@ impl CollaborationSession {
                 agents.push(json!({"agentId": host.agent_id, "name": host.profile.name,
                     "description": host.profile.description}));
             }
-            for provider in &providers {
-                let reply = tokio::time::timeout(
-                    EXTERNAL_QUERY_TIMEOUT,
-                    provider.call(MemberCall::Catalog {
-                        leader_session_id: self.session_id.clone(),
-                    }),
-                )
-                .await;
-                if let Ok(Ok(MemberReply::Catalog { agents: remote })) = reply {
-                    for entry in remote {
-                        agents.push(json!({
-                            "agentId": entry.agent_id,
-                            "name": entry.name,
-                            "description": entry.description,
-                        }));
-                    }
-                }
+            for entry in external_agents {
+                agents.push(json!({
+                    "agentId": entry.agent_id,
+                    "name": entry.name,
+                    "description": entry.description,
+                }));
             }
             result["agents"] = agents.into();
         }
@@ -2316,8 +2332,10 @@ impl CollaborationSession {
                 if let Some(provider) =
                     CollaborationMembers::resolve(&self.collaboration.members, &data.agent_id)
                 {
-                    let reply = provider
-                        .call(MemberCall::Message {
+                    let abort = self.with_abort(branch_id);
+                    let reply = tokio::select! {
+                        _ = abort.cancelled() => return Err(Refusal::Closed.into()),
+                        res = provider.call(MemberCall::Message {
                             leader_session_id: self.session_id.clone(),
                             sender_agent_id: sender.agent_id.clone(),
                             sender_name: sender.profile.name.clone(),
@@ -2326,9 +2344,8 @@ impl CollaborationSession {
                             session_id: data.session_id.clone(),
                             content: data.content.clone(),
                             mode: data.mode,
-                        })
-                        .await
-                        .map_err(member_error_to_failure)?;
+                        }) => res.map_err(member_error_to_failure)?,
+                    };
                     let input_id = match reply {
                         MemberReply::Delivered { input_id } => Some(input_id),
                         _ => None,
@@ -2369,6 +2386,7 @@ impl CollaborationSession {
                 if let Some(provider) =
                     CollaborationMembers::resolve(&self.collaboration.members, &data.agent_id)
                 {
+                    let abort = self.with_abort(branch_id);
                     let input_id = self
                         .state
                         .lock()
@@ -2376,16 +2394,18 @@ impl CollaborationSession {
                         .requests
                         .get(&data.session_id)
                         .and_then(|request| request.input_event_id.clone());
-                    provider
-                        .call(MemberCall::Cancel {
+                    tokio::select! {
+                        _ = abort.cancelled() => return Err(Refusal::Closed.into()),
+                        res = provider.call(MemberCall::Cancel {
                             leader_session_id: self.session_id.clone(),
                             agent_id: data.agent_id.clone(),
                             session_id: data.session_id.clone(),
                             input_id,
                             reason: CANCELLED.into(),
-                        })
-                        .await
-                        .map_err(member_error_to_failure)?;
+                        }) => {
+                            res.map_err(member_error_to_failure)?;
+                        }
+                    }
                     return Ok(CollaborationDelivery::Ok {
                         agent_id: data.agent_id.clone(),
                         session_id: data.session_id.clone(),
@@ -2418,6 +2438,7 @@ impl CollaborationSession {
                 if let Some(provider) =
                     CollaborationMembers::resolve(&self.collaboration.members, &data.agent_id)
                 {
+                    let abort = self.with_abort(branch_id);
                     let working = self.in_flight(&data.session_id);
                     let input_id = self
                         .state
@@ -2427,31 +2448,33 @@ impl CollaborationSession {
                         .get(&data.session_id)
                         .and_then(|request| request.input_event_id.clone());
                     if working.is_some() {
-                        let _ = provider
-                            .call(MemberCall::Cancel {
+                        tokio::select! {
+                            _ = abort.cancelled() => return Err(Refusal::Closed.into()),
+                            _ = provider.call(MemberCall::Cancel {
                                 leader_session_id: self.session_id.clone(),
                                 agent_id: data.agent_id.clone(),
                                 session_id: data.session_id.clone(),
                                 input_id,
                                 reason: CANCELLED.into(),
-                            })
-                            .await;
+                            }) => {}
+                        }
                     }
                     if let Some(mut done) = working {
-                        let abort = self.with_abort(branch_id);
                         tokio::select! {
                             _ = done.wait_for(|done| *done) => {}
                             _ = abort.cancelled() => return Err(Refusal::Closed.into()),
                         }
                     }
-                    provider
-                        .call(MemberCall::Close {
+                    tokio::select! {
+                        _ = abort.cancelled() => return Err(Refusal::Closed.into()),
+                        res = provider.call(MemberCall::Close {
                             leader_session_id: self.session_id.clone(),
                             agent_id: data.agent_id.clone(),
                             session_id: data.session_id.clone(),
-                        })
-                        .await
-                        .map_err(member_error_to_failure)?;
+                        }) => {
+                            res.map_err(member_error_to_failure)?;
+                        }
+                    }
                     return Ok(CollaborationDelivery::Ok {
                         agent_id: data.agent_id.clone(),
                         session_id: data.session_id.clone(),
@@ -2843,8 +2866,14 @@ impl CollaborationSession {
             let _ = hold_task.await;
             return Err(Refusal::Closed.into());
         }
-        let started = match provider
-            .call(MemberCall::Start {
+        let abort = self.with_abort(branch_id);
+        let start_reply = tokio::select! {
+            _ = abort.cancelled() => {
+                drop(hold_release);
+                let _ = hold_task.await;
+                return Err(Refusal::Closed.into());
+            }
+            res = provider.call(MemberCall::Start {
                 leader_session_id: self.session_id.clone(),
                 request_id: event.id.clone(),
                 agent_id: agent_id.to_owned(),
@@ -2853,9 +2882,9 @@ impl CollaborationSession {
                 sender_agent_id: sender.agent_id.clone(),
                 sender_name: sender.profile.name.clone(),
                 prompt: data.prompt.clone(),
-            })
-            .await
-        {
+            }) => res,
+        };
+        let started = match start_reply {
             Ok(MemberReply::Started {
                 agent_id,
                 session_id,
@@ -2875,10 +2904,21 @@ impl CollaborationSession {
             }
         };
         let (started_agent_id, member, input_id) = started;
+        enum StartInsert {
+            Inserted { suppressed: bool },
+            Busy(DropGuard, tokio::task::JoinHandle<()>),
+            Closed(DropGuard, tokio::task::JoinHandle<()>),
+        }
         let insert_result = {
             let mut state = self.state.lock().unwrap();
-            if state.requests.contains_key(&member) {
-                Err((hold_release, hold_task))
+            let closing = state
+                .branches
+                .get(branch_id)
+                .is_none_or(|branch| branch.closing);
+            if closing {
+                StartInsert::Closed(hold_release, hold_task)
+            } else if state.requests.contains_key(&member) {
+                StartInsert::Busy(hold_release, hold_task)
             } else {
                 let suppressed = state
                     .branches
@@ -2907,18 +2947,39 @@ impl CollaborationSession {
                         done: watch::channel(false).0,
                     },
                 );
-                Ok((suppressed, false))
+                StartInsert::Inserted { suppressed }
             }
         };
-        let (suppressed, cancelled_by_client) = match insert_result {
-            Ok(flags) => flags,
-            Err((hold_release, hold_task)) => {
+        let suppressed = match insert_result {
+            StartInsert::Inserted { suppressed } => suppressed,
+            StartInsert::Busy(hold_release, hold_task) => {
                 drop(hold_release);
                 let _ = hold_task.await;
                 return Err(Refusal::Busy.into());
             }
+            StartInsert::Closed(hold_release, hold_task) => {
+                drop(hold_release);
+                let _ = hold_task.await;
+                let stops = self.clone();
+                let provider_name = provider.namespace.clone();
+                let cancel_agent = started_agent_id.clone();
+                let cancel_member = member.clone();
+                let cancel_input = Some(input_id.clone());
+                self.collaboration.tasks.spawn(async move {
+                    stops
+                        .cancel_external_request(
+                            &provider_name,
+                            &cancel_agent,
+                            &cancel_member,
+                            cancel_input,
+                            INTERRUPTED,
+                        )
+                        .await;
+                });
+                return Err(Refusal::Closed.into());
+            }
         };
-        if suppressed || cancelled_by_client {
+        if suppressed {
             let stops = self.clone();
             let provider_name = provider.namespace.clone();
             let cancel_agent = started_agent_id.clone();
@@ -2957,15 +3018,17 @@ impl CollaborationSession {
         else {
             return;
         };
-        let _ = provider
-            .call(MemberCall::Cancel {
+        let _ = tokio::time::timeout(
+            EXTERNAL_QUERY_TIMEOUT,
+            provider.call(MemberCall::Cancel {
                 leader_session_id: self.session_id.clone(),
                 agent_id: agent_id.to_owned(),
                 session_id: member_session_id.to_owned(),
                 input_id,
                 reason: reason.to_owned(),
-            })
-            .await;
+            }),
+        )
+        .await;
     }
 
     fn delivered(self: &Arc<Self>, branch_id: &str, data: &CollaborationDeliveredData) {
@@ -3605,7 +3668,7 @@ impl CollaborationSession {
                         }
                     }
                     RequestTarget::External { provider } => {
-                        let should_cancel = closing && !request.carrying_out;
+                        let should_cancel = !request.carrying_out;
                         if should_cancel {
                             request.carrying_out = true;
                         }
@@ -3662,6 +3725,7 @@ impl CollaborationSession {
                     if should_cancel {
                         let stops = self.clone();
                         let cancel_member = member.clone();
+                        let reason = if closing { INTERRUPTED } else { RELOADING };
                         self.collaboration.tasks.spawn(async move {
                             stops
                                 .cancel_external_request(
@@ -3669,7 +3733,7 @@ impl CollaborationSession {
                                     &agent_id,
                                     &cancel_member,
                                     cancel_input,
-                                    INTERRUPTED,
+                                    reason,
                                 )
                                 .await;
                         });

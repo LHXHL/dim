@@ -7,7 +7,9 @@ use dim_agent_capabilities::environment::{
     MountTarget, parse_env_service_name, provide_targeted_marked_service,
 };
 use dim_agent_capabilities::narrative::{self, Person};
-use dim_agent_capabilities::provider_service::ResolveRequest;
+use dim_agent_capabilities::provider_service::{
+    ProviderService, ResolveRequest, RetainStartupRequest,
+};
 use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{AgentError, CollaborationRole, Names};
 use dim_agent_types::{CollaborationMessageMode, InputMode, InputWithdrawData, ToolContent};
@@ -17,7 +19,7 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberView, K
 use rutis_bridge::session::{HostDispatch, call_service, host_key};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::{AgentIndex, Sessions};
+use crate::agents::{AgentIndex, SessionUse, Sessions};
 use crate::protocol::{PROTOCOL_VERSION, SessionOrigin};
 
 use super::members::{
@@ -29,15 +31,10 @@ use super::{
     outcome, stop_member_turn,
 };
 
-struct PeerBinding {
-    agent_id: String,
-    session_id: String,
-}
-
 pub struct PeerMemberService {
     index: Arc<AgentIndex>,
     sessions: Arc<Sessions>,
-    bindings: Mutex<BTreeMap<(String, String), PeerBinding>>,
+    bindings: Mutex<BTreeMap<(String, String), String>>,
     closing: CancellationToken,
 }
 
@@ -49,6 +46,55 @@ impl PeerMemberService {
             bindings: Mutex::default(),
             closing,
         }
+    }
+
+    async fn acquire_member(
+        &self,
+        leader_session_id: &str,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<SessionUse, MemberError> {
+        let (known, foreign_owner) = {
+            let guard = self.bindings.lock().unwrap();
+            let known = guard
+                .get(&(leader_session_id.to_owned(), session_id.to_owned()))
+                .is_some();
+            let foreign = guard
+                .iter()
+                .any(|((leader, sid), _)| sid == session_id && leader != leader_session_id);
+            (known, foreign)
+        };
+        if foreign_owner {
+            return Err(MemberError::MemberNotFound {
+                message: format!("remote session {session_id} is not a member of this leader"),
+            });
+        }
+        let usage = match self.index.acquire(session_id).await {
+            Ok(usage) => usage,
+            Err(_) => {
+                return Err(if known {
+                    MemberError::MemberClosed {
+                        message: format!("remote session {session_id} is closed"),
+                    }
+                } else {
+                    MemberError::MemberNotFound {
+                        message: format!("remote session {session_id} was not found"),
+                    }
+                });
+            }
+        };
+        if usage.host.agent_id != agent_id {
+            return Err(MemberError::MemberNotFound {
+                message: format!("remote session {session_id} does not belong to agent {agent_id}"),
+            });
+        }
+        let config = usage.session.config();
+        if config.collaboration_role != CollaborationRole::Member || config.interactive {
+            return Err(MemberError::MemberNotFound {
+                message: format!("remote session {session_id} is not a collaboration member"),
+            });
+        }
+        Ok(usage)
     }
 
     async fn handle_catalog(&self) -> Result<MemberReply, MemberError> {
@@ -74,7 +120,7 @@ impl PeerMemberService {
             .unwrap()
             .iter()
             .filter(|((leader, _), _)| leader == leader_session_id)
-            .map(|(_, binding)| (binding.agent_id.clone(), binding.session_id.clone()))
+            .map(|((_, session_id), agent_id)| (agent_id.clone(), session_id.clone()))
             .collect();
         let mut members = Vec::with_capacity(entries.len());
         for (agent_id, session_id) in entries {
@@ -132,22 +178,11 @@ impl PeerMemberService {
         sender_name: String,
         prompt: String,
     ) -> Result<MemberReply, MemberError> {
-        let (usage, resolved_agent_id) = match existing_session_id {
+        let (usage, resolved_agent_id, created_new) = match existing_session_id {
             Some(sid) => {
-                let usage =
-                    self.index
-                        .acquire(&sid)
-                        .await
-                        .map_err(|_| MemberError::MemberClosed {
-                            message: format!("remote session {sid} is closed"),
-                        })?;
-                if usage.host.agent_id != agent_id {
-                    return Err(MemberError::MemberNotFound {
-                        message: format!(
-                            "remote session {sid} does not belong to agent {agent_id}"
-                        ),
-                    });
-                }
+                let usage = self
+                    .acquire_member(&leader_session_id, &agent_id, &sid)
+                    .await?;
                 let line = crate::session_tree::default_line(&usage.session).map_err(|_| {
                     MemberError::MemberClosed {
                         message: format!("remote session {sid} has no active branch"),
@@ -161,15 +196,8 @@ impl PeerMemberService {
                         message: "remote member is already running a task".into(),
                     });
                 }
-                self.bindings.lock().unwrap().insert(
-                    (leader_session_id.clone(), sid.clone()),
-                    PeerBinding {
-                        agent_id: usage.host.agent_id.clone(),
-                        session_id: sid,
-                    },
-                );
                 let resolved = usage.host.agent_id.clone();
-                (usage, resolved)
+                (usage, resolved, false)
             }
             None => {
                 let host = self
@@ -221,28 +249,57 @@ impl PeerMemberService {
                         message: error.to_string(),
                     })?;
                 let sid = session.id().to_owned();
-                let usage =
-                    self.index
-                        .acquire(&sid)
-                        .await
-                        .map_err(|_| MemberError::MemberClosed {
+                if session
+                    .config()
+                    .model
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .is_some_and(|startup| startup.connection.is_some())
+                {
+                    let retained = match host.ctx.get::<ProviderService>() {
+                        Some(provider) => provider
+                            .retain_startup(RetainStartupRequest {
+                                session_id: sid.clone(),
+                                generation: session.instance().ok().map(|id| id.to_string()),
+                                model: session.config().model.clone(),
+                            })
+                            .await
+                            .map_err(|error| error.to_string()),
+                        None => Err("startup connection provider is unavailable".to_owned()),
+                    };
+                    if let Err(message) = retained {
+                        drop(session);
+                        let _ = self.index.delete(&sid).await;
+                        return Err(MemberError::Failed { message });
+                    }
+                }
+                drop(session);
+                let usage = match self.index.acquire(&sid).await {
+                    Ok(usage) => usage,
+                    Err(_) => {
+                        let _ = self.index.delete(&sid).await;
+                        return Err(MemberError::MemberClosed {
                             message: format!("remote session {sid} closed during startup"),
-                        })?;
-                self.bindings.lock().unwrap().insert(
-                    (leader_session_id.clone(), sid),
-                    PeerBinding {
-                        agent_id: host.agent_id.clone(),
-                        session_id: usage.session.id().to_owned(),
-                    },
-                );
-                (usage, host.agent_id.clone())
+                        });
+                    }
+                };
+                (usage, host.agent_id.clone(), true)
             }
         };
-        let line = crate::session_tree::default_line(&usage.session).map_err(|_| {
-            MemberError::MemberClosed {
-                message: "remote session branch is unavailable".into(),
+        let sid = usage.session.id().to_owned();
+        let line = match crate::session_tree::default_line(&usage.session) {
+            Ok(line) => line,
+            Err(_) => {
+                drop(usage);
+                if created_new {
+                    let _ = self.index.delete(&sid).await;
+                }
+                return Err(MemberError::MemberClosed {
+                    message: "remote session branch is unavailable".into(),
+                });
             }
-        })?;
+        };
         let mut input = format_agent_message(
             &sender_agent_id,
             &leader_session_id,
@@ -252,30 +309,39 @@ impl PeerMemberService {
             InputMode::Queue,
         );
         input.submission_id = Some(request_id);
-        let written = line_input(self.sessions.as_ref(), &usage.session, &line, input)
-            .await
-            .map_err(|error| MemberError::Failed {
-                message: error.to_string(),
-            })?;
+        let written = match line_input(self.sessions.as_ref(), &usage.session, &line, input).await {
+            Ok(written) => written,
+            Err(error) => {
+                drop(usage);
+                if created_new {
+                    let _ = self.index.delete(&sid).await;
+                }
+                return Err(MemberError::Failed {
+                    message: error.to_string(),
+                });
+            }
+        };
+        self.bindings
+            .lock()
+            .unwrap()
+            .insert((leader_session_id, sid.clone()), resolved_agent_id.clone());
         Ok(MemberReply::Started {
             agent_id: resolved_agent_id,
-            session_id: usage.session.id().to_owned(),
+            session_id: sid,
             input_id: written.id.clone(),
         })
     }
 
     async fn handle_wait(
         &self,
+        leader_session_id: String,
+        agent_id: String,
         session_id: String,
         input_id: String,
     ) -> Result<MemberReply, MemberError> {
-        let usage =
-            self.index
-                .acquire(&session_id)
-                .await
-                .map_err(|_| MemberError::MemberClosed {
-                    message: format!("remote session {session_id} is closed"),
-                })?;
+        let usage = self
+            .acquire_member(&leader_session_id, &agent_id, &session_id)
+            .await?;
         let line = crate::session_tree::default_line(&usage.session).map_err(|_| {
             MemberError::MemberClosed {
                 message: format!("remote session {session_id} branch is closed"),
@@ -336,16 +402,20 @@ impl PeerMemberService {
 
     async fn handle_cancel(
         &self,
+        leader_session_id: String,
+        agent_id: String,
         session_id: String,
         input_id: Option<String>,
         reason: String,
     ) -> Result<MemberReply, MemberError> {
-        let Ok(usage) = self.index.acquire(&session_id).await else {
-            return Ok(MemberReply::Ack);
-        };
-        let Ok(line) = crate::session_tree::default_line(&usage.session) else {
-            return Ok(MemberReply::Ack);
-        };
+        let usage = self
+            .acquire_member(&leader_session_id, &agent_id, &session_id)
+            .await?;
+        let line = crate::session_tree::default_line(&usage.session).map_err(|_| {
+            MemberError::MemberClosed {
+                message: format!("remote session {session_id} branch is closed"),
+            }
+        })?;
         if let Some(input_id) = input_id {
             let mut after = 0;
             let mut open = None;
@@ -418,18 +488,9 @@ impl PeerMemberService {
         content: String,
         mode: CollaborationMessageMode,
     ) -> Result<MemberReply, MemberError> {
-        let usage =
-            self.index
-                .acquire(&session_id)
-                .await
-                .map_err(|_| MemberError::MemberClosed {
-                    message: format!("remote session {session_id} is closed"),
-                })?;
-        if usage.host.agent_id != agent_id {
-            return Err(MemberError::MemberNotFound {
-                message: format!("remote session {session_id} does not belong to agent {agent_id}"),
-            });
-        }
+        let usage = self
+            .acquire_member(&leader_session_id, &agent_id, &session_id)
+            .await?;
         let line = crate::session_tree::default_line(&usage.session).map_err(|_| {
             MemberError::MemberClosed {
                 message: format!("remote session {session_id} branch is closed"),
@@ -459,22 +520,14 @@ impl PeerMemberService {
 
     async fn handle_read(
         &self,
+        leader_session_id: String,
         agent_id: String,
         session_id: String,
         query: super::members::MemberReadQuery,
     ) -> Result<MemberReply, MemberError> {
-        let usage =
-            self.index
-                .acquire(&session_id)
-                .await
-                .map_err(|_| MemberError::MemberClosed {
-                    message: format!("remote session {session_id} is closed"),
-                })?;
-        if usage.host.agent_id != agent_id {
-            return Err(MemberError::MemberNotFound {
-                message: format!("remote session {session_id} does not belong to agent {agent_id}"),
-            });
-        }
+        let usage = self
+            .acquire_member(&leader_session_id, &agent_id, &session_id)
+            .await?;
         let parsed = query
             .to_narrative_query()
             .map_err(|message| MemberError::InvalidInput { message })?;
@@ -518,32 +571,40 @@ impl PeerMemberService {
         agent_id: String,
         session_id: String,
     ) -> Result<MemberReply, MemberError> {
-        if let Ok(usage) = self.index.acquire(&session_id).await {
-            if usage.host.agent_id != agent_id {
-                return Err(MemberError::MemberNotFound {
-                    message: format!(
-                        "remote session {session_id} does not belong to agent {agent_id}"
-                    ),
-                });
+        match self
+            .acquire_member(&leader_session_id, &agent_id, &session_id)
+            .await
+        {
+            Ok(usage) => {
+                if let Ok(line) = crate::session_tree::default_line(&usage.session) {
+                    let _ = line_call(
+                        self.sessions.as_ref(),
+                        &usage.session,
+                        &line,
+                        "timelineContext",
+                        "stop",
+                        vec![serde_json::json!("closed by leader")],
+                    )
+                    .await;
+                }
+                drop(usage);
+                self.bindings
+                    .lock()
+                    .unwrap()
+                    .remove(&(leader_session_id, session_id.clone()));
+                let _ = self.index.close_session(&session_id).await;
+                Ok(MemberReply::Ack)
             }
-            if let Ok(line) = crate::session_tree::default_line(&usage.session) {
-                let _ = line_call(
-                    self.sessions.as_ref(),
-                    &usage.session,
-                    &line,
-                    "timelineContext",
-                    "stop",
-                    vec![serde_json::json!("closed by leader")],
-                )
-                .await;
+            Err(MemberError::MemberClosed { .. }) => {
+                self.bindings
+                    .lock()
+                    .unwrap()
+                    .remove(&(leader_session_id, session_id.clone()));
+                let _ = self.index.close_session(&session_id).await;
+                Ok(MemberReply::Ack)
             }
+            Err(error) => Err(error),
         }
-        self.bindings
-            .lock()
-            .unwrap()
-            .remove(&(leader_session_id, session_id.clone()));
-        let _ = self.index.close_session(&session_id).await;
-        Ok(MemberReply::Ack)
     }
 }
 
@@ -583,16 +644,24 @@ impl PeerMemberService {
                 .await
             }
             MemberCall::Wait {
+                leader_session_id,
+                agent_id,
                 session_id,
                 input_id,
-                ..
-            } => self.handle_wait(session_id, input_id).await,
+            } => {
+                self.handle_wait(leader_session_id, agent_id, session_id, input_id)
+                    .await
+            }
             MemberCall::Cancel {
+                leader_session_id,
+                agent_id,
                 session_id,
                 input_id,
                 reason,
-                ..
-            } => self.handle_cancel(session_id, input_id, reason).await,
+            } => {
+                self.handle_cancel(leader_session_id, agent_id, session_id, input_id, reason)
+                    .await
+            }
             MemberCall::Message {
                 leader_session_id,
                 sender_agent_id,
@@ -616,11 +685,14 @@ impl PeerMemberService {
                 .await
             }
             MemberCall::Read {
+                leader_session_id,
                 agent_id,
                 session_id,
                 query,
-                ..
-            } => self.handle_read(agent_id, session_id, query).await,
+            } => {
+                self.handle_read(leader_session_id, agent_id, session_id, query)
+                    .await
+            }
             MemberCall::Close {
                 leader_session_id,
                 agent_id,
