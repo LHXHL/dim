@@ -699,6 +699,7 @@ fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
              DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS workspace_grants;
              DROP INDEX IF EXISTS timeline_history_anchors;
              DROP INDEX IF EXISTS timeline_events_by_kind;
              DROP INDEX IF EXISTS timeline_policy_turns;

@@ -458,8 +458,9 @@ pub(crate) struct Isolation;
 
 impl Isolation {
     pub(crate) fn failure_hint(&self, output: &str) -> Option<String> {
-        const DENIALS: [&str; 10] = [
+        const DENIALS: [&str; 11] = [
             "operation not permitted",
+            "permission denied",
             "blocked by sandbox",
             "read-only file system",
             "bwrap:",
@@ -471,20 +472,39 @@ impl Isolation {
             "network is unreachable",
         ];
         let lower = output.to_lowercase();
-        DENIALS.iter().any(|denial| lower.contains(denial)).then(
-            || {
-                "This command ran under the sandbox the user turned on, which may have caused the failure. It blocks network access and file access outside the workspace, $TMPDIR and system directories. Retrying or an approval does not lift it. Ask the user to change Process isolation in /settings.".into()
-            },
-        )
+        DENIALS.iter().any(|denial| lower.contains(denial)).then(|| {
+            "This command ran in the local workspace-write sandbox, which blocks writes outside the workspace, $TMPDIR, and granted paths, blocks reading protected credential stores, and blocks network when disabled. Sandboxed commands never auto-rerun. Use request_resource_access to ask the user for explicit path access, or ask the user to change Process isolation in /settings.".into()
+        })
     }
 }
 
-pub(crate) struct TemporaryDirectory(PathBuf);
+pub(crate) struct TemporaryDirectory {
+    pub(crate) path: PathBuf,
+    pub(crate) stubs: Option<PathBuf>,
+}
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
-        let path = std::mem::take(&mut self.0);
+        let path = std::mem::take(&mut self.path);
+        let stubs = self.stubs.take();
         let remove = move || {
-            let _ = std::fs::remove_dir_all(path);
+            if let Some(stubs) = stubs {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&stubs, std::fs::Permissions::from_mode(0o700));
+                    for entry in ["d", "f"] {
+                        let _ = std::fs::set_permissions(
+                            stubs.join(entry),
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                }
+                let _ = std::fs::remove_dir_all(stubs);
+            }
+            if !path.as_os_str().is_empty() {
+                let _ = std::fs::remove_dir_all(path);
+            }
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn_blocking(remove)),
@@ -576,6 +596,10 @@ pub struct ShellRequest {
     pub cwd: String,
     pub workspace: String,
     pub roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_read_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_write_paths: Vec<String>,
     pub output_dir: String,
     pub cols: u16,
     pub rows: u16,
@@ -748,6 +772,10 @@ pub struct SpawnRequest {
     pub cwd: String,
     pub workspace: String,
     pub roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_read_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_write_paths: Vec<String>,
     pub output_dir: String,
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -909,6 +937,8 @@ pub struct HostInfo {
     pub timezone: Option<String>,
     pub exec_root: String,
     pub platform_roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_product_homes: Vec<String>,
     pub backend: SandboxBackend,
     pub exec_shell: ShellStatus,
 }
@@ -1253,6 +1283,10 @@ impl HostPlatform {
                     .to_owned(),
             );
         }
+        let protected_product_homes = protected_product_homes(self)
+            .into_iter()
+            .filter_map(|path| path.into_os_string().into_string().ok())
+            .collect();
         Ok(HostInfo {
             os: self.os,
             arch: self.arch.clone(),
@@ -1260,6 +1294,7 @@ impl HostPlatform {
             timezone: self.timezone.clone(),
             exec_root: exec_root.to_owned(),
             platform_roots,
+            protected_product_homes,
             backend: self.sandbox_backend(),
             exec_shell: self.exec_shell().await,
         })
@@ -1310,10 +1345,19 @@ impl HostPlatform {
         let workspace = PathBuf::from(&request.workspace);
         let output_dir = PathBuf::from(&request.output_dir);
         let roots: Vec<PathBuf> = request.roots.iter().map(PathBuf::from).collect();
+        let grant_read_paths: Vec<PathBuf> =
+            request.grant_read_paths.iter().map(PathBuf::from).collect();
+        let grant_write_paths: Vec<PathBuf> = request
+            .grant_write_paths
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         if !cwd.is_absolute()
             || !workspace.is_absolute()
             || !output_dir.is_absolute()
             || roots.iter().any(|root| !root.is_absolute())
+            || grant_read_paths.iter().any(|path| !path.is_absolute())
+            || grant_write_paths.iter().any(|path| !path.is_absolute())
         {
             return Err(HostPlatformError::Invalid(
                 "execution paths must be absolute".into(),
@@ -1394,6 +1438,8 @@ impl HostPlatform {
             task_id: &request.task_id,
             spec,
             roots: &roots,
+            grant_read_paths: &grant_read_paths,
+            grant_write_paths: &grant_write_paths,
             output_dir: &output_dir,
             timeout: request.timeout_ms,
             confine: request.confine,
@@ -1647,10 +1693,19 @@ impl HostPlatform {
         let workspace = PathBuf::from(&request.workspace);
         let output_dir = PathBuf::from(&request.output_dir);
         let roots: Vec<PathBuf> = request.roots.iter().map(PathBuf::from).collect();
+        let grant_read_paths: Vec<PathBuf> =
+            request.grant_read_paths.iter().map(PathBuf::from).collect();
+        let grant_write_paths: Vec<PathBuf> = request
+            .grant_write_paths
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         if !cwd.is_absolute()
             || !workspace.is_absolute()
             || !output_dir.is_absolute()
             || roots.iter().any(|root| !root.is_absolute())
+            || grant_read_paths.iter().any(|path| !path.is_absolute())
+            || grant_write_paths.iter().any(|path| !path.is_absolute())
         {
             return Err(HostPlatformError::Invalid(
                 "execution paths must be absolute".into(),
@@ -1664,6 +1719,8 @@ impl HostPlatform {
                 &request.task_id,
                 &cwd,
                 &roots,
+                &grant_read_paths,
+                &grant_write_paths,
                 &output_dir,
                 PtySize {
                     cols: request.cols,
@@ -2179,19 +2236,88 @@ impl HostPlatform {
 impl HostPlatform {
     async fn prepare_isolated_process(
         &self,
-        spec: ProcessSpec,
+        mut spec: ProcessSpec,
         _workspaces: &[PathBuf],
         _output_dir: Option<&Path>,
+        _grant_read_paths: &[PathBuf],
+        _grant_write_paths: &[PathBuf],
     ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
     {
-        if !self.execution_settings().await?.sandbox {
+        let settings = self.execution_settings().await?;
+        if !settings.sandbox {
             return Ok((spec, None, None));
         }
-        Err(ProcessSpecError {
-            code: "isolation_unavailable",
-            reason: WINDOWS_SANDBOX_UNAVAILABLE.into(),
-        })
+        if settings.strict {
+            return Err(ProcessSpecError {
+                code: "isolation_unavailable",
+                reason: WINDOWS_SANDBOX_UNAVAILABLE.into(),
+            });
+        }
+        spec.env
+            .retain(|(name, value)| is_agent_allowed_env(name, value, &settings.env));
+        Ok((spec, None, None))
     }
+}
+
+fn overlaps_protected_homes<'a>(homes: impl IntoIterator<Item = &'a Path>, path: &Path) -> bool {
+    let canonical = crate::workspace_tools::files::canonical_prefix(path.to_path_buf()).ok();
+    homes.into_iter().any(|home| {
+        path.starts_with(home)
+            || home.starts_with(path)
+            || canonical
+                .as_ref()
+                .is_some_and(|resolved| resolved.starts_with(home) || home.starts_with(resolved))
+    })
+}
+
+pub fn is_protected_product_home_grant_write(protected_homes: &[String], path: &Path) -> bool {
+    overlaps_protected_homes(protected_homes.iter().map(Path::new), path)
+}
+
+pub(crate) fn protected_product_homes(platform: &HostPlatform) -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !path.is_absolute() {
+            return;
+        }
+        if !homes.contains(&path) {
+            homes.push(path.clone());
+        }
+        if let Ok(canonical) = crate::workspace_tools::files::canonical_prefix(path)
+            && !homes.contains(&canonical)
+        {
+            homes.push(canonical);
+        }
+    };
+    if let Some(product_home) = &platform.product_home {
+        push(product_home.clone());
+    }
+    if let Some(dimcode_home) = env_var(&platform.env, "DIMCODE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        push(dimcode_home);
+    }
+    push(platform.home.join(".dimcode"));
+    homes
+}
+
+pub(crate) fn is_protected_product_home_path(platform: &HostPlatform, path: &Path) -> bool {
+    let canonical = crate::workspace_tools::files::canonical_prefix(path.to_path_buf()).ok();
+    protected_product_homes(platform).iter().any(|home| {
+        path.starts_with(home)
+            || canonical
+                .as_ref()
+                .is_some_and(|resolved| resolved.starts_with(home))
+    })
+}
+
+pub(crate) fn is_platform_protected_product_home_grant_write(
+    platform: &HostPlatform,
+    path: &Path,
+) -> bool {
+    let homes = protected_product_homes(platform);
+    overlaps_protected_homes(homes.iter().map(PathBuf::as_path), path)
 }
 
 const RUNTIME_BIN_ENV_KEYS: [&str; 5] = [
@@ -2863,7 +2989,7 @@ impl DynPlugin for HostPlatformPlugin {
             platform.shell_file = shell_file;
             let execution = match &self.execution {
                 Some(key) => ctx.require_at(key)?,
-                None => Arc::new(ExecutionSettings::fixed(Switches::default())),
+                None => Arc::new(ExecutionSettings::fixed(Switches::unsandboxed())),
             };
             platform.execution = Some(execution);
             let toolchain = match &self.toolchain {
@@ -4807,11 +4933,17 @@ pub(crate) mod shell {
     }
 
     impl HostPlatform {
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "explicit shell launch inputs avoid a single-use parameter struct"
+        )]
         pub(super) async fn start_shell(
             &self,
             id: &str,
             cwd: &Path,
             roots: &[PathBuf],
+            grant_read_paths: &[PathBuf],
+            grant_write_paths: &[PathBuf],
             directory: &Path,
             size: PtySize,
         ) -> Result<(Arc<ShellTask>, ExecShellRuntime), ProcessSpecError> {
@@ -4877,7 +5009,13 @@ pub(crate) mod shell {
                 env,
             };
             let (spec, temporary, _) = self
-                .prepare_isolated_process(spec, roots, Some(directory))
+                .prepare_isolated_process(
+                    spec,
+                    roots,
+                    Some(directory),
+                    grant_read_paths,
+                    grant_write_paths,
+                )
                 .await?;
             let (shell, record, mut file) = {
                 let mut commands = self.commands.lock().unwrap();
@@ -5792,6 +5930,7 @@ mod tests {
         facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
             sandbox: true,
             network: false,
+            strict: false,
             env: Vec::new(),
         })));
         facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
@@ -5804,7 +5943,7 @@ mod tests {
             .await
             .unwrap();
         let (spec, temporary, _) = platform
-            .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None)
+            .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None, &[], &[])
             .await
             .unwrap();
         let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();

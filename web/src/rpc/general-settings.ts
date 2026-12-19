@@ -74,6 +74,19 @@ export function readRules(value: unknown): RulesView {
     return { command: string(rule.command), match: choice(rule.match, ["exact", "prefix"]), decision: choice(rule.decision, ["allow", "deny"]) }
   }) }
 }
+export type WorkspaceGrant = { workspaceRoot: string; path: string; kind: "file" | "dir"; mode: "read" | "write" }
+export function readWorkspaceGrants(value: unknown): WorkspaceGrant[] {
+  const source = object(value)
+  return array(source.grants, (item) => {
+    const grant = object(item)
+    return {
+      workspaceRoot: string(grant.workspaceRoot),
+      path: string(grant.path),
+      kind: choice(grant.kind, ["file", "dir"]),
+      mode: choice(grant.mode, ["read", "write"]),
+    }
+  })
+}
 export function readRevision(value: unknown): string { return string(object(value).revision) }
 
 export type SkillEntry = { id: string; name: string; description: string; filePath: string; allowedTools: string[]; enabled: boolean; shadowedBy: string | undefined; userInvocable: boolean }
@@ -310,7 +323,7 @@ export function buildIsolationDocument(
   reset: boolean,
 ): { sandbox: boolean; network: boolean; env?: string[] } {
   const document: { sandbox: boolean; network: boolean; env?: string[] } = reset
-    ? { sandbox: false, network: false }
+    ? { sandbox: true, network: true }
     : { sandbox: isolation.sandbox, network: isolation.network }
   if (execution.env && execution.env.length > 0) {
     document.env = execution.env

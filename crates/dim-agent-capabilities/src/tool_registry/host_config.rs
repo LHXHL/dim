@@ -176,6 +176,7 @@ impl Snapshot {
             let leader = config.collaboration_role == dim_agent_runtime::CollaborationRole::Leader;
             tools.retain(|name| match name.as_str() {
                 "ask_user"
+                | "request_resource_access"
                 | "schedule"
                 | "loop"
                 | "member_approval_allow"

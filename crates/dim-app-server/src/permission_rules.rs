@@ -1,19 +1,25 @@
 use crate::{
     methods::ManagementMethods,
-    protocol::Empty,
+    protocol::{Empty, canonical_cwd},
     settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
+    storage::SessionStore,
 };
 use dim_agent_capabilities::{
     host::{HostError, HostFuture},
+    host_platform::HostPlatform,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     permission::{PermissionRules, ReadCommandRules},
+    session_grants::resolve_grant_path,
 };
 use dim_agent_runtime::{AgentBuilder, Names};
-use dim_agent_types::{COMMAND_SEPARATORS, CommandRule};
+use dim_agent_types::{
+    COMMAND_SEPARATORS, CommandRule,
+    grant::{GrantKind, GrantMode, WorkspaceGrant},
+};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -116,6 +122,31 @@ struct RulesView {
 struct Revision {
     revision: String,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListWorkspaceGrants {
+    #[serde(default)]
+    workspace_root: Option<String>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceGrantsView {
+    grants: Vec<WorkspaceGrant>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AddWorkspaceGrant {
+    workspace_root: String,
+    path: String,
+    kind: GrantKind,
+    mode: GrantMode,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RemoveWorkspaceGrant {
+    workspace_root: String,
+    path: String,
+}
 
 fn error(error: SettingsError) -> RpcError {
     let kind = match &error {
@@ -127,15 +158,65 @@ fn error(error: SettingsError) -> RpcError {
     RpcError::app(-32000, kind, error.to_string())
 }
 
+fn workspace_grant_error(error: dim_agent_runtime::AgentError) -> RpcError {
+    RpcError::app(-32000, "workspace_grants_failed", error.to_string())
+}
+
+async fn resolve_workspace_root_relaxed(raw: String) -> Result<PathBuf, RpcError> {
+    let path = PathBuf::from(&raw);
+    if !path.is_absolute() {
+        return Err(RpcError::invalid(
+            "workspaceRoot must be an absolute directory",
+        ));
+    }
+    tokio::task::spawn_blocking(move || {
+        dim_agent_capabilities::workspace_tools::files::canonical_prefix(path.clone())
+            .unwrap_or(path)
+    })
+    .await
+    .map_err(|error| {
+        RpcError::app(
+            -32000,
+            "workspace_grants_failed",
+            format!("workspace root task failed: {error}"),
+        )
+    })
+}
+
+async fn resolve_workspace_grant_target(
+    workspace_root: &std::path::Path,
+    path: String,
+) -> Result<PathBuf, RpcError> {
+    let root = workspace_root.to_path_buf();
+    tokio::task::spawn_blocking(move || resolve_grant_path(&root, &path))
+        .await
+        .map_err(|error| {
+            RpcError::app(
+                -32000,
+                "workspace_grants_failed",
+                format!("grant path task failed: {error}"),
+            )
+        })?
+        .map_err(RpcError::invalid)
+}
+
 pub struct PermissionRulesPlugin {
     settings: Key<Settings>,
     methods: Key<ManagementMethods>,
+    store: Option<Key<SessionStore>>,
+    platform: Option<Key<HostPlatform>>,
 }
 impl PermissionRulesPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
+        Self::with_workspace_grants(names, false)
+    }
+
+    pub fn with_workspace_grants(names: &Names<'_>, workspace_grants: bool) -> rutis::Result<Self> {
         Ok(Self {
             settings: names.key()?,
             methods: names.key()?,
+            store: workspace_grants.then(|| names.key()).transpose()?,
+            platform: workspace_grants.then(|| names.key()).transpose()?,
         })
     }
 }
@@ -144,7 +225,14 @@ impl DynPlugin for PermissionRulesPlugin {
         "PermissionRules"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.settings.erase(), self.methods.erase()]
+        let mut keys = vec![self.settings.erase(), self.methods.erase()];
+        if let Some(store) = &self.store {
+            keys.push(store.erase());
+        }
+        if let Some(platform) = &self.platform {
+            keys.push(platform.erase());
+        }
+        keys
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
@@ -210,6 +298,93 @@ impl DynPlugin for PermissionRulesPlugin {
                     })
                 }),
             )?;
+            if let (Some(store_key), Some(platform_key)) = (&self.store, &self.platform) {
+                let store = ctx.require_at(store_key)?;
+                let platform = ctx.require_at(platform_key)?;
+                ManagementMethods::register_handler(
+                    &methods,
+                    ctx,
+                    "workspace.grants",
+                    [
+                        ("workspace.grants.list", false),
+                        ("workspace.grants.add", true),
+                        ("workspace.grants.remove", true),
+                    ]
+                    .into_iter()
+                    .map(|(name, writes)| MethodDecl::new(name, writes, Interruption::Report))
+                    .collect(),
+                    Arc::new(move |call, _, _| {
+                        let MethodCall {
+                            method,
+                            params: value,
+                            ..
+                        } = call;
+                        let store = store.clone();
+                        let platform = platform.clone();
+                        Box::pin(async move {
+                            match method.as_str() {
+                                "workspace.grants.list" => {
+                                    let p: ListWorkspaceGrants = params(value)?;
+                                    let root = match p.workspace_root {
+                                        Some(raw) => {
+                                            Some(resolve_workspace_root_relaxed(raw).await?)
+                                        }
+                                        None => None,
+                                    };
+                                    let grants = store
+                                        .workspace_grants(root)
+                                        .await
+                                        .map_err(workspace_grant_error)?;
+                                    reply(WorkspaceGrantsView { grants })
+                                }
+                                "workspace.grants.add" => {
+                                    let p: AddWorkspaceGrant = params(value)?;
+                                    let workspace_root = canonical_cwd(&p.workspace_root).await?;
+                                    let path =
+                                        resolve_workspace_grant_target(&workspace_root, p.path)
+                                            .await?;
+                                    if p.mode == GrantMode::Write {
+                                        let info = platform.info().await.map_err(|error| {
+                                            RpcError::app(
+                                                -32000,
+                                                "workspace_grants_failed",
+                                                error.to_string(),
+                                            )
+                                        })?;
+                                        if dim_agent_capabilities::host_platform::is_protected_product_home_grant_write(
+                                            &info.protected_product_homes,
+                                            &path,
+                                        ) {
+                                            return Err(RpcError::invalid(
+                                                "Write grants cannot target Dim's product home directory",
+                                            ));
+                                        }
+                                    }
+                                    store
+                                        .add_workspace_grant(workspace_root, path, p.kind, p.mode)
+                                        .await
+                                        .map_err(workspace_grant_error)?;
+                                    reply(Empty {})
+                                }
+                                "workspace.grants.remove" => {
+                                    let p: RemoveWorkspaceGrant = params(value)?;
+                                    let workspace_root =
+                                        resolve_workspace_root_relaxed(p.workspace_root).await?;
+                                    let path =
+                                        resolve_workspace_grant_target(&workspace_root, p.path)
+                                            .await?;
+                                    store
+                                        .remove_workspace_grant(workspace_root, path)
+                                        .await
+                                        .map_err(workspace_grant_error)?;
+                                    reply(Empty {})
+                                }
+                                _ => unreachable!("registered workspace grants method"),
+                            }
+                        })
+                    }),
+                )?;
+            }
             Ok(Effect::Done)
         })
     }

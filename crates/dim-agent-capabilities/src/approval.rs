@@ -4,6 +4,7 @@ use crate::{
     permission::{AdmitDecisionRequest, Decision, DecisionError, Permission, PermissionState},
     session_broadcast::AttentionSource,
     tool_registry::McpBindingOwner,
+    workspace_tools::is_human_required_tool,
 };
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison, QueryFilter,
@@ -109,6 +110,8 @@ pub enum AdmitError {
 pub struct DecideRequest {
     pub approval_id: String,
     pub decision: ApprovalDecision,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
 }
 
 impl DecideRequest {
@@ -116,6 +119,15 @@ impl DecideRequest {
         Self {
             approval_id: approval_id.into(),
             decision,
+            delegated: false,
+        }
+    }
+
+    pub fn delegated(approval_id: impl Into<String>, decision: ApprovalDecision) -> Self {
+        Self {
+            approval_id: approval_id.into(),
+            decision,
+            delegated: true,
         }
     }
 }
@@ -127,6 +139,8 @@ pub enum DecideError {
     Unknown,
     #[error("Approval was cancelled")]
     Cancelled,
+    #[error("Approval requires a direct human decision")]
+    HumanRequired,
     #[error("branch is closed")]
     Closed,
 }
@@ -144,6 +158,7 @@ struct Pending {
     sequence: u64,
     started_at: u64,
     request: ApprovalRequestData,
+    human_required: bool,
     cancel: CancellationToken,
     response: oneshot::Sender<Option<ApprovalDecision>>,
 }
@@ -193,12 +208,15 @@ impl Approval {
             if inner.closed {
                 return Err(DecideError::Closed);
             }
-            if !inner
+            let Some(item) = inner
                 .pending
                 .iter()
-                .any(|item| item.request.approval_id == request.approval_id)
-            {
+                .find(|item| item.request.approval_id == request.approval_id)
+            else {
                 return Err(DecideError::Unknown);
+            };
+            if item.human_required && request.delegated {
+                return Err(DecideError::HumanRequired);
             }
         }
         let (waiter, result) = oneshot::channel();
@@ -299,6 +317,7 @@ impl Approval {
             });
         }
         let checked = call.clone();
+        let human_required = is_human_required_tool(&call.name);
         let tool = ApprovalToolIdentity {
             meta: ApprovalToolMeta {
                 name: call.name.clone(),
@@ -339,6 +358,7 @@ impl Approval {
                     sequence: event.sequence,
                     started_at: event.create_at,
                     request: data.clone(),
+                    human_required,
                     cancel: cancel.clone(),
                     response,
                 });
@@ -416,7 +436,7 @@ impl Approval {
                         _ if cancel.is_cancelled() => Err(AdmitError::Cancelled {
                             reason: CANCELLED.into(),
                         }),
-                        Decision::Allow if !admission.advisor_approval => Ok(()),
+                        Decision::Allow if !admission.advisor_approval && !human_required => Ok(()),
                         Decision::Allow | Decision::Ask { .. } => continue,
                         Decision::Deny { reason } => Err(AdmitError::Denied { reason }),
                     };

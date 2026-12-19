@@ -45,6 +45,9 @@ const TABLES: &[Table] = &[
         session_id: String, repository: String, root: String, subtree: String, source_cwd: Option<String>),
     table!(session_grants, "session_id,path",
         session_id: String, path: String, kind: String, mode: String),
+    table!(workspace_grants, "workspace_root,path",
+        workspace_root: String, path: String, kind: String, mode: String,
+        created_at_ms: i64, last_used_ms: Option<i64>),
     table!(session_files, "file_id", file_id: String, node: Option<String>, writer: Option<String>),
     table!(session_file_owners, "session_id,file_id", session_id: String, file_id: String),
     table!(session_output_owners, "session_id,path", session_id: String, path: String),
@@ -54,6 +57,17 @@ const TABLES: &[Table] = &[
 ];
 const CATALOG: Table = table!(session_catalog, "session_id",
     session_id: String, updated_at_ms: i64, preview: Option<String> => String::into_bytes, cwd: String);
+
+fn sqlite_table_exists(connection: &Connection, table: &str) -> Result<bool> {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)
+        .map_err(error)
+}
 
 fn fingerprint(connection: &mut Connection) -> Result<String> {
     let mut hash = Sha256::new();
@@ -70,6 +84,9 @@ fn fingerprint(connection: &mut Connection) -> Result<String> {
     for (table, key) in records.chain(timelines) {
         hash.update([0xfc]);
         hash.update(table.as_bytes());
+        if table == "workspace_grants" && !sqlite_table_exists(connection, table)? {
+            continue;
+        }
         let mut query = connection
             .prepare(&format!("SELECT * FROM {table} ORDER BY {key}"))
             .map_err(error)?;
@@ -107,6 +124,14 @@ async fn copy_table(
     tx: &Transaction<'_>,
     table: &'static Table,
 ) -> Result<()> {
+    if table.name == "workspace_grants" {
+        let exists = db
+            .run_read(|connection| sqlite_table_exists(connection, "workspace_grants"))
+            .await?;
+        if !exists {
+            return Ok(());
+        }
+    }
     let columns = table.columns.join(",");
     let derived = if table.name == "agent_sessions" {
         ", coalesce(CASE WHEN json_valid(config) THEN json_extract(config,'$.collaborationRole')='member' END,0) AS is_member"

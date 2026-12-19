@@ -168,6 +168,10 @@ impl CollaborationSession {
     }
 
     fn forward_approval(self: &Arc<Self>, branch_id: &str, request: &ApprovalRequestData) {
+        if dim_agent_capabilities::workspace_tools::is_human_required_tool(&request.call.name) {
+            self.deny(branch_id, &request.approval_id);
+            return;
+        }
         {
             let state = self.state.lock().unwrap();
             let Some(branch) = state
@@ -782,6 +786,9 @@ impl ToolHandler for DecisionTool {
                     if matches!(code.as_deref(), Some("unknown" | "cancelled")) =>
                 {
                     "not_pending"
+                }
+                Err(RouteError::Owner { code, .. }) if code.as_deref() == Some("humanRequired") => {
+                    "human_required"
                 }
                 Err(_) => "unavailable",
             };

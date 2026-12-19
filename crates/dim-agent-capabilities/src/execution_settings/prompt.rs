@@ -34,21 +34,23 @@ pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error>
     })
 }
 
-fn body(settings: &Switches) -> String {
-    if settings.sandbox {
+fn body(settings: &Switches, available: bool) -> String {
+    if !settings.sandbox {
+        "Execution sandbox: off. New processes run with the host's normal access.".into()
+    } else if !available {
+        "Execution sandbox: unavailable on this host (running with permission and filtered environment).".into()
+    } else {
         format!(
-            "Execution sandbox: on; network: {}. New processes only; a running shell keeps its original boundary.",
+            "Execution sandbox: on (workspace-write isolation with protected credential paths); network: {}. New processes only; a running shell keeps its original boundary until refreshed on grant changes.",
             if settings.network { "on" } else { "off" }
         )
-    } else {
-        "Execution sandbox: off. New processes run with the host's normal access.".into()
     }
 }
 
-fn snapshot(settings: &Switches) -> String {
+fn snapshot(settings: &Switches, available: bool) -> String {
     format!(
         "<dim-state source=\"{SNAPSHOT_SOURCE}\">{}</dim-state>",
-        body(settings)
+        body(settings, available)
     )
 }
 
@@ -210,6 +212,7 @@ impl DynPlugin for SettingsTool {
 
 struct SettingsSnapshotBranch {
     host: Key<ExecutionSettings>,
+    platform: Key<crate::host_platform::HostPlatform>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,
     opening: Key<BranchOpening>,
@@ -219,6 +222,7 @@ impl SettingsSnapshotBranch {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             host: names.key()?,
+            platform: names.key()?,
             timeline: names.key()?,
             phase: names.key()?,
             opening: Key::of().instance(names.instance(BRANCH_GROUP)?),
@@ -242,6 +246,12 @@ impl DynPlugin for SettingsSnapshotBranch {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let host = ctx.require_at(&self.host)?;
+            let available = ctx.get_at(&self.platform).is_none_or(|platform| {
+                matches!(
+                    platform.sandbox_backend(),
+                    crate::host_platform::SandboxBackend::Available
+                )
+            });
             let timeline = ctx.require_at(&self.timeline)?;
             let phase = ctx.require_at(&self.phase)?;
             let opening = ctx.require_at(&self.opening)?;
@@ -278,7 +288,7 @@ impl DynPlugin for SettingsSnapshotBranch {
                             tokio::time::timeout(bound, host.read(cancelled_on(&lifecycle))).await;
                         match read {
                             Ok(Ok(settings)) => {
-                                let current = snapshot(&settings);
+                                let current = snapshot(&settings, available);
                                 if lifecycle.is_cancelled() {
                                     return Ok(());
                                 }
@@ -329,7 +339,7 @@ impl DynPlugin for SettingsSnapshotBranch {
                         };
                         match read {
                             Ok(settings) => {
-                                let current = snapshot(&settings);
+                                let current = snapshot(&settings, available);
                                 if last.as_deref() == Some(current.as_str()) {
                                     pending = false;
                                 } else if lifecycle.is_cancelled()
@@ -394,6 +404,7 @@ mod tests {
             host: Arc::new(ExecutionSettings::fixed(Switches {
                 sandbox: true,
                 network: false,
+                strict: false,
                 env: Vec::new(),
             })),
         }

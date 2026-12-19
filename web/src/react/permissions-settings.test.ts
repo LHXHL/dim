@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { buildIsolationDocument, readExecutionSettings } from "../rpc/general-settings"
+import { buildIsolationDocument, readExecutionSettings, readWorkspaceGrants } from "../rpc/general-settings"
 
 describe("permissions settings isolation", () => {
   it("preserves execution.env across save and reset", () => {
@@ -22,10 +22,10 @@ describe("permissions settings isolation", () => {
     })
 
     expect(
-      buildIsolationDocument(execution, { sandbox: true, network: true }, true),
+      buildIsolationDocument(execution, { sandbox: false, network: false }, true),
     ).toEqual({
-      sandbox: false,
-      network: false,
+      sandbox: true,
+      network: true,
       env: ["DIM_OPTIN_VAR", "SECOND_OPTIN_VAR"],
     })
   })
@@ -39,5 +39,15 @@ describe("permissions settings isolation", () => {
     expect(
       buildIsolationDocument(execution, { sandbox: true, network: false }, false),
     ).toEqual({ sandbox: true, network: false })
+  })
+
+  it("reads workspace grants list replies", () => {
+    expect(readWorkspaceGrants({
+      grants: [
+        { workspaceRoot: "/work/repo", path: "/data/cache", kind: "dir", mode: "write" },
+      ],
+    })).toEqual([
+      { workspaceRoot: "/work/repo", path: "/data/cache", kind: "dir", mode: "write" },
+    ])
   })
 })

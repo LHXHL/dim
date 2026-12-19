@@ -6,7 +6,7 @@ use crate::storage::{WorktreeDirectory, WorktreeDirectoryRecord, WorktreeOrigin,
 use dim_agent_runtime::{AgentError, Result, SessionConfig};
 use dim_agent_types::{
     ROOT_BRANCH_ID,
-    grant::{GrantKind, GrantMode, SessionGrant},
+    grant::{GrantKind, GrantMode, SessionGrant, WorkspaceGrant},
 };
 use std::{
     path::{Path, PathBuf},
@@ -309,6 +309,83 @@ impl PostgresStorage {
                     GrantKind::Dir
                 },
                 mode: if r.get::<_, &str>(2) == "write" {
+                    GrantMode::Write
+                } else {
+                    GrantMode::Read
+                },
+            })
+            .collect())
+    }
+
+    pub(in crate::storage) async fn add_workspace_grant(
+        &self,
+        workspace_root: &str,
+        path: &str,
+        kind: &str,
+        mode: &str,
+    ) -> Result<()> {
+        let now = now_ms()?;
+        self.client()
+            .await?
+            .execute(
+                "INSERT INTO workspace_grants(workspace_root, path, kind, mode, created_at_ms) VALUES ($1,$2,$3,$4,$5)
+             ON CONFLICT(workspace_root, path) DO UPDATE SET kind=excluded.kind,
+             mode=CASE WHEN workspace_grants.mode='write' THEN 'write' ELSE excluded.mode END",
+                &[&workspace_root, &path, &kind, &mode, &now],
+            )
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(in crate::storage) async fn remove_workspace_grant(
+        &self,
+        workspace_root: &str,
+        path: &str,
+    ) -> Result<()> {
+        self.client()
+            .await?
+            .execute(
+                "DELETE FROM workspace_grants WHERE workspace_root=$1 AND path=$2",
+                &[&workspace_root, &path],
+            )
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(in crate::storage) async fn workspace_grants(
+        &self,
+        workspace_root: Option<&str>,
+    ) -> Result<Vec<WorkspaceGrant>> {
+        let client = self.client().await?;
+        let rows = match workspace_root {
+            Some(root) => client
+                .query(
+                    "SELECT workspace_root,path,kind,mode FROM workspace_grants WHERE workspace_root=$1 ORDER BY workspace_root,path",
+                    &[&root],
+                )
+                .await
+                .map_err(db_error)?,
+            None => client
+                .query(
+                    "SELECT workspace_root,path,kind,mode FROM workspace_grants ORDER BY workspace_root,path",
+                    &[],
+                )
+                .await
+                .map_err(db_error)?,
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| WorkspaceGrant {
+                workspace_root: PathBuf::from(r.get::<_, String>(0)),
+                path: PathBuf::from(r.get::<_, String>(1)),
+                kind: if r.get::<_, &str>(2) == "file" {
+                    GrantKind::File
+                } else {
+                    GrantKind::Dir
+                },
+                mode: if r.get::<_, &str>(3) == "write" {
                     GrantMode::Write
                 } else {
                     GrantMode::Read

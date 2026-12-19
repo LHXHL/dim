@@ -1,5 +1,3 @@
-#[cfg(target_os = "macos")]
-use super::ENVIRONMENT;
 use super::{
     HostPlatform, Isolation, ProcessSpec, ProcessSpecError, SystemServices, TemporaryDirectory,
 };
@@ -60,23 +58,133 @@ pub(super) async fn roots(
     Ok((directories, regular))
 }
 
-pub(super) fn validate_overlap(
-    read_only: &[(PathBuf, PathBuf)],
-    read_only_files: &[(PathBuf, PathBuf)],
-    writable: &[(PathBuf, PathBuf)],
-) -> Result<(), String> {
-    if read_only
-        .iter()
-        .chain(read_only_files)
-        .any(|(read_path, read)| {
-            writable.iter().any(|(write_path, write)| {
-                read.starts_with(write) || read_path.starts_with(write_path)
-            })
-        })
-    {
-        return Err("A read-only isolation root cannot equal or be inside a writable root".into());
+async fn existing_roots(paths: &[PathBuf]) -> (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, PathBuf)>) {
+    let mut directories = Vec::new();
+    let mut regular = Vec::new();
+    for path in paths {
+        if !path.is_absolute() {
+            continue;
+        }
+        let Ok(canonical) = tokio::fs::canonicalize(path).await else {
+            continue;
+        };
+        let Ok(metadata) = tokio::fs::metadata(&canonical).await else {
+            continue;
+        };
+        let entry = (path.clone(), canonical);
+        if metadata.is_dir() {
+            if !directories.contains(&entry) {
+                directories.push(entry);
+            }
+        } else if metadata.is_file() && !regular.contains(&entry) {
+            regular.push(entry);
+        }
     }
-    Ok(())
+    directories.sort_by_key(|(path, _)| path.components().count());
+    (directories, regular)
+}
+
+struct SensitiveDenylist {
+    dirs: Vec<PathBuf>,
+    files: Vec<PathBuf>,
+}
+
+async fn compact_sensitive_denylist(
+    platform: &HostPlatform,
+    env: &[(OsString, OsString)],
+    workspaces: &[(PathBuf, PathBuf)],
+) -> SensitiveDenylist {
+    let home = super::env_var(env, "HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| platform.home.clone());
+    let xdg_config = super::env_var(env, "XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+
+    let product_homes = super::protected_product_homes(platform);
+    let mut candidate_dirs: Vec<PathBuf> = product_homes.clone();
+    for rel in [".ssh", ".aws", ".gnupg", ".kube"] {
+        candidate_dirs.push(home.join(rel));
+    }
+    candidate_dirs.push(xdg_config.join("gh"));
+    candidate_dirs.push(home.join(".config").join("gh"));
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_support = home.join("Library").join("Application Support");
+        candidate_dirs.push(home.join("Library").join("Keychains"));
+        candidate_dirs.push(home.join("Library").join("Safari"));
+        for rel in [
+            "Google/Chrome",
+            "Chromium",
+            "BraveSoftware",
+            "Arc",
+            "Firefox",
+        ] {
+            candidate_dirs.push(app_support.join(rel));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        candidate_dirs.push(home.join(".local").join("share").join("keyrings"));
+        candidate_dirs.push(home.join(".mozilla").join("firefox"));
+        for rel in ["google-chrome", "chromium", "BraveSoftware"] {
+            candidate_dirs.push(xdg_config.join(rel));
+        }
+    }
+
+    let candidate_files = vec![
+        home.join(".netrc"),
+        home.join(".git-credentials"),
+        home.join(".npmrc"),
+        home.join(".cargo").join("credentials.toml"),
+        home.join(".cargo").join("credentials"),
+        home.join(".pypirc"),
+    ];
+
+    let is_workspace_exact = |candidate: &Path| {
+        workspaces
+            .iter()
+            .any(|(dest, src)| dest == candidate || src == candidate)
+    };
+    let is_product_home = |candidate: &Path| product_homes.iter().any(|home| home == candidate);
+
+    let mut dirs = Vec::new();
+    for path in candidate_dirs {
+        if !path.is_absolute() {
+            continue;
+        }
+        let canonical = tokio::fs::canonicalize(&path).await.ok();
+        let targets = std::iter::once(path).chain(canonical);
+        for target in targets {
+            if !is_product_home(&target) && is_workspace_exact(&target) {
+                continue;
+            }
+            if !dirs.contains(&target) {
+                dirs.push(target);
+            }
+        }
+    }
+    dirs.sort_by_key(|path| path.components().count());
+
+    let mut files = Vec::new();
+    for path in candidate_files {
+        if !path.is_absolute() {
+            continue;
+        }
+        let canonical = tokio::fs::canonicalize(&path).await.ok();
+        for target in std::iter::once(path).chain(canonical) {
+            if !files.contains(&target) {
+                files.push(target);
+            }
+        }
+    }
+
+    SensitiveDenylist { dirs, files }
 }
 
 impl HostPlatform {
@@ -85,6 +193,8 @@ impl HostPlatform {
         mut spec: ProcessSpec,
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
+        grant_read_paths: &[PathBuf],
+        grant_write_paths: &[PathBuf],
     ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
     {
         let invalid = |reason| ProcessSpecError {
@@ -95,52 +205,75 @@ impl HostPlatform {
         if !settings.sandbox {
             return Ok((spec, None, None));
         }
-        let mut read_only_paths = baseline_read_paths(self, &spec.env)
-            .await
-            .map_err(invalid)?;
-        read_only_paths.extend(toolchain_roots(self));
-        read_only_paths.sort();
-        read_only_paths.dedup();
-        #[cfg(target_os = "macos")]
-        let default_files = git_configuration(ENVIRONMENT, &spec.env).await;
         #[cfg(not(target_os = "macos"))]
-        let default_files = Vec::new();
-        let (read_only, mut read_only_files) =
-            roots(read_only_paths, true).await.map_err(invalid)?;
-        let writable_paths: Vec<PathBuf> = workspaces
+        if bubblewrap(&self.env).is_none() {
+            if settings.strict {
+                return Err(ProcessSpecError {
+                    code: "isolation_unavailable",
+                    reason: BWRAP_UNAVAILABLE.into(),
+                });
+            }
+            spec.env
+                .retain(|(name, value)| super::is_agent_allowed_env(name, value, &settings.env));
+            return Ok((spec, None, None));
+        }
+
+        let writable_base: Vec<PathBuf> = workspaces
             .iter()
             .map(PathBuf::as_path)
             .chain(output_dir)
             .map(Path::to_path_buf)
             .collect();
-        let (mut writable, _) = roots(writable_paths, false).await.map_err(invalid)?;
-        validate_overlap(&read_only, &read_only_files, &writable).map_err(invalid)?;
-        read_only_files.extend(default_files);
+        let (mut writable_dirs, _) = roots(writable_base, false).await.map_err(invalid)?;
+
+        let safe_write_grants: Vec<PathBuf> = grant_write_paths
+            .iter()
+            .filter(|path| !super::is_platform_protected_product_home_grant_write(self, path))
+            .cloned()
+            .collect();
+        let (grant_w_dirs, writable_files) = existing_roots(&safe_write_grants).await;
+        for entry in grant_w_dirs {
+            if !writable_dirs.contains(&entry) {
+                writable_dirs.push(entry);
+            }
+        }
+        writable_dirs.sort_by_key(|(path, _)| path.components().count());
+
+        let mut exempt_read_candidates = toolchain_roots(self);
+        exempt_read_candidates.extend(grant_read_paths.iter().cloned());
+        let (read_only_dirs, read_only_files) = existing_roots(&exempt_read_candidates).await;
+
+        let sensitive = compact_sensitive_denylist(self, &spec.env, &writable_dirs).await;
+
         let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
-        let temporary = temporary_directory(&name).await.map_err(|error| ProcessSpecError {
-            code: "isolation_unavailable",
-            reason: format!(
-                "Isolated temporary directory: {error}; select Off in /settings > Process isolation"
-            ),
-        })?;
+        let temporary = temporary_directory(&name, cfg!(not(target_os = "macos")))
+            .await
+            .map_err(|error| ProcessSpecError {
+                code: "isolation_unavailable",
+                reason: format!(
+                    "Isolated temporary directory: {error}; select Off in /settings > Process isolation"
+                ),
+            })?;
         #[cfg(target_os = "macos")]
-        let destination = temporary.0.clone();
+        let destination = temporary.path.clone();
         #[cfg(not(target_os = "macos"))]
-        let destination = Path::new("/").join(name);
-        writable.push((destination.clone(), temporary.0.clone()));
+        let destination = Path::new("/tmp").join(name);
+        writable_dirs.push((destination.clone(), temporary.path.clone()));
         spec.env.retain(|(name, value)| {
             name != "TMPDIR" && super::is_agent_allowed_env(name, value, &settings.env)
         });
         spec.env
             .push(("TMPDIR".into(), destination.into_os_string()));
-        let spec = prepare(
+        let spec = prepare_model_a(
             self,
             spec,
-            &read_only,
+            &sensitive,
+            &read_only_dirs,
             &read_only_files,
-            &writable,
+            &writable_dirs,
+            &writable_files,
             settings.network,
-            SystemServices::None,
+            temporary.stubs.as_deref(),
         )?;
         Ok((spec, Some(temporary), Some(Isolation)))
     }
@@ -184,7 +317,7 @@ pub(super) async fn baseline_read_paths(
     }
     #[cfg(target_os = "macos")]
     {
-        let developer = received(ENVIRONMENT, env, "DEVELOPER_DIR")
+        let developer = received(super::ENVIRONMENT, env, "DEVELOPER_DIR")
             .unwrap_or_else(|| "/var/select/developer_dir".into());
         if developer.is_absolute()
             && tokio::fs::metadata(&developer)
@@ -209,42 +342,260 @@ fn received(environment: &[&str], env: &[(OsString, OsString)], name: &str) -> O
         .filter(|value| !value.as_os_str().is_empty())
 }
 
-#[cfg(target_os = "macos")]
-async fn git_configuration(
-    environment: &[&str],
-    env: &[(OsString, OsString)],
-) -> Vec<(PathBuf, PathBuf)> {
-    let home = received(environment, env, "HOME");
-    let config = received(environment, env, "XDG_CONFIG_HOME")
-        .or_else(|| home.as_ref().map(|home| home.join(".config")));
-    let mut files = Vec::new();
-    for path in home
-        .map(|home| home.join(".gitconfig"))
-        .into_iter()
-        .chain(config.into_iter().flat_map(|config| {
-            ["config", "ignore", "attributes"].map(|name| config.join("git").join(name))
-        }))
-        .filter(|path| path.is_absolute())
-    {
-        if let Ok(canonical) = tokio::fs::canonicalize(&path).await
-            && tokio::fs::metadata(&canonical)
-                .await
-                .is_ok_and(|metadata| metadata.is_file())
-        {
-            files.push((path, canonical));
-        }
-    }
-    files
-}
-
-async fn temporary_directory(name: &str) -> std::io::Result<TemporaryDirectory> {
+async fn temporary_directory(name: &str, with_stubs: bool) -> std::io::Result<TemporaryDirectory> {
+    use std::os::unix::fs::PermissionsExt;
     let parent = tokio::fs::canonicalize(std::env::temp_dir()).await?;
     let path = parent.join(name);
     tokio::fs::DirBuilder::new()
         .mode(0o700)
         .create(&path)
         .await?;
-    Ok(TemporaryDirectory(path))
+    let stubs = if with_stubs {
+        let dir = parent.join(format!("dim-stubs-{}", uuid::Uuid::new_v4().simple()));
+        tokio::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .await?;
+        let stub_dir = dir.join("d");
+        tokio::fs::DirBuilder::new()
+            .mode(0o000)
+            .create(&stub_dir)
+            .await?;
+        let stub_file = dir.join("f");
+        tokio::fs::write(&stub_file, b"").await?;
+        tokio::fs::set_permissions(&stub_file, std::fs::Permissions::from_mode(0o000)).await?;
+        Some(dir)
+    } else {
+        None
+    };
+    Ok(TemporaryDirectory { path, stubs })
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is a distinct Model A Seatbelt mount category"
+)]
+fn prepare_model_a(
+    _host: &HostPlatform,
+    mut spec: ProcessSpec,
+    sensitive: &SensitiveDenylist,
+    read_only: &[(PathBuf, PathBuf)],
+    read_only_files: &[(PathBuf, PathBuf)],
+    writable: &[(PathBuf, PathBuf)],
+    writable_files: &[(PathBuf, PathBuf)],
+    network: bool,
+    _stubs: Option<&Path>,
+) -> Result<ProcessSpec, ProcessSpecError> {
+    let mut profile = String::from(
+        "(version 1)(deny default)(allow process*)(allow sysctl-read)\
+         (allow file-read*)\
+         (allow file-write* (literal \"/dev/null\"))",
+    );
+    for command in [
+        libc::TIOCGETD,
+        libc::TIOCGETA,
+        libc::TIOCSETA,
+        libc::TIOCSETAW,
+        libc::TIOCSETAF,
+        libc::TIOCGWINSZ,
+        libc::TIOCSWINSZ,
+        libc::TIOCGPGRP,
+        libc::TIOCSPGRP,
+    ] {
+        profile.push_str(&format!(
+            "(allow file-ioctl (require-all (regex #\"^/dev/(ttys[0-9]+|tty)$\") (ioctl-command {command})))"
+        ));
+    }
+    let mut args: Vec<OsString> = Vec::new();
+    for (index, (path, filter)) in sensitive
+        .dirs
+        .iter()
+        .map(|path| (path, "subpath"))
+        .chain(sensitive.files.iter().map(|path| (path, "literal")))
+        .enumerate()
+    {
+        let name = format!("DENY_{index}");
+        let mut parameter = OsString::from(format!("{name}="));
+        parameter.push(path);
+        args.extend(["-D".into(), parameter]);
+        profile.push_str(&format!("(deny file-read* ({filter} (param \"{name}\")))"));
+    }
+    for (index, ((destination, source), write, filter)) in read_only
+        .iter()
+        .map(|root| (root, false, "subpath"))
+        .chain(read_only_files.iter().map(|file| (file, false, "literal")))
+        .chain(writable.iter().map(|root| (root, true, "subpath")))
+        .chain(writable_files.iter().map(|file| (file, true, "literal")))
+        .enumerate()
+    {
+        for (alias, path) in std::iter::once(source)
+            .chain((destination != source).then_some(destination))
+            .enumerate()
+        {
+            let name = format!("ROOT_{index}_{alias}");
+            let mut parameter = OsString::from(format!("{name}="));
+            parameter.push(path);
+            args.extend(["-D".into(), parameter]);
+            profile.push_str(&format!(
+                "(allow file-read-metadata (path-ancestors (param \"{name}\")))\
+                 (allow file-read* {}({filter} (param \"{name}\")))",
+                if write { "file-write* " } else { "" }
+            ));
+            if network && filter == "subpath" {
+                profile.push_str(&format!(
+                    "(allow network-outbound (remote unix-socket (subpath (param \"{name}\"))))"
+                ));
+                if write {
+                    profile.push_str(&format!(
+                        "(allow network-bind network-inbound (local unix-socket (subpath (param \"{name}\"))))"
+                    ));
+                }
+            }
+        }
+    }
+    if network {
+        profile.push_str(
+            "(allow network* (local ip) (remote ip))\
+             (allow file-read-metadata (literal \"/var\"))\
+             (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))",
+        );
+    }
+    args.extend([
+        "-p".into(),
+        profile.into(),
+        spec.executable.into_os_string(),
+    ]);
+    args.append(&mut spec.args);
+    spec.executable = "/usr/bin/sandbox-exec".into();
+    spec.args = args;
+    Ok(spec)
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each parameter is a distinct Model A bubblewrap mount category"
+)]
+fn prepare_model_a(
+    host: &HostPlatform,
+    mut spec: ProcessSpec,
+    sensitive: &SensitiveDenylist,
+    read_only: &[(PathBuf, PathBuf)],
+    read_only_files: &[(PathBuf, PathBuf)],
+    writable: &[(PathBuf, PathBuf)],
+    writable_files: &[(PathBuf, PathBuf)],
+    network: bool,
+    stubs: Option<&Path>,
+) -> Result<ProcessSpec, ProcessSpecError> {
+    let executable = bubblewrap(&host.env).ok_or_else(|| ProcessSpecError {
+        code: "isolation_unavailable",
+        reason: BWRAP_UNAVAILABLE.into(),
+    })?;
+    let stubs = stubs.ok_or_else(|| ProcessSpecError {
+        code: "isolation_unavailable",
+        reason: "Isolated mask stubs unavailable".into(),
+    })?;
+    let stub_dir = stubs.join("d");
+    let stub_file = stubs.join("f");
+    let mut args: Vec<OsString> = [
+        "--unshare-user",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    if !network {
+        args.push("--unshare-net".into());
+    }
+    args.extend([
+        "--ro-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+    ]);
+
+    let exempted: Vec<&Path> = read_only
+        .iter()
+        .chain(read_only_files)
+        .chain(writable)
+        .chain(writable_files)
+        .flat_map(|(dest, src)| [dest.as_path(), src.as_path()])
+        .collect();
+
+    let mut remount_ro_ancestors = Vec::new();
+    for dir in &sensitive.dirs {
+        let Ok(meta) = std::fs::metadata(dir) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if exempted.iter().any(|path| *path == dir.as_path()) {
+            continue;
+        }
+        let has_descendant = exempted
+            .iter()
+            .any(|path| *path != dir.as_path() && path.starts_with(dir));
+        if has_descendant {
+            args.extend(["--tmpfs".into(), dir.as_os_str().into()]);
+            remount_ro_ancestors.push(dir.clone());
+        } else {
+            args.extend([
+                "--ro-bind".into(),
+                stub_dir.as_os_str().into(),
+                dir.as_os_str().into(),
+            ]);
+        }
+    }
+    for file in &sensitive.files {
+        let Ok(meta) = std::fs::metadata(file) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if exempted.iter().any(|path| *path == file.as_path()) {
+            continue;
+        }
+        args.extend([
+            "--ro-bind".into(),
+            stub_file.as_os_str().into(),
+            file.as_os_str().into(),
+        ]);
+    }
+
+    args.extend(binds(read_only, read_only_files, writable));
+    for (destination, source) in writable_files {
+        args.extend([
+            "--bind".into(),
+            source.as_os_str().into(),
+            destination.as_os_str().into(),
+        ]);
+    }
+    for ancestor in remount_ro_ancestors {
+        args.extend(["--remount-ro".into(), ancestor.into_os_string()]);
+    }
+    args.extend([
+        "--chdir".into(),
+        spec.cwd.as_os_str().into(),
+        "--".into(),
+        spec.executable.into_os_string(),
+    ]);
+    args.append(&mut spec.args);
+    spec.executable = executable;
+    spec.args = args;
+    Ok(spec)
 }
 
 #[cfg(target_os = "macos")]

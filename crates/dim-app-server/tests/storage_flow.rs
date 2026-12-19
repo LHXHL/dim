@@ -513,6 +513,10 @@ const V57_ADDITIONS: &[&str] = &[
 ];
 const V64_ADDITIONS: &[&str] =
     &["CREATE INDEX timeline_member_nodes_by_session ON timeline_member_nodes(session_id)"];
+const V66_ADDITIONS: &[&str] = &[
+    "CREATE TABLE workspace_grants (workspace_root TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), created_at_ms INTEGER NOT NULL, last_used_ms INTEGER, PRIMARY KEY (workspace_root, path))",
+    "CREATE INDEX workspace_grants_by_workspace ON workspace_grants (workspace_root)",
+];
 
 fn drop_v55(connection: &Connection) {
     connection
@@ -787,6 +791,7 @@ fn downgrade_v62_to_v61(connection: &Connection) {
     connection
         .execute_batch(
             "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS workspace_grants;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);
@@ -912,6 +917,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
         .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
         .chain(V64_ADDITIONS.iter().filter(|_| version >= 64))
+        .chain(V66_ADDITIONS.iter().filter(|_| version >= 66))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .filter(|sql| {
@@ -12294,7 +12300,8 @@ async fn sqlite_upgrades_format_64_to_65_as_pure_marker_and_persists_input_refer
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "DROP TABLE agent_store_format;
+            "DROP TABLE IF EXISTS workspace_grants;
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 64));
              INSERT INTO agent_store_format VALUES (64);",
         )

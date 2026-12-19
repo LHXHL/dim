@@ -1771,8 +1771,8 @@ async fn local_shell_queue_rejects_cwd_update_and_local_detach() {
         .and_then(|owner| owner.service::<ShellSession>())
         .expect("main branch ShellSession");
 
-    let started1 = home.0.join("started1");
-    let gate1 = home.0.join("gate1");
+    let started1 = workspace_a.join(".started1");
+    let gate1 = workspace_a.join(".gate1");
     let ran_in_b = workspace_b.join("ran-in-b");
     let shell_blocker1 = shell.clone();
     let started1_path = started1.clone();
@@ -1890,9 +1890,9 @@ async fn local_shell_queue_rejects_cwd_update_and_local_detach() {
         "approved command for workspace A must not execute in workspace B"
     );
 
-    let started2 = home.0.join("started2");
-    let gate2 = home.0.join("gate2");
-    let ran_detached = home.0.join("ran-detached");
+    let started2 = workspace_b.join(".started2");
+    let gate2 = workspace_b.join(".gate2");
+    let ran_detached = workspace_b.join("ran-detached");
     let shell_blocker2 = shell.clone();
     let started2_path = started2.clone();
     let gate2_path = gate2.clone();

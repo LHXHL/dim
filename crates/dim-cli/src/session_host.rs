@@ -3194,35 +3194,61 @@ impl Worker {
                         .await?;
                     return Ok(());
                 }
+                let is_resource_request = matching_approval.as_ref().is_some_and(|approval| {
+                    approval.tool_name
+                        == dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL
+                });
+                let mut grant_scope: Option<&'static str> = None;
                 if allow && let Some(grant) = grant {
-                    let envs_supported = self.client.offers("session.create.envs")
-                        || self
-                            .methods
-                            .iter()
-                            .any(|method| method == "session.env.get");
-                    let local_grant_allowed = matching_approval.as_ref().is_some_and(|approval| {
-                        crate::is_verified_local_approval(approval.env.as_deref(), envs_supported)
-                    });
-                    if local_grant_allowed {
-                        let result = self
-                            .client
-                            .rpc(
-                                "session.grants.add",
-                                json!({
-                                    "sessionId": self.session_id,
-                                    "path": grant.path,
-                                    "kind": grant.kind,
-                                    "mode": grant.mode,
-                                }),
-                            )
-                            .await;
-                        if let Err(error) = result {
-                            self.send(Update::Toast(format!("Grant not saved: {error}")));
-                        }
+                    if is_resource_request {
+                        grant_scope = Some(match grant.scope {
+                            crate::model::session::GrantScope::Session => "session",
+                            crate::model::session::GrantScope::Workspace => "workspace",
+                        });
                     } else {
-                        self.send(Update::Toast(
-                            "Session file grants apply only to local environment approvals.".into(),
-                        ));
+                        let envs_supported = self.client.offers("session.create.envs")
+                            || self
+                                .methods
+                                .iter()
+                                .any(|method| method == "session.env.get");
+                        let local_grant_allowed =
+                            matching_approval.as_ref().is_some_and(|approval| {
+                                crate::is_verified_local_approval(
+                                    approval.env.as_deref(),
+                                    envs_supported,
+                                )
+                            });
+                        if local_grant_allowed {
+                            match grant.scope {
+                                crate::model::session::GrantScope::Workspace => {
+                                    grant_scope = Some("workspace");
+                                }
+                                crate::model::session::GrantScope::Session => {
+                                    let result = self
+                                        .client
+                                        .rpc(
+                                            "session.grants.add",
+                                            json!({
+                                                "sessionId": self.session_id,
+                                                "path": grant.path,
+                                                "kind": grant.kind,
+                                                "mode": grant.mode,
+                                            }),
+                                        )
+                                        .await;
+                                    if let Err(error) = result {
+                                        self.send(Update::Toast(format!(
+                                            "Grant not saved: {error}"
+                                        )));
+                                    }
+                                }
+                            }
+                        } else {
+                            self.send(Update::Toast(
+                                "Session file grants apply only to local environment approvals."
+                                    .into(),
+                            ));
+                        }
                     }
                 }
                 if allow && remember {
@@ -3251,12 +3277,15 @@ impl Worker {
                 } else {
                     ApprovalDecision::Deny
                 };
-                let params = json!({
+                let mut params = json!({
                     "sessionId": self.session_id,
                     "branchId": branch_id,
                     "requestId": request_id,
                     "decision": decision,
                 });
+                if let Some(scope) = grant_scope {
+                    params["grantScope"] = json!(scope);
+                }
                 let result = self.client.rpc("approval.respond", params).await;
                 if self.report_failure(result) {
                     self.projection.remove_approval(&branch_id, &request_id);
@@ -3730,7 +3759,7 @@ impl Worker {
                     .await;
             }
             Command::ResetIsolation(expected_revision) => {
-                self.save_or_reset_isolation(expected_revision, false, false)
+                self.save_or_reset_isolation(expected_revision, true, true)
                     .await;
             }
             Command::Suggest { turn_id } => {
@@ -8000,11 +8029,11 @@ fn execution_snapshot(value: serde_json::Value) -> Result<ExecutionSnapshot, Str
         sandbox: document
             .get("sandbox")
             .and_then(|value| value.as_bool())
-            .unwrap_or(false),
+            .unwrap_or(true),
         network: document
             .get("network")
             .and_then(|value| value.as_bool())
-            .unwrap_or(false),
+            .unwrap_or(true),
     })
 }
 
@@ -10287,6 +10316,7 @@ mod tests {
                     path: "/tmp/target.txt".into(),
                     kind: "file".into(),
                     mode: "write".into(),
+                    scope: crate::model::session::GrantScope::Session,
                 }),
             })
             .await
@@ -10312,6 +10342,7 @@ mod tests {
                     path: "/tmp/target.txt".into(),
                     kind: "file".into(),
                     mode: "write".into(),
+                    scope: crate::model::session::GrantScope::Session,
                 }),
             })
             .await
@@ -10337,6 +10368,7 @@ mod tests {
                     path: "/tmp/target.txt".into(),
                     kind: "file".into(),
                     mode: "write".into(),
+                    scope: crate::model::session::GrantScope::Session,
                 }),
             })
             .await

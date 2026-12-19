@@ -139,6 +139,7 @@ const RUN_TOOLS: &[&str] = &[
     "modality",
     "read_thread",
     "recall",
+    "request_resource_access",
     "schedule",
     "settings",
     "skill",

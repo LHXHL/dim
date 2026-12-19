@@ -50,6 +50,7 @@ impl ApprovalsPanel {
             .chain([
                 Item::heading(t("Related settings")),
                 Item::new("rules", t("Command rules"), "›"),
+                Item::new("grants", t("Workspace grants"), "›"),
                 Item::new("isolation", t("Process isolation"), "›"),
             ])
             .collect::<Vec<_>>();
@@ -67,6 +68,11 @@ impl ApprovalsPanel {
             Some("rules") => (
                 t("open"),
                 t("User-wide command rules. Allow skips asks, never denials.").to_owned(),
+            ),
+            Some("grants") => (
+                t("open"),
+                t("Saved path grants for this workspace. Remove entries to revoke access.")
+                    .to_owned(),
             ),
             Some("isolation") => (
                 t("open"),
@@ -106,6 +112,10 @@ impl ApprovalsPanel {
             Event::Pick { id, .. } => match id.as_str() {
                 "rules" => Effect::OpenArea {
                     area: Area::Permissions,
+                    note: None,
+                },
+                "grants" => Effect::OpenArea {
+                    area: Area::WorkspaceGrants,
                     note: None,
                 },
                 "isolation" => Effect::Setting(crate::ui::settings_panel::Setting::Isolation),

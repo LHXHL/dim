@@ -1514,11 +1514,18 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(permission_rules::PermissionRulesPlugin::new(
-                names,
-            )?))
-        })?);
+        let has_store = config.database_path.is_some();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(
+                    permission_rules::PermissionRulesPlugin::with_workspace_grants(
+                        names, has_store,
+                    )?,
+                ))
+            },
+        )?);
         let product_home = config.product_home.clone();
         rows.push(register_part(
             &mut builtins,

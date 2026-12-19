@@ -364,6 +364,7 @@ const zhCN: Messages = {
   "prompt.allowOnce": "仅这次",
   "prompt.allowAlways": "总是允许",
   "prompt.allowSession": "本会话内允许",
+  "prompt.allowWorkspace": "本工作区内允许",
   "prompt.fullAccess": "完全访问…",
   "prompt.fullAccessConfirm": "允许此请求，并将当前会话线路切换为完全访问？后续工具操作不再请求审批，显式拒绝规则和进程隔离仍然生效。",
   "prompt.enableFullAccessAndAllow": "启用完全访问并允许",

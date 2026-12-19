@@ -256,6 +256,7 @@ struct Inner {
     shell: Option<String>,
     cwd: Option<PathBuf>,
     generation: u64,
+    grants_revision: u64,
     dialect: ShellDialect,
     shell_exe: Option<PathBuf>,
     queue: VecDeque<QueuedCommand>,
@@ -267,6 +268,7 @@ struct Inner {
 
 pub struct ShellSession {
     facts: Option<(Ctx, Key<crate::file_access::FileAccessFacts>)>,
+    grants: Option<(Ctx, Key<crate::session_grants::SessionGrantsHost>)>,
     env_routing: Option<(
         Ctx,
         Option<Key<SessionEnvironments>>,
@@ -314,11 +316,13 @@ impl ShellSession {
     ) -> Self {
         Self {
             facts: None,
+            grants: None,
             env_routing: None,
             inner: tokio::sync::Mutex::new(Inner {
                 shell: None,
                 cwd: None,
                 generation: 0,
+                grants_revision: 0,
                 dialect: ShellDialect::Posix,
                 shell_exe: None,
                 queue: VecDeque::new(),
@@ -871,6 +875,29 @@ impl ShellSession {
             .await;
     }
 
+    fn current_grants_revision(&self) -> u64 {
+        if !self.host.is_local() {
+            return 0;
+        }
+        self.grants
+            .as_ref()
+            .and_then(|(ctx, key)| ctx.get_at(key))
+            .map_or(0, |grants| grants.0.revision())
+    }
+
+    async fn local_sandbox_grants(&self) -> Result<(u64, Vec<String>, Vec<String>), HostError> {
+        if !self.host.is_local() {
+            return Ok((0, Vec::new(), Vec::new()));
+        }
+        let Some(grants) = self.grants.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) else {
+            return Ok((0, Vec::new(), Vec::new()));
+        };
+        let revision = grants.0.revision();
+        let active = grants.0.grants(self.lifecycle.clone()).await?;
+        let (read_paths, write_paths) = crate::session_grants::split_sandbox_grants(&active);
+        Ok((revision, read_paths, write_paths))
+    }
+
     async fn ensure_shell(
         self: &Arc<Self>,
         scope: Option<&QueuedScope>,
@@ -884,6 +911,7 @@ impl ShellSession {
                 .await
                 .map_err(|error| HostError::failed(format!("Shell output directory: {error}")))?;
         }
+        let live_grants_revision = self.current_grants_revision();
         let (previous, stale_shell) = {
             let mut inner = self.inner.lock().await;
             if self.lifecycle.is_cancelled() {
@@ -893,7 +921,10 @@ impl ShellSession {
                 .shell
                 .as_ref()
                 .is_some_and(|id| self.host.task_alive(id));
-            if alive && inner.cwd.as_ref() == Some(&desired_cwd) {
+            if alive
+                && inner.cwd.as_ref() == Some(&desired_cwd)
+                && inner.grants_revision == live_grants_revision
+            {
                 return Ok(ShellReady::Ready(None));
             }
             let stale = if alive { inner.shell.take() } else { None };
@@ -955,6 +986,8 @@ impl ShellSession {
                     .ok_or_else(|| HostError::failed("a shell workspace root is not UTF-8"))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let (grants_revision, grant_read_paths, grant_write_paths) =
+            self.local_sandbox_grants().await?;
         if let Err(refused) = self.verify_scope(scope) {
             return Ok(ShellReady::Refused(refused));
         }
@@ -965,6 +998,8 @@ impl ShellSession {
                 cwd: cwd.clone(),
                 workspace: cwd,
                 roots,
+                grant_read_paths,
+                grant_write_paths,
                 output_dir,
                 cols: 500,
                 rows: 50,
@@ -1020,6 +1055,7 @@ impl ShellSession {
                 return Err(HostError::Cancelled("shell session closed".into()));
             }
             inner.generation += 1;
+            inner.grants_revision = grants_revision;
             inner.shell_exe = Some(PathBuf::from(exe));
             inner.dialect = dialect;
             inner.shell_exit = None;
@@ -1340,6 +1376,11 @@ impl ShellSession {
                     .saturating_sub(OUTPUT_LIMIT_BYTES.min(reply.output_bytes))
             ));
         }
+        if reply.exit_code != Some(0)
+            && let Some(hint) = &reply.failure_note
+        {
+            text.push_str(&format!("\n\n{hint}"));
+        }
         text
     }
 
@@ -1645,6 +1686,7 @@ impl ShellSession {
 pub struct ShellSessionPlugin {
     background: Key<BackgroundExec>,
     facts: Key<crate::file_access::FileAccessFacts>,
+    grants: Option<Key<crate::session_grants::SessionGrantsHost>>,
     environments: Option<Key<SessionEnvironments>>,
     session: Key<ShellSession>,
     host: Key<HostPlatform>,
@@ -1665,6 +1707,10 @@ impl ShellSessionPlugin {
         Ok(Self {
             background: names.key()?,
             facts: names.key()?,
+            grants: names
+                .registered::<crate::session_grants::SessionGrantsHost>()
+                .then(|| names.key::<crate::session_grants::SessionGrantsHost>())
+                .transpose()?,
             environments: names
                 .registered::<SessionEnvironments>()
                 .then(|| names.key::<SessionEnvironments>())
@@ -1727,6 +1773,7 @@ impl DynPlugin for ShellSessionPlugin {
                 background,
             );
             session.facts = Some((ctx.clone(), self.facts.clone()));
+            session.grants = self.grants.clone().map(|key| (ctx.clone(), key));
             session.env_routing = Some((
                 ctx.clone(),
                 self.environments.clone(),

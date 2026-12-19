@@ -18,9 +18,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 65;
+pub const FORMAT: u32 = 66;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 const FORMAT_MEMBER_INDEX: u32 = 64;
+const FORMAT_WORKSPACE_GRANTS: u32 = 66;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
@@ -100,7 +101,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 65))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66))",
     ),
     (
         "settings_documents",
@@ -508,6 +509,17 @@ const UPGRADES: [(u32, &[&str]); 47] = [
     (60, &[]),
 ];
 
+pub(super) const WORKSPACE_GRANTS_SCHEMA: &[(&str, &str)] = &[
+    (
+        "workspace_grants",
+        "CREATE TABLE workspace_grants (workspace_root TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), created_at_ms INTEGER NOT NULL, last_used_ms INTEGER, PRIMARY KEY (workspace_root, path))",
+    ),
+    (
+        "workspace_grants_by_workspace",
+        "CREATE INDEX workspace_grants_by_workspace ON workspace_grants (workspace_root)",
+    ),
+];
+
 pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u32) -> Result<()> {
     debug_assert!((FORMAT_BEFORE_CONTENT_COMPRESSION..FORMAT).contains(&from));
     let actual = schema(connection)?;
@@ -517,7 +529,10 @@ pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u3
     {
         connection.execute_batch(V63_COLUMNS).map_err(storage)?;
     }
-    for (name, sql) in super::members::INDEXES {
+    for (name, sql) in super::members::INDEXES
+        .iter()
+        .chain(WORKSPACE_GRANTS_SCHEMA)
+    {
         if !actual.iter().any(|(existing, _)| existing == name) {
             connection.execute_batch(sql).map_err(storage)?;
         }
@@ -559,6 +574,11 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
                 super::members::INDEXES
                     .iter()
                     .filter(|_| version >= FORMAT_MEMBER_INDEX),
+            )
+            .chain(
+                WORKSPACE_GRANTS_SCHEMA
+                    .iter()
+                    .filter(|_| version >= FORMAT_WORKSPACE_GRANTS),
             )
             .chain(super::arrays::SCHEMA)
             .chain(super::identities::SCHEMA)
@@ -1892,6 +1912,7 @@ impl SqliteStorage {
                 .chain(super::text::SCHEMA)
                 .chain(super::members::SCHEMA)
                 .chain(super::members::INDEXES)
+                .chain(WORKSPACE_GRANTS_SCHEMA)
                 .chain(super::arrays::SCHEMA)
                 .chain(super::identities::SCHEMA)
             {

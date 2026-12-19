@@ -37,6 +37,7 @@ async fn daemon_migrate_upgrades_a_v62_store_in_place() {
         connection
             .execute_batch(
                 "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+                 DROP TABLE IF EXISTS workspace_grants;
                  DROP TABLE agent_store_format;
                  CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62));
                  INSERT INTO agent_store_format VALUES (62);",

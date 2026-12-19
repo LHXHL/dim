@@ -5,6 +5,16 @@ CREATE TABLE session_grants (
     mode TEXT NOT NULL CHECK (mode IN ('read', 'write')),
     PRIMARY KEY (session_id, path)
 );
+CREATE TABLE workspace_grants (
+    workspace_root TEXT COLLATE "C" NOT NULL,
+    path TEXT COLLATE "C" NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')),
+    mode TEXT NOT NULL CHECK (mode IN ('read', 'write')),
+    created_at_ms BIGINT NOT NULL,
+    last_used_ms BIGINT,
+    PRIMARY KEY (workspace_root, path)
+);
+CREATE INDEX workspace_grants_by_workspace ON workspace_grants (workspace_root);
 CREATE TABLE worktree_directories (
     repository TEXT COLLATE "C" NOT NULL,
     root TEXT COLLATE "C" NOT NULL,

@@ -1,5 +1,7 @@
 use crate::storage::SessionStore;
 use dim_agent_capabilities::{
+    environment::{LOCAL_TARGET, SessionEnvironments},
+    host_platform::HostPlatform,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     session_grants::{ReadSessionGrants, SessionGrantsHost, resolve_grant_path},
 };
@@ -20,8 +22,11 @@ pub fn install(builder: &mut AgentBuilder) {
 }
 
 struct StoreGrants {
+    ctx: Ctx,
+    environments: Option<Key<SessionEnvironments>>,
     store: Arc<SessionStore>,
     session_id: String,
+    fallback_workspace: PathBuf,
 }
 impl ReadSessionGrants for StoreGrants {
     fn grants(
@@ -29,11 +34,27 @@ impl ReadSessionGrants for StoreGrants {
         _: CancellationToken,
     ) -> BoxFuture<'_, Result<Vec<SessionGrant>, dim_agent_capabilities::host::HostError>> {
         Box::pin(async move {
+            let raw_cwd = self
+                .environments
+                .as_ref()
+                .and_then(|key| self.ctx.get_at(key))
+                .and_then(|envs| {
+                    envs.get()
+                        .envs
+                        .get(LOCAL_TARGET)
+                        .map(|entry| PathBuf::from(&entry.cwd))
+                })
+                .unwrap_or_else(|| self.fallback_workspace.clone());
+            let workspace_root = canonical_workspace_root(raw_cwd).await;
             self.store
-                .grants(&self.session_id)
+                .effective_grants(&self.session_id, workspace_root)
                 .await
                 .map_err(|error| dim_agent_capabilities::host::HostError::failed(error.to_string()))
         })
+    }
+
+    fn revision(&self) -> u64 {
+        self.store.grants_revision()
     }
 }
 
@@ -43,6 +64,7 @@ struct SessionGrantsPlugin {
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
     methods: Key<SessionMethods>,
+    environments: Option<Key<SessionEnvironments>>,
 }
 impl SessionGrantsPlugin {
     fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -52,6 +74,10 @@ impl SessionGrantsPlugin {
             identity: names.key()?,
             config: names.key()?,
             methods: names.key()?,
+            environments: names
+                .registered::<SessionEnvironments>()
+                .then(|| names.key::<SessionEnvironments>())
+                .transpose()?,
         })
     }
 }
@@ -80,13 +106,17 @@ impl DynPlugin for SessionGrantsPlugin {
                     .config,
             );
             let methods = ctx.require_at(&self.methods)?;
+            let platform = ctx.get::<HostPlatform>();
             let session_id = identity.session_id().clone();
             let cwd = PathBuf::from(&config.cwd);
             ctx.provide_at(
                 self.host.clone(),
                 Arc::new(SessionGrantsHost(Arc::new(StoreGrants {
+                    ctx: ctx.clone(),
+                    environments: self.environments.clone(),
                     store: store.clone(),
                     session_id: session_id.clone(),
+                    fallback_workspace: cwd.clone(),
                 }))),
             )?;
             let owner = store.clone();
@@ -105,6 +135,7 @@ impl DynPlugin for SessionGrantsPlugin {
                         ..
                     } = call;
                     let store = owner.clone();
+                    let platform = platform.clone();
                     let session_id = session_id.clone();
                     let cwd = cwd.clone();
                     Box::pin(async move {
@@ -112,11 +143,32 @@ impl DynPlugin for SessionGrantsPlugin {
                             "session.grants.add" => {
                                 let p: AddGrant = params(value)?;
                                 let path = resolve(&cwd, p.path).await?;
+                                if p.mode == GrantMode::Write
+                                    && let Some(platform) = &platform
+                                {
+                                    let info = platform.info().await.map_err(|error| {
+                                        RpcError::app(
+                                            -32000,
+                                            "session_grants_failed",
+                                            error.to_string(),
+                                        )
+                                    })?;
+                                    if dim_agent_capabilities::host_platform::is_protected_product_home_grant_write(
+                                        &info.protected_product_homes,
+                                        &path,
+                                    ) && !(p.kind == GrantKind::Dir
+                                        && is_modality_task_dir(&info.protected_product_homes, &path))
+                                    {
+                                        return Err(RpcError::invalid(
+                                            "Write grants cannot target Dim's product home directory",
+                                        ));
+                                    }
+                                }
                                 store
                                     .add_grant(&session_id, path, p.kind, p.mode)
                                     .await
                                     .map_err(failed)?;
-                                reply(serde_json::json!({}))
+                                reply(crate::protocol::Empty {})
                             }
                             "session.grants.remove" => {
                                 let p: RemoveGrant = params(value)?;
@@ -125,7 +177,7 @@ impl DynPlugin for SessionGrantsPlugin {
                                     .remove_grant(&session_id, path)
                                     .await
                                     .map_err(failed)?;
-                                reply(serde_json::json!({}))
+                                reply(crate::protocol::Empty {})
                             }
                             _ => unreachable!("registered session grants method"),
                         }
@@ -137,8 +189,36 @@ impl DynPlugin for SessionGrantsPlugin {
     }
 }
 
+async fn canonical_workspace_root(path: PathBuf) -> PathBuf {
+    tokio::task::spawn_blocking(move || {
+        dim_agent_capabilities::workspace_tools::files::canonical_prefix(path.clone())
+            .unwrap_or(path)
+    })
+    .await
+    .unwrap_or_default()
+}
+
 fn failed(error: dim_agent_runtime::AgentError) -> RpcError {
     RpcError::app(-32000, "session_grants_failed", error.to_string())
+}
+
+fn is_modality_task_dir(protected_homes: &[String], path: &std::path::Path) -> bool {
+    let Ok(canonical) =
+        dim_agent_capabilities::workspace_tools::files::canonical_prefix(path.to_path_buf())
+    else {
+        return false;
+    };
+    protected_homes
+        .iter()
+        .map(std::path::Path::new)
+        .any(|home| {
+            let tasks_root = home.join("modality").join("tasks");
+            canonical.strip_prefix(&tasks_root).ok().is_some_and(|rel| {
+                let mut components = rel.components();
+                matches!(components.next(), Some(std::path::Component::Normal(_)))
+                    && components.next().is_none()
+            })
+        })
 }
 
 async fn resolve(cwd: &std::path::Path, path: String) -> Result<PathBuf, RpcError> {

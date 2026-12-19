@@ -34,6 +34,24 @@ export function isVerifiedLocalApproval(env: string | undefined, environmentsSup
   return !environmentsSupported
 }
 
+export const REQUEST_RESOURCE_ACCESS_TOOL = "request_resource_access"
+
+export function isResourceAccessRequest(request: ApprovalRequest): boolean {
+  return request.call.name === REQUEST_RESOURCE_ACCESS_TOOL
+}
+
+export function resourceAccessGrant(
+  request: ApprovalRequest,
+): { path: string; kind: "file" | "dir"; mode: "read" | "write"; reason: string } | undefined {
+  if (!isResourceAccessRequest(request)) return undefined
+  const { path, kind, mode, reason } = request.call.input
+  if (typeof path !== "string" || path.trim() === "") return undefined
+  if (kind !== "file" && kind !== "dir") return undefined
+  if (mode !== "read" && mode !== "write") return undefined
+  if (typeof reason !== "string" || reason.trim() === "") return undefined
+  return { path, kind, mode, reason }
+}
+
 /** The session grant a file tool's approval may add: its path, read or write. */
 export function fileGrant(
   request: ApprovalRequest,

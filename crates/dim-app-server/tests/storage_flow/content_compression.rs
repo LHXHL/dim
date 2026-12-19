@@ -510,6 +510,7 @@ async fn a_v62_store_upgrades_in_place_and_keeps_mixed_rows_reachable() {
         connection
             .execute_batch(
                 "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+                 DROP TABLE IF EXISTS workspace_grants;
                  DROP TABLE agent_store_format;
                  CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62));
                  INSERT INTO agent_store_format VALUES (62);",

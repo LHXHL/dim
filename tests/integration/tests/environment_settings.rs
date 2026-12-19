@@ -65,7 +65,7 @@ async fn until_block(session: &Session, needle: &str) {
 async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     let dirs = Dirs::new();
     let cwd = dirs.dir("work");
-    let execution = Arc::new(Execution(Arc::new(Mutex::new(Switches::default()))));
+    let execution = Arc::new(Execution(Arc::new(Mutex::new(Switches::unsandboxed()))));
     let env = env(
         &dirs,
         Options {
@@ -93,21 +93,22 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     execution.set(Switches {
         sandbox: true,
         network: false,
+        strict: false,
         env: Vec::new(),
     });
     changed(&env, "1");
     run(&session, "sandbox").await;
-    until_block(&session, "Execution sandbox: on; network: off.").await;
+    until_block(&session, "network: off.").await;
     run(&session, "after").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "<dim-state source=\"dim/settings/execution\">Execution sandbox: on; network: off. New processes only; a running shell keeps its original boundary.</dim-state>"
+            "<dim-state source=\"dim/settings/execution\">Execution sandbox: on (workspace-write isolation with protected credential paths); network: off. New processes only; a running shell keeps its original boundary until refreshed on grant changes.</dim-state>"
         ),
         "{text}"
     );
     assert_eq!(
-        text.matches("Execution sandbox: on; network: off.").count(),
+        text.matches("network: off.").count(),
         1,
         "an unchanged value must not write another block:\n{text}"
     );
@@ -115,19 +116,20 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     execution.set(Switches {
         sandbox: true,
         network: true,
+        strict: false,
         env: Vec::new(),
     });
     changed(&env, "2");
     run(&session, "network").await;
-    until_block(&session, "Execution sandbox: on; network: on.").await;
+    until_block(&session, "network: on.").await;
     run(&session, "after-network").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
-        text.contains("Execution sandbox: on; network: on."),
+        text.contains("Execution sandbox: on (workspace-write isolation with protected credential paths); network: on."),
         "{text}"
     );
 
-    execution.set(Switches::default());
+    execution.set(Switches::unsandboxed());
     changed(&env, "3");
     run(&session, "off").await;
     until_block(&session, "Execution sandbox: off.").await;
@@ -201,6 +203,7 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     let held = Held::new(Switches {
         sandbox: true,
         network: false,
+        strict: false,
         env: Vec::new(),
     });
     let store = Arc::new(dim_agent_runtime::MemoryTimelineStore::default());
@@ -253,7 +256,7 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     held.release();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on; network: off.",
+        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on (workspace-write isolation with protected credential paths); network: off.",
     )
     .await;
     assert_eq!(
@@ -271,6 +274,7 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     let held = Held::new(Switches {
         sandbox: true,
         network: false,
+        strict: false,
         env: Vec::new(),
     });
     let env = env(
@@ -294,7 +298,7 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     held.release();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on; network: off.",
+        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on (workspace-write isolation with protected credential paths); network: off.",
     )
     .await;
     assert_eq!(

@@ -362,6 +362,7 @@ const en = {
   "prompt.allowOnce": "Allow once",
   "prompt.allowAlways": "Always allow",
   "prompt.allowSession": "Allow for this session",
+  "prompt.allowWorkspace": "Allow for workspace",
   "prompt.fullAccess": "Full access…",
   "prompt.fullAccessConfirm": "Allow this request and switch this conversation line to Full access? Future tool actions will not ask for approval. Explicit denies and process isolation still apply.",
   "prompt.enableFullAccessAndAllow": "Enable Full access and allow",

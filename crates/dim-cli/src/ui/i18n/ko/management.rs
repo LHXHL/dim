@@ -324,6 +324,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The probe ended: {status}." => "프로브가 종료되었습니다: {status}.",
 
         "Command rules" => "명령 규칙",
+        "Workspace grants" => "워크스페이스 경로 권한",
+        "workspace grants" => "워크스페이스 경로 권한",
+        "workspace" => "워크스페이스",
+        "Saved path grants for this workspace. Remove entries to revoke access." => {
+            "이 워크스페이스에 저장된 경로 권한입니다. 항목을 제거하면 접근이 취소됩니다."
+        }
+        "Grant removed: {path}." => "경로 권한 제거됨: {path}.",
+        "Path: {path}" => "경로: {path}",
+        "Access: {mode} ({kind})" => "접근: {mode} ({kind})",
+        "Applies to all sessions in this workspace." => "이 워크스페이스의 모든 세션에 적용됩니다.",
+        "No workspace grants." => "워크스페이스 경로 권한이 없습니다.",
         "user" => "사용자",
         "Matches only this command." => "이 명령만 일치합니다.",
         "Matches commands whose first words are these." => {

@@ -268,6 +268,9 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "skills.installations",
     "permission.rules",
     "permission.set_rules",
+    "workspace.grants.list",
+    "workspace.grants.add",
+    "workspace.grants.remove",
     "collaboration.model_policy",
     "collaboration.set_model_policy",
     "modality.capabilities",
@@ -998,6 +1001,12 @@ pub struct Idle {
     pub branch_id: Option<String>,
 }
 pub use dim_agent_types::ApprovalDecision;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalGrantScope {
+    Session,
+    Workspace,
+}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalRespond {
@@ -1006,6 +1015,8 @@ pub struct ApprovalRespond {
     pub branch_id: Option<String>,
     pub request_id: String,
     pub decision: ApprovalDecision,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub grant_scope: Option<ApprovalGrantScope>,
 }
 
 #[derive(Debug, Deserialize)]

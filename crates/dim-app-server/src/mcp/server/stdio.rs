@@ -132,6 +132,8 @@ impl Config {
             cwd: cwd.clone(),
             workspace: cwd.clone(),
             roots: Vec::new(),
+            grant_read_paths: Vec::new(),
+            grant_write_paths: Vec::new(),
             output_dir: cwd,
             timeout_ms: None,
             confine: SpawnConfine::None,

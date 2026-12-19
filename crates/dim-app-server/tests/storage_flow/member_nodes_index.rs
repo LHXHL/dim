@@ -55,6 +55,7 @@ fn as_previous_format(connection: &Connection) {
     connection
         .execute_batch(
             "DROP INDEX timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS workspace_grants;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 63));
              INSERT INTO agent_store_format VALUES (63);",
@@ -143,7 +144,9 @@ async fn a_store_one_format_behind_gains_the_member_node_session_index_in_place(
     let previous = schema(&connection);
     let mut expected: Vec<String> = current
         .iter()
-        .filter(|sql| sql.as_str() != MEMBER_NODE_SESSION_INDEX)
+        .filter(|sql| {
+            sql.as_str() != MEMBER_NODE_SESSION_INDEX && !sql.contains("workspace_grants")
+        })
         .map(|sql| marker_text(sql, 63))
         .collect();
     expected.sort();
@@ -240,10 +243,11 @@ async fn a_daemon_one_format_behind_reads_the_member_index_store_as_newer() {
         .collect();
     let mut indexed = expected.clone();
     indexed.push(MEMBER_NODE_SESSION_INDEX.to_owned());
+    indexed.extend(super::V66_ADDITIONS.iter().map(|sql| (*sql).to_owned()));
     indexed.sort();
     assert_eq!(
         current, indexed,
-        "the index is the only object a daemon at the previous format does not know"
+        "only the v64 index and v66 workspace_grants schema are absent from v63"
     );
     drop(connection);
 

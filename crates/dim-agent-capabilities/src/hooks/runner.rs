@@ -2178,7 +2178,10 @@ impl Branch {
                 }
             },
         );
-        if let Some(decision) = decision {
+        if let Some(decision) = decision
+            && !(decision == ApprovalDecision::Allow
+                && crate::workspace_tools::is_human_required_tool(&data.call.name))
+        {
             let _ = self
                 .approval
                 .decide(DecideRequest::new(data.approval_id.clone(), decision))

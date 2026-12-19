@@ -1,23 +1,29 @@
 use crate::{
-    environment::{RemoteEnvError, RemoteFsClient, ResolvedSessionEnv},
+    environment::{LOCAL_TARGET, RemoteEnvError, RemoteFsClient, ResolvedSessionEnv},
     file_access::FileAccessFacts,
     file_storage::{WorkspaceResolveReply, WorkspaceResolveRequest},
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled, read_until_cancelled},
     host_platform::HostPlatform,
     mcp_names::LegacyAlias,
+    session_grants::{SessionGrantsHost, resolve_grant_path},
     tool_binding::ToolBinding,
-    workspace_tools::files::{Access, canonical_prefix, resolve_path},
+    workspace_tools::{
+        REQUEST_RESOURCE_ACCESS_TOOL,
+        files::{Access, canonical_prefix, resolve_path},
+        is_human_required_tool, resource_request,
+    },
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, BranchPhase, Dispatcher, Names, QueryComparison, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue,
-    Registration, Registrations, SessionLifecycle, SessionScope, StateCell, Timeline,
-    TimelineQuery, TimelineQueryScope,
+    AgentError, BranchLifecycle, BranchPhase, CollaborationRole, Dispatcher, Names,
+    QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
+    QuerySpec, QueryValue, Registration, Registrations, SessionLifecycle, SessionScope, StateCell,
+    Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, BranchSource, COMMAND_SEPARATORS, CommandMatch, CommandRule,
     CommandRuleDecision, EventKind, FileAccess, PermissionChangedData, PermissionPolicy,
-    PermissionPreset, PermissionRisk, grant::GrantMode,
+    PermissionPreset, PermissionRisk,
+    grant::{GrantKind, GrantMode},
 };
 use futures_util::FutureExt;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -194,11 +200,14 @@ pub struct Permission {
     closed: CancellationToken,
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
+    grants: Option<Key<SessionGrantsHost>>,
     platform: Key<HostPlatform>,
     binding: Key<ToolBinding>,
     environments: Key<crate::environment::SessionEnvironments>,
     session_id: String,
     cwd: PathBuf,
+    interactive: bool,
+    collaboration_role: CollaborationRole,
     inner: Mutex<Inner>,
     advisors: Arc<Registrations<AdviceFn>>,
 }
@@ -351,12 +360,13 @@ impl Permission {
                     Some(Ok(AdviceReply::Allow)) => allow = true,
                 }
             }
+            let human_required = is_human_required_tool(&request.call.name);
             Ok(DecisionReply {
                 advisor_approval: ask.is_some(),
                 decision: match (deny, ask) {
                     (Some(reason), _) => Decision::Deny { reason },
                     (None, Some(reason)) => Decision::Ask { reason },
-                    (None, None) if allow => Decision::Allow,
+                    (None, None) if allow && !human_required => Decision::Allow,
                     (None, None) => decision,
                 },
             })
@@ -495,6 +505,11 @@ impl Permission {
                 reason: format!("Tool `{name}` is disallowed by the permission policy"),
             });
         }
+        if name == REQUEST_RESOURCE_ACCESS_TOOL {
+            return self
+                .judge_resource_access(call, local_cwd.as_deref(), cancel)
+                .await;
+        }
         if write
             && let decision @ Decision::Deny { .. } = decide(&policy, name, risk, &matches_allow)
         {
@@ -504,6 +519,60 @@ impl Permission {
             return Ok(Decision::Deny {
                 reason: "File writes are not allowed by the read-only preset".into(),
             });
+        }
+        if write
+            && remote_env.is_none()
+            && let Some(platform) = self.ctx.get_at(&self.platform)
+        {
+            let check_pair = match &target {
+                Some(Ok((workspace, resolved))) => {
+                    Some((Some(workspace.as_path()), resolved.clone()))
+                }
+                _ if access == FileAccess::Unrestricted => path
+                    .map(PathBuf::from)
+                    .filter(|candidate| candidate.is_absolute())
+                    .map(|candidate| (None, candidate)),
+                _ => None,
+            };
+            if let Some((workspace, resolved)) = check_pair
+                && crate::host_platform::is_protected_product_home_path(&platform, &resolved)
+            {
+                let in_workspace = if workspace.is_some_and(|root| resolved.starts_with(root)) {
+                    true
+                } else if let Some(facts) = self.ctx.get_at(&self.facts) {
+                    let result = tokio::select! {
+                        result = facts.0.facts(
+                            &self.session_id,
+                            FileAccess::WorkspaceReadWrite,
+                            &resolved,
+                            GrantMode::Write,
+                            cancel.clone(),
+                        ) => result,
+                        _ = cancel.cancelled() => {
+                            return Err(DecisionError::Cancelled {
+                                reason: CANCELLED.into(),
+                            });
+                        }
+                    };
+                    match result {
+                        Ok(facts) => facts.workspace,
+                        Err(HostError::Cancelled(reason)) => {
+                            return Err(DecisionError::Cancelled { reason });
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    false
+                };
+                if !in_workspace {
+                    return Ok(Decision::Deny {
+                        reason: format!(
+                            "Writing to Dim's product home directory is not allowed: {}",
+                            resolved.display()
+                        ),
+                    });
+                }
+            }
         }
         if write && access != FileAccess::Unrestricted {
             if let Some(remote) = remote_env {
@@ -835,6 +904,114 @@ impl Permission {
         }
     }
 
+    async fn judge_resource_access(
+        &self,
+        call: &ApprovalCallData,
+        cwd_override: Option<&std::path::Path>,
+        cancel: &CancellationToken,
+    ) -> Result<Decision, DecisionError> {
+        if !self.interactive || self.collaboration_role != CollaborationRole::Leader {
+            return Ok(Decision::Deny {
+                reason: "request_resource_access requires a direct interactive human approval channel and is not available to non-interactive sessions or subagents.".into(),
+            });
+        }
+        let request = match resource_request::parse(&call.input) {
+            Ok(request) => request,
+            Err(reason) => {
+                return Ok(Decision::Deny {
+                    reason: format!("Invalid request_resource_access arguments: {reason}"),
+                });
+            }
+        };
+        let cwd = cwd_override
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| {
+                self.ctx.get_at(&self.environments).and_then(|envs| {
+                    envs.get()
+                        .envs
+                        .get(LOCAL_TARGET)
+                        .map(|entry| PathBuf::from(&entry.cwd))
+                })
+            })
+            .unwrap_or_else(|| self.cwd.clone());
+        let raw_path = request.path.clone();
+        let resolved_task =
+            tokio::task::spawn_blocking(move || resolve_grant_path(&cwd, &raw_path));
+        let resolved = tokio::select! {
+            result = resolved_task => match result {
+                Ok(Ok(path)) => path,
+                Ok(Err(reason)) => return Ok(Decision::Deny { reason }),
+                Err(error) => {
+                    return Ok(Decision::Deny {
+                        reason: format!("Failed to resolve grant path: {error}"),
+                    });
+                }
+            },
+            _ = cancel.cancelled() => {
+                return Err(DecisionError::Cancelled {
+                    reason: CANCELLED.into(),
+                });
+            }
+        };
+        if request.mode == GrantMode::Write
+            && self.ctx.get_at(&self.platform).is_some_and(|platform| {
+                crate::host_platform::is_platform_protected_product_home_grant_write(
+                    &platform, &resolved,
+                )
+            })
+        {
+            return Ok(Decision::Deny {
+                reason: format!(
+                    "Write access to Dim's product home directory cannot be granted: {}",
+                    resolved.display()
+                ),
+            });
+        }
+        if let Some(grants) = self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) {
+            let active = tokio::select! {
+                result = grants.0.grants(cancel.clone()) => result,
+                _ = cancel.cancelled() => {
+                    return Err(DecisionError::Cancelled {
+                        reason: CANCELLED.into(),
+                    });
+                }
+            };
+            match active {
+                Ok(active) => {
+                    if active
+                        .iter()
+                        .any(|grant| grant.covers(&resolved, request.kind, request.mode))
+                    {
+                        return Ok(Decision::Allow);
+                    }
+                }
+                Err(HostError::Cancelled(reason)) => {
+                    return Err(DecisionError::Cancelled { reason });
+                }
+                Err(error) => {
+                    return Ok(Decision::Deny {
+                        reason: format!("Session grants could not be read: {error}"),
+                    });
+                }
+            }
+        }
+        let kind_label = match request.kind {
+            GrantKind::File => "file",
+            GrantKind::Dir => "directory",
+        };
+        let mode_label = match request.mode {
+            GrantMode::Read => "read",
+            GrantMode::Write => "write",
+        };
+        Ok(Decision::Ask {
+            reason: format!(
+                "Grant {mode_label} access to {kind_label} {}: {}",
+                resolved.display(),
+                request.reason.trim()
+            ),
+        })
+    }
+
     async fn resolve_target(
         &self,
         category: PermissionRisk,
@@ -856,7 +1033,9 @@ impl Permission {
         let Some(path) = path.filter(|_| resolvable) else {
             return Ok(None);
         };
-        if self.state.get().policy.preset.file_access() == FileAccess::Unrestricted {
+        if category != PermissionRisk::WriteFilesystem
+            && self.state.get().policy.preset.file_access() == FileAccess::Unrestricted
+        {
             return Ok(None);
         }
         let (cwd, path) = (
@@ -1078,6 +1257,7 @@ pub struct PermissionPlugin {
     config: Key<SessionScope>,
     rules: Key<PermissionRules>,
     facts: Key<FileAccessFacts>,
+    grants: Option<Key<SessionGrantsHost>>,
     identity: Key<SessionScope>,
     branch_lifecycle: Key<BranchLifecycle>,
     session_lifecycle: Key<SessionLifecycle>,
@@ -1095,6 +1275,10 @@ impl PermissionPlugin {
             config: names.key()?,
             rules: names.key()?,
             facts: names.key()?,
+            grants: names
+                .registered::<SessionGrantsHost>()
+                .then(|| names.key::<SessionGrantsHost>())
+                .transpose()?,
             identity: names.key()?,
             branch_lifecycle: names.key()?,
             session_lifecycle: names.key()?,
@@ -1149,11 +1333,14 @@ impl DynPlugin for PermissionPlugin {
                 closed: CancellationToken::new(),
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
+                grants: self.grants.clone(),
                 platform: self.platform.clone(),
                 binding: self.binding.clone(),
                 environments: self.environments.clone(),
                 session_id: identity.session_id().clone(),
                 cwd: PathBuf::from(&config.cwd),
+                interactive: config.interactive,
+                collaboration_role: config.collaboration_role,
                 inner: Mutex::new(Inner::default()),
                 advisors: Arc::new(Registrations::default()),
             });

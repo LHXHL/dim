@@ -45,7 +45,7 @@ pub fn definition_for(platform: &HostInfo) -> ToolDefinition {
     let mut definition = definition(
         "exec",
         &format!(
-            "{env_line}\n\nExecute a command using the shell shown in the environment context. stdout and stderr are merged. Long-running commands automatically move to background.\n\n- Use read, write, and edit for known-path text file operations. Read an existing file before editing it, and derive edit replacements from the latest read result.\n- Do not use shell commands, Python, or sed for ordinary text editing when a dedicated file tool can perform the operation. Use exec for project scripts, data processing, and commands that require shell semantics.\n- Prefer scoped rg/grep/find searches when the target area is known. Avoid scanning /, home, node_modules, .git, dist, build, target, and cache directories.\n- Set timeoutMs when a command has an expected upper bound. Use a narrow timeout for searches and one-shot checks; use the default only when the command duration is uncertain.\n- Set runInBackground for tasks that don't need immediate results. For intentional long-running background processes such as dev servers, set runInBackground: true and timeoutMs: -1.\n- With runInBackground, do not pipe into tail/head: the task already keeps the output tail, and a pipe hides live output until the command ends.\n- Use wait tool to wait a result. Do not run sleep to wait a result."
+            "{env_line}\n\nExecute a command using the shell shown in the environment context. stdout and stderr are merged. Long-running commands automatically move to background.\n\n- Local sandboxed commands can write inside the workspace, active worktrees, `$TMPDIR`, and explicitly granted write paths, and can read host paths except sensitive credential/config directories unless explicitly granted.\n- Sandboxed commands are never automatically re-run after a permission denial. If a command fails because a required local path is blocked by the sandbox, use `request_resource_access` to request access (when available), then run the command again.\n- Use read, write, and edit for known-path text file operations. Read an existing file before editing it, and derive edit replacements from the latest read result.\n- Do not use shell commands, Python, or sed for ordinary text editing when a dedicated file tool can perform the operation. Use exec for project scripts, data processing, and commands that require shell semantics.\n- Prefer scoped rg/grep/find searches when the target area is known. Avoid scanning /, home, node_modules, .git, dist, build, target, and cache directories.\n- Set timeoutMs when a command has an expected upper bound. Use a narrow timeout for searches and one-shot checks; use the default only when the command duration is uncertain.\n- Set runInBackground for tasks that don't need immediate results. For intentional long-running background processes such as dev servers, set runInBackground: true and timeoutMs: -1.\n- With runInBackground, do not pipe into tail/head: the task already keeps the output tail, and a pipe hides live output until the command ends.\n- Use wait tool to wait a result. Do not run sleep to wait a result."
         ),
         json!({
             "type": "object",
@@ -1833,6 +1833,7 @@ pub(super) async fn execute(
         Some(facts) => facts.0.workspace_roots(&cwd, cancel.clone()).await?,
         None => vec![tools.cwd.clone()],
     };
+    let (grant_read_paths, grant_write_paths) = tools.local_sandbox_grants(cancel.clone()).await?;
     let spawn = match platform
         .spawn(
             SpawnRequest {
@@ -1844,6 +1845,8 @@ pub(super) async fn execute(
                     .iter()
                     .map(|root| root.to_string_lossy().into_owned())
                     .collect(),
+                grant_read_paths,
+                grant_write_paths,
                 output_dir: tools.output_dir.to_string_lossy().into_owned(),
                 timeout_ms: effective_timeout,
                 confine: SpawnConfine::Settings,
@@ -2342,6 +2345,8 @@ async fn execute_remote(
             cwd: cwd_text,
             workspace: env_cwd.to_owned(),
             roots: vec![env_cwd.to_owned()],
+            grant_read_paths: Vec::new(),
+            grant_write_paths: Vec::new(),
             output_dir,
             timeout_ms: effective_timeout,
             confine: SpawnConfine::Settings,

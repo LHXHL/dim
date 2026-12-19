@@ -162,6 +162,7 @@ async fn agent_exec_filters_sentinel_and_keeps_windows_essentials() {
     facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
         sandbox: false,
         network: false,
+        strict: false,
         env: vec!["DIM_OPTIN_VAR".into()],
     })));
     let platform = testing::platform_with(facts);
@@ -177,6 +178,8 @@ async fn agent_exec_filters_sentinel_and_keeps_windows_essentials() {
                 cwd: dir.to_string_lossy().into_owned(),
                 workspace: dir.to_string_lossy().into_owned(),
                 roots: Vec::new(),
+                grant_read_paths: Vec::new(),
+                grant_write_paths: Vec::new(),
                 output_dir: dir.to_string_lossy().into_owned(),
                 timeout_ms: Some(10_000),
                 confine: SpawnConfine::Settings,

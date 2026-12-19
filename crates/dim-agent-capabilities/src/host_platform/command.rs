@@ -145,6 +145,8 @@ pub(super) struct StartCommand<'a> {
     pub task_id: &'a str,
     pub spec: ProcessSpec,
     pub roots: &'a [PathBuf],
+    pub grant_read_paths: &'a [PathBuf],
+    pub grant_write_paths: &'a [PathBuf],
     pub output_dir: &'a Path,
     pub timeout: Option<u64>,
     pub confine: SpawnConfine,
@@ -163,6 +165,8 @@ impl HostPlatform {
             task_id,
             spec,
             roots,
+            grant_read_paths,
+            grant_write_paths,
             output_dir,
             timeout,
             confine,
@@ -200,7 +204,16 @@ impl HostPlatform {
             }
         }
         let (spec, temporary, isolation) = match confine {
-            SpawnConfine::Settings => self.prepare_isolated_process(spec, roots, None).await?,
+            SpawnConfine::Settings => {
+                self.prepare_isolated_process(
+                    spec,
+                    roots,
+                    None,
+                    grant_read_paths,
+                    grant_write_paths,
+                )
+                .await?
+            }
             SpawnConfine::None => (spec, None, None),
         };
         tokio::select! {

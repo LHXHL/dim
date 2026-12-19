@@ -48,6 +48,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow once" => "Izinkan sekali",
         "Allow always" => "Selalu izinkan",
         "Allow for this session" => "Izinkan untuk sesi ini",
+        "Allow for workspace" => "Izinkan untuk ruang kerja",
+        "y session · n reject · ←→/Tab move · Enter confirm" => {
+            "y sesi · n tolak · ←→/Tab geser · Enter konfirmasi"
+        }
         "Reject" => "Tolak",
         "Approve for me" => "Setujui untuk saya",
         "Full access" => "Akses penuh",

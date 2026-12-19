@@ -165,7 +165,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&initial);
     assert_eq!(
         initial["result"]["document"],
-        json!({"sandbox": false, "network": false})
+        json!({"sandbox": true, "network": true, "strict": false})
     );
     let first = initial["result"]["revision"].clone();
     let sandboxed = client
@@ -177,7 +177,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&sandboxed);
     assert_eq!(
         sandboxed["result"]["document"],
-        json!({"sandbox": true, "network": false})
+        json!({"sandbox": true, "network": false, "strict": false})
     );
     assert_ne!(sandboxed["result"]["revision"], first);
     assert_eq!(
@@ -227,7 +227,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
         assert_ok(&networked);
         assert_eq!(
             networked["result"]["document"],
-            json!({"sandbox": true, "network": true})
+            json!({"sandbox": true, "network": true, "strict": false})
         );
         revision = networked["result"]["revision"].clone();
         let denied = run!(json!({"command": format!(
@@ -240,6 +240,16 @@ async fn execution_settings_decide_the_next_process_boundary() {
         let allowed = run!(json!({"command":"printf inside > networked.txt"}));
         assert_eq!(allowed.is_error, None);
     } else {
+        let degraded = run!(json!({"command":"printf x"}));
+        assert_eq!(degraded.is_error, None, "{degraded:?}");
+        let strict_doc = client
+            .rpc(
+                "settings.update",
+                json!({"source":"execution","scope":"user","expectedRevision":revision,"document":{"sandbox":true,"network":false,"strict":true}}),
+            )
+            .await;
+        assert_ok(&strict_doc);
+        revision = strict_doc["result"]["revision"].clone();
         let unavailable = run!(json!({"command":"printf x"}));
         assert_eq!(
             unavailable
@@ -277,7 +287,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&opted_in);
     assert_eq!(
         opted_in["result"]["document"],
-        json!({"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]})
+        json!({"sandbox": false, "network": false, "strict": false, "env": ["DIM_OPTIN_VAR"]})
     );
     let invalid_env = client
         .rpc(
