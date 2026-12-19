@@ -329,6 +329,9 @@ fn dial_failure_reason(error: &str) -> Option<&'static str> {
     {
         return Some("credentials unavailable");
     }
+    if message == "websocket: invalid compression negotiation" {
+        return Some("unknown");
+    }
     let mut cause = error.as_str();
     let mut confirmed = false;
     let mut network_operation = false;
@@ -1193,6 +1196,7 @@ mod tests {
     fn plugin_stderr_preserves_remote_failures_across_error_contexts() {
         let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
         let cases = [
+            ("websocket: invalid compression negotiation", "unknown"),
             ("remote error: tls: certificate required", "TLS failure"),
             (
                 "remote error: tls: protocol version not supported",
@@ -1299,6 +1303,13 @@ mod tests {
     #[test]
     fn plugin_stderr_reports_upgrade_response_parse_errors() {
         check_dial_diagnostics(&[
+            ("websocket: compression negotiation in progress", None),
+            ("websocket: invalid compression negotiation count=0", None),
+            ("websocket closed with code 1000", None),
+            ("websocket closed with code 4003", None),
+            ("session closed locally", None),
+            ("context canceled", None),
+            ("incompatible websocket protocol", None),
             (r#"malformed HTTP status code "OK""#, Some("unknown")),
             (r#"malformed HTTP response "+OK""#, Some("unknown")),
             (
