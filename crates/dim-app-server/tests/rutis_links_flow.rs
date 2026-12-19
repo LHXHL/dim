@@ -3232,6 +3232,7 @@ async fn cross_app_server_members_late_start_reply_after_abort_cancels_new_and_r
         "aborted leader session must close cleanly with no request hold inserted"
     );
 
+    tokio::time::sleep(Duration::from_secs(6)).await;
     assert!(
         !peer_state
             .block_cancelled
@@ -3363,6 +3364,7 @@ async fn cross_app_server_members_late_start_reply_after_abort_cancels_new_and_r
         "aborted reuse leader session must close cleanly with no request hold inserted"
     );
 
+    tokio::time::sleep(Duration::from_secs(6)).await;
     assert!(
         !peer_state
             .block_cancelled
@@ -3404,7 +3406,70 @@ async fn cross_app_server_members_late_start_reply_after_abort_cancels_new_and_r
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
+    let leader_drop_id = client_a
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": a_work.to_string_lossy(),
+                "tools": ["agent"],
+                "permissionPolicy": { "allowedTools": ["agent"] },
+            }),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let leader_drop = server_a
+        .agent()
+        .unwrap()
+        .get_session(&leader_drop_id)
+        .unwrap();
+
+    gate.delay_start
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let committed = gate.start_committed.notified();
+    tokio::pin!(committed);
+    committed.as_mut().enable();
+    let submit_drop = client_a
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": leader_drop_id,
+                "branchId": "main",
+                "text": format!(
+                    "tool:agent {}",
+                    json!({
+                        "action": "request",
+                        "agentId": delayed_agent_id,
+                        "prompt": "analyze-workstation",
+                    })
+                ),
+                "mode": "queue",
+            }),
+        )
+        .await;
+    assert!(submit_drop.get("error").is_none(), "{submit_drop}");
+    tokio::time::timeout(WAIT_TIMEOUT, committed)
+        .await
+        .expect("peer B committed Start before transport drop");
+
     let _ = delayed_fiber.dispose().await;
+    wait_member_namespace(&members_a, "external-agent:delayed-peer", false).await;
+
+    let idle_drop = client_a
+        .rpc(
+            "session.idle",
+            json!({ "sessionId": leader_drop_id, "branchId": "main" }),
+        )
+        .await;
+    assert!(idle_drop.get("error").is_none(), "{idle_drop}");
+    let drop_events = leader_events(&leader_drop).await;
+    let (is_err, drop_text) = tool_result_texts(&drop_events).pop().unwrap();
+    assert!(
+        is_err && drop_text.contains("unconfirmed") && drop_text.contains("agent(list)"),
+        "transport loss during Start must report unconfirmed remote outcome, got err={is_err} text={drop_text}"
+    );
+
     let _ = session_a_fiber.dispose().await;
     let _ = session_b_fiber.dispose().await;
     drop(client_a);

@@ -2928,31 +2928,36 @@ impl CollaborationSession {
         };
         let cleanup_self = self.clone();
         let cleanup_namespace = provider.namespace.clone();
-        let abort_watch = abort.clone();
+        let cleanup_op = event.id.clone();
         self.collaboration.tasks.spawn(async move {
-            let reply = tokio::select! {
-                reply = start_provider.call(start_call) => Some(reply),
-                _ = async {
-                    abort_watch.cancelled().await;
-                    tokio::time::sleep(EXTERNAL_QUERY_TIMEOUT).await;
-                } => None,
-            };
-            if let Some(reply) = reply
-                && let Err(Ok(MemberReply::Started {
+            let reply = start_provider.call(start_call).await;
+            match start_tx.send(reply) {
+                Ok(()) => {}
+                Err(Ok(MemberReply::Started {
                     agent_id,
                     session_id,
                     input_id,
-                })) = start_tx.send(reply)
-            {
-                cleanup_self
-                    .cancel_external_request(
-                        &cleanup_namespace,
-                        &agent_id,
-                        &session_id,
-                        Some(input_id),
-                        INTERRUPTED,
-                    )
-                    .await;
+                })) => {
+                    cleanup_self
+                        .cancel_external_request(
+                            &cleanup_namespace,
+                            &agent_id,
+                            &session_id,
+                            Some(input_id),
+                            INTERRUPTED,
+                        )
+                        .await;
+                }
+                Err(Err(error)) => {
+                    tracing::warn!(
+                        leader = %cleanup_self.session_id,
+                        provider = %cleanup_namespace,
+                        op = %cleanup_op,
+                        %error,
+                        "aborted remote start could not be confirmed before transport closed; remote session may still be running"
+                    );
+                }
+                Err(Ok(_)) => {}
             }
         });
         let start_reply = tokio::select! {
@@ -2973,7 +2978,12 @@ impl CollaborationSession {
                     );
                 }
                 drop_hold(hold).await;
-                return Err(Refusal::Closed.into());
+                return Err(Failure {
+                    code: Refusal::Closed,
+                    detail: Some(
+                        "leader branch closed while remote start was in flight; remote cancellation will be sent if accepted".into(),
+                    ),
+                });
             }
             received = &mut start_rx => match received {
                 Ok(reply) => reply.map_err(member_error_to_failure),
@@ -3114,19 +3124,34 @@ impl CollaborationSession {
         let Some(provider) =
             CollaborationMembers::by_namespace(&self.collaboration.members, provider_namespace)
         else {
+            tracing::warn!(
+                leader = %self.session_id,
+                provider = %provider_namespace,
+                agent_id = %agent_id,
+                member = %member_session_id,
+                "remote member cancel could not be sent because provider disconnected; remote session may still be running"
+            );
             return;
         };
-        let _ = tokio::time::timeout(
-            EXTERNAL_QUERY_TIMEOUT,
-            provider.call(MemberCall::Cancel {
+        if let Err(error) = provider
+            .call(MemberCall::Cancel {
                 leader_session_id: self.session_id.clone(),
                 agent_id: agent_id.to_owned(),
                 session_id: member_session_id.to_owned(),
                 input_id,
                 reason: reason.to_owned(),
-            }),
-        )
-        .await;
+            })
+            .await
+        {
+            tracing::warn!(
+                leader = %self.session_id,
+                provider = %provider_namespace,
+                agent_id = %agent_id,
+                member = %member_session_id,
+                %error,
+                "remote member cancel was not confirmed; remote session may still be running"
+            );
+        }
     }
 
     fn delivered(self: &Arc<Self>, branch_id: &str, data: &CollaborationDeliveredData) {
@@ -3891,9 +3916,10 @@ fn member_error_to_failure(error: MemberError) -> Failure {
             code: Refusal::InvalidInput,
             detail: Some(message),
         },
-        MemberError::Unavailable { message } | MemberError::Failed { message } => {
-            member_create_failed(message)
-        }
+        MemberError::Unavailable { message } => member_create_failed(format!(
+            "{message}; remote outcome is unconfirmed — reconnect and inspect with agent(list) or agent(read) before retrying"
+        )),
+        MemberError::Failed { message } => member_create_failed(message),
     }
 }
 
