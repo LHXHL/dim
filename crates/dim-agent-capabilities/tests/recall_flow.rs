@@ -1469,6 +1469,7 @@ fn every_call_ending_is_folded_onto_its_one_line() {
     recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
         approval_id: "a1".into(),
         decision: ApprovalDecision::Deny,
+        reason: None,
     }));
     recorded.push(model_end("t1", "r1", output_tool_use()));
     recorded.push(results(

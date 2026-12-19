@@ -986,6 +986,7 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
             EventKind::ApprovalRespond(ApprovalRespondData {
                 approval_id: "ap-done".into(),
                 decision: ApprovalDecision::Allow,
+                reason: None,
             }),
         )],
         vec![make(

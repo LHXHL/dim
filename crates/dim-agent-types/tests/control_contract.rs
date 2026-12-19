@@ -42,9 +42,19 @@ fn internal_controls_use_the_common_event_envelope() {
             EventKind::ApprovalRespond(ApprovalRespondData {
                 approval_id: "approval".into(),
                 decision: ApprovalDecision::Allow,
+                reason: None,
             }),
             "approval/respond",
             json!({"type":"approval","name":"respond","data":{"approval_id":"approval","decision":"allow"}}),
+        ),
+        (
+            EventKind::ApprovalRespond(ApprovalRespondData {
+                approval_id: "approval".into(),
+                decision: ApprovalDecision::Deny,
+                reason: Some("use pnpm instead of npm".into()),
+            }),
+            "approval/respond",
+            json!({"type":"approval","name":"respond","data":{"approval_id":"approval","decision":"deny","reason":"use pnpm instead of npm"}}),
         ),
         (
             EventKind::ApprovalCancelled(ApprovalCancelledData {
@@ -98,6 +108,8 @@ fn controls_reject_ambiguous_or_unknown_payloads() {
         json!({"type":"input","name":"withdraw","data":{"input_id":"i","steer":null}}),
         json!({"type":"input","name":"withdraw","data":{"input_id":"i","steer":{"user":{"content":[{"type":"text","text":"replacement"}]},"mode":"steer","extra":true}}}),
         json!({"type":"approval","name":"respond","data":{"approval_id":"a","decision":"always"}}),
+        json!({"type":"approval","name":"respond","data":{"approval_id":"a","decision":"deny","reason":null}}),
+        json!({"type":"approval","name":"respond","data":{"approval_id":"a","decision":"deny","extra":true}}),
         json!({"type":"approval","name":"request","data":{"approval_id":"a"}}),
         json!({"type":"exec","name":"ended","data":{"task_id":"t","status":"running","result":{"content":"output"}}}),
         json!({"type":"exec","name":"started","data":{"turn_id":"t","request_id":"r","call_id":"c","task_id":"e","description":"command"}}),
@@ -311,5 +323,73 @@ fn an_admission_call_cannot_carry_mcp_into_a_persisted_approval() {
         }))
         .is_err(),
         "an extension cannot smuggle mcp through the persisted call type"
+    );
+}
+
+#[test]
+fn approval_respond_reason_normalization_and_backward_compatibility() {
+    let legacy = json!({"approval_id": "a1", "decision": "deny"});
+    let decoded: ApprovalRespondData = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(
+        decoded,
+        ApprovalRespondData {
+            approval_id: "a1".into(),
+            decision: ApprovalDecision::Deny,
+            reason: None,
+        }
+    );
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
+
+    let with_reason = json!({
+        "approval_id": "a2",
+        "decision": "deny",
+        "reason": "do not edit migration files"
+    });
+    let decoded: ApprovalRespondData = serde_json::from_value(with_reason.clone()).unwrap();
+    assert_eq!(
+        decoded.reason.as_deref(),
+        Some("do not edit migration files")
+    );
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), with_reason);
+
+    assert_eq!(
+        ApprovalRespondData::normalize_reason(ApprovalDecision::Deny, None),
+        Ok(None)
+    );
+    assert_eq!(
+        ApprovalRespondData::normalize_reason(ApprovalDecision::Deny, Some("".into())),
+        Ok(None)
+    );
+    assert_eq!(
+        ApprovalRespondData::normalize_reason(ApprovalDecision::Deny, Some("  \n\t  ".into())),
+        Ok(None)
+    );
+    assert_eq!(
+        ApprovalRespondData::normalize_reason(
+            ApprovalDecision::Deny,
+            Some("  use `pnpm` instead of `npm`  ".into()),
+        ),
+        Ok(Some("use `pnpm` instead of `npm`".into()))
+    );
+    let exact = "x".repeat(ApprovalRespondData::MAX_REASON_BYTES);
+    assert_eq!(
+        ApprovalRespondData::normalize_reason(ApprovalDecision::Deny, Some(format!("  {exact}  ")),),
+        Ok(Some(exact))
+    );
+    let too_long = "x".repeat(ApprovalRespondData::MAX_REASON_BYTES + 1);
+    assert!(
+        ApprovalRespondData::normalize_reason(ApprovalDecision::Deny, Some(too_long.clone()))
+            .is_err()
+    );
+    assert!(
+        ApprovalRespondData::normalize_reason(ApprovalDecision::Allow, Some(too_long)).is_err()
+    );
+    assert_eq!(
+        ApprovalRespondData::normalize_reason(ApprovalDecision::Allow, Some("looks good".into())),
+        Ok(None)
+    );
+    assert_eq!(
+        ApprovalRespondData::normalize_reason(ApprovalDecision::Allow, Some("   ".into())),
+        Ok(None)
     );
 }

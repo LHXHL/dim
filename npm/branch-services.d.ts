@@ -56,9 +56,10 @@ export type ApprovalDecision = "allow" | "deny"
 export type DecideRequest = {
   approvalId: string
   decision: ApprovalDecision
+  reason?: string | null
 }
 
-export type DecideError = "unknown" | "cancelled" | "closed"
+export type DecideError = "unknown" | "cancelled" | "closed" | { invalid: { reason: string } }
 
 export type AdmitRequest = {
   call: ApprovalCallData
@@ -4368,7 +4369,7 @@ export type CodeModeSlotsErrorThrown = RustError<"CodeModeSlotsError", "closed" 
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
 
 /** What a method returning `Err(DecideError)` throws. */
-export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "closed", DecideError>
+export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "closed" | "invalid", DecideError>
 
 /** What a method returning `Err(DecisionError)` throws. */
 export type DecisionErrorThrown = RustError<"DecisionError", "cancelled" | "closed", DecisionError>

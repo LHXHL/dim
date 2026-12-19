@@ -602,6 +602,7 @@ fn project(
                 branch_id: branch_id.to_owned(),
                 request_id: data.approval_id.clone(),
                 decision: data.decision,
+                reason: data.reason.clone(),
             }))
         }
         _ if version == 1 => (branch_id == ROOT_BRANCH_ID && event.parent_call_id.is_none())

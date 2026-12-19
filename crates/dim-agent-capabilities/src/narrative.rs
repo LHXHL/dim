@@ -380,7 +380,7 @@ struct Call {
 }
 
 enum Approval {
-    Denied,
+    Denied(Option<String>),
     Cancelled(String),
 }
 
@@ -736,7 +736,13 @@ impl<'a> Narrative<'a> {
                     if let Some(position) = approvals.get(data.approval_id.as_str()).copied() {
                         if let Some(call) = call_at(&mut things, position) {
                             call.approval = match data.decision {
-                                ApprovalDecision::Deny => Some(Approval::Denied),
+                                ApprovalDecision::Deny => Some(Approval::Denied(
+                                    data.reason
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|reason| !reason.is_empty())
+                                        .map(str::to_owned),
+                                )),
                                 ApprovalDecision::Allow => None,
                             };
                         }
@@ -1697,8 +1703,11 @@ fn call_heading(call: &Call, person: Person) -> String {
 }
 
 fn ending(call: &Call, origin: u64, full: bool) -> String {
-    if matches!(call.approval, Some(Approval::Denied)) {
-        return "denied by the user".into();
+    if let Some(Approval::Denied(reason)) = &call.approval {
+        return match reason {
+            Some(reason) => format!("denied by the user: {}", value(reason, full)),
+            None => "denied by the user".into(),
+        };
     }
     if let Some(Approval::Cancelled(reason)) = &call.approval {
         return format!("approval cancelled: {}", value(reason, full));

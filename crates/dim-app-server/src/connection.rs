@@ -4711,6 +4711,7 @@ impl RpcService {
                     &branch,
                     &params.request_id,
                     params.decision,
+                    params.reason,
                 )
                 .await
                 .map(|_| Reply::empty());

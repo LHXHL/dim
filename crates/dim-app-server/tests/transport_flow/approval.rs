@@ -139,6 +139,7 @@ impl rutis::host::DynPlugin for ProbePlugin {
                                             dim_agent_types::ApprovalRespondData {
                                                 approval_id,
                                                 decision: ApprovalDecision::Deny,
+                                                reason: None,
                                             },
                                         )
                                         .into(),
@@ -751,6 +752,7 @@ async fn a_policy_change_ends_pending_questions_for_every_attached_client() {
                 EventKind::ApprovalRespond(dim_agent_types::ApprovalRespondData {
                     approval_id: request_id.as_str().unwrap().into(),
                     decision: ApprovalDecision::Deny,
+                    reason: None,
                 })
                 .into(),
             )

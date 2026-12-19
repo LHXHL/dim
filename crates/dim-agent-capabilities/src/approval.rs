@@ -26,6 +26,19 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 const CANCELLED: &str = "Tool execution cancelled";
+const DENIED_BY_USER: &str = "Tool execution denied by user";
+
+fn denied_by_user_message(reason: Option<&str>) -> String {
+    let Some(reason) = reason.map(str::trim).filter(|reason| !reason.is_empty()) else {
+        return DENIED_BY_USER.into();
+    };
+    let end = reason.floor_char_boundary(ApprovalRespondData::MAX_REASON_BYTES);
+    let bounded = reason[..end].trim_end();
+    if bounded.is_empty() {
+        return DENIED_BY_USER.into();
+    }
+    format!("{DENIED_BY_USER}: {bounded}")
+}
 
 const SETTLED_TOOL_META: usize = 64;
 
@@ -109,6 +122,8 @@ pub enum AdmitError {
 pub struct DecideRequest {
     pub approval_id: String,
     pub decision: ApprovalDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl DecideRequest {
@@ -116,7 +131,13 @@ impl DecideRequest {
         Self {
             approval_id: approval_id.into(),
             decision,
+            reason: None,
         }
+    }
+
+    pub fn with_reason(mut self, reason: Option<String>) -> Self {
+        self.reason = reason;
+        self
     }
 }
 
@@ -129,6 +150,8 @@ pub enum DecideError {
     Cancelled,
     #[error("branch is closed")]
     Closed,
+    #[error("{reason}")]
+    Invalid { reason: String },
 }
 
 impl From<crate::permission::DecisionError> for AdmitError {
@@ -140,12 +163,17 @@ impl From<crate::permission::DecisionError> for AdmitError {
     }
 }
 
+struct ApprovalOutcome {
+    decision: ApprovalDecision,
+    reason: Option<String>,
+}
+
 struct Pending {
     sequence: u64,
     started_at: u64,
     request: ApprovalRequestData,
     cancel: CancellationToken,
-    response: oneshot::Sender<Option<ApprovalDecision>>,
+    response: oneshot::Sender<Option<ApprovalOutcome>>,
 }
 
 #[derive(Default)]
@@ -188,6 +216,10 @@ impl Approval {
         )
     }
     pub async fn decide(&self, request: DecideRequest) -> std::result::Result<(), DecideError> {
+        let reason = ApprovalRespondData::normalize_reason(request.decision, request.reason)
+            .map_err(|reason| DecideError::Invalid {
+                reason: reason.into(),
+            })?;
         {
             let inner = self.inner.lock().unwrap();
             if inner.closed {
@@ -215,6 +247,7 @@ impl Approval {
                 EventDraft::from(EventKind::ApprovalRespond(ApprovalRespondData {
                     approval_id: request.approval_id,
                     decision: request.decision,
+                    reason,
                 }))
                 .with_id(id.clone()),
             );
@@ -508,10 +541,16 @@ impl Approval {
             Ok(None) => Err(AdmitError::Cancelled {
                 reason: CANCELLED.into(),
             }),
-            Ok(Some(ApprovalDecision::Deny)) => Err(AdmitError::Denied {
-                reason: "Tool execution denied by user".into(),
+            Ok(Some(ApprovalOutcome {
+                decision: ApprovalDecision::Deny,
+                reason,
+            })) => Err(AdmitError::Denied {
+                reason: denied_by_user_message(reason.as_deref()),
             }),
-            Ok(Some(ApprovalDecision::Allow)) => {
+            Ok(Some(ApprovalOutcome {
+                decision: ApprovalDecision::Allow,
+                ..
+            })) => {
                 match self
                     .permission
                     .judge_call(&checked, risk, cancel, pinned.as_ref())
@@ -646,7 +685,10 @@ impl Approval {
                 Err(DecideError::Cancelled)
             }
             Some(item) => {
-                let _ = item.response.send(Some(data.decision));
+                let _ = item.response.send(Some(ApprovalOutcome {
+                    decision: data.decision,
+                    reason: data.reason.clone(),
+                }));
                 Ok(())
             }
             None => Err(DecideError::Unknown),
@@ -825,5 +867,62 @@ impl DynPlugin for ApprovalPlugin {
             ctx.provide_at(self.approval.clone(), service)?;
             Ok(Effect::Done)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decide_request_serde_preserves_backward_compatibility() {
+        let without = serde_json::json!({
+            "approvalId": "a1",
+            "decision": "deny"
+        });
+        let decoded: DecideRequest = serde_json::from_value(without.clone()).unwrap();
+        assert_eq!(decoded, DecideRequest::new("a1", ApprovalDecision::Deny));
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), without);
+
+        let with_null: DecideRequest = serde_json::from_value(serde_json::json!({
+            "approvalId": "a1",
+            "decision": "deny",
+            "reason": null
+        }))
+        .unwrap();
+        assert_eq!(with_null.reason, None);
+
+        let with_reason = serde_json::json!({
+            "approvalId": "a2",
+            "decision": "deny",
+            "reason": "use pnpm instead"
+        });
+        let decoded: DecideRequest = serde_json::from_value(with_reason.clone()).unwrap();
+        assert_eq!(
+            decoded,
+            DecideRequest::new("a2", ApprovalDecision::Deny)
+                .with_reason(Some("use pnpm instead".into()))
+        );
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), with_reason);
+    }
+
+    #[test]
+    fn denied_by_user_message_preserves_verbatim_default_and_caps_utf8_reason() {
+        assert_eq!(denied_by_user_message(None), DENIED_BY_USER);
+        assert_eq!(denied_by_user_message(Some("")), DENIED_BY_USER);
+        assert_eq!(denied_by_user_message(Some("  \n\t ")), DENIED_BY_USER);
+        assert_eq!(
+            denied_by_user_message(Some("  use `pnpm` instead  ")),
+            "Tool execution denied by user: use `pnpm` instead"
+        );
+
+        let long_utf8 = "禁".repeat(ApprovalRespondData::MAX_REASON_BYTES);
+        let message = denied_by_user_message(Some(&long_utf8));
+        let prefix = "Tool execution denied by user: ";
+        assert!(message.starts_with(prefix), "{message}");
+        let body = &message[prefix.len()..];
+        assert!(!body.is_empty());
+        assert!(body.len() <= ApprovalRespondData::MAX_REASON_BYTES);
+        assert!(body.chars().all(|ch| ch == '禁'));
     }
 }

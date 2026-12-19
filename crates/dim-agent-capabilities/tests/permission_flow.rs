@@ -274,6 +274,7 @@ async fn restore_cancels_only_unsettled_approvals_across_pages_without_running_t
             EventKind::ApprovalRespond(ApprovalRespondData {
                 approval_id: "approval-0".into(),
                 decision: ApprovalDecision::Deny,
+                reason: None,
             })
             .into(),
         )
@@ -3474,6 +3475,156 @@ async fn closing_or_reloading_permission_or_approval_returns_closed() {
         Err(AdmitError::Closed)
     );
     agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_denial_reason_persists_and_reaches_model_tool_result() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let tools = Arc::new(RiskTools::default());
+        let agent = agent(tools.clone()).await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::WorkspaceWrite)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
+
+        let last_model_text = |events: &[Arc<AgentEvent>]| {
+            events
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    EventKind::Text(data) => Some(data.delta.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let respond_for = |events: &[Arc<AgentEvent>], approval_id: &str| {
+            events
+                .iter()
+                .find_map(|event| match &event.kind {
+                    EventKind::ApprovalRespond(data) if data.approval_id == approval_id => {
+                        Some(data.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        // 1. Deny with reason (trimmed) persists on Timeline and flows into model-visible ToolResult.
+        submit_exec(&session, "npm install").await;
+        let id = approval_request(&session, "npm install").await;
+        let oversized = "x".repeat(ApprovalRespondData::MAX_REASON_BYTES + 1);
+        assert!(matches!(
+            approval
+                .decide(
+                    DecideRequest::new(id.clone(), ApprovalDecision::Deny)
+                        .with_reason(Some(oversized)),
+                )
+                .await,
+            Err(dim_agent_capabilities::approval::DecideError::Invalid { .. })
+        ));
+        assert_eq!(approval.pending().len(), 1);
+        approval
+            .decide(
+                DecideRequest::new(id.clone(), ApprovalDecision::Deny)
+                    .with_reason(Some("  use `pnpm` instead of `npm`  ".into())),
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let recorded = respond_for(&events, &id);
+        assert_eq!(recorded.decision, ApprovalDecision::Deny);
+        assert_eq!(
+            recorded.reason.as_deref(),
+            Some("use `pnpm` instead of `npm`")
+        );
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            text(&result),
+            "Tool execution denied by user: use `pnpm` instead of `npm`"
+        );
+        assert_eq!(
+            last_model_text(&events),
+            "Tool result: Tool execution denied by user: use `pnpm` instead of `npm`"
+        );
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 0);
+
+        // 2. Deny without reason preserves existing output verbatim and omits reason from JSON.
+        submit_exec(&session, "rm -rf build").await;
+        let id = approval_request(&session, "rm -rf build").await;
+        approval
+            .decide(DecideRequest::new(id.clone(), ApprovalDecision::Deny))
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let recorded = respond_for(&events, &id);
+        assert_eq!(recorded.reason, None);
+        assert!(
+            serde_json::to_value(&recorded)
+                .unwrap()
+                .get("reason")
+                .is_none()
+        );
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(text(&result), "Tool execution denied by user");
+        assert_eq!(
+            last_model_text(&events),
+            "Tool result: Tool execution denied by user"
+        );
+
+        // 3. Deny with whitespace-only reason normalizes to None and preserves output verbatim.
+        submit_exec(&session, "git reset --hard").await;
+        let id = approval_request(&session, "git reset --hard").await;
+        approval
+            .decide(
+                DecideRequest::new(id.clone(), ApprovalDecision::Deny)
+                    .with_reason(Some("  \n\t  ".into())),
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        assert_eq!(respond_for(&events, &id).reason, None);
+        assert_eq!(
+            text(&last_result(&session, "main").await),
+            "Tool execution denied by user"
+        );
+
+        // 4. Allow with reason ignores/clears reason and runs tool without denial text.
+        submit_exec(&session, "pnpm test").await;
+        let id = approval_request(&session, "pnpm test").await;
+        approval
+            .decide(
+                DecideRequest::new(id.clone(), ApprovalDecision::Allow)
+                    .with_reason(Some("looks safe".into())),
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let recorded = respond_for(&events, &id);
+        assert_eq!(recorded.decision, ApprovalDecision::Allow);
+        assert_eq!(recorded.reason, None);
+        let result = last_result(&session, "main").await;
+        assert_ne!(result.is_error, Some(true));
+        assert_eq!(text(&result), "exec ran");
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
+
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("approval denial reason flow completed");
 }
 
 #[cfg(unix)]
