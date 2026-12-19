@@ -640,24 +640,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plugin_diagnostics_hide_url_userinfo_split_at_the_line_limit() {
-        let secret = "https://user:private";
-        let prefix = ".".repeat(MAX_STDERR_LINE_BYTES - 1 - secret.len());
-        let input = format!("{prefix} {secret}@host.test/path\nhost-b refused\n");
-        let mut reader = input.as_bytes();
-        let mut line = Vec::new();
-        for expected in ["https://[REDACTED] ...[truncated]", "host-b refused"] {
-            let truncated = read_bounded_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES)
-                .unwrap()
-                .unwrap();
-            assert!(line.len() <= MAX_STDERR_LINE_BYTES);
-            let log = sanitize_stderr_line(std::str::from_utf8(&line).unwrap(), truncated);
-            assert_eq!(log.trim_start_matches('.').trim_start(), expected);
+    fn plugin_diagnostics_hide_credentials_split_at_the_line_limit() {
+        for (secret, tail, redacted) in [
+            (
+                "https://user:private",
+                "@host.test/path",
+                "https://[REDACTED]",
+            ),
+            ("token='private value", "'", "token=[REDACTED]"),
+            (r#"token="private value"#, "\"", "token=[REDACTED]"),
+            (
+                "Authorization:[Bearer private",
+                "]",
+                "Authorization:[REDACTED]",
+            ),
+        ] {
+            let prefix = ".".repeat(MAX_STDERR_LINE_BYTES - 1 - secret.len());
+            let input = format!("{prefix} {secret}{tail}\nhost-b refused\n");
+            let mut reader = input.as_bytes();
+            let mut line = Vec::new();
+            for expected in [
+                format!("{prefix} {redacted} ...[truncated]"),
+                "host-b refused".to_owned(),
+            ] {
+                let truncated = read_bounded_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES)
+                    .unwrap()
+                    .unwrap();
+                assert!(line.len() <= MAX_STDERR_LINE_BYTES);
+                let log = sanitize_stderr_line(std::str::from_utf8(&line).unwrap(), truncated);
+                assert_eq!(log, expected);
+            }
         }
     }
 
     #[test]
-    fn plugin_diagnostics_keep_context_after_quoted_and_list_credentials() {
+    fn plugin_diagnostics_keep_context_around_credentials() {
+        for raw in ["token://host", "token=, host-b refused"] {
+            assert_eq!(sanitize_stderr_line(raw, false), raw);
+        }
         for (raw, expected) in [
             ("X-API-Key='sample TEST_QUOTED'", "X-API-Key=[REDACTED]"),
             ("{'x-api-key': 'TEST_HEADER'}", "{'x-api-key': [REDACTED]}"),
