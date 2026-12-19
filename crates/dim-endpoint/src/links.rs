@@ -220,7 +220,7 @@ impl PluginStderr {
             .filter_map(|row| {
                 let address = row.config.get("address")?.as_str()?;
                 let (scheme, rest) = address.split_once("://")?;
-                if !matches!(scheme, "ws" | "wss") {
+                if !scheme.eq_ignore_ascii_case("ws") && !scheme.eq_ignore_ascii_case("wss") {
                     return None;
                 }
                 let authority = rest.split(['/', '?', '#']).next()?;
@@ -801,6 +801,44 @@ mod tests {
             name: "go:link-websocket-dial".into(),
             config: json!({ "address": address }),
             enabled: true,
+        }
+    }
+
+    #[test]
+    fn plugin_stderr_matches_only_safe_websocket_dial_authorities() {
+        let long = "a".repeat(260);
+        let mut listener = websocket_row("wss://listener");
+        listener.name = "go:link-websocket-listen".into();
+        let endpoint = PluginStderr::endpoint(&[
+            listener,
+            websocket_row("https://wrong-scheme"),
+            websocket_row("wss:///missing-host"),
+            websocket_row("wss://unsafe=value"),
+            websocket_row(&format!("wss://{long}")),
+            websocket_row("WSS://edge:443/rutis"),
+            websocket_row("wS://query?ticket=private"),
+            websocket_row("wSs://fragment#private"),
+        ]);
+        let logs = capture_plugin_logs(|| {
+            for host in [
+                "listener",
+                "wrong-scheme",
+                "",
+                "unsafe=value",
+                &long,
+                "edge:443",
+                "query",
+                "fragment",
+            ] {
+                let line = format!("link-websocket-dial {host}: connection refused\n");
+                endpoint.forward("go-link-websocket", line.as_bytes(), Instant::now);
+            }
+        });
+        let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(logs.matches("DEBUG").count(), 8, "{logs}");
+        assert_eq!(warnings.len(), 3, "{logs}");
+        for (warning, host) in warnings.iter().zip(["edge:443", "query", "fragment"]) {
+            assert!(warning.ends_with(&format!("destination={host} reason=connection refused")));
         }
     }
 
