@@ -1,0 +1,122 @@
+{
+  "packageRoles": {
+    "foundation": [
+      "dim-agent-capabilities",
+      "dim-agent-runtime",
+      "dim-agent-types"
+    ],
+    "clientOrIsolated": [
+      "dim-acp",
+      "dim-client",
+      "dim-ocr",
+      "dim-terminal-transport"
+    ],
+    "leafPlugin": [
+      "dim-agent-aimux",
+      "dim-agent-attachments",
+      "dim-agent-questions",
+      "dim-agent-scheduler",
+      "dim-codemode",
+      "dim-event-hub",
+      "dim-goal",
+      "dim-image-understanding",
+      "dim-modality",
+      "dim-modality-aimux",
+      "dim-report",
+      "dim-session-title",
+      "dim-workflow"
+    ],
+    "hostOrDelivery": [
+      "dim-app-server",
+      "dim-cli",
+      "dim-migration",
+      "dimcode"
+    ],
+    "legacyFragmentOrSplit": [
+      "dim-endpoint",
+      "dim-import",
+      "dim-import-openwebui",
+      "dim-oauth"
+    ]
+  },
+  "leafPluginServerDependencies": [
+    "dim-agent-scheduler",
+    "dim-event-hub",
+    "dim-goal",
+    "dim-modality",
+    "dim-report",
+    "dim-session-title",
+    "dim-workflow"
+  ],
+  "rootModuleCaps": {
+    "dim-agent-capabilities": 60,
+    "dim-app-server": 62,
+    "dim-cli": 54
+  },
+  "capabilitiesHostBridges": [
+    {
+      "file": "crates/dim-agent-capabilities/src/compaction_settings.rs",
+      "item": "CompactionSettingsCell"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/compaction_settings.rs",
+      "item": "CompactionSettingsHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/hooks/sources.rs",
+      "item": "HookSourcesHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/host.rs",
+      "item": "CompactionStrategyHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/host.rs",
+      "item": "ContextModelHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/host.rs",
+      "item": "CredentialVariablesHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/host.rs",
+      "item": "EmptyPromptHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/host.rs",
+      "item": "ModalityConnectionHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/host.rs",
+      "item": "ModelHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/host.rs",
+      "item": "PrepareContextHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/host.rs",
+      "item": "PrepareModelHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/host.rs",
+      "item": "ToolHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/host_platform/exec_shell_settings.rs",
+      "item": "ExecShellSettingsHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/session_grants.rs",
+      "item": "SessionGrantsHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/skill_settings.rs",
+      "item": "SkillSettingsHost"
+    },
+    {
+      "file": "crates/dim-agent-capabilities/src/toolchain.rs",
+      "item": "ToolchainSourceHost"
+    }
+  ]
+}

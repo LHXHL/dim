@@ -16,6 +16,9 @@ pub(crate) const APP_SERVER_COMPOSITION_BELOW: &[&str] = &[
     "dim-agent-aimux",
     "dim-agent-attachments",
     "dim-agent-questions",
+    "dim-codemode",
+    "dim-image-understanding",
+    "dim-modality-aimux",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -79,7 +82,7 @@ pub fn generate(workspace: &Path) -> Result<Vec<(&'static str, String)>> {
     let report = json!({
         "analysis": {
             "source":"syn AST: mod declarations, use trees, item definitions and symbol paths",
-            "scope":"dim-agent-*, dim-app-server, dim-client, dim-acp, dim-cli, dim-migration, dim-import, dim-session-title, dim-goal and dim-report library/binary targets; cfg branches are conservatively included",
+            "scope":"all product crates (dim-* and dimcode); cfg branches included",
             "glob":"glob/re-export chains are resolved for referenced names; an unused glob does not create every possible dependency",
             "limitations":["Macros are not expanded; unexpandedMacros names are reported per module", "Method receiver types, local-variable shadowing and trait-associated item inference are not resolved", "Qualified unresolved paths are reported; this graph supplements cargo check and is not complete rustc name resolution"],
             "typesAllowedDependencies":TYPES_VALUE_DEPENDENCIES,
@@ -136,28 +139,17 @@ fn analyze(workspace: &Path) -> Result<SourceGraph> {
     let packages = metadata["packages"]
         .as_array()
         .ok_or("cargo metadata packages missing")?;
+    let tests_dir = workspace.join("tests");
     let products: Vec<_> = packages
         .iter()
         .filter(|p| {
-            p["name"].as_str().is_some_and(|name| {
-                name.starts_with("dim-agent-")
-                    || matches!(
-                        name,
-                        "dim-app-server"
-                            | "dim-client"
-                            | "dim-acp"
-                            | "dim-cli"
-                            | "dim-migration"
-                            | "dim-import"
-                            | "dim-import-openwebui"
-                            | "dim-session-title"
-                            | "dim-goal"
-                            | "dim-report"
-                            | "dim-modality"
-                            | "dim-image-understanding"
-                            | "dim-ocr"
-                    )
-            })
+            let in_tests = p["manifest_path"]
+                .as_str()
+                .is_some_and(|manifest| Path::new(manifest).starts_with(&tests_dir));
+            !in_tests
+                && p["name"]
+                    .as_str()
+                    .is_some_and(|name| name == "dimcode" || name.starts_with("dim-"))
         })
         .collect();
     let mut graph = SourceGraph::default();
@@ -181,7 +173,9 @@ fn analyze(workspace: &Path) -> Result<SourceGraph> {
                 .as_array()
                 .ok_or("dependencies missing")?
             {
-                if dependency["name"].as_str() == Some("dim-app-server") {
+                if dependency["kind"].is_null()
+                    && dependency["name"].as_str() == Some("dim-app-server")
+                {
                     return Err(format!(
                         "{name} dependency dim-app-server crosses the app-server composition layer"
                     )
@@ -293,7 +287,12 @@ impl SourceGraph {
                         }
                     });
                     let source = if let Some(path) = explicit {
-                        directory.join(path)
+                        let candidate = directory.join(&path);
+                        if candidate.exists() {
+                            candidate
+                        } else {
+                            file.parent().unwrap_or(directory).join(path)
+                        }
                     } else {
                         let single = directory.join(format!("{name}.rs"));
                         let nested = directory.join(&name).join("mod.rs");
