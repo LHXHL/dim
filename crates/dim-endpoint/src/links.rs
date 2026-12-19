@@ -347,7 +347,7 @@ fn strip_control_and_ansi(input: &str) -> String {
     out
 }
 
-fn redact_url_userinfo(text: &str) -> String {
+fn redact_url_userinfo(text: &str, truncated: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while let Some(rel) = text[cursor..].find("://") {
@@ -358,7 +358,9 @@ fn redact_url_userinfo(text: &str) -> String {
             .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '"' | '\''))
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
-        if let Some(at) = authority.rfind('@') {
+        if truncated && authority_end == rest.len() {
+            out.push_str("[REDACTED]");
+        } else if let Some(at) = authority.rfind('@') {
             out.push_str("[REDACTED]@");
             out.push_str(&authority[at + 1..]);
         } else {
@@ -469,7 +471,7 @@ fn redact_tokens(text: &str) -> String {
 
 fn sanitize_stderr_line(raw: &str, truncated: bool) -> String {
     let cleaned = strip_control_and_ansi(raw);
-    let redacted = redact_tokens(&redact_url_userinfo(&cleaned));
+    let redacted = redact_tokens(&redact_url_userinfo(&cleaned, truncated));
     let trimmed = redacted.trim();
     if truncated {
         if trimmed.is_empty() {
@@ -633,6 +635,23 @@ impl DynPlugin for GoBinaryRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_diagnostics_hide_url_userinfo_split_at_the_line_limit() {
+        let secret = "https://user:private";
+        let prefix = ".".repeat(MAX_STDERR_LINE_BYTES - 1 - secret.len());
+        let input = format!("{prefix} {secret}@host.test/path\nhost-b refused\n");
+        let mut reader = input.as_bytes();
+        let mut line = Vec::new();
+        for expected in ["https://[REDACTED] ...[truncated]", "host-b refused"] {
+            let truncated = read_bounded_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES)
+                .unwrap()
+                .unwrap();
+            assert!(line.len() <= MAX_STDERR_LINE_BYTES);
+            let log = sanitize_stderr_line(std::str::from_utf8(&line).unwrap(), truncated);
+            assert_eq!(log.trim_start_matches('.').trim_start(), expected);
+        }
+    }
 
     #[test]
     fn plugin_diagnostics_keep_context_after_quoted_and_list_credentials() {
