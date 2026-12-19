@@ -468,6 +468,18 @@ async fn postgres_instruction_fork_cuts_and_legacy_boundaries() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_sessions_load_their_own_instruction_sources() {
+    use dim_agent_types::{CollaborationDeliveredData, CollaborationDelivery};
+
+    fn session_id(request: &ModelRequest) -> &str {
+        request
+            .metadata
+            .as_ref()
+            .unwrap()
+            .session_id
+            .as_deref()
+            .unwrap()
+    }
+
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
@@ -484,19 +496,33 @@ async fn member_sessions_load_their_own_instruction_sources() {
         "action":"request","prompt":"hello",
         "profile":{"name":"worker","description":"fixture","systemPrompt":"work","tools":["agent"]}
     });
+    let start = model.requests.lock().unwrap().len();
     deletion::turn(&mut client, id, &format!("tool:agent {request}")).await;
+    let leader_session = server.agent().unwrap().get_session(id).unwrap();
+    let events = chain_events(&leader_session, "main", ..).await.unwrap();
+    let member_id = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::CollaborationDelivered(CollaborationDeliveredData {
+                delivery: CollaborationDelivery::Ok { session_id, .. },
+                ..
+            }) => Some(session_id.as_str()),
+            _ => None,
+        })
+        .expect("the leader delivered the request to a member");
+    assert_ne!(member_id, id);
+    deletion::eventually("the member made a model request", || {
+        model.requests.lock().unwrap()[start..]
+            .iter()
+            .any(|request| session_id(request) == member_id)
+    })
+    .await;
     let requests = model.requests.lock().unwrap().clone();
     let mut member = false;
     for request in requests {
-        let leader = request
-            .metadata
-            .as_ref()
-            .unwrap()
-            .session_id
-            .as_deref()
-            .unwrap()
-            == id;
-        member |= !leader;
+        let sender = session_id(&request);
+        let leader = sender == id;
+        member |= sender == member_id;
         let body = serde_json::to_string(&request.messages).unwrap();
         assert_eq!(body.contains("PROJECT_RULE_2986"), !leader);
         assert_eq!(body.contains("USER_RULE_2986"), !leader);
