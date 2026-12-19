@@ -647,6 +647,19 @@ fn redact_url_userinfo(text: &str, truncated: bool) -> String {
     out
 }
 
+fn trim_diagnostic_whitespace(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        let Some(rest) = text
+            .strip_prefix('\\')
+            .and_then(|s| s.trim_start_matches('\\').strip_prefix(['t', 'n', 'r']))
+        else {
+            return text;
+        };
+        text = rest;
+    }
+}
+
 fn secret_value_start(text: &str) -> Option<usize> {
     const KEYS: &[&str] = &[
         "token",
@@ -671,22 +684,29 @@ fn secret_value_start(text: &str) -> Option<usize> {
         if !text.get(..key.len())?.eq_ignore_ascii_case(key) {
             return None;
         }
-        let tail = text[key.len()..]
+        let tail = &text[key.len()..];
+        let tail = tail
             .trim_start_matches('\\')
-            .trim_start_matches(['"', '\''])
-            .trim_start();
+            .strip_prefix(['"', '\''])
+            .unwrap_or(tail);
+        let tail = trim_diagnostic_whitespace(tail);
         if tail.starts_with("://") {
             return None;
         }
-        tail.strip_prefix(['=', ':']).map(str::trim_start)
+        tail.strip_prefix(['=', ':'])
+            .map(trim_diagnostic_whitespace)
     });
     let value = after_key.unwrap_or(text);
-    for scheme in ["bearer ", "basic "] {
+    for scheme in ["bearer", "basic"] {
         if value
             .get(..scheme.len())
             .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
         {
-            return Some(text.len() - value[scheme.len()..].trim_start().len());
+            let tail = &value[scheme.len()..];
+            let credential = trim_diagnostic_whitespace(tail);
+            if credential.len() < tail.len() {
+                return Some(text.len() - credential.len());
+            }
         }
     }
     after_key.map(|value| text.len() - value.len())
@@ -1450,19 +1470,12 @@ mod tests {
     #[test]
     fn plugin_stderr_redacts_secrets_inside_quoted_responses() {
         let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
-        for raw in [
-            r#"{"token":"TEST_TOKEN","password":"TEST_PASS","access-token":"TEST_ACCESS"}"#,
-            r#"{"api-key":"TEST_JSON"}"#,
-            r#"X-API-Key="TEST_START \" TEST_END""#,
-            r#"Authorization: Bearer "TEST_START TEST_BEARER""#,
-            r#"Authorization: Basic "TEST_START TEST_BASIC""#,
-            r#"token=["TEST_START] TEST_END"]"#,
-        ] {
+        let check = |raw: &str| {
             let mut value = raw.to_owned();
             for _ in 0..3 {
                 value = serde_json::to_string(&value).unwrap();
                 let input = format!(
-                    "link-websocket-dial edge:443: malformed MIME header: missing colon: {value} request=ok\nNEXT-LINE\n"
+                    "link-websocket-dial edge:443: malformed MIME header: missing colon: {value} request=ok\nNEXT-LINE BasicInfo BearerCount\n"
                 );
                 for stderr in [&endpoint, &PluginStderr::DebugOnly] {
                     let logs = capture_plugin_logs(|| {
@@ -1471,7 +1484,13 @@ mod tests {
                     assert!(!logs.contains("TEST_"), "{logs}");
                     assert!(logs.contains("[REDACTED]"), "{logs}");
                     assert!(logs.contains("request=ok"), "{logs}");
-                    assert!(logs.contains("NEXT-LINE"), "{logs}");
+                    assert!(
+                        logs.lines()
+                            .last()
+                            .unwrap()
+                            .contains("NEXT-LINE BasicInfo BearerCount"),
+                        "{logs}"
+                    );
                     assert_eq!(logs.matches("DEBUG").count(), 2, "{logs}");
                     assert_eq!(
                         logs.matches("WARN").count(),
@@ -1479,6 +1498,63 @@ mod tests {
                         "{logs}"
                     );
                 }
+            }
+        };
+        for raw in [
+            r#"{"token":"TEST_TOKEN","password":"TEST_PASS","access-token":"TEST_ACCESS"}"#,
+            r#"{"api-key":"TEST_JSON"}"#,
+            "X-API-Key=TEST_PLAIN",
+            r#"X-API-Key="TEST_START \" TEST_END""#,
+            r#"Authorization: Bearer "TEST_START TEST_BEARER""#,
+            r#"Authorization: Basic "TEST_START TEST_BASIC""#,
+            r#"token=["TEST_START] TEST_END"]"#,
+        ] {
+            check(raw);
+        }
+        for space in ["\t", "\n", "\r"] {
+            for header in [
+                r#"X-API-Key=\t"TEST_START TEST_QUOTED""#,
+                r#"{"api-key"\t:"TEST_JSON"}"#,
+                r#"{"token"\t:"TEST_TOKEN","password"\t:"TEST_PASS","access-token"\t:"TEST_ACCESS"}"#,
+                r#"{"token"\t: "TEST_TOKEN", "api-key"\t: "TEST_JSON"}"#,
+                r#"{"password":\t"TEST_START TEST_PASS", "access-token":\t"TEST_START TEST_ACCESS"}"#,
+                r#" X-API-Key:\t"TEST_START TEST_API""#,
+                r#" Authorization:\tBearer "TEST_START TEST_BEARER""#,
+                r#" Authorization:\tBasic "TEST_START TEST_BASIC""#,
+                r" Authorization:\tBearer TEST_BEARER",
+                r" Authorization:\tBasic TEST_BASIC",
+                r#"Bearer\t"TEST_START TEST_BEARER""#,
+                r#"Basic\t"TEST_START TEST_BASIC""#,
+                r#"token\t= \t\t"TEST_START TEST_END""#,
+            ] {
+                check(&header.replace(r"\t", space));
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_stderr_redacts_escaped_and_truncated_list_items() {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
+        let secret = r#" token=["TEST_PRIVATE"#;
+        let prefix = ".".repeat(MAX_STDERR_LINE_BYTES - secret.len());
+        for (line, expected) in [
+            (r#"token=[\t\"TEST_LIST\"]"#, "token=[REDACTED]"),
+            (r#"token=[\n\"TEST_LIST\"\r]"#, "token=[REDACTED]"),
+            (
+                &format!("{prefix}{secret}\"]"),
+                "token=[REDACTED] ...[truncated]",
+            ),
+        ] {
+            let input = format!("{line}\nNEXT-LINE\n");
+            for stderr in [&endpoint, &PluginStderr::DebugOnly] {
+                let logs = capture_plugin_logs(|| {
+                    stderr.forward("go-link-websocket", input.as_bytes(), Instant::now);
+                });
+                assert!(!logs.contains("TEST_"), "{logs}");
+                assert!(!logs.contains("WARN"), "{logs}");
+                assert_eq!(logs.matches("DEBUG").count(), 2, "{logs}");
+                assert!(logs.lines().next().unwrap().contains(expected), "{logs}");
+                assert!(logs.lines().last().unwrap().contains("NEXT-LINE"), "{logs}");
             }
         }
     }
