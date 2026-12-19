@@ -489,3 +489,157 @@ async fn member_sessions_load_their_own_instruction_sources() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn instruction_refresh_preserves_version_800_and_supersedes_revocation_799() {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure, PromptSourceAdoption};
+    use dim_agent_runtime::{ConfigureOutcome, PromptSourceTarget};
+
+    let home = private_temp_dir("di-");
+    let (server, mut client, _) = product(home.path(), None).await;
+    files(home.path());
+    let id = create_host(&mut client, home.path()).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let line = session.line("main").unwrap();
+    let prompt = line.service::<Prompt>().unwrap();
+    let entry = line
+        .get::<PromptSnapshot>()
+        .unwrap()
+        .entries
+        .into_values()
+        .find(|entry| entry.source == PROJECT_INSTRUCTIONS)
+        .unwrap();
+    let target = PromptSourceTarget {
+        source: entry.source.clone(),
+        scope: entry.scope.clone(),
+    };
+    let configure = |version, entry| PromptConfigure {
+        sources: vec![PromptSourceAdoption {
+            target: target.clone(),
+            version: Some(version),
+            entry,
+        }],
+        ..Default::default()
+    };
+    prompt
+        .configure(configure(800, Some(entry.clone())))
+        .await
+        .unwrap();
+    assert_eq!(prompt.adopted_version(target.clone()), Some(800));
+    assert_ok(
+        &client
+            .rpc(
+                "session.prompt.refresh",
+                json!({"sessionId":id,"branchId":"main"}),
+            )
+            .await,
+    );
+    assert_eq!(prompt.adopted_version(target.clone()), Some(800));
+    assert_eq!(
+        prompt.configure(configure(799, None)).await.unwrap(),
+        ConfigureOutcome::Superseded
+    );
+    assert!(
+        line.get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .values()
+            .any(|current| current == &entry)
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_instruction_reload_on_expiring_turn_keeps_three_requests() {
+    reload_while_busy(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn busy_instruction_reload_on_expiring_task_keeps_three_requests() {
+    reload_while_busy(true).await;
+}
+
+async fn reload_while_busy(task: bool) {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
+    use dim_agent_runtime::{ConfigureOutcome, PromptSourceTarget};
+    use dim_agent_types::{ContextScopeData, ContextScopeStatus, PromptScope};
+
+    let home = private_temp_dir("di-");
+    let (server, mut client, model) = product(home.path(), None).await;
+    files(home.path());
+    let id = create_host(&mut client, home.path()).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let prompt = session.line("main").unwrap().service::<Prompt>().unwrap();
+    model.hold.store(true, Ordering::SeqCst);
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":"first"}),
+            )
+            .await,
+    );
+    settled("first request held", model.entered.notified()).await;
+    let scope = if task {
+        PromptScope::Task {
+            timeline: "main".into(),
+            id: "test".into(),
+        }
+    } else {
+        let turn_id = chain_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|event| match &event.kind {
+                EventKind::TurnStart(data) => Some(data.turn_id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        PromptScope::Turn {
+            timeline: "main".into(),
+            id: turn_id,
+        }
+    };
+    let transition = |status| {
+        session
+            .line_of("main")
+            .unwrap()
+            .timeline()
+            .append(
+                EventKind::ContextScope(ContextScopeData {
+                    scope: scope.clone(),
+                    status,
+                })
+                .into(),
+            )
+            .unwrap();
+    };
+    if task {
+        transition(ContextScopeStatus::Started);
+    }
+    let outcome = prompt
+        .configure(PromptConfigure {
+            reload: vec![PromptSourceTarget {
+                source: PROJECT_INSTRUCTIONS.into(),
+                scope: scope.clone(),
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    if task {
+        transition(ContextScopeStatus::Ended);
+    }
+    model.release.notify_one();
+    session.idle("main").await.unwrap();
+    assert_eq!(outcome, ConfigureOutcome::Adopted);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    deletion::turn(&mut client, &id, "second").await;
+    assert_eq!(model.requests.lock().unwrap().len(), 2);
+    deletion::turn(&mut client, &id, "third").await;
+    assert_eq!(model.requests.lock().unwrap().len(), 3);
+    server.shutdown();
+    server.join().await.unwrap();
+}
