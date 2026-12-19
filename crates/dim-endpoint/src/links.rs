@@ -336,15 +336,16 @@ fn dial_failure_reason(error: &str) -> Option<&'static str> {
         return Some("unknown");
     }
     if let Some((before_value, _)) = cause.split_once('=') {
-        cause = before_value
+        let result = before_value
             .trim_end()
             .trim_end_matches(|c: char| !c.is_whitespace());
-    }
-    if network_operation && is_operation_failure(cause.trim()) {
-        confirmed = true;
-        if cause.trim_end().ends_with(" timed out") {
-            return Some("timeout");
+        if !result.is_empty() && !diagnostic_fields(&cause[result.trim_end().len()..]) {
+            return confirmed.then_some("unknown");
         }
+        cause = result;
+    }
+    if network_operation && let Some(reason) = operation_failure(cause.trim()) {
+        return Some(reason);
     }
     classify_dial_error(cause).or(confirmed.then_some("unknown"))
 }
@@ -408,47 +409,94 @@ fn is_network_operation(context: &str) -> bool {
     ) {
         return true;
     }
-    let Some(address) = context
-        .strip_prefix("dial tcp ")
-        .or_else(|| context.strip_prefix("read tcp "))
-        .or_else(|| context.strip_prefix("write tcp "))
-        .or_else(|| context.strip_prefix("read udp "))
-        .or_else(|| context.strip_prefix("lookup "))
-    else {
+    if let Some(lookup) = context.strip_prefix("lookup ") {
+        let host = match lookup.split_once(" on ") {
+            Some((host, server)) if server.parse::<std::net::SocketAddr>().is_ok() => host,
+            _ => lookup,
+        };
+        return !host.is_empty() && !host.contains(char::is_whitespace);
+    }
+    let Some((operation, address)) = context.rsplit_once(' ') else {
         return false;
     };
-    let address = match address.split_once(" on ") {
-        Some((host, server)) if context.starts_with("lookup ") => {
-            if server.parse::<std::net::SocketAddr>().is_err() {
-                return false;
-            }
-            host
+    match operation {
+        "dial tcp" => address
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok()),
+        "read tcp" | "write tcp" | "read udp" => {
+            address.split_once("->").is_some_and(|(local, peer)| {
+                local.parse::<std::net::SocketAddr>().is_ok()
+                    && peer.parse::<std::net::SocketAddr>().is_ok()
+            })
         }
-        _ => address,
-    };
-    !address.is_empty() && !address.contains(char::is_whitespace)
+        _ => false,
+    }
 }
 
-fn is_operation_failure(detail: &str) -> bool {
-    if detail.contains(':') {
-        return false;
+fn operation_failure(detail: &str) -> Option<&'static str> {
+    if let Some((port, "invalid port")) = detail
+        .strip_prefix("address ")
+        .and_then(|s| s.split_once(": "))
+    {
+        return (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())).then_some("unknown");
     }
-    if let Some(code) = detail.strip_prefix("errno ") {
-        return code.parse::<u32>().is_ok_and(|n| n != 0);
+    match detail.split_once(' ')? {
+        ("errno", code) if code.parse::<u32>().is_ok_and(|n| n != 0) => Some("unknown"),
+        ("request" | "operation", "timed out") => Some("timeout"),
+        ("permission" | "access", "denied")
+        | ("operation", "not permitted" | "not supported" | "failed")
+        | ("socket", "operation failed")
+        | ("connection", "aborted")
+        | ("resolver", "unavailable")
+        | ("address", "already in use")
+        | ("cannot" | "can't", "assign requested address") => Some("unknown"),
+        _ => None,
     }
-    detail.starts_with("cannot ")
-        || [
-            " denied",
-            " not permitted",
-            " timed out",
-            " failed",
-            " unavailable",
-            " already in use",
-            " aborted",
-            " not supported",
-        ]
-        .iter()
-        .any(|predicate| detail.ends_with(predicate))
+}
+
+fn quoted_len(value: &str) -> Option<usize> {
+    let mut bytes = value.bytes().enumerate();
+    let (_, quote @ (b'"' | b'\'')) = bytes.next()? else {
+        return None;
+    };
+    while let Some((index, byte)) = bytes.next() {
+        if byte == quote {
+            return Some(index + 1);
+        }
+        if byte == b'\\' {
+            bytes.next()?;
+        }
+    }
+    None
+}
+
+fn diagnostic_fields(mut fields: &str) -> bool {
+    while !fields.trim().is_empty() {
+        let Some((key, value)) = fields
+            .strip_prefix(char::is_whitespace)
+            .and_then(|s| s.split_once('='))
+        else {
+            return false;
+        };
+        let key = key.trim();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        {
+            return false;
+        }
+        let value = value.trim_start();
+        if value.starts_with(['"', '\'']) {
+            let Some(len) = quoted_len(value) else {
+                return false;
+            };
+            fields = &value[len..];
+        } else {
+            fields = value.trim_start_matches(|ch: char| !ch.is_whitespace());
+        }
+    }
+    true
 }
 
 fn classify_dial_error(cause: &str) -> Option<&'static str> {
@@ -1264,6 +1312,56 @@ mod tests {
             ("ready: operation not permitted", None),
             ("private operation failed", None),
         ]);
+    }
+
+    #[test]
+    fn plugin_stderr_checks_the_complete_network_result() {
+        check_dial_diagnostics(&[
+            (
+                "dial tcp 127.0.0.1:0: connect: can't assign requested address",
+                Some("unknown"),
+            ),
+            (
+                "dial tcp [::1]:0: connect: cannot assign requested address",
+                Some("unknown"),
+            ),
+            ("dial tcp: address 65536: invalid port", Some("unknown")),
+            ("dial tcp: address 70000: invalid port", Some("unknown")),
+            ("dial tcp: address : invalid port", None),
+            ("dial tcp: address 70000 pending: invalid port", None),
+            ("dial tcp: address 70000: invalid port count", None),
+            ("dial tcp progress: connect: permission denied", None),
+            ("connect: 0 attempts failed", None),
+            ("read: no operations failed", None),
+            (
+                "dial tcp edge:443: connect: handshake in progress, 0 attempts failed",
+                None,
+            ),
+            ("write: 0 writes timed out", None),
+            ("read: cannot count attempts", None),
+            ("connect: permission denied count=0 ready", None),
+        ]);
+    }
+
+    #[test]
+    fn plugin_stderr_reserves_the_warning_for_the_first_failed_operation() {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
+        let input = b"link-websocket-dial edge:443: connect: 0 attempts failed\n\
+            link-websocket-dial edge:443: connect: permission denied\n\
+            link-websocket-dial edge:443: connect: operation not permitted\n";
+        let logs = capture_plugin_logs(|| {
+            endpoint.forward("go-link-websocket", &input[..], Instant::now);
+        });
+        let lines: Vec<_> = logs.lines().collect();
+        assert_eq!(lines.len(), 4, "{logs}");
+        assert!(lines[0].contains("0 attempts failed"), "{logs}");
+        assert!(lines[1].contains("permission denied"), "{logs}");
+        assert!(lines[2].contains("WARN"), "{logs}");
+        assert!(
+            lines[2].ends_with("destination=edge:443 reason=unknown"),
+            "{logs}"
+        );
+        assert!(lines[3].contains("operation not permitted"), "{logs}");
     }
 
     #[test]
