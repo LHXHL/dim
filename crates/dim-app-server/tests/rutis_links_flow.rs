@@ -24,7 +24,6 @@ use dim_agent_types::{
     AgentEvent, CollaborationOutcome, EventKind, MessageContent, MessagePart, ModelRequest, Role,
     ToolContent, ToolMode,
 };
-use dim_app_server::CollaborationMembers;
 use dim_app_server::endpoint::{
     EndpointConfig, EndpointLinksConfig, mount_endpoint_plugins, start_links,
 };
@@ -32,11 +31,13 @@ use dim_app_server::environment::{EnvironmentError, ExecutionEnvironments};
 use dim_app_server::links::{
     LinkRow, archive_filename_for_current_host, lookup_official_plugin, read_links_file,
 };
-use dim_app_server::{RunningServer, ServerConfig, serve};
+use dim_app_server::{
+    CollaborationMembers, MemberCall, MemberError, MemberReply, RunningServer, ServerConfig, serve,
+};
 use rutis::Ctx;
-use rutis::host::{CtxHost, FiberState, FiberView};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, FiberView, Key, TypeKey};
 use rutis_bridge::channel::PeerId;
-use rutis_bridge::session::{Value as SessionValue, settle};
+use rutis_bridge::session::{Value as SessionValue, call_service, settle};
 use rutis_bridge::{LocalId, Session, memory};
 use serde_json::{Value, json};
 use tokio::{
@@ -2675,6 +2676,738 @@ async fn cross_app_server_members_enforce_peer_isolation_and_leader_close_cancel
     let _ = session_b_fiber.dispose().await;
     drop(client_a);
     drop(client_b);
+    server_a.shutdown();
+    server_b.shutdown();
+    server_a.join().await.unwrap();
+    server_b.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn cross_app_server_members_preserve_ownership_across_exposure_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = ScratchDir::new("remote-members-reexpose");
+    let a_base = scratch.path().join("app-a");
+    let b_base = scratch.path().join("app-b");
+    let a_work = a_base.join("workspace");
+    let b_work = b_base.join("workspace");
+
+    let peer_state = Arc::new(PeerScriptedState::default());
+    let server_b = start_server_with_model(
+        &b_base,
+        &b_work,
+        Arc::new(PeerScriptedModel::new(peer_state.clone())),
+        |_| {},
+    )
+    .await;
+    let b_unix = server_b.unix_path.clone().unwrap();
+    let mut client_b = Client::connect(&server_b).await;
+
+    let helper_path = scratch.path().join("fake-dim-sharing.sh");
+    let known_json = json!([{
+        "name": "Workstation B",
+        "label": "Workstation B",
+        "identity": "pin-workstation-b",
+        "verified": true,
+        "routes": [{ "type": "rcp", "endpoint": "comp-b" }]
+    }]);
+    let tunnel_json = json!({
+        "name": "Workstation B",
+        "workingDirectory": b_work.to_string_lossy(),
+        "link": "rcp",
+        "endpoint": b_unix.to_string_lossy(),
+        "identity": "pin-workstation-b",
+        "address": "rcp://comp-b"
+    });
+    let helper_script = format!(
+        "#!/bin/sh\nif [ \"$3\" = \"known\" ]; then\n  printf '%s\\n' '{}'\n  exit 0\nfi\nif [ \"$3\" = \"tunnel\" ]; then\n  IFS= read -r _req || true\n  printf '%s\\n' '{}'\n  cat >/dev/null\n  exit 0\nfi\nexit 1\n",
+        known_json, tunnel_json
+    );
+    std::fs::write(&helper_path, helper_script).unwrap();
+    std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let server_a = start_server_with_model(&a_base, &a_work, Arc::new(EchoModel), |cfg| {
+        cfg.sharing_helper = Some(helper_path.clone());
+    })
+    .await;
+    let mut client_a = Client::connect(&server_a).await;
+    let members_a = server_a.service::<CollaborationMembers>().unwrap();
+
+    let enabled = client_b
+        .rpc(
+            "environments.exposure.set",
+            json!({ "enabled": true, "target": "workstation-b" }),
+        )
+        .await;
+    assert!(enabled.get("error").is_none(), "{enabled}");
+    let connected = client_a
+        .rpc(
+            "environments.shared.connect",
+            json!({ "address": "rcp://comp-b", "identity": "pin-workstation-b" }),
+        )
+        .await;
+    assert!(connected.get("error").is_none(), "{connected}");
+    wait_member_namespace(&members_a, "external-agent:workstation-b", true).await;
+
+    let create_leader = json!({
+        "cwd": a_work.to_string_lossy(),
+        "tools": ["agent"],
+        "permissionPolicy": { "allowedTools": ["agent"] },
+    });
+    let leader1_id =
+        client_a.rpc("session.create", create_leader.clone()).await["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let leader1 = server_a.agent().unwrap().get_session(&leader1_id).unwrap();
+    let leader2_id = client_a.rpc("session.create", create_leader).await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let leader2 = server_a.agent().unwrap().get_session(&leader2_id).unwrap();
+
+    submit_agent_tool(&mut client_a, &leader1_id, json!({ "action": "list" })).await;
+    let events = leader_events(&leader1).await;
+    let (_, list_text) = tool_result_texts(&events).pop().unwrap();
+    let list_json: Value = serde_json::from_str(&list_text).unwrap();
+    let remote_agent_id = list_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|entry| {
+            let id = entry["agentId"].as_str()?;
+            id.starts_with("external-agent:workstation-b:")
+                .then(|| id.to_owned())
+        })
+        .unwrap();
+    let bare_agent_id = remote_agent_id
+        .strip_prefix("external-agent:workstation-b:")
+        .unwrap()
+        .to_owned();
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader1_id,
+        json!({
+            "action": "request",
+            "agentId": remote_agent_id,
+            "prompt": "analyze-workstation",
+        }),
+    )
+    .await;
+    let events = leader_events(&leader1).await;
+    let op_id = last_collaboration_request_op(&events);
+    let (_, member_sid, outcome, _) = wait_collaboration_result(&leader1, &op_id).await;
+    assert_eq!(outcome, CollaborationOutcome::Completed);
+
+    let disabled = client_b
+        .rpc("environments.exposure.set", json!({ "enabled": false }))
+        .await;
+    assert!(disabled.get("error").is_none(), "{disabled}");
+    wait_member_namespace(&members_a, "external-agent:workstation-b", false).await;
+    assert!(
+        server_b.agent().unwrap().get_session(&member_sid).is_some(),
+        "peer member session must survive exposure disable"
+    );
+
+    let reenabled = client_b
+        .rpc(
+            "environments.exposure.set",
+            json!({ "enabled": true, "target": "workstation-b" }),
+        )
+        .await;
+    assert!(reenabled.get("error").is_none(), "{reenabled}");
+    let reconnected = client_a
+        .rpc(
+            "environments.shared.connect",
+            json!({ "address": "rcp://comp-b", "identity": "pin-workstation-b" }),
+        )
+        .await;
+    assert!(reconnected.get("error").is_none(), "{reconnected}");
+    wait_member_namespace(&members_a, "external-agent:workstation-b", true).await;
+
+    submit_agent_tool(&mut client_a, &leader1_id, json!({ "action": "list" })).await;
+    let events = leader_events(&leader1).await;
+    let (is_err, list_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(list) after re-enable failed: {list_text}");
+    let list_json: Value = serde_json::from_str(&list_text).unwrap();
+    assert!(
+        list_json["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| { p["agentId"] == remote_agent_id && p["sessionId"] == member_sid }),
+        "original leader must keep member listing after exposure replacement: {list_json}"
+    );
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader1_id,
+        json!({
+            "action": "read",
+            "agentId": remote_agent_id,
+            "sessionId": member_sid,
+        }),
+    )
+    .await;
+    let events = leader_events(&leader1).await;
+    let (is_err, read_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(read) after re-enable failed: {read_text}");
+    assert!(
+        read_text.contains("analyze-workstation") && read_text.contains("completed"),
+        "original leader must read surviving member after exposure replacement: {read_text}"
+    );
+
+    for action in [
+        json!({ "action": "request", "agentId": remote_agent_id, "sessionId": member_sid, "prompt": "hijack" }),
+        json!({ "action": "read", "agentId": remote_agent_id, "sessionId": member_sid }),
+        json!({ "action": "message", "agentId": remote_agent_id, "sessionId": member_sid, "content": "hijack" }),
+        json!({ "action": "cancel", "agentId": remote_agent_id, "sessionId": member_sid }),
+        json!({ "action": "close", "agentId": remote_agent_id, "sessionId": member_sid }),
+    ] {
+        submit_agent_tool(&mut client_a, &leader2_id, action.clone()).await;
+        let events = leader_events(&leader2).await;
+        let (is_err, text) = tool_result_texts(&events).pop().unwrap();
+        assert!(
+            is_err && text.contains("team_member_not_found"),
+            "different leader must be refused after exposure replacement for {action}, got err={is_err} text={text}"
+        );
+    }
+
+    let wait_err = call_service::<MemberReply>(
+        server_a.root(),
+        "collaborationMember@workstation-b",
+        "call",
+        (MemberCall::Wait {
+            leader_session_id: leader2_id.clone(),
+            agent_id: bare_agent_id,
+            session_id: member_sid.clone(),
+            input_id: "fake-input".into(),
+        },),
+    )
+    .await
+    .expect_err("different leader Wait must be refused after exposure replacement");
+    assert!(
+        matches!(
+            wait_err
+                .data()
+                .and_then(|value| serde_json::from_value::<MemberError>(value).ok()),
+            Some(MemberError::MemberNotFound { .. })
+        ),
+        "expected MemberNotFound for foreign Wait, got {wait_err:?}"
+    );
+
+    drop(client_a);
+    drop(client_b);
+    server_a.shutdown();
+    server_b.shutdown();
+    server_a.join().await.unwrap();
+    server_b.join().await.unwrap();
+}
+
+#[derive(Default)]
+struct DelayedStartGate {
+    delay_start: std::sync::atomic::AtomicBool,
+    start_committed: tokio::sync::Notify,
+    release_start_reply: tokio::sync::Notify,
+    last_started: std::sync::Mutex<Option<(String, String)>>,
+}
+
+struct DelayedRemoteMemberPlugin {
+    namespace: String,
+    remote_service: String,
+    gate: Arc<DelayedStartGate>,
+}
+
+impl DynPlugin for DelayedRemoteMemberPlugin {
+    fn name(&self) -> &str {
+        "DelayedRemoteMemberTest"
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![Key::<CollaborationMembers>::of().erase()]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        let namespace = self.namespace.clone();
+        let remote_service = self.remote_service.clone();
+        let gate = self.gate.clone();
+        Box::pin(async move {
+            let members = ctx.require::<CollaborationMembers>()?;
+            let root = ctx.root_ctx();
+            let prefix = format!("{namespace}:");
+            members
+                .register(ctx, namespace, move |call| {
+                    let root = root.clone();
+                    let remote_service = remote_service.clone();
+                    let prefix = prefix.clone();
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        let is_start = matches!(call, MemberCall::Start { .. });
+                        let strip = |id: String| -> Result<String, MemberError> {
+                            id.strip_prefix(&prefix).map(str::to_owned).ok_or_else(|| {
+                                MemberError::AgentNotFound {
+                                    message: format!("unexpected agent {id}"),
+                                }
+                            })
+                        };
+                        let outgoing = match call {
+                            MemberCall::Catalog { leader_session_id } => {
+                                MemberCall::Catalog { leader_session_id }
+                            }
+                            MemberCall::Members { leader_session_id } => {
+                                MemberCall::Members { leader_session_id }
+                            }
+                            MemberCall::Start {
+                                leader_session_id,
+                                request_id,
+                                agent_id,
+                                session_id,
+                                cwd,
+                                sender_agent_id,
+                                sender_name,
+                                prompt,
+                            } => MemberCall::Start {
+                                leader_session_id,
+                                request_id,
+                                agent_id: strip(agent_id)?,
+                                session_id,
+                                cwd,
+                                sender_agent_id,
+                                sender_name,
+                                prompt,
+                            },
+                            MemberCall::Wait {
+                                leader_session_id,
+                                agent_id,
+                                session_id,
+                                input_id,
+                            } => MemberCall::Wait {
+                                leader_session_id,
+                                agent_id: strip(agent_id)?,
+                                session_id,
+                                input_id,
+                            },
+                            MemberCall::Cancel {
+                                leader_session_id,
+                                agent_id,
+                                session_id,
+                                input_id,
+                                reason,
+                            } => MemberCall::Cancel {
+                                leader_session_id,
+                                agent_id: strip(agent_id)?,
+                                session_id,
+                                input_id,
+                                reason,
+                            },
+                            MemberCall::Message {
+                                leader_session_id,
+                                sender_agent_id,
+                                sender_name,
+                                relation,
+                                agent_id,
+                                session_id,
+                                content,
+                                mode,
+                            } => MemberCall::Message {
+                                leader_session_id,
+                                sender_agent_id,
+                                sender_name,
+                                relation,
+                                agent_id: strip(agent_id)?,
+                                session_id,
+                                content,
+                                mode,
+                            },
+                            MemberCall::Read {
+                                leader_session_id,
+                                agent_id,
+                                session_id,
+                                query,
+                            } => MemberCall::Read {
+                                leader_session_id,
+                                agent_id: strip(agent_id)?,
+                                session_id,
+                                query,
+                            },
+                            MemberCall::Close {
+                                leader_session_id,
+                                agent_id,
+                                session_id,
+                            } => MemberCall::Close {
+                                leader_session_id,
+                                agent_id: strip(agent_id)?,
+                                session_id,
+                            },
+                        };
+                        let reply = call_service::<MemberReply>(
+                            &root,
+                            &remote_service,
+                            "call",
+                            (outgoing,),
+                        )
+                        .await
+                        .map_err(|error| MemberError::Failed {
+                            message: error.to_string(),
+                        })?;
+                        let rewritten = match reply {
+                            MemberReply::Catalog { agents } => MemberReply::Catalog {
+                                agents: agents
+                                    .into_iter()
+                                    .map(|mut entry| {
+                                        entry.agent_id = format!("{prefix}{}", entry.agent_id);
+                                        entry
+                                    })
+                                    .collect(),
+                            },
+                            MemberReply::Members { members } => MemberReply::Members {
+                                members: members
+                                    .into_iter()
+                                    .map(|mut member| {
+                                        member.agent_id = format!("{prefix}{}", member.agent_id);
+                                        member
+                                    })
+                                    .collect(),
+                            },
+                            MemberReply::Started {
+                                agent_id,
+                                session_id,
+                                input_id,
+                            } => {
+                                *gate.last_started.lock().unwrap() =
+                                    Some((session_id.clone(), input_id.clone()));
+                                MemberReply::Started {
+                                    agent_id: format!("{prefix}{agent_id}"),
+                                    session_id,
+                                    input_id,
+                                }
+                            }
+                            other => other,
+                        };
+                        if is_start && gate.delay_start.load(std::sync::atomic::Ordering::SeqCst) {
+                            let release = gate.release_start_reply.notified();
+                            tokio::pin!(release);
+                            release.as_mut().enable();
+                            gate.start_committed.notify_waiters();
+                            release.await;
+                        }
+                        Ok(rewritten)
+                    })
+                })
+                .map_err(|error| {
+                    rutis::Error::from(rutis::host::ErrorKind::PluginFailed(Box::new(
+                        std::io::Error::other(error.to_string()),
+                    )))
+                })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[tokio::test]
+async fn cross_app_server_members_late_start_reply_after_abort_cancels_new_and_reused_members() {
+    let scratch = ScratchDir::new("remote-members-late-start");
+    let a_base = scratch.path().join("app-a");
+    let b_base = scratch.path().join("app-b");
+    let a_work = a_base.join("workspace");
+    let b_work = b_base.join("workspace");
+
+    let peer_state = Arc::new(PeerScriptedState::default());
+    let server_b = start_server_with_model(
+        &b_base,
+        &b_work,
+        Arc::new(PeerScriptedModel::new(peer_state.clone())),
+        |cfg| {
+            cfg.peer_id = Some("app-b".into());
+            cfg.expose_env = Some("peer-b".into());
+        },
+    )
+    .await;
+    let server_a = start_server_with_model(&a_base, &a_work, Arc::new(EchoModel), |cfg| {
+        cfg.peer_id = Some("app-a".into());
+    })
+    .await;
+
+    let (ch_a, ch_b) = memory::pair();
+    let session_b_fiber = server_b.root().plugin(Session::new(ch_b));
+    let session_a_fiber = server_a.root().plugin(Session::new(ch_a));
+    wait_fiber_active(&session_b_fiber).await;
+    wait_fiber_active(&session_a_fiber).await;
+
+    let members_a = server_a.service::<CollaborationMembers>().unwrap();
+    wait_member_namespace(&members_a, "external-agent:peer-b", true).await;
+
+    let gate = Arc::new(DelayedStartGate::default());
+    let delayed_fiber = server_a.root().plugin(DelayedRemoteMemberPlugin {
+        namespace: "external-agent:delayed-peer".into(),
+        remote_service: "collaborationMember@peer-b".into(),
+        gate: gate.clone(),
+    });
+    wait_fiber_active(&delayed_fiber).await;
+    wait_member_namespace(&members_a, "external-agent:delayed-peer", true).await;
+
+    let mut client_a = Client::connect(&server_a).await;
+    let create_leader = json!({
+        "cwd": a_work.to_string_lossy(),
+        "tools": ["agent"],
+        "permissionPolicy": { "allowedTools": ["agent"] },
+    });
+
+    let leader_new_id =
+        client_a.rpc("session.create", create_leader.clone()).await["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let leader_new = server_a
+        .agent()
+        .unwrap()
+        .get_session(&leader_new_id)
+        .unwrap();
+
+    submit_agent_tool(&mut client_a, &leader_new_id, json!({ "action": "list" })).await;
+    let events = leader_events(&leader_new).await;
+    let (_, list_text) = tool_result_texts(&events).pop().unwrap();
+    let list_json: Value = serde_json::from_str(&list_text).unwrap();
+    let delayed_agent_id = list_json["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|entry| {
+            let id = entry["agentId"].as_str()?;
+            id.starts_with("external-agent:delayed-peer:")
+                .then(|| id.to_owned())
+        })
+        .unwrap();
+
+    gate.delay_start
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let committed = gate.start_committed.notified();
+    tokio::pin!(committed);
+    committed.as_mut().enable();
+    let turn_started = peer_state.block_started.notified();
+    tokio::pin!(turn_started);
+    turn_started.as_mut().enable();
+
+    let submit = client_a
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": leader_new_id,
+                "branchId": "main",
+                "text": format!(
+                    "tool:agent {}",
+                    json!({
+                        "action": "request",
+                        "agentId": delayed_agent_id,
+                        "prompt": "block-on-peer-b",
+                    })
+                ),
+                "mode": "queue",
+            }),
+        )
+        .await;
+    assert!(submit.get("error").is_none(), "{submit}");
+
+    tokio::time::timeout(WAIT_TIMEOUT, committed)
+        .await
+        .expect("peer B committed new member Start before abort");
+    tokio::time::timeout(WAIT_TIMEOUT, turn_started)
+        .await
+        .expect("peer B started new member blocking turn");
+
+    let closed_new = tokio::time::timeout(
+        Duration::from_secs(3),
+        client_a.rpc("session.close", json!({ "sessionId": leader_new_id })),
+    )
+    .await
+    .expect("session.close must not block on delayed Start reply");
+    assert!(closed_new.get("error").is_none(), "{closed_new}");
+    assert!(
+        server_a
+            .agent()
+            .unwrap()
+            .get_session(&leader_new_id)
+            .is_none(),
+        "aborted leader session must close cleanly with no request hold inserted"
+    );
+
+    assert!(
+        !peer_state
+            .block_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "peer B turn must still be running until late Started reply triggers cleanup"
+    );
+    let (new_remote_sid, _) = gate
+        .last_started
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured new remote session id");
+    gate.release_start_reply.notify_waiters();
+
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    while !peer_state
+        .block_cancelled
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "late Started reply for new member must cancel peer B turn"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let new_remote_session = server_b
+        .agent()
+        .unwrap()
+        .get_session(&new_remote_sid)
+        .expect("peer B new member session exists");
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let b_events = leader_events(&new_remote_session).await;
+        if b_events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::TurnEnd(_)))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer B new member turn must settle after late Started cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    gate.delay_start
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    peer_state
+        .block_cancelled
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let leader_reuse_id =
+        client_a.rpc("session.create", create_leader).await["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let leader_reuse = server_a
+        .agent()
+        .unwrap()
+        .get_session(&leader_reuse_id)
+        .unwrap();
+
+    submit_agent_tool(
+        &mut client_a,
+        &leader_reuse_id,
+        json!({
+            "action": "request",
+            "agentId": delayed_agent_id,
+            "prompt": "analyze-workstation",
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_reuse).await;
+    let op_id = last_collaboration_request_op(&events);
+    let (_, reused_sid, outcome, _) = wait_collaboration_result(&leader_reuse, &op_id).await;
+    assert_eq!(outcome, CollaborationOutcome::Completed);
+
+    gate.delay_start
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let committed = gate.start_committed.notified();
+    tokio::pin!(committed);
+    committed.as_mut().enable();
+    let turn_started = peer_state.block_started.notified();
+    tokio::pin!(turn_started);
+    turn_started.as_mut().enable();
+
+    let submit_reuse = client_a
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": leader_reuse_id,
+                "branchId": "main",
+                "text": format!(
+                    "tool:agent {}",
+                    json!({
+                        "action": "request",
+                        "agentId": delayed_agent_id,
+                        "sessionId": reused_sid,
+                        "prompt": "block-on-peer-b",
+                    })
+                ),
+                "mode": "queue",
+            }),
+        )
+        .await;
+    assert!(submit_reuse.get("error").is_none(), "{submit_reuse}");
+
+    tokio::time::timeout(WAIT_TIMEOUT, committed)
+        .await
+        .expect("peer B committed reused member Start before abort");
+    tokio::time::timeout(WAIT_TIMEOUT, turn_started)
+        .await
+        .expect("peer B started reused member blocking turn");
+
+    let closed_reuse = tokio::time::timeout(
+        Duration::from_secs(3),
+        client_a.rpc("session.close", json!({ "sessionId": leader_reuse_id })),
+    )
+    .await
+    .expect("session.close must not block on delayed reused Start reply");
+    assert!(closed_reuse.get("error").is_none(), "{closed_reuse}");
+    assert!(
+        server_a
+            .agent()
+            .unwrap()
+            .get_session(&leader_reuse_id)
+            .is_none(),
+        "aborted reuse leader session must close cleanly with no request hold inserted"
+    );
+
+    assert!(
+        !peer_state
+            .block_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "peer B reused turn must still be running until late Started reply triggers cleanup"
+    );
+    gate.release_start_reply.notify_waiters();
+
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    while !peer_state
+        .block_cancelled
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "late Started reply for reused member must cancel peer B turn"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let reused_remote_session = server_b
+        .agent()
+        .unwrap()
+        .get_session(&reused_sid)
+        .expect("peer B reused member session exists");
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    loop {
+        let b_events = leader_events(&reused_remote_session).await;
+        let turn_ends = b_events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::TurnEnd(_)))
+            .count();
+        if turn_ends >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "peer B reused member second turn must settle after late Started cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = delayed_fiber.dispose().await;
+    let _ = session_a_fiber.dispose().await;
+    let _ = session_b_fiber.dispose().await;
+    drop(client_a);
     server_a.shutdown();
     server_b.shutdown();
     server_a.join().await.unwrap();

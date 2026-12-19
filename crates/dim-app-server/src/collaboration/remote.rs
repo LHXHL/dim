@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
@@ -27,23 +27,28 @@ use super::members::{
     MemberParticipant, MemberReply, MemberStatus, SERVICE_COLLABORATION_MEMBER,
 };
 use super::{
-    InputFate, format_agent_message, input_fate, line_call, line_input, line_read, line_status,
-    outcome, stop_member_turn,
+    CollaborationDirectory, InputFate, format_agent_message, input_fate, line_call, line_input,
+    line_read, line_status, outcome, stop_member_turn,
 };
 
 pub struct PeerMemberService {
     index: Arc<AgentIndex>,
     sessions: Arc<Sessions>,
-    bindings: Mutex<BTreeMap<(String, String), String>>,
+    directory: Arc<CollaborationDirectory>,
     closing: CancellationToken,
 }
 
 impl PeerMemberService {
-    fn new(index: Arc<AgentIndex>, sessions: Arc<Sessions>, closing: CancellationToken) -> Self {
+    fn new(
+        index: Arc<AgentIndex>,
+        sessions: Arc<Sessions>,
+        directory: Arc<CollaborationDirectory>,
+        closing: CancellationToken,
+    ) -> Self {
         Self {
             index,
             sessions,
-            bindings: Mutex::default(),
+            directory,
             closing,
         }
     }
@@ -54,40 +59,26 @@ impl PeerMemberService {
         agent_id: &str,
         session_id: &str,
     ) -> Result<SessionUse, MemberError> {
-        let (known, foreign_owner) = {
-            let guard = self.bindings.lock().unwrap();
-            let mut known = false;
-            let mut foreign = false;
-            for (leader, sid) in guard.keys() {
-                if sid == session_id {
-                    if leader == leader_session_id {
-                        known = true;
-                    } else {
-                        foreign = true;
-                    }
-                }
-            }
-            (known, foreign)
-        };
-        if foreign_owner {
+        let Some(bound_agent_id) = self
+            .directory
+            .peer_member_agent(leader_session_id, session_id)
+        else {
             return Err(MemberError::MemberNotFound {
                 message: format!("remote session {session_id} is not a member of this leader"),
             });
-        }
-        let usage = match self.index.acquire(session_id).await {
-            Ok(usage) => usage,
-            Err(_) => {
-                return Err(if known {
-                    MemberError::MemberClosed {
-                        message: format!("remote session {session_id} is closed"),
-                    }
-                } else {
-                    MemberError::MemberNotFound {
-                        message: format!("remote session {session_id} was not found"),
-                    }
-                });
-            }
         };
+        if bound_agent_id != agent_id {
+            return Err(MemberError::MemberNotFound {
+                message: format!("remote session {session_id} does not belong to agent {agent_id}"),
+            });
+        }
+        let usage =
+            self.index
+                .acquire(session_id)
+                .await
+                .map_err(|_| MemberError::MemberClosed {
+                    message: format!("remote session {session_id} is closed"),
+                })?;
         if usage.host.agent_id != agent_id {
             return Err(MemberError::MemberNotFound {
                 message: format!("remote session {session_id} does not belong to agent {agent_id}"),
@@ -119,14 +110,7 @@ impl PeerMemberService {
     }
 
     async fn handle_members(&self, leader_session_id: &str) -> Result<MemberReply, MemberError> {
-        let entries: Vec<(String, String)> = self
-            .bindings
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((leader, _), _)| leader == leader_session_id)
-            .map(|((_, session_id), agent_id)| (agent_id.clone(), session_id.clone()))
-            .collect();
+        let entries = self.directory.peer_members_for_leader(leader_session_id);
         let mut members = Vec::with_capacity(entries.len());
         for (agent_id, session_id) in entries {
             let (name, status) = match self.index.session(&session_id) {
@@ -322,10 +306,13 @@ impl PeerMemberService {
                 return Err(error);
             }
         };
-        self.bindings
-            .lock()
-            .unwrap()
-            .insert((leader_session_id, sid.clone()), resolved_agent_id.clone());
+        if created_new {
+            self.directory.record_peer_member(
+                leader_session_id,
+                sid.clone(),
+                resolved_agent_id.clone(),
+            );
+        }
         Ok(MemberReply::Started {
             agent_id: resolved_agent_id,
             session_id: sid,
@@ -420,16 +407,19 @@ impl PeerMemberService {
         if let Some(input_id) = input_id {
             let mut after = 0;
             let mut open = None;
-            if let Ok(fate) = input_fate(
-                self.sessions.as_ref(),
-                &usage.session,
-                &line,
-                &input_id,
-                &mut after,
-                &mut open,
-            )
-            .await
-            {
+            for attempt in 0..2 {
+                let Ok(fate) = input_fate(
+                    self.sessions.as_ref(),
+                    &usage.session,
+                    &line,
+                    &input_id,
+                    &mut after,
+                    &mut open,
+                )
+                .await
+                else {
+                    break;
+                };
                 match fate {
                     InputFate::Consumed(Some(turn)) => {
                         let _ = stop_member_turn(
@@ -443,22 +433,27 @@ impl PeerMemberService {
                         return Ok(MemberReply::Ack);
                     }
                     InputFate::Consumed(None) | InputFate::Deleted => return Ok(MemberReply::Ack),
-                    InputFate::Pending => {
+                    InputFate::Pending if attempt == 0 => {
                         if let Ok(owner) = usage.session.line(&line)
                             && let Ok(queue) =
                                 owner.service::<dim_agent_capabilities::input_queue::InputQueue>()
-                            && queue
+                            && let Ok(withdrawn) = queue
                                 .withdraw(InputWithdrawData {
-                                    input_id,
+                                    input_id: input_id.clone(),
                                     reason: Some(reason.clone()),
                                     steer: None,
                                 })
                                 .await
-                                .is_ok()
+                            && matches!(
+                                withdrawn.withdrawal,
+                                dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. }
+                            )
                         {
                             return Ok(MemberReply::Ack);
                         }
+                        tokio::task::yield_now().await;
                     }
+                    InputFate::Pending => break,
                 }
             }
         }
@@ -593,10 +588,8 @@ impl PeerMemberService {
             Err(MemberError::MemberClosed { .. }) => {}
             Err(error) => return Err(error),
         }
-        self.bindings
-            .lock()
-            .unwrap()
-            .remove(&(leader_session_id, session_id.clone()));
+        self.directory
+            .remove_peer_member(&leader_session_id, &session_id);
         let _ = self.index.close_session(&session_id).await;
         Ok(MemberReply::Ack)
     }
@@ -704,6 +697,7 @@ pub(crate) struct PeerMemberPlugin {
     plugin_name: String,
     index: Key<AgentIndex>,
     sessions: Key<Sessions>,
+    directory: Key<CollaborationDirectory>,
 }
 
 impl PeerMemberPlugin {
@@ -711,6 +705,7 @@ impl PeerMemberPlugin {
         target: MountTarget,
         index: Key<AgentIndex>,
         sessions: Key<Sessions>,
+        directory: Key<CollaborationDirectory>,
     ) -> Self {
         let plugin_name = target.plugin_name("PeerMember");
         Self {
@@ -718,6 +713,7 @@ impl PeerMemberPlugin {
             plugin_name,
             index,
             sessions,
+            directory,
         }
     }
 }
@@ -728,7 +724,11 @@ impl DynPlugin for PeerMemberPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.index.erase(), self.sessions.erase()]
+        vec![
+            self.index.erase(),
+            self.sessions.erase(),
+            self.directory.erase(),
+        ]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -736,8 +736,14 @@ impl DynPlugin for PeerMemberPlugin {
         Box::pin(async move {
             let index = ctx.require_at(&self.index)?;
             let sessions = ctx.require_at(&self.sessions)?;
+            let directory = ctx.require_at(&self.directory)?;
             let closing = CancellationToken::new();
-            let service = Arc::new(PeerMemberService::new(index, sessions, closing.clone()));
+            let service = Arc::new(PeerMemberService::new(
+                index,
+                sessions,
+                directory,
+                closing.clone(),
+            ));
             provide_targeted_marked_service(ctx, &target, SERVICE_COLLABORATION_MEMBER, service)?;
             ctx.effect(move || async move {
                 closing.cancel();

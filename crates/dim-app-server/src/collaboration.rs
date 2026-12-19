@@ -136,6 +136,7 @@ struct CollaborationRelation {
 #[derive(Default)]
 pub(crate) struct CollaborationDirectory {
     relations: Mutex<BTreeMap<String, Relation>>,
+    peer_members: Mutex<BTreeMap<(String, String), String>>,
     watched: Mutex<BTreeMap<String, Arc<WatchedSession>>>,
     member_stops: Mutex<BTreeMap<String, MemberStop>>,
     leader_writes: Mutex<BTreeMap<String, LeaderWrite>>,
@@ -174,6 +175,46 @@ impl CollaborationDirectory {
                 member_agent: relation.member_agent_id,
             },
         );
+    }
+
+    pub(super) fn record_peer_member(
+        &self,
+        leader_session_id: String,
+        session_id: String,
+        agent_id: String,
+    ) {
+        self.peer_members
+            .lock()
+            .unwrap()
+            .insert((leader_session_id, session_id), agent_id);
+    }
+
+    pub(super) fn remove_peer_member(&self, leader_session_id: &str, session_id: &str) {
+        let mut guard = self.peer_members.lock().unwrap();
+        guard.retain(|(leader, sid), _| !(leader == leader_session_id && sid == session_id));
+    }
+
+    pub(super) fn peer_member_agent(
+        &self,
+        leader_session_id: &str,
+        session_id: &str,
+    ) -> Option<String> {
+        self.peer_members
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|((leader, sid), _)| leader == leader_session_id && sid == session_id)
+            .map(|(_, agent_id)| agent_id.clone())
+    }
+
+    pub(super) fn peer_members_for_leader(&self, leader_session_id: &str) -> Vec<(String, String)> {
+        self.peer_members
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((leader, _), _)| leader == leader_session_id)
+            .map(|((_, session_id), agent_id)| (agent_id.clone(), session_id.clone()))
+            .collect()
     }
 
     #[cfg(test)]
@@ -2872,23 +2913,74 @@ impl CollaborationSession {
             return Err(Refusal::Closed.into());
         }
         let mut hold = Some((hold_release, hold_task));
-        let started = match self
-            .call_external(
-                branch_id,
-                &provider,
-                MemberCall::Start {
-                    leader_session_id: self.session_id.clone(),
-                    request_id: event.id.clone(),
-                    agent_id: agent_id.to_owned(),
-                    session_id: existing_session_id,
-                    cwd,
-                    sender_agent_id: sender.agent_id.clone(),
-                    sender_name: sender.profile.name.clone(),
-                    prompt: data.prompt.clone(),
-                },
-            )
-            .await
-        {
+        let abort = self.with_abort(branch_id);
+        let (start_tx, mut start_rx) = oneshot::channel();
+        let start_provider = provider.clone();
+        let start_call = MemberCall::Start {
+            leader_session_id: self.session_id.clone(),
+            request_id: event.id.clone(),
+            agent_id: agent_id.to_owned(),
+            session_id: existing_session_id,
+            cwd,
+            sender_agent_id: sender.agent_id.clone(),
+            sender_name: sender.profile.name.clone(),
+            prompt: data.prompt.clone(),
+        };
+        let cleanup_self = self.clone();
+        let cleanup_namespace = provider.namespace.clone();
+        let abort_watch = abort.clone();
+        self.collaboration.tasks.spawn(async move {
+            let reply = tokio::select! {
+                reply = start_provider.call(start_call) => Some(reply),
+                _ = async {
+                    abort_watch.cancelled().await;
+                    tokio::time::sleep(EXTERNAL_QUERY_TIMEOUT).await;
+                } => None,
+            };
+            if let Some(reply) = reply
+                && let Err(Ok(MemberReply::Started {
+                    agent_id,
+                    session_id,
+                    input_id,
+                })) = start_tx.send(reply)
+            {
+                cleanup_self
+                    .cancel_external_request(
+                        &cleanup_namespace,
+                        &agent_id,
+                        &session_id,
+                        Some(input_id),
+                        INTERRUPTED,
+                    )
+                    .await;
+            }
+        });
+        let start_reply = tokio::select! {
+            _ = abort.cancelled() => {
+                start_rx.close();
+                if let Ok(Ok(MemberReply::Started {
+                    agent_id,
+                    session_id,
+                    input_id,
+                })) = start_rx.try_recv()
+                {
+                    self.spawn_cancel_external(
+                        provider.namespace.clone(),
+                        agent_id,
+                        session_id,
+                        Some(input_id),
+                        INTERRUPTED,
+                    );
+                }
+                drop_hold(hold).await;
+                return Err(Refusal::Closed.into());
+            }
+            received = &mut start_rx => match received {
+                Ok(reply) => reply.map_err(member_error_to_failure),
+                Err(_) => Err(Refusal::Closed.into()),
+            },
+        };
+        let started = match start_reply {
             Ok(MemberReply::Started {
                 agent_id,
                 session_id,

@@ -76,8 +76,8 @@ pub use agents::{
     LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
     SessionRequest, Sessions, SessionsError, SessionsErrorKind,
 };
-pub use collaboration::CollaborationMembers;
 use collaboration::CollaborationPlugin;
+pub use collaboration::{CollaborationMembers, MemberCall, MemberError, MemberReply};
 pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]

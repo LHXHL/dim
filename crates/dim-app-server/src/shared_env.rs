@@ -35,8 +35,8 @@ use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
 use crate::agents::{AgentIndex, Sessions};
-use crate::collaboration::SERVICE_COLLABORATION_MEMBER;
 use crate::collaboration::remote::PeerMemberPlugin;
+use crate::collaboration::{CollaborationDirectory, SERVICE_COLLABORATION_MEMBER};
 use crate::environment::{ExecutionEnvironments, ExposedEnvironmentPlugin};
 use crate::methods::ManagementMethods;
 use crate::protocol::Empty;
@@ -1018,6 +1018,7 @@ struct SharedEnvService {
     files_key: Key<FileStorage>,
     index_key: Key<AgentIndex>,
     sessions_key: Key<Sessions>,
+    directory_key: Key<CollaborationDirectory>,
     roots: Vec<String>,
     server_endpoint: Option<PathBuf>,
     exposure_storage_path: Option<PathBuf>,
@@ -1095,6 +1096,7 @@ impl SharedEnvService {
             target.clone(),
             self.index_key.clone(),
             self.sessions_key.clone(),
+            self.directory_key.clone(),
         );
         let peer_member_fiber = self.root.plugin(peer_member_plugin);
         if let Err(error) = wait_fiber_active(&peer_member_fiber).await {
@@ -1840,6 +1842,7 @@ pub(crate) struct SharedEnvironmentsPlugin {
     files: Key<FileStorage>,
     index: Key<AgentIndex>,
     sessions: Key<Sessions>,
+    directory: Key<CollaborationDirectory>,
     local_execution: bool,
     roots: Vec<String>,
     server_endpoint: Option<PathBuf>,
@@ -1871,6 +1874,7 @@ impl SharedEnvironmentsPlugin {
             files: names.key()?,
             index: names.key()?,
             sessions: names.key()?,
+            directory: Key::of(),
             local_execution,
             roots,
             server_endpoint,
@@ -1894,6 +1898,7 @@ impl DynPlugin for SharedEnvironmentsPlugin {
             keys.push(self.files.erase());
             keys.push(self.index.erase());
             keys.push(self.sessions.erase());
+            keys.push(self.directory.erase());
         }
         keys
     }
@@ -1904,6 +1909,7 @@ impl DynPlugin for SharedEnvironmentsPlugin {
         let files_key = self.files.clone();
         let index_key = self.index.clone();
         let sessions_key = self.sessions.clone();
+        let directory_key = self.directory.clone();
         let roots = self.roots.clone();
         let server_endpoint = self.server_endpoint.clone();
         let exposure_storage_path = self.exposure_storage_path.clone();
@@ -1918,6 +1924,7 @@ impl DynPlugin for SharedEnvironmentsPlugin {
                 let _ = ctx.require_at(&files_key)?;
                 let _ = ctx.require_at(&index_key)?;
                 let _ = ctx.require_at(&sessions_key)?;
+                let _ = ctx.require_at(&directory_key)?;
             }
             let initial_target = cli_override
                 .as_ref()
@@ -1931,6 +1938,7 @@ impl DynPlugin for SharedEnvironmentsPlugin {
                 files_key,
                 index_key,
                 sessions_key,
+                directory_key,
                 roots,
                 server_endpoint,
                 exposure_storage_path,
