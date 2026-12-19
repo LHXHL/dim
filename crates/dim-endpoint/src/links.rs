@@ -317,58 +317,65 @@ impl PluginStderr {
 
 fn dial_failure_reason(error: &str) -> Option<&'static str> {
     let error = error.to_ascii_lowercase();
-    let message = match error.split_once('=') {
+    let mut cause = error.as_str();
+    let mut confirmed = false;
+    while let Some((context, rest)) = cause.split_once(": ") {
+        match context {
+            "remote error" if rest.starts_with("tls:") => return Some("TLS failure"),
+            "remote error" | "dial failed" | "handshake failed" => confirmed = true,
+            "dial tcp" | "lookup" | "connect" | "connectex" | "wsaconnect" | "read" | "write"
+            | "websocket" => {}
+            _ if !context.contains('=') && is_network_operation(context) => {}
+            _ => break,
+        }
+        cause = rest;
+    }
+    classify_dial_error(cause).or(confirmed.then_some("unknown"))
+}
+
+fn is_network_operation(context: &str) -> bool {
+    let Some(address) = context
+        .strip_prefix("dial tcp ")
+        .or_else(|| context.strip_prefix("read tcp "))
+        .or_else(|| context.strip_prefix("write tcp "))
+        .or_else(|| context.strip_prefix("read udp "))
+        .or_else(|| context.strip_prefix("lookup "))
+    else {
+        return false;
+    };
+    let address = match address.split_once(" on ") {
+        Some((host, server)) if context.starts_with("lookup ") => {
+            if server.parse::<std::net::SocketAddr>().is_err() {
+                return false;
+            }
+            host
+        }
+        _ => address,
+    };
+    !address.is_empty() && !address.contains(char::is_whitespace)
+}
+
+fn classify_dial_error(error: &str) -> Option<&'static str> {
+    let cause = match error.split_once('=') {
         Some((before_value, _)) => {
             let key = before_value.split_whitespace().next_back()?;
             before_value.trim_end().strip_suffix(key)?
         }
-        None => &error,
+        None => error,
     };
-    match message.split_once(": ") {
-        Some(("dial failed" | "handshake failed", detail)) => {
-            Some(classify_dial_error(detail).unwrap_or("unknown"))
-        }
-        _ => classify_dial_error(message),
-    }
-}
-
-fn classify_dial_error(mut cause: &str) -> Option<&'static str> {
-    while let Some((context, rest)) = cause.split_once(": ") {
-        match context {
-            "dial tcp" | "lookup" | "connect" | "connectex" | "wsaconnect" | "read"
-            | "remote error" | "websocket" => {}
-            "tls" => {
-                let message = rest.split_once(": ").map_or(rest, |(message, _)| message);
-                return match message.trim_end() {
-                    "bad certificate"
-                    | "failed to verify certificate"
-                    | "first record does not look like a tls handshake"
-                    | "handshake failed"
-                    | "handshake failure"
-                    | "unknown certificate authority" => Some("TLS failure"),
-                    _ => None,
-                };
-            }
-            "net/http" => break,
-            _ => {
-                let address = context
-                    .strip_prefix("dial tcp ")
-                    .or_else(|| context.strip_prefix("read tcp "))
-                    .or_else(|| context.strip_prefix("read udp "))
-                    .or_else(|| context.strip_prefix("lookup "))?;
-                let address = match address.split_once(" on ") {
-                    Some((host, server)) if context.starts_with("lookup ") => {
-                        server.parse::<std::net::SocketAddr>().ok()?;
-                        host
-                    }
-                    _ => address,
-                };
-                if address.is_empty() || address.contains(char::is_whitespace) {
-                    return None;
-                }
-            }
-        }
-        cause = rest;
+    if let Some(detail) = cause.strip_prefix("tls: ") {
+        let message = detail
+            .split_once(": ")
+            .map_or(detail, |(message, _)| message);
+        return match message.trim_end() {
+            "bad certificate"
+            | "failed to verify certificate"
+            | "first record does not look like a tls handshake"
+            | "handshake failed"
+            | "handshake failure"
+            | "unknown certificate authority" => Some("TLS failure"),
+            _ => None,
+        };
     }
     Some(match cause.trim_end() {
         "connection refused"
@@ -386,9 +393,8 @@ fn classify_dial_error(mut cause: &str) -> Option<&'static str> {
         "401 unauthorized" | "unauthorized" => "authentication failed",
         "403 forbidden" | "forbidden" => "access denied",
         "connection reset" | "connection reset by peer" => "connection reset",
-        "bad handshake" | "unexpected eof" | "eof" | "dial failed" | "handshake failed" => {
-            "unknown"
-        }
+        "bad handshake" | "unexpected eof" | "eof" | "broken pipe" | "dial failed"
+        | "handshake failed" => "unknown",
         _ => return None,
     })
 }
@@ -1001,12 +1007,66 @@ mod tests {
     }
 
     #[test]
+    fn plugin_stderr_preserves_remote_failures_across_error_contexts() {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
+        let cases = [
+            ("remote error: tls: certificate required", "TLS failure"),
+            (
+                "remote error: tls: protocol version not supported",
+                "TLS failure",
+            ),
+            ("remote error: tls: private detail: timeout", "TLS failure"),
+            ("remote error: tls: ticket=private", "TLS failure"),
+            ("remote error: tls: =private", "TLS failure"),
+            (
+                "dial failed: remote error: tls: unrecognized name",
+                "TLS failure",
+            ),
+            (
+                "websocket: handshake failed: remote error: tls: private",
+                "TLS failure",
+            ),
+            (
+                "read tcp [::1]:10->[::1]:443: remote error: tls: private",
+                "TLS failure",
+            ),
+            ("remote error: private: detail", "unknown"),
+            ("dial failed: tls: private detail", "unknown"),
+            ("remote error: connection reset by peer", "connection reset"),
+            ("websocket: dial failed: private: detail", "unknown"),
+            (
+                "write tcp 127.0.0.1:10->127.0.0.1:443: write: broken pipe",
+                "unknown",
+            ),
+        ];
+        for (error, reason) in cases {
+            let input = format!("link-websocket-dial edge:443: {error}\n");
+            let logs = capture_plugin_logs(|| {
+                endpoint.forward("go-link-websocket", input.as_bytes(), Instant::now);
+            });
+            assert_eq!(logs.matches("DEBUG").count(), 1, "{logs}");
+            let expected = format!(
+                "link dial failed runtime=go-link-websocket destination=edge:443 reason={reason}"
+            );
+            let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+            assert_eq!(warnings.len(), 1, "{logs}");
+            assert!(warnings[0].ends_with(&expected), "{logs}");
+        }
+    }
+
+    #[test]
     fn plugin_stderr_ignores_status_and_fields_even_for_the_dial_target() {
         let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
         let input = b"link-websocket-dial edge:443: ready\n\
             link-websocket-dial edge:443: clientSession=private\n\
             link-websocket-dial edge:443: timeout=30s\n\
             link-websocket-dial edge:443: handshake in progress\n\
+            link-websocket-dial edge:443: tls:\n\
+            link-websocket-dial edge:443: tls: private detail\n\
+            link-websocket-dial edge:443: ready: remote error: tls: bad certificate\n\
+            link-websocket-dial edge:443: last = remote error: tls: certificate required\n\
+            link-websocket-dial edge:443: dial tcp last=private: remote error: tls: private\n\
+            link-websocket-dial edge:443: write tcp edge:443: write: ready\n\
             link-websocket-dial edge:443: tls: handshake in progress\n\
             link-websocket-dial edge:443: ready: connection refused\n\
             link-websocket-dial edge:443: ready last=connect: connection refused\n\
@@ -1022,7 +1082,7 @@ mod tests {
         let logs = capture_plugin_logs(|| {
             endpoint.forward("go-link-websocket", &input[..], Instant::now);
         });
-        assert_eq!(logs.matches("DEBUG").count(), 16, "{logs}");
+        assert_eq!(logs.matches("DEBUG").count(), 22, "{logs}");
         assert!(!logs.contains("WARN"), "{logs}");
     }
 
