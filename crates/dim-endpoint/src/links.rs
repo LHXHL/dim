@@ -318,7 +318,7 @@ impl PluginStderr {
 fn dial_failure_reason(error: &str) -> Option<&'static str> {
     let error = error.to_ascii_lowercase();
     let mut cause = match error.split_once('=') {
-        Some((before_value, _)) => before_value.rsplit_once(char::is_whitespace)?.0,
+        Some((before_value, _)) => before_value.trim_end().rsplit_once(char::is_whitespace)?.0,
         None => &error,
     }
     .trim_end();
@@ -921,6 +921,31 @@ mod tests {
             "{logs}"
         );
         assert!(warnings.iter().all(|line| !line.contains("private")));
+    }
+
+    #[test]
+    fn plugin_stderr_keeps_the_timeout_warning_for_the_first_failure() {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
+        let input = b"link-websocket-dial edge:443: timeout=30s\n\
+            link-websocket-dial edge:443: timeout= 30s\n\
+            link-websocket-dial edge:443: timeout =30s\n\
+            link-websocket-dial edge:443: timeout = 30s\n\
+            link-websocket-dial edge:443: timeout \t = \t 30s\n\
+            link-websocket-dial edge:443: dial tcp edge:443: i/o timeout attempt = 1\n\
+            link-websocket-dial edge:443: dial tcp edge:443: i/o timeout attempt = 2\n";
+        let logs = capture_plugin_logs(|| {
+            endpoint.forward("go-link-websocket", &input[..], Instant::now);
+        });
+        let lines: Vec<_> = logs.lines().collect();
+        assert_eq!(lines.len(), 8, "{logs}");
+        assert_eq!(logs.matches("DEBUG").count(), 7, "{logs}");
+        assert!(lines[5].contains("i/o timeout attempt = 1"), "{logs}");
+        assert!(lines[6].contains("WARN"), "{logs}");
+        assert!(
+            lines[6].ends_with("destination=edge:443 reason=timeout"),
+            "{logs}"
+        );
+        assert!(lines[7].contains("i/o timeout attempt = 2"), "{logs}");
     }
 
     #[test]
