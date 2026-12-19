@@ -239,7 +239,7 @@ impl PluginStderr {
 
     fn forward(self, label: &str, mut reader: impl BufRead, mut now: impl FnMut() -> Instant) {
         const WINDOW: Duration = Duration::from_secs(30);
-        const MAX_WARNINGS: usize = 64;
+        const MAX_RECENT_WARNINGS: usize = 64;
 
         let mut recent = VecDeque::<(Instant, String)>::new();
         let mut line = Vec::new();
@@ -261,8 +261,11 @@ impl PluginStderr {
             {
                 recent.pop_front();
             }
-            if recent.len() == MAX_WARNINGS || recent.iter().any(|(_, text)| *text == sanitized) {
+            if recent.iter().any(|(_, text)| *text == sanitized) {
                 continue;
+            }
+            if recent.len() == MAX_RECENT_WARNINGS {
+                recent.pop_front();
             }
             tracing::warn!(runtime = %label, "{sanitized}");
             recent.push_back((now, sanitized));
@@ -682,8 +685,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn plugin_stderr_warns_per_process_and_sanitized_line_only_for_endpoints() {
+    fn capture_plugin_logs(run: impl FnOnce()) -> String {
         struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Capture {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -703,7 +705,13 @@ mod tests {
             .with_ansi(false)
             .with_writer(move || Capture(sink.clone()))
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        tracing::subscriber::with_default(subscriber, run);
+        String::from_utf8(logs.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn plugin_stderr_warns_per_process_and_sanitized_line_only_for_endpoints() {
+        let logs = capture_plugin_logs(|| {
             let start = Instant::now();
             let mut offsets = [0, 1, 2, 3, 29_999, 29_999, 30_000].into_iter();
             let attempts = b"host-a refused token=first\nhost-a refused token=second\n\
@@ -716,7 +724,6 @@ mod tests {
             PluginStderr::Endpoint.forward("link", &repeated[..], || start);
             PluginStderr::DebugOnly.forward("server", &repeated[..], || start);
         });
-        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
         let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
         assert_eq!(logs.matches("DEBUG").count(), 9, "{logs}");
         assert_eq!(logs.matches("token=[REDACTED]").count(), 9, "{logs}");
@@ -731,6 +738,30 @@ mod tests {
                 .all(|line| line.contains("host-a refused"))
         );
         assert!(warnings.iter().all(|line| !line.contains("server")));
+    }
+
+    #[test]
+    fn plugin_stderr_evicts_only_the_oldest_warning_when_full() {
+        use std::fmt::Write;
+
+        let mut burst = String::new();
+        for i in 0..64 {
+            writeln!(burst, "row-{i} ready").unwrap();
+        }
+        burst.push_str(
+            "row-0 ready\nhost-b refused\nrow-1 ready\nrow-0 ready\n\
+             row-0 ready\nrow-1 ready\nhost-b refused\n",
+        );
+        let logs = capture_plugin_logs(|| {
+            let now = Instant::now();
+            PluginStderr::Endpoint.forward("link", burst.as_bytes(), || now);
+        });
+        let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(logs.matches("DEBUG").count(), 71);
+        assert_eq!(warnings.len(), 67);
+        assert!(warnings[64].contains("host-b refused"));
+        assert!(warnings[65].contains("row-0 ready"));
+        assert!(warnings[66].contains("row-1 ready"));
     }
 
     #[test]
