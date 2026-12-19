@@ -270,7 +270,7 @@ impl PluginStderr {
             .strip_prefix("link-websocket-dial ")?
             .split_once(": ")?;
         let destination = targets.get(host)?;
-        Some((destination, dial_failure_reason(error)))
+        Some((destination, dial_failure_reason(error)?))
     }
 
     fn forward(&self, label: &str, mut reader: impl BufRead, mut now: impl FnMut() -> Instant) {
@@ -315,28 +315,61 @@ impl PluginStderr {
     }
 }
 
-fn dial_failure_reason(error: &str) -> &'static str {
+fn dial_failure_reason(error: &str) -> Option<&'static str> {
     let error = error.to_ascii_lowercase();
-    for (pattern, reason) in [
-        ("connection refused", "connection refused"),
-        ("actively refused", "connection refused"),
-        ("timeout", "timeout"),
-        ("timed out", "timeout"),
-        ("deadline exceeded", "timeout"),
-        ("no such host", "DNS lookup failed"),
-        ("network is unreachable", "network unreachable"),
-        ("no route to host", "network unreachable"),
-        ("tls:", "TLS failure"),
-        ("x509:", "TLS failure"),
-        ("unauthorized", "authentication failed"),
-        ("forbidden", "access denied"),
-        ("connection reset", "connection reset"),
-    ] {
-        if error.contains(pattern) {
-            return reason;
-        }
+    let mut cause = match error.split_once('=') {
+        Some((before_value, _)) => before_value.rsplit_once(char::is_whitespace)?.0,
+        None => &error,
     }
-    "unknown"
+    .trim_end();
+    while let Some((context, rest)) = cause.split_once(": ") {
+        match context {
+            "dial tcp" | "lookup" | "connect" | "connectex" | "wsaconnect" | "read"
+            | "remote error" | "websocket" => {}
+            "tls" | "net/http" => break,
+            _ => {
+                let address = context
+                    .strip_prefix("dial tcp ")
+                    .or_else(|| context.strip_prefix("read tcp "))
+                    .or_else(|| context.strip_prefix("read udp "))
+                    .or_else(|| context.strip_prefix("lookup "))?;
+                let address = match address.split_once(" on ") {
+                    Some((host, server)) if context.starts_with("lookup ") => {
+                        server.parse::<std::net::SocketAddr>().ok()?;
+                        host
+                    }
+                    _ => address,
+                };
+                if address.is_empty() || address.contains(char::is_whitespace) {
+                    return None;
+                }
+            }
+        }
+        cause = rest;
+    }
+    Some(match cause {
+        "connection refused"
+        | "target machine actively refused it"
+        | "no connection could be made because the target machine actively refused it." => {
+            "connection refused"
+        }
+        "timeout"
+        | "i/o timeout"
+        | "connection timed out"
+        | "context deadline exceeded"
+        | "net/http: tls handshake timeout" => "timeout",
+        "no such host" => "DNS lookup failed",
+        "network is unreachable" | "no route to host" => "network unreachable",
+        "tls: bad certificate"
+        | "tls: handshake failure"
+        | "tls: unknown certificate authority" => "TLS failure",
+        _ if cause.starts_with("tls: failed to verify certificate: ") => "TLS failure",
+        "401 unauthorized" | "unauthorized" => "authentication failed",
+        "403 forbidden" | "forbidden" => "access denied",
+        "connection reset" | "connection reset by peer" => "connection reset",
+        "bad handshake" | "unexpected eof" | "eof" | "dial failed" => "unknown",
+        _ => return None,
+    })
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -868,7 +901,8 @@ mod tests {
 
         let logs = capture_plugin_logs(|| {
             endpoint.forward("go-link-websocket", &refused[..], Instant::now);
-            let unknown = b"link-websocket-dial [::1]:8080: clientSession=private\n";
+            let unknown =
+                b"link-websocket-dial [::1]:8080: websocket: bad handshake clientSession=private\n";
             endpoint.forward("go-link-websocket", &unknown[..], Instant::now);
         });
         let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
@@ -887,6 +921,89 @@ mod tests {
             "{logs}"
         );
         assert!(warnings.iter().all(|line| !line.contains("private")));
+    }
+
+    #[test]
+    fn plugin_stderr_ignores_status_and_fields_even_for_the_dial_target() {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://edge:443")]);
+        let input = b"link-websocket-dial edge:443: ready\n\
+            link-websocket-dial edge:443: clientSession=private\n\
+            link-websocket-dial edge:443: timeout=30s\n\
+            link-websocket-dial edge:443: handshake in progress\n\
+            link-websocket-dial edge:443: tls: handshake in progress\n\
+            link-websocket-dial edge:443: ready: connection refused\n\
+            link-websocket-dial edge:443: ready last=connect: connection refused\n\
+            link-websocket-dial edge:443: dial tcp timeout.example:443: ready\n\
+            link-websocket-dial edge:443: dial tcp edge:443 ready: connection refused\n\
+            link-websocket-dial edge:443: dial tcp edge on 127.0.0.1:53: timeout\n\
+            link-websocket-dial edge:443: dial tcp : timeout\n\
+            link-websocket-dial edge:443: lookup host on timeout.example: connection refused\n\
+            link-websocket-dial edge:443: timeout configured\n\
+            link-websocket-dial edge:443 connection refused\n\
+            link-websocket-dial edge:443:connection refused\n\
+            link-websocket-dial edge:443: \n";
+        let logs = capture_plugin_logs(|| {
+            endpoint.forward("go-link-websocket", &input[..], Instant::now);
+        });
+        assert_eq!(logs.matches("DEBUG").count(), 16, "{logs}");
+        assert!(!logs.contains("WARN"), "{logs}");
+    }
+
+    #[test]
+    fn plugin_stderr_classifies_the_failure_without_hostnames_or_retry_fields() {
+        let endpoint = PluginStderr::endpoint(&[websocket_row("wss://timeout.example:443")]);
+        let cases = [
+            (
+                "dial tcp: lookup timeout.example: no such host",
+                "DNS lookup failed",
+            ),
+            (
+                "dial tcp: lookup timeout.example on 127.0.0.1:53: \
+                 read udp 127.0.0.1:10->127.0.0.1:53: i/o timeout",
+                "timeout",
+            ),
+            (
+                "dial tcp 127.0.0.1:443: connect: network is unreachable timeout=30s",
+                "network unreachable",
+            ),
+            (
+                "dial tcp timeout.example:443: i/o timeout last='connection refused'",
+                "timeout",
+            ),
+            (
+                "read tcp [::1]:10->[::1]:443: read: connection reset by peer",
+                "connection reset",
+            ),
+            ("remote error: tls: bad certificate", "TLS failure"),
+            (
+                "tls: failed to verify certificate: x509: timeout.example",
+                "TLS failure",
+            ),
+            ("net/http: TLS handshake timeout", "timeout"),
+            ("401 Unauthorized", "authentication failed"),
+            ("403 Forbidden", "access denied"),
+            ("websocket: bad handshake timeout=30s", "unknown"),
+            (
+                "dial tcp [::1]:443: connectex: target machine actively refused it",
+                "connection refused",
+            ),
+        ];
+        let logs = capture_plugin_logs(|| {
+            for (error, _) in cases {
+                let line = format!("link-websocket-dial timeout.example:443: {error}\n");
+                endpoint.forward("go-link-websocket", line.as_bytes(), Instant::now);
+            }
+        });
+        let reasons: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("WARN"))
+            .map(|line| {
+                line.split_once("destination=timeout.example:443 reason=")
+                    .unwrap()
+                    .1
+            })
+            .collect();
+        assert_eq!(reasons, cases.map(|(_, reason)| reason), "{logs}");
     }
 
     #[test]
