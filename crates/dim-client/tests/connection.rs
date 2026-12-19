@@ -1,14 +1,29 @@
-#![cfg(unix)]
-
-use dim_client::{Client, ConnectionConfig, DaemonProfile, Message, Server, callback::Capture};
+#[cfg(unix)]
+use dim_client::callback::Capture;
+use dim_client::{
+    Client, ConnectionConfig, DaemonProfile, HandshakeConfig, Message, RpcError, Server, app_error,
+};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, time::Duration};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+#[cfg(unix)]
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::AsyncReadExt,
     net::{TcpListener, TcpStream, UnixListener},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
     sync::oneshot,
 };
 
+#[cfg(unix)]
 #[tokio::test]
 async fn an_owned_connection_preserves_identity_responses_and_partial_notifications() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -99,6 +114,7 @@ async fn an_owned_connection_preserves_identity_responses_and_partial_notificati
     client.wait_closed().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn loopback_capture_rejects_other_paths_without_consuming_the_callback() {
     assert!(
@@ -341,6 +357,7 @@ fn a_branch_create_reads_the_lines_title_from_the_event_envelope() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_hello_with_features_falls_back_once_for_an_older_daemon() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -393,6 +410,7 @@ async fn a_hello_with_features_falls_back_once_for_an_older_daemon() {
     server.await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_request_at_the_frame_limit_is_sent_and_one_byte_over_is_refused_locally() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -467,4 +485,560 @@ async fn a_request_at_the_frame_limit_is_sent_and_one_byte_over_is_refused_local
     );
     drop(client);
     server.await.unwrap();
+}
+
+fn test_handshake(profile: Option<DaemonProfile>) -> HandshakeConfig {
+    HandshakeConfig {
+        profile,
+        client_kind: "other",
+        client_name: "DuplexClient",
+        protocol_version: 4,
+    }
+}
+
+async fn write_frame(write: &mut (impl AsyncWrite + Unpin), frame: &Value) {
+    write
+        .write_all(format!("{frame}\n").as_bytes())
+        .await
+        .unwrap();
+    write.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn from_io_completes_hello_handshake_and_typed_rpc_round_trip() {
+    #[derive(Debug, Deserialize, PartialEq, Eq)]
+    struct EchoReply {
+        value: u64,
+        ok: bool,
+    }
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(read).lines();
+
+        let hello: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(hello["method"], "hello");
+        assert_eq!(hello["params"]["protocolVersion"], 4);
+        assert_eq!(hello["params"]["clientKind"], "other");
+        assert_eq!(hello["params"]["clientName"], "DuplexClient");
+        assert_eq!(
+            hello["params"]["features"],
+            json!(["session.mcp.identity", "session.approval.tool"])
+        );
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": {
+                    "instanceId": "inst-duplex-1",
+                    "serverVersion": "0.1.0-test",
+                    "buildId": "build-abc",
+                    "protocolVersion": 4,
+                    "daemonProfile": {"kind": "product"},
+                    "features": [
+                        "session.create",
+                        "session.history",
+                        dim_agent_types::native_files::UPLOAD,
+                        "custom.echo"
+                    ]
+                }
+            }),
+        )
+        .await;
+
+        let echo: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(echo["method"], "custom.echo");
+        assert_eq!(echo["params"], json!({"value": 42}));
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": echo["id"],
+                "result": {"value": 42, "ok": true}
+            }),
+        )
+        .await;
+
+        let rpc_err: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(rpc_err["method"], "custom.fail");
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": rpc_err["id"],
+                "error": {
+                    "code": -32001,
+                    "message": "Missing resource",
+                    "data": {"appError": "not_found"}
+                }
+            }),
+        )
+        .await;
+
+        let bad_shape: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": bad_shape["id"],
+                "result": {"unexpected": true}
+            }),
+        )
+        .await;
+    });
+
+    let handshake = test_handshake(Some(DaemonProfile::Product));
+    let (read, write) = tokio::io::split(client_io);
+    let mut client = Client::from_io(read, write, &handshake);
+    assert_eq!(client.handshake_config(), handshake);
+    assert_eq!(client.connection_config().protocol_version, 4);
+
+    let version = client.hello().await.unwrap();
+    assert_eq!(version, "0.1.0-test");
+    assert_eq!(client.instance_id(), "inst-duplex-1");
+    assert_eq!(client.server_version(), "0.1.0-test");
+    assert_eq!(client.build_id(), Some("build-abc"));
+    assert!(client.offers("custom.echo"));
+    assert!(client.supports(&["session.create", "session.history", "custom.echo"]));
+    assert!(!client.offers("session.nonexistent"));
+
+    let reply: EchoReply = client
+        .typed("custom.echo", json!({"value": 42}))
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        EchoReply {
+            value: 42,
+            ok: true
+        }
+    );
+
+    let err = client
+        .typed::<EchoReply>("custom.fail", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(app_error(&err), Some("not_found"));
+    let rpc_error = err.downcast_ref::<RpcError>().expect("RpcError");
+    assert_eq!(rpc_error.code, -32001);
+    assert_eq!(rpc_error.message, "Missing resource");
+
+    let decode_err = client
+        .typed::<EchoReply>("custom.bad", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(decode_err.to_string(), "Invalid custom.bad response");
+
+    let upload_err = client
+        .upload_session_file(
+            dim_agent_types::native_files::Header {
+                session_id: "s-1".into(),
+                name: "a.txt".into(),
+                byte_length: 0,
+                image: false,
+            },
+            tokio::io::empty(),
+        )
+        .await
+        .err()
+        .expect("from_io client refuses local upload");
+    assert!(
+        upload_err.to_string().contains("direct daemon endpoint"),
+        "{upload_err}"
+    );
+
+    server.await.unwrap();
+    client.wait_closed().await.unwrap();
+}
+
+#[tokio::test]
+async fn connect_io_negotiates_features_falls_back_and_validates_hello() {
+    // 1. connect_io_with_features advertises extra features.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(read).lines();
+        let hello: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            hello["params"]["features"],
+            json!([
+                "session.mcp.identity",
+                "session.approval.tool",
+                "session.lagged"
+            ])
+        );
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": {
+                    "instanceId": "inst-feat",
+                    "serverVersion": "1.2.3",
+                    "protocolVersion": 4,
+                    "daemonProfile": {"kind": "mock"},
+                    "features": ["session.create", "session.history", "session.lagged"]
+                }
+            }),
+        )
+        .await;
+    });
+    let (read, write) = tokio::io::split(client_io);
+    let client = Client::connect_io_with_features(
+        read,
+        write,
+        test_handshake(Some(DaemonProfile::Mock)),
+        &["session.lagged"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.instance_id(), "inst-feat");
+    assert_eq!(client.server_version(), "1.2.3");
+    assert_eq!(client.build_id(), None);
+    assert!(client.offers("session.lagged"));
+    server.await.unwrap();
+
+    // 2. connect_io accepts &ConnectionConfig and falls back when features is rejected.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(read).lines();
+        let first: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(first["params"].get("features").is_some());
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": first["id"],
+                "error": {
+                    "code": -32602,
+                    "message": "Invalid params",
+                    "data": {"appError": "invalid_params"}
+                }
+            }),
+        )
+        .await;
+        let second: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert!(second["params"].get("features").is_none());
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": second["id"],
+                "result": {
+                    "instanceId": "inst-legacy",
+                    "serverVersion": "0.9.0",
+                    "protocolVersion": 4,
+                    "daemonProfile": {"kind": "product"},
+                    "features": ["session.create", "session.history"]
+                }
+            }),
+        )
+        .await;
+    });
+    let conn_config = ConnectionConfig {
+        endpoint: "unused".into(),
+        server: Server {
+            program: "unused".into(),
+            embedded: false,
+        },
+        profile: Some(DaemonProfile::Product),
+        client_kind: "other",
+        client_name: "LegacyFallback",
+        protocol_version: 4,
+    };
+    let (read, write) = tokio::io::split(client_io);
+    let client = Client::connect_io(read, write, &conn_config).await.unwrap();
+    assert_eq!(client.instance_id(), "inst-legacy");
+    assert_eq!(client.handshake_config(), conn_config.handshake());
+    assert!(client.connection_config().endpoint.as_os_str().is_empty());
+    server.await.unwrap();
+
+    // 3. connect_io rejects a mismatched daemon profile.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(read).lines();
+        let hello: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": {
+                    "instanceId": "inst-mismatch",
+                    "serverVersion": "1.0.0",
+                    "protocolVersion": 4,
+                    "daemonProfile": {"kind": "mock"},
+                    "features": ["session.create", "session.history"]
+                }
+            }),
+        )
+        .await;
+    });
+    let (read, write) = tokio::io::split(client_io);
+    let mismatch = Client::connect_io(read, write, test_handshake(Some(DaemonProfile::Product)))
+        .await
+        .err()
+        .expect("profile mismatch fails");
+    assert!(
+        mismatch.to_string().contains("different model profile"),
+        "{mismatch}"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn from_io_buffers_interleaved_notices_and_handles_partial_frames() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (partial_tx, partial_rx) = oneshot::channel();
+    let (resume_tx, resume_rx) = oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(read).lines();
+
+        let hello: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": {
+                    "instanceId": "inst-notices",
+                    "serverVersion": "1.0.0",
+                    "protocolVersion": 4,
+                    "daemonProfile": {"kind": "product"},
+                    "features": ["session.create", "session.history"]
+                }
+            }),
+        )
+        .await;
+
+        let first: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let second: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session.event",
+                "params": {"seq": 1}
+            }),
+        )
+        .await;
+        write_frame(
+            &mut write,
+            &json!({"jsonrpc": "2.0", "id": second["id"], "result": {"which": "second"}}),
+        )
+        .await;
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "session.progress",
+                "params": {"seq": 2}
+            }),
+        )
+        .await;
+        write_frame(
+            &mut write,
+            &json!({"jsonrpc": "2.0", "id": first["id"], "result": {"which": "first"}}),
+        )
+        .await;
+
+        write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"session.split\",\"params\":")
+            .await
+            .unwrap();
+        write.flush().await.unwrap();
+        partial_tx.send(()).unwrap();
+        resume_rx.await.unwrap();
+        write
+            .write_all(b"{\"chunk\":\"assembled\"}}\n")
+            .await
+            .unwrap();
+        write.flush().await.unwrap();
+    });
+
+    let (read, write) = tokio::io::split(client_io);
+    let mut client = Client::connect_io(read, write, test_handshake(None))
+        .await
+        .unwrap();
+
+    let first_id = client.send("op.first", json!({})).await.unwrap();
+    let second_id = client.send("op.second", json!({})).await.unwrap();
+
+    // Waiting for first_id buffers the interleaved notices and out-of-order second_id response.
+    let first_result = client.response(first_id).await.unwrap();
+    assert_eq!(first_result, json!({"which": "first"}));
+
+    // Notices and responses remain queued in arrival order.
+    assert!(matches!(
+        client.next_buffered(),
+        Some(Message::Notice { method, params })
+            if method == "session.event" && params == json!({"seq": 1})
+    ));
+    assert_eq!(
+        client.response(second_id).await.unwrap(),
+        json!({"which": "second"})
+    );
+    assert!(matches!(
+        client.next_buffered(),
+        Some(Message::Notice { method, params })
+            if method == "session.progress" && params == json!({"seq": 2})
+    ));
+    assert!(client.next_buffered().is_none());
+
+    // Partial frame stays pending until the trailing newline arrives.
+    partial_rx.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), client.next())
+            .await
+            .is_err()
+    );
+    resume_tx.send(()).unwrap();
+    assert!(matches!(
+        client.next().await.unwrap(),
+        Message::Notice { method, params }
+            if method == "session.split" && params == json!({"chunk": "assembled"})
+    ));
+
+    server.await.unwrap();
+    client.wait_closed().await.unwrap();
+}
+
+#[tokio::test]
+async fn from_io_propagates_clean_eof_and_transport_errors() {
+    // 1. Clean EOF when peer drops its stream.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(server_io);
+        let mut lines = BufReader::new(read).lines();
+        let hello: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        write_frame(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": hello["id"],
+                "result": {
+                    "instanceId": "inst-eof",
+                    "serverVersion": "1.0.0",
+                    "protocolVersion": 4,
+                    "daemonProfile": {"kind": "product"},
+                    "features": ["session.create", "session.history"]
+                }
+            }),
+        )
+        .await;
+    });
+    let (read, write) = tokio::io::split(client_io);
+    let mut client = Client::connect_io(read, write, test_handshake(None))
+        .await
+        .unwrap();
+    server.await.unwrap();
+
+    let eof = client.next().await.unwrap_err();
+    let io_err = eof.downcast_ref::<io::Error>().expect("io::Error on EOF");
+    assert_eq!(io_err.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(
+        eof.to_string().contains("App Server connection closed"),
+        "{eof}"
+    );
+    client.wait_closed().await.unwrap();
+
+    // 2. Underlying AsyncRead error is preserved verbatim.
+    struct HelloThenError {
+        reply: Vec<u8>,
+        offset: usize,
+    }
+    impl AsyncRead for HelloThenError {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.offset < self.reply.len() {
+                let remaining = &self.reply[self.offset..];
+                let take = remaining.len().min(buf.remaining());
+                buf.put_slice(&remaining[..take]);
+                self.offset += take;
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "peer reset transport",
+            )))
+        }
+    }
+
+    let hello_line = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "instanceId": "inst-read-err",
+                "serverVersion": "1.0.0",
+                "protocolVersion": 4,
+                "daemonProfile": {"kind": "product"},
+                "features": ["session.create", "session.history"]
+            }
+        })
+    );
+    let reader = HelloThenError {
+        reply: hello_line.into_bytes(),
+        offset: 0,
+    };
+    let mut client = Client::connect_io(reader, tokio::io::sink(), test_handshake(None))
+        .await
+        .unwrap();
+    let read_err = client.next().await.unwrap_err();
+    let io_err = read_err
+        .downcast_ref::<io::Error>()
+        .expect("io::Error on read failure");
+    assert_eq!(io_err.kind(), io::ErrorKind::ConnectionReset);
+    assert!(read_err.to_string().contains("peer reset transport"));
+
+    // 3. Underlying AsyncWrite error is propagated on send.
+    struct FailingWriter;
+    impl AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "write pipe broken",
+            )))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut failing = Client::from_io(tokio::io::empty(), FailingWriter, test_handshake(None));
+    let write_err = failing.send("ping", json!({})).await.unwrap_err();
+    let io_err = write_err
+        .downcast_ref::<io::Error>()
+        .expect("io::Error on write failure");
+    assert_eq!(io_err.kind(), io::ErrorKind::BrokenPipe);
+    assert!(write_err.to_string().contains("write pipe broken"));
 }
