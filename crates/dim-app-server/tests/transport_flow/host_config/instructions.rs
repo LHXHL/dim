@@ -145,8 +145,42 @@ async fn instruction_negotiation_only_extends_creation_and_queries() {
     server.join().await.unwrap();
 }
 
-fn messages(model: &Recorder) -> String {
-    serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap()
+async fn turn_messages(
+    client: &mut Client,
+    model: &Recorder,
+    id: &str,
+    branch: &str,
+    text: &str,
+) -> String {
+    let before = model.requests.lock().unwrap().len();
+    let input = format!("{text} on {branch}");
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":branch,"text":input}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":branch}))
+            .await,
+    );
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        before + 1,
+        "missing or extra request for {id} {input}"
+    );
+    let request = &requests[before];
+    assert_eq!(
+        request.metadata.as_ref().unwrap().session_id.as_deref(),
+        Some(id)
+    );
+    let body = serde_json::to_string(&request.messages).unwrap();
+    assert!(body.contains(&input), "missing {input} in {body}");
+    body
 }
 
 fn files(home: &Path) -> (PathBuf, PathBuf) {
@@ -232,8 +266,7 @@ async fn creation_filters_reads_before_startup_and_replays_only_equivalent_sourc
                 "{conflict}"
             );
         }
-        deletion::turn(&mut client, id, "first request").await;
-        let body = messages(&model);
+        let body = turn_messages(&mut client, &model, id, "main", "first request").await;
         assert_eq!(body.contains("PROJECT_RULE_2986"), p == "auto");
         assert_eq!(body.contains("USER_RULE_2986"), u == "auto");
         assert_eq!(
@@ -268,13 +301,9 @@ async fn creation_filters_reads_before_startup_and_replays_only_equivalent_sourc
             .rpc("session.create", json!({"cwd":cwd,field:"off"}))
             .await;
         assert_ok(&created);
-        deletion::turn(
-            &mut client,
-            created["result"]["sessionId"].as_str().unwrap(),
-            "alias",
-        )
-        .await;
-        assert!(!messages(&model).contains("USER_RULE_2986"));
+        let id = created["result"]["sessionId"].as_str().unwrap();
+        let body = turn_messages(&mut client, &model, id, "main", "alias").await;
+        assert!(!body.contains("USER_RULE_2986"));
         assert_eq!(reads(), before);
     }
     assert_ok(
@@ -284,8 +313,8 @@ async fn creation_filters_reads_before_startup_and_replays_only_equivalent_sourc
         )
         .await,
     );
-    deletion::turn(&mut old, &first, "independent").await;
-    assert!(messages(&model).contains("USER_RULE_2986"));
+    let body = turn_messages(&mut old, &model, &first, "main", "independent").await;
+    assert!(body.contains("USER_RULE_2986"));
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -362,8 +391,7 @@ async fn instruction_recovery(postgres: Option<PathBuf>) {
                 )
                 .await,
         );
-        deletion::turn(&mut client, key, "after restart").await;
-        let body = messages(&model);
+        let body = turn_messages(&mut client, &model, key, "main", "after restart").await;
         assert!(!body.contains("PROJECT_RULE_2986") && !body.contains("USER_RULE_2986"));
     }
     let session = server.agent().unwrap().get_session(id).unwrap();
@@ -375,6 +403,7 @@ async fn instruction_recovery(postgres: Option<PathBuf>) {
         .await;
     assert_ok(&fresh);
     let fresh = fresh["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(fresh).await.unwrap();
     for branch in [child, fresh] {
         use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
         use dim_agent_runtime::PromptSourceTarget;
@@ -398,16 +427,7 @@ async fn instruction_recovery(postgres: Option<PathBuf>) {
             .await
             .unwrap();
         assert_ok(&client.rpc("session.prompt.refresh", line).await);
-        assert_ok(
-            &client
-                .rpc(
-                    "session.submit",
-                    json!({"sessionId":id,"branchId":branch,"text":"after reload"}),
-                )
-                .await,
-        );
-        session.idle(branch).await.unwrap();
-        let body = messages(&model);
+        let body = turn_messages(&mut client, &model, id, branch, "after reload").await;
         assert!(!body.contains("PROJECT_RULE_2986") && !body.contains("USER_RULE_2986"));
     }
     assert_eq!(
