@@ -322,6 +322,7 @@ struct Inner {
     platform: Arc<crate::host_platform::HostPlatform>,
     timeline: Arc<Timeline>,
     from: Option<TimelinePosition>,
+    imported_from: Option<TimelinePosition>,
     scope: Arc<dim_agent_runtime::SessionScope>,
     ctx: Ctx,
     lifecycle: CancellationToken,
@@ -881,7 +882,7 @@ impl BackgroundExec {
                 ],
             },
         );
-        query.from = None;
+        query.from = self.inner.imported_from.clone();
         query.query.pick = Some(QueryPick::First);
         query.page = Some(QueryPage {
             limit: std::num::NonZeroU64::MIN,
@@ -1313,11 +1314,47 @@ impl DynPlugin for BackgroundExecPlugin {
                     serde_json::from_value(value).expect("Timeline position contract");
                 position
             });
+            let QueryOutput::Rows { rows: import_rows } = timeline
+                .query(TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: None,
+                    through: Some(timeline.committed()),
+                    include_publishing: true,
+                    query: QuerySpec {
+                        filter: Some(in_field("kind", &["import/imported"])),
+                        select: QuerySelect::Fields {
+                            fields: vec!["position".into()],
+                        },
+                        group_by: vec![],
+                        pick: Some(QueryPick::Last),
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: std::num::NonZeroU64::MIN,
+                        after: None,
+                    }),
+                })
+                .await?
+                .result
+            else {
+                unreachable!("local import boundary");
+            };
+            let imported_from = import_rows.into_iter().next().map(|row| {
+                let [QueryValue::Value { value }] =
+                    <[_; 1]>::try_from(row.values).expect("import boundary position")
+                else {
+                    unreachable!("import boundary field");
+                };
+                let position: TimelinePosition =
+                    serde_json::from_value(value).expect("Timeline position contract");
+                position
+            });
             let service = Arc::new(BackgroundExec {
                 inner: Arc::new(Inner {
                     platform: ctx.require_at(&self.platform)?,
                     timeline,
                     from,
+                    imported_from,
                     scope,
                     ctx: ctx.clone(),
                     lifecycle: CancellationToken::new(),

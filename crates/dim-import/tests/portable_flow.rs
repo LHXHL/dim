@@ -639,11 +639,23 @@ fn sanitize_remaps_context_prepare_through_when_earlier_event_is_stripped() {
                 failure_chain: None,
             }),
         ),
+        event(
+            "moe-1",
+            4,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                outcome: ModelOutputOutcome::Cancelled {
+                    reason: "stopped".into(),
+                },
+            }),
+        ),
     ];
     let sanitized = sanitize_portable_events(&raw);
-    assert_eq!(sanitized.len(), 2);
+    assert_eq!(sanitized.len(), 3);
     assert_eq!(sanitized[0].sequence, 1);
     assert_eq!(sanitized[1].sequence, 2);
+    assert_eq!(sanitized[2].sequence, 3);
     match &sanitized[1].kind {
         EventKind::ContextPrepare(data) => assert_eq!(data.through, 1),
         other => panic!("expected ContextPrepare, got {other:?}"),
@@ -1449,11 +1461,105 @@ fn file_reference_boundary_covers_candidates_exec_results_and_compaction_baselin
                 task_id: "task-1".into(),
                 description: "bg".into(),
                 title: None,
-                output_path: "/tmp/task-1.log".into(),
+                output_path: String::new(),
                 env: None,
             }),
         )
     };
+
+    let exec_started_output_path = mk_archive(vec![
+        event(
+            "ex-s-1",
+            1,
+            EventKind::ExecStarted(ExecStartedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "c1".into(),
+                task_id: "task-1".into(),
+                description: "bg".into(),
+                title: None,
+                output_path: "/tmp/task-1.log".into(),
+                env: None,
+            }),
+        ),
+        event(
+            "ex-e-1",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-1".into(),
+                status: ExecStatus::Cancelled,
+                result: ToolResult::text("cancelled"),
+            }),
+        ),
+    ]);
+
+    let exec_started_remote_env = mk_archive(vec![
+        event(
+            "ex-s-1",
+            1,
+            EventKind::ExecStarted(ExecStartedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "c1".into(),
+                task_id: "task-1".into(),
+                description: "bg".into(),
+                title: None,
+                output_path: String::new(),
+                env: Some("remote:box-1".into()),
+            }),
+        ),
+        event(
+            "ex-e-1",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-1".into(),
+                status: ExecStatus::Cancelled,
+                result: ToolResult::text("cancelled"),
+            }),
+        ),
+    ]);
+
+    let tool_result_background_output_path = mk_archive(vec![
+        event(
+            "tc-1",
+            1,
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "exec".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        event(
+            "tr-1",
+            2,
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("tc-1".into()),
+                results: vec![ToolCallResult {
+                    call_id: "c1".into(),
+                    result: ToolResult {
+                        content: ToolContent::Text("started".into()),
+                        structured_content: None,
+                        is_error: Some(false),
+                        blob_refs: None,
+                        background_task: Some(BackgroundTaskInfo {
+                            task_id: "task-1".into(),
+                            wake_policy: WakePolicy::Auto,
+                            output_path: Some("/tmp/task-1.log".into()),
+                            description: Some("bg".into()),
+                        }),
+                        context_messages: None,
+                        effects: None,
+                    },
+                }],
+            }),
+        ),
+    ]);
 
     let exec_ended_blob_ref = mk_archive(vec![
         exec_started(),
@@ -1645,6 +1751,9 @@ fn file_reference_boundary_covers_candidates_exec_results_and_compaction_baselin
         steer_candidate_ext,
         withdraw_steer_attachment,
         withdraw_steer_file_image,
+        exec_started_output_path,
+        exec_started_remote_env,
+        tool_result_background_output_path,
         exec_ended_blob_ref,
         exec_ended_file_image,
         exec_ended_context_message_file_image,
@@ -1691,8 +1800,8 @@ fn file_reference_boundary_covers_candidates_exec_results_and_compaction_baselin
                 2,
                 EventKind::ExecEnded(ExecEndedData {
                     task_id: "task-1".into(),
-                    status: ExecStatus::Completed,
-                    result: ToolResult::text("done"),
+                    status: ExecStatus::Cancelled,
+                    result: ToolResult::text("cancelled"),
                 }),
             ),
         ]),
@@ -2070,5 +2179,317 @@ fn concurrent_compaction_matches_results_to_the_operation_they_settle() {
     assert!(matches!(
         validate_portable_archive(&missing_both_start_and_command),
         Err(PortableArchiveError::InvalidEvent { index: 1, .. })
+    ));
+}
+
+#[test]
+fn native_recovery_rest_point_invariants_reject_unsafe_histories_and_allow_controls() {
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events,
+    };
+    let pathless_exec_start = || {
+        event(
+            "ex-s-1",
+            1,
+            EventKind::ExecStarted(ExecStartedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "c1".into(),
+                task_id: "task-1".into(),
+                description: "bg".into(),
+                title: None,
+                output_path: String::new(),
+                env: None,
+            }),
+        )
+    };
+    let req = || {
+        Arc::new(ModelRequest {
+            provider_id: "mock".into(),
+            model_id: "m1".into(),
+            capability_snapshot: None,
+            messages: vec![],
+            tools: None,
+            system: None,
+            config: None,
+            metadata: None,
+        })
+    };
+
+    let completed_without_wake = mk_archive(vec![
+        pathless_exec_start(),
+        event(
+            "ex-e-1",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-1".into(),
+                status: ExecStatus::Completed,
+                result: ToolResult::text("done"),
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&completed_without_wake),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(1), .. })
+    ));
+
+    let failed_without_wake = mk_archive(vec![
+        pathless_exec_start(),
+        event(
+            "ex-e-1",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-1".into(),
+                status: ExecStatus::Failed,
+                result: ToolResult::error("boom"),
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&failed_without_wake),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(1), .. })
+    ));
+
+    let mut wake_msg = event(
+        "wake-1",
+        3,
+        EventKind::InputMessage(InputMessageData {
+            blocks: vec![InputBlock::Raw {
+                text: "wake".into(),
+                key: None,
+                retire: false,
+            }],
+            mode: Some(InputMode::Steer),
+            ..Default::default()
+        }),
+    );
+    wake_msg.tags = Some(vec![
+        "exec-wake-task:task-1".into(),
+        "exec-wake-result:ex-e-1".into(),
+    ]);
+
+    let completed_with_unconsumed_wake = mk_archive(vec![
+        pathless_exec_start(),
+        event(
+            "ex-e-1",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-1".into(),
+                status: ExecStatus::Completed,
+                result: ToolResult::text("done"),
+            }),
+        ),
+        wake_msg.clone(),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&completed_with_unconsumed_wake),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(2), .. })
+    ));
+
+    let completed_with_consumed_wake = mk_archive(vec![
+        pathless_exec_start(),
+        event(
+            "ex-e-1",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-1".into(),
+                status: ExecStatus::Completed,
+                result: ToolResult::text("done"),
+            }),
+        ),
+        wake_msg,
+        event(
+            "ic-wake",
+            4,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "wake-1".into(),
+            }),
+        ),
+    ]);
+    validate_portable_archive(&completed_with_consumed_wake).unwrap();
+
+    let cancelled_control = mk_archive(vec![
+        pathless_exec_start(),
+        event(
+            "ex-e-1",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-1".into(),
+                status: ExecStatus::Cancelled,
+                result: ToolResult::text("cancelled"),
+            }),
+        ),
+    ]);
+    validate_portable_archive(&cancelled_control).unwrap();
+
+    for applied_mode in [Some(InputMode::Queue), Some(InputMode::Steer), None] {
+        let append_with_driving_applied = mk_archive(vec![
+            event(
+                "in-1",
+                1,
+                EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+            ),
+            event(
+                "ia-1",
+                2,
+                EventKind::InputApplied(InputAppliedData {
+                    input_id: "in-1".into(),
+                    mode: applied_mode,
+                }),
+            ),
+        ]);
+        assert!(matches!(
+            validate_portable_archive(&append_with_driving_applied),
+            Err(PortableArchiveError::IncompleteExecution { index: Some(1), .. })
+        ));
+    }
+
+    let matching_append_control = mk_archive(vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        event(
+            "ia-1",
+            2,
+            EventKind::InputApplied(InputAppliedData {
+                input_id: "in-1".into(),
+                mode: Some(InputMode::Append),
+            }),
+        ),
+    ]);
+    validate_portable_archive(&matching_append_control).unwrap();
+
+    let unfinished_prepare = mk_archive(vec![event(
+        "prep-1",
+        1,
+        EventKind::ContextPrepare(ContextPrepareData {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            through: 1,
+            request: req(),
+            configuration: None,
+            prompt: None,
+            recovery: None,
+            failure_chain: None,
+        }),
+    )]);
+    assert!(matches!(
+        validate_portable_archive(&unfinished_prepare),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(0), .. })
+    ));
+
+    let unfinished_model_call = mk_archive(vec![
+        event(
+            "prep-1",
+            1,
+            EventKind::ContextPrepare(ContextPrepareData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                through: 1,
+                request: req(),
+                configuration: None,
+                prompt: None,
+                recovery: None,
+                failure_chain: None,
+            }),
+        ),
+        event(
+            "mc-1",
+            2,
+            EventKind::ModelCall(ModelCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                request: req(),
+                configuration: None,
+                prompt: None,
+                failure_chain: None,
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&unfinished_model_call),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(1), .. })
+    ));
+
+    let settled_prepare_and_call = mk_archive(vec![
+        event(
+            "prep-1",
+            1,
+            EventKind::ContextPrepare(ContextPrepareData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                through: 1,
+                request: req(),
+                configuration: None,
+                prompt: None,
+                recovery: None,
+                failure_chain: None,
+            }),
+        ),
+        event(
+            "mc-1",
+            2,
+            EventKind::ModelCall(ModelCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                request: req(),
+                configuration: None,
+                prompt: None,
+                failure_chain: None,
+            }),
+        ),
+        event(
+            "moe-1",
+            3,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+    ]);
+    validate_portable_archive(&settled_prepare_and_call).unwrap();
+
+    let tool_result_missing_call_event_id_for_batch = mk_archive(vec![
+        event(
+            "tc-1",
+            1,
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "call-a".into(),
+                    name: "shell".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        event(
+            "tr-1",
+            2,
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: None,
+                results: vec![ToolCallResult {
+                    call_id: "call-a".into(),
+                    result: ToolResult::text("ok"),
+                }],
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&tool_result_missing_call_event_id_for_batch),
+        Err(PortableArchiveError::BrokenToolIntegrity { index: Some(1), .. })
     ));
 }

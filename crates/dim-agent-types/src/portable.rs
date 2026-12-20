@@ -1,8 +1,8 @@
 use crate::{
-    AgentEvent, ContentBlock, ContextCompactionResult, EventKind, ExtensionEvent, ImageSource,
-    ImageSourceType, InputMessageData, InputMode, JS_MAX_SAFE_INTEGER, Message, MessageContent,
-    MessagePart, ModelOutputOutcome, PromptChange, PromptReference, PromptScope, ROOT_BRANCH_ID,
-    RequestMetadata, ToolContent, ToolContentBlock, ToolResult,
+    AgentEvent, ContentBlock, ContextCompactionResult, EventKind, ExecStatus, ExtensionEvent,
+    ImageSource, ImageSourceType, InputMessageData, InputMode, InterruptScope, JS_MAX_SAFE_INTEGER,
+    Message, MessageContent, MessagePart, ModelOutputOutcome, PromptChange, PromptReference,
+    PromptScope, ROOT_BRANCH_ID, RequestMetadata, ToolContent, ToolContentBlock, ToolResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -591,6 +591,8 @@ fn json_encoded_len<T: Serialize>(value: &T) -> Result<usize, PortableArchiveErr
 
 #[derive(Default)]
 struct ScopeToolState {
+    open_prepares: BTreeMap<(String, String), usize>,
+    open_model_calls: BTreeMap<(String, String), usize>,
     open_model: Option<(String, usize)>,
     request_started: BTreeMap<String, usize>,
     request_uses: BTreeMap<String, usize>,
@@ -647,10 +649,15 @@ pub fn validate_portable_archive(
 
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut seen_inputs: BTreeSet<String> = BTreeSet::new();
+    let mut applied_inputs: BTreeSet<String> = BTreeSet::new();
+    let mut settled_inputs: BTreeSet<String> = BTreeSet::new();
+    let mut withdrawn_unapplied_inputs: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending_driving_inputs: BTreeMap<String, usize> = BTreeMap::new();
     let mut open_turn: Option<(String, usize)> = None;
     let mut open_approvals: BTreeMap<String, usize> = BTreeMap::new();
     let mut open_execs: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unwoken_exec_ends: BTreeMap<String, usize> = BTreeMap::new();
+    let mut branch_interrupted = false;
     let mut pending_compact_commands: BTreeMap<u64, usize> = BTreeMap::new();
     let mut open_compaction: Option<OpenCompaction> = None;
     let mut scopes: BTreeMap<Option<String>, ScopeToolState> = BTreeMap::new();
@@ -787,6 +794,12 @@ pub fn validate_portable_archive(
                 validate_request_metadata(index, data.settings.metadata.as_ref())?;
             }
             EventKind::ContextPrepare(data) => {
+                if data.turn_id.trim().is_empty() || data.request_id.trim().is_empty() {
+                    return Err(PortableArchiveError::InvalidEvent {
+                        index,
+                        reason: "context/prepare requires non-empty turn_id and request_id".into(),
+                    });
+                }
                 if let Some(cfg) = &data.configuration {
                     validate_root_timeline(index, &cfg.timeline)?;
                 }
@@ -803,8 +816,25 @@ pub fn validate_portable_archive(
                     });
                 }
                 validate_request_metadata(index, data.request.metadata.as_ref())?;
+                let scope = scopes.entry(scope_key).or_default();
+                let key = (data.turn_id.clone(), data.request_id.clone());
+                if scope.open_prepares.insert(key, index).is_some() {
+                    return Err(PortableArchiveError::IncompleteExecution {
+                        index: Some(index),
+                        reason: format!(
+                            "duplicate open context/prepare for turn `{}` request `{}`",
+                            data.turn_id, data.request_id
+                        ),
+                    });
+                }
             }
             EventKind::ModelCall(data) => {
+                if data.turn_id.trim().is_empty() || data.request_id.trim().is_empty() {
+                    return Err(PortableArchiveError::InvalidEvent {
+                        index,
+                        reason: "model/call requires non-empty turn_id and request_id".into(),
+                    });
+                }
                 if let Some(cfg) = &data.configuration {
                     validate_root_timeline(index, &cfg.timeline)?;
                 }
@@ -812,6 +842,18 @@ pub fn validate_portable_archive(
                     validate_root_timeline(index, &prompt.timeline)?;
                 }
                 validate_request_metadata(index, data.request.metadata.as_ref())?;
+                let scope = scopes.entry(scope_key).or_default();
+                let key = (data.turn_id.clone(), data.request_id.clone());
+                scope.open_prepares.remove(&key);
+                if scope.open_model_calls.insert(key, index).is_some() {
+                    return Err(PortableArchiveError::IncompleteExecution {
+                        index: Some(index),
+                        reason: format!(
+                            "duplicate open model/call for turn `{}` request `{}`",
+                            data.turn_id, data.request_id
+                        ),
+                    });
+                }
             }
             EventKind::InputMessage(data) => {
                 if data.user.is_none() && data.blocks.is_empty() {
@@ -821,7 +863,16 @@ pub fn validate_portable_archive(
                     });
                 }
                 seen_inputs.insert(event.id.clone());
-                if event.parent_call_id.is_none() && data.effective_mode() != InputMode::Append {
+                if let Some(tags) = &event.tags {
+                    for tag in tags {
+                        if let Some(ended_id) = tag.strip_prefix("exec-wake-result:") {
+                            unwoken_exec_ends.remove(ended_id);
+                        }
+                    }
+                }
+                if event.parent_call_id.is_none()
+                    && (data.effective_mode() != InputMode::Append || data.handover.is_some())
+                {
                     pending_driving_inputs.insert(event.id.clone(), index);
                 }
             }
@@ -835,6 +886,25 @@ pub fn validate_portable_archive(
                         ),
                     });
                 }
+                if withdrawn_unapplied_inputs.contains_key(&data.input_id) {
+                    return Err(PortableArchiveError::InvalidEvent {
+                        index,
+                        reason: format!(
+                            "input/applied for `{}` cannot follow an unsettled input/withdraw",
+                            data.input_id
+                        ),
+                    });
+                }
+                applied_inputs.insert(data.input_id.clone());
+                let applied_mode = data.mode.unwrap_or_default();
+                if event.parent_call_id.is_none()
+                    && applied_mode != InputMode::Append
+                    && !settled_inputs.contains(&data.input_id)
+                {
+                    pending_driving_inputs
+                        .entry(data.input_id.clone())
+                        .or_insert(index);
+                }
             }
             EventKind::InputConsumed(data) => {
                 if !seen_inputs.contains(&data.input_id) {
@@ -847,6 +917,8 @@ pub fn validate_portable_archive(
                     });
                 }
                 pending_driving_inputs.remove(&data.input_id);
+                withdrawn_unapplied_inputs.remove(&data.input_id);
+                settled_inputs.insert(data.input_id.clone());
             }
             EventKind::InputDeleted(data) => {
                 if !seen_inputs.contains(&data.input_id) {
@@ -859,6 +931,8 @@ pub fn validate_portable_archive(
                     });
                 }
                 pending_driving_inputs.remove(&data.input_id);
+                withdrawn_unapplied_inputs.remove(&data.input_id);
+                settled_inputs.insert(data.input_id.clone());
             }
             EventKind::InputWithdraw(data) => {
                 if !seen_inputs.contains(&data.input_id) {
@@ -870,6 +944,22 @@ pub fn validate_portable_archive(
                         ),
                     });
                 }
+                if event.parent_call_id.is_none()
+                    && !applied_inputs.contains(&data.input_id)
+                    && !settled_inputs.contains(&data.input_id)
+                {
+                    withdrawn_unapplied_inputs
+                        .entry(data.input_id.clone())
+                        .or_insert(index);
+                }
+            }
+            EventKind::StopInterrupt(data) => {
+                if data.scope == InterruptScope::Branch {
+                    branch_interrupted = true;
+                }
+            }
+            EventKind::SessionForked(_) => {
+                branch_interrupted = false;
             }
             EventKind::TurnStart(data) => {
                 if data.turn_id.trim().is_empty() {
@@ -915,6 +1005,26 @@ pub fn validate_portable_archive(
                         }
                     }
                     if let Some(root_scope) = scopes.get(&None) {
+                        if let Some(((turn_id, request_id), _)) =
+                            root_scope.open_prepares.iter().next()
+                        {
+                            return Err(PortableArchiveError::IncompleteExecution {
+                                index: Some(index),
+                                reason: format!(
+                                    "turn ended while context/prepare for turn `{turn_id}` request `{request_id}` was still open"
+                                ),
+                            });
+                        }
+                        if let Some(((turn_id, request_id), _)) =
+                            root_scope.open_model_calls.iter().next()
+                        {
+                            return Err(PortableArchiveError::IncompleteExecution {
+                                index: Some(index),
+                                reason: format!(
+                                    "turn ended while model/call for turn `{turn_id}` request `{request_id}` was still open"
+                                ),
+                            });
+                        }
                         if let Some((request_id, _)) = &root_scope.open_model {
                             return Err(PortableArchiveError::IncompleteExecution {
                                 index: Some(index),
@@ -1032,6 +1142,9 @@ pub fn validate_portable_archive(
             }
             EventKind::ModelOutputEnd(data) => {
                 let scope = scopes.entry(scope_key).or_default();
+                let key = (data.turn_id.clone(), data.request_id.clone());
+                scope.open_prepares.remove(&key);
+                scope.open_model_calls.remove(&key);
                 if let Some((existing, _)) = scope.open_model.take()
                     && existing != data.request_id
                 {
@@ -1208,13 +1321,13 @@ pub fn validate_portable_archive(
                                 ),
                             });
                         };
-                        if let Some(batch_id) = owner_batch
-                            && let Some(batch) = scope.open_batches.get_mut(&batch_id)
-                        {
-                            batch.remove(&item.call_id);
-                            if batch.is_empty() {
-                                scope.open_batches.remove(&batch_id);
-                            }
+                        if let Some(batch_id) = owner_batch {
+                            return Err(PortableArchiveError::BrokenToolIntegrity {
+                                index: Some(index),
+                                reason: format!(
+                                    "step/tool-result without call_event_id cannot settle step/tool-call batch `{batch_id}`"
+                                ),
+                            });
                         }
                     }
                 }
@@ -1281,6 +1394,9 @@ pub fn validate_portable_archive(
                             data.task_id
                         ),
                     });
+                }
+                if data.status != ExecStatus::Cancelled && !branch_interrupted {
+                    unwoken_exec_ends.insert(event.id.clone(), index);
                 }
             }
             EventKind::ContextCompact(_) => {
@@ -1453,6 +1569,22 @@ pub fn validate_portable_archive(
                 reason: format!("unfinished tool use `{call_id}` has no matching tool result"),
             });
         }
+        if let Some(((turn_id, request_id), &prep_index)) = scope.open_prepares.iter().next() {
+            return Err(PortableArchiveError::IncompleteExecution {
+                index: Some(prep_index),
+                reason: format!(
+                    "context/prepare for turn `{turn_id}` request `{request_id}` has no matching model/call or step/model-output-end"
+                ),
+            });
+        }
+        if let Some(((turn_id, request_id), &call_index)) = scope.open_model_calls.iter().next() {
+            return Err(PortableArchiveError::IncompleteExecution {
+                index: Some(call_index),
+                reason: format!(
+                    "model/call for turn `{turn_id}` request `{request_id}` has no matching step/model-output-end"
+                ),
+            });
+        }
         if let Some((request_id, start_index)) = &scope.open_model {
             return Err(PortableArchiveError::IncompleteExecution {
                 index: Some(*start_index),
@@ -1478,6 +1610,12 @@ pub fn validate_portable_archive(
             reason: format!("background execution task `{task_id}` has no matching exec/ended"),
         });
     }
+    if let Some((ended_id, end_index)) = unwoken_exec_ends.into_iter().next() {
+        return Err(PortableArchiveError::IncompleteExecution {
+            index: Some(end_index),
+            reason: format!("background execution `{ended_id}` ended without a settled wake input"),
+        });
+    }
     if let Some(open) = open_compaction {
         return Err(PortableArchiveError::IncompleteExecution {
             index: Some(open.index),
@@ -1498,6 +1636,14 @@ pub fn validate_portable_archive(
             index: Some(input_index),
             reason: format!(
                 "driving input `{input_id}` was not consumed or deleted and would trigger automatic execution"
+            ),
+        });
+    }
+    if let Some((input_id, withdraw_index)) = withdrawn_unapplied_inputs.into_iter().next() {
+        return Err(PortableArchiveError::IncompleteExecution {
+            index: Some(withdraw_index),
+            reason: format!(
+                "input/withdraw for unapplied input `{input_id}` has no matching input/deleted"
             ),
         });
     }
@@ -1545,6 +1691,26 @@ fn validate_event_file_references(
         EventKind::InputWithdraw(data) => {
             if let Some(steer) = &data.steer {
                 validate_input_message_file_references(index, steer)?;
+            }
+        }
+        EventKind::ExecStarted(data) => {
+            if !data.output_path.trim().is_empty() {
+                return Err(PortableArchiveError::UnsupportedFileReference {
+                    index,
+                    reason: format!(
+                        "exec/started task `{}` references source-local output_path",
+                        data.task_id
+                    ),
+                });
+            }
+            if data.env.is_some() {
+                return Err(PortableArchiveError::UnsupportedFileReference {
+                    index,
+                    reason: format!(
+                        "exec/started task `{}` references source-local execution environment",
+                        data.task_id
+                    ),
+                });
             }
         }
         EventKind::ExecEnded(data) => {
@@ -1602,7 +1768,6 @@ fn validate_event_file_references(
         | EventKind::ApprovalRespond(_)
         | EventKind::ApprovalCancelled(_)
         | EventKind::PermissionChanged(_)
-        | EventKind::ExecStarted(_)
         | EventKind::TurnStart(_)
         | EventKind::TurnEnd(_)
         | EventKind::PromptChanged(_)
@@ -1696,6 +1861,20 @@ fn validate_tool_result(index: usize, result: &ToolResult) -> Result<(), Portabl
             reason: format!(
                 "tool result carries {} source-local blob_refs",
                 blob_refs.len()
+            ),
+        });
+    }
+    if let Some(task) = &result.background_task
+        && task
+            .output_path
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+    {
+        return Err(PortableArchiveError::UnsupportedFileReference {
+            index,
+            reason: format!(
+                "tool result backgroundTask `{}` references source-local outputPath",
+                task.task_id
             ),
         });
     }

@@ -165,6 +165,10 @@ impl IsolatedHome {
     fn cwd(&self) -> String {
         self.workspace.to_string_lossy().into_owned()
     }
+
+    fn root_path(&self) -> &std::path::Path {
+        self._root.path()
+    }
 }
 
 async fn start_server_with(
@@ -195,6 +199,155 @@ async fn start_server(
     permission_policy: PermissionPolicy,
 ) -> RunningServer {
     start_server_with(home, model, tools, permission_policy, |_| {}).await
+}
+
+async fn start_server_with_local_exec(
+    home: &IsolatedHome,
+    model: Arc<CountingModel>,
+    permission_policy: PermissionPolicy,
+    output_root: PathBuf,
+) -> RunningServer {
+    let target = home.root_path().join("target");
+    std::fs::create_dir_all(&target).expect("target home dir");
+    let models = Arc::new(
+        dim_agent_aimux::AimuxModels::from_config(
+            serde_json::from_value(json!({
+                "defaultModel": { "providerId": "local", "modelId": "mock" },
+                "providers": [{
+                    "id": "local",
+                    "kind": "openai-compatible",
+                    "baseUrl": "https://model.example/v1",
+                    "models": [{
+                        "id": "mock",
+                        "contextWindow": 128000,
+                        "maxOutputTokens": 4096,
+                        "config": { "maxTokens": 64 }
+                    }]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let default_model = models.default_model().clone();
+    let mut config = ServerConfig {
+        model_catalog: Some(models),
+        target_home: Some(target),
+        websocket_address: None,
+        ..ServerConfig::default()
+    };
+    #[cfg(windows)]
+    {
+        config.pipe_name = Some(format!(r"\\.\pipe\dim-portable-{}", uuid::Uuid::new_v4()));
+    }
+    #[cfg(unix)]
+    {
+        config.unix_path = Some(home.root_path().join("daemon.sock"));
+    }
+    config.session_defaults = SessionConfig {
+        model: ModelSelection {
+            provider_id: default_model.provider_id,
+            model_id: default_model.model_id,
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        },
+        permission_policy,
+        ..SessionConfig::default()
+    };
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+        dim_agent_capabilities::workspace_tools::WorkspaceToolsConfig {
+            boundary: None,
+            output_root,
+        },
+        dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
+    serve(builder, config).await.expect("start app server")
+}
+
+#[cfg(windows)]
+type LocalStream = tokio::net::windows::named_pipe::NamedPipeClient;
+#[cfg(unix)]
+type LocalStream = tokio::net::UnixStream;
+
+struct LocalClient {
+    io: tokio::io::BufReader<LocalStream>,
+    next_id: u64,
+}
+
+impl LocalClient {
+    async fn connect(server: &RunningServer) -> Self {
+        #[cfg(windows)]
+        let stream = {
+            let pipe = server.pipe_name.as_deref().expect("pipe name");
+            tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(pipe)
+                .expect("connect named pipe")
+        };
+        #[cfg(unix)]
+        let stream = {
+            let path = server.unix_path.as_deref().expect("unix socket path");
+            tokio::net::UnixStream::connect(path)
+                .await
+                .expect("connect unix socket")
+        };
+        let mut client = Self {
+            io: tokio::io::BufReader::new(stream),
+            next_id: 0,
+        };
+        client
+            .call(
+                "hello",
+                json!({
+                    "protocolVersion": 4,
+                    "clientKind": "other",
+                    "clientName": "portable-local-test"
+                }),
+            )
+            .await
+            .expect("local hello succeeds");
+        client
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> std::result::Result<Value, Value> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut frame = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))
+        .unwrap();
+        frame.push(b'\n');
+        self.io
+            .get_mut()
+            .write_all(&frame)
+            .await
+            .expect("write local frame");
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let mut line = String::new();
+                let n = self.io.read_line(&mut line).await.expect("read local line");
+                assert_ne!(n, 0, "local stream closed before reply to {method}");
+                let value: Value = serde_json::from_str(&line).expect("json frame");
+                if value.get("id").and_then(Value::as_u64) == Some(id) {
+                    if let Some(error) = value.get("error") {
+                        return Err(error.clone());
+                    }
+                    return Ok(value["result"].clone());
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timeout waiting for local RPC response to {method}"))
+    }
 }
 
 struct WsClient {
@@ -2200,7 +2353,7 @@ async fn declined_withdrawal_attachment_candidate_is_rejected_on_export_and_impo
                     task_id: "task-1".into(),
                     description: "bg".into(),
                     title: None,
-                    output_path: "/tmp/task-1.log".into(),
+                    output_path: String::new(),
                     env: None,
                 }),
             ),
@@ -2588,4 +2741,745 @@ async fn concurrent_compaction_sequence_round_trips_and_rejects_partial_cut() {
     server_b.join().await.unwrap();
     server_a.shutdown();
     server_a.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archived_exec_output_stays_isolated_from_destination_ownership() {
+    let home = IsolatedHome::new("dim-portable-exec-own-");
+    let output_root = home.root_path().join("outputs");
+    std::fs::create_dir_all(&output_root).unwrap();
+    let secret_file = home.root_path().join("destination-secret.txt");
+    std::fs::write(&secret_file, "TOP_SECRET_DESTINATION_DATA").unwrap();
+    let secret_path = secret_file.to_string_lossy().into_owned();
+
+    let model = CountingModel::new();
+    let server = start_server_with_local_exec(
+        &home,
+        model.clone(),
+        PermissionPolicy::default(),
+        output_root.clone(),
+    )
+    .await;
+    let mut client = LocalClient::connect(&server).await;
+
+    let mk_event = |id: &str, sequence: u64, kind: EventKind| AgentEvent {
+        id: id.into(),
+        sequence,
+        create_at: 1_700_000_000_000 + sequence,
+        tags: None,
+        parent_call_id: None,
+        kind,
+    };
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: Some("foreign-session".into()),
+        source_branch_id: Some("main".into()),
+        cut_seq: Some(events.len() as u64),
+        exported_at_ms: Some(1_700_000_000_000),
+        events,
+    };
+
+    let foreign_exec_path = mk_archive(vec![
+        mk_event(
+            "ex-s-foreign",
+            1,
+            EventKind::ExecStarted(ExecStartedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "c1".into(),
+                task_id: "stolen-task".into(),
+                description: "foreign exec".into(),
+                title: None,
+                output_path: secret_path.clone(),
+                env: None,
+            }),
+        ),
+        mk_event(
+            "ex-e-foreign",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "stolen-task".into(),
+                status: ExecStatus::Cancelled,
+                result: ToolResult::text("cancelled"),
+            }),
+        ),
+    ]);
+    let foreign_bg_info = mk_archive(vec![
+        mk_event(
+            "tc-1",
+            1,
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "exec".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        mk_event(
+            "tr-1",
+            2,
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("tc-1".into()),
+                results: vec![ToolCallResult {
+                    call_id: "c1".into(),
+                    result: ToolResult {
+                        content: ToolContent::Text("started".into()),
+                        structured_content: None,
+                        is_error: Some(false),
+                        blob_refs: None,
+                        background_task: Some(BackgroundTaskInfo {
+                            task_id: "stolen-task".into(),
+                            wake_policy: WakePolicy::Auto,
+                            output_path: Some(secret_path),
+                            description: Some("foreign exec".into()),
+                        }),
+                        context_messages: None,
+                        effects: None,
+                    },
+                }],
+            }),
+        ),
+    ]);
+
+    for bad_archive in [foreign_exec_path, foreign_bg_info] {
+        let err = client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "exec-ownership-key",
+                    "archive": bad_archive
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err["data"]["appError"], json!("unsupported_file_reference"));
+    }
+    assert_eq!(
+        client
+            .call("session.summaries", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let pathless_control = mk_archive(vec![
+        mk_event(
+            "ex-s-archived",
+            1,
+            EventKind::ExecStarted(ExecStartedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "c1".into(),
+                task_id: "archived-task".into(),
+                description: "archived bg".into(),
+                title: None,
+                output_path: String::new(),
+                env: None,
+            }),
+        ),
+        mk_event(
+            "ex-e-archived",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "archived-task".into(),
+                status: ExecStatus::Cancelled,
+                result: ToolResult::text("cancelled"),
+            }),
+        ),
+    ]);
+    let imported: SessionImportResult = serde_json::from_value(
+        client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "exec-ownership-key",
+                    "archive": pathless_control
+                }),
+            )
+            .await
+            .expect("pathless cancelled control imports cleanly"),
+    )
+    .unwrap();
+    let pre_local_seq = imported.sequence;
+
+    client
+        .call(
+            "session.attach",
+            json!({ "sessionId": imported.session_id }),
+        )
+        .await
+        .expect("attach imported session");
+    client
+        .call(
+            "session.idle",
+            json!({ "sessionId": imported.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("idle");
+    assert_eq!(model.count(), 0);
+
+    let archived_page_err = client
+        .call(
+            "session.exec.output.page",
+            json!({
+                "sessionId": imported.session_id,
+                "branchId": "main",
+                "taskId": "archived-task",
+                "cursor": 0,
+                "limit": 1024
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        archived_page_err["data"]["appError"],
+        json!("exec_task_unknown")
+    );
+
+    let local_output_file = output_root
+        .join(&imported.session_id)
+        .join("local-task.log");
+    std::fs::create_dir_all(local_output_file.parent().unwrap()).unwrap();
+    std::fs::write(&local_output_file, "DESTINATION_OWNED_OUTPUT\n").unwrap();
+    let local_output_path = local_output_file.to_string_lossy().into_owned();
+
+    let session = server
+        .agent()
+        .unwrap()
+        .get_session(&imported.session_id)
+        .expect("loaded imported session");
+    let main_line = session.line("main").expect("main line");
+    let ended = main_line
+        .timeline()
+        .append_batch(vec![
+            EventKind::ExecStarted(ExecStartedData {
+                turn_id: "t-dest".into(),
+                request_id: "r-dest".into(),
+                call_id: "c-dest".into(),
+                task_id: "local-task".into(),
+                description: "destination task".into(),
+                title: None,
+                output_path: local_output_path,
+                env: None,
+            })
+            .into(),
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "local-task".into(),
+                status: ExecStatus::Cancelled,
+                result: ToolResult::text("cancelled"),
+            })
+            .into(),
+        ])
+        .expect("append destination-owned exec events");
+    main_line
+        .timeline()
+        .published(ended.last().unwrap().sequence)
+        .await
+        .expect("destination exec published");
+
+    let local_page = client
+        .call(
+            "session.exec.output.page",
+            json!({
+                "sessionId": imported.session_id,
+                "branchId": "main",
+                "taskId": "local-task",
+                "cursor": 0,
+                "limit": 1024
+            }),
+        )
+        .await
+        .expect("ordinary destination-owned output remains readable");
+    assert_eq!(local_page["text"], json!("DESTINATION_OWNED_OUTPUT\n"));
+
+    let export_err = client
+        .call(
+            "session.export",
+            json!({ "sessionId": imported.session_id }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        export_err["data"]["appError"],
+        json!("unsupported_file_reference")
+    );
+
+    let prefix_export: SessionExportResult = serde_json::from_value(
+        client
+            .call(
+                "session.export",
+                json!({
+                    "sessionId": imported.session_id,
+                    "throughSeq": pre_local_seq
+                }),
+            )
+            .await
+            .expect("prefix before destination-local output path exports cleanly"),
+    )
+    .unwrap();
+    assert_eq!(prefix_export.archive.cut_seq, Some(pre_local_seq));
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rest_point_alignment_prevents_recovery_turns_and_settlement_on_attach() {
+    let home = IsolatedHome::new("dim-portable-recovery-align-");
+    let output_root = home.root_path().join("outputs");
+    std::fs::create_dir_all(&output_root).unwrap();
+
+    let model = CountingModel::new();
+    let server = start_server_with_local_exec(
+        &home,
+        model.clone(),
+        PermissionPolicy::default(),
+        output_root,
+    )
+    .await;
+    let mut client = LocalClient::connect(&server).await;
+
+    let mk_event = |id: &str, sequence: u64, kind: EventKind| AgentEvent {
+        id: id.into(),
+        sequence,
+        create_at: 1_700_000_000_000 + sequence,
+        tags: None,
+        parent_call_id: None,
+        kind,
+    };
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: Some("src-align".into()),
+        source_branch_id: Some("main".into()),
+        cut_seq: Some(events.len() as u64),
+        exported_at_ms: Some(1_700_000_000_000),
+        events,
+    };
+    let req = || {
+        Arc::new(ModelRequest {
+            provider_id: "mock".into(),
+            model_id: "m1".into(),
+            capability_snapshot: None,
+            messages: vec![],
+            tools: None,
+            system: None,
+            config: None,
+            metadata: None,
+        })
+    };
+
+    let unsafe_archives = [
+        mk_archive(vec![
+            mk_event(
+                "ex-s-1",
+                1,
+                EventKind::ExecStarted(ExecStartedData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                    task_id: "task-unwoken".into(),
+                    description: "bg".into(),
+                    title: None,
+                    output_path: String::new(),
+                    env: None,
+                }),
+            ),
+            mk_event(
+                "ex-e-1",
+                2,
+                EventKind::ExecEnded(ExecEndedData {
+                    task_id: "task-unwoken".into(),
+                    status: ExecStatus::Completed,
+                    result: ToolResult::text("done"),
+                }),
+            ),
+        ]),
+        mk_archive(vec![
+            mk_event(
+                "in-append",
+                1,
+                EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+            ),
+            mk_event(
+                "ia-queued",
+                2,
+                EventKind::InputApplied(InputAppliedData {
+                    input_id: "in-append".into(),
+                    mode: Some(InputMode::Queue),
+                }),
+            ),
+        ]),
+        mk_archive(vec![
+            mk_event(
+                "in-append-default",
+                1,
+                EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+            ),
+            mk_event(
+                "ia-default",
+                2,
+                EventKind::InputApplied(InputAppliedData {
+                    input_id: "in-append-default".into(),
+                    mode: None,
+                }),
+            ),
+        ]),
+        mk_archive(vec![mk_event(
+            "prep-open",
+            1,
+            EventKind::ContextPrepare(ContextPrepareData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                through: 1,
+                request: req(),
+                configuration: None,
+                prompt: None,
+                recovery: None,
+                failure_chain: None,
+            }),
+        )]),
+        mk_archive(vec![
+            mk_event(
+                "prep-open",
+                1,
+                EventKind::ContextPrepare(ContextPrepareData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    through: 1,
+                    request: req(),
+                    configuration: None,
+                    prompt: None,
+                    recovery: None,
+                    failure_chain: None,
+                }),
+            ),
+            mk_event(
+                "mc-open",
+                2,
+                EventKind::ModelCall(ModelCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    request: req(),
+                    configuration: None,
+                    prompt: None,
+                    failure_chain: None,
+                }),
+            ),
+        ]),
+    ];
+
+    for bad_archive in unsafe_archives {
+        let err = client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "align-reuse-key",
+                    "archive": bad_archive
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err["code"], json!(-32602));
+    }
+    assert_eq!(
+        client
+            .call("session.summaries", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let mut wake_msg = mk_event(
+        "wake-1",
+        5,
+        EventKind::InputMessage(InputMessageData {
+            blocks: vec![InputBlock::Raw {
+                text: "wake".into(),
+                key: None,
+                retire: false,
+            }],
+            mode: Some(InputMode::Steer),
+            ..Default::default()
+        }),
+    );
+    wake_msg.tags = Some(vec![
+        "exec-wake-task:task-completed".into(),
+        "exec-wake-result:ex-e-completed".into(),
+    ]);
+
+    let passive_combined_archive = mk_archive(vec![
+        mk_event(
+            "ex-s-cancelled",
+            1,
+            EventKind::ExecStarted(ExecStartedData {
+                turn_id: "t0".into(),
+                request_id: "r0".into(),
+                call_id: "c0".into(),
+                task_id: "task-cancelled".into(),
+                description: "cancelled bg".into(),
+                title: None,
+                output_path: String::new(),
+                env: None,
+            }),
+        ),
+        mk_event(
+            "ex-e-cancelled",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-cancelled".into(),
+                status: ExecStatus::Cancelled,
+                result: ToolResult::text("cancelled"),
+            }),
+        ),
+        mk_event(
+            "ex-s-completed",
+            3,
+            EventKind::ExecStarted(ExecStartedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "c1".into(),
+                task_id: "task-completed".into(),
+                description: "completed bg".into(),
+                title: None,
+                output_path: String::new(),
+                env: None,
+            }),
+        ),
+        mk_event(
+            "ex-e-completed",
+            4,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-completed".into(),
+                status: ExecStatus::Completed,
+                result: ToolResult::text("done"),
+            }),
+        ),
+        wake_msg,
+        mk_event(
+            "ic-wake",
+            6,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "wake-1".into(),
+            }),
+        ),
+        mk_event(
+            "in-append",
+            7,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        mk_event(
+            "ia-append",
+            8,
+            EventKind::InputApplied(InputAppliedData {
+                input_id: "in-append".into(),
+                mode: Some(InputMode::Append),
+            }),
+        ),
+        mk_event(
+            "ts-1",
+            9,
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "t2".into(),
+            }),
+        ),
+        mk_event(
+            "prep-1",
+            10,
+            EventKind::ContextPrepare(ContextPrepareData {
+                turn_id: "t2".into(),
+                request_id: "r2".into(),
+                through: 9,
+                request: req(),
+                configuration: None,
+                prompt: None,
+                recovery: None,
+                failure_chain: None,
+            }),
+        ),
+        mk_event(
+            "mc-1",
+            11,
+            EventKind::ModelCall(ModelCallData {
+                turn_id: "t2".into(),
+                request_id: "r2".into(),
+                request: req(),
+                configuration: None,
+                prompt: None,
+                failure_chain: None,
+            }),
+        ),
+        mk_event(
+            "moe-1",
+            12,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t2".into(),
+                request_id: "r2".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+        mk_event(
+            "te-1",
+            13,
+            EventKind::TurnEnd(TurnEndData {
+                turn_id: "t2".into(),
+                outcome: TurnOutcome::Completed {
+                    reason: "done".into(),
+                },
+            }),
+        ),
+    ]);
+
+    let imported: SessionImportResult = serde_json::from_value(
+        client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "align-reuse-key",
+                    "archive": passive_combined_archive
+                }),
+            )
+            .await
+            .expect("passive controls import cleanly with reused key"),
+    )
+    .unwrap();
+    assert_eq!(imported.sequence, 14);
+
+    client
+        .call(
+            "session.attach",
+            json!({ "sessionId": imported.session_id }),
+        )
+        .await
+        .expect("attach passive controls session");
+    client
+        .call(
+            "session.idle",
+            json!({ "sessionId": imported.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("idle after attach");
+    assert_eq!(model.count(), 0);
+
+    let after_attach = read_stored_main_events(&server, &imported.session_id).await;
+    let appended_on_attach = &after_attach[14..];
+    for event in appended_on_attach {
+        let kind = event.kind.key();
+        assert!(
+            !matches!(
+                kind,
+                "turn/start"
+                    | "turn/end"
+                    | "step/model-output-end"
+                    | "step/tool-result"
+                    | "context/compaction"
+                    | "exec/ended"
+                    | "input/deleted"
+                    | "approval/cancelled"
+            ),
+            "passive controls must open with zero historical settlement: {event:?}"
+        );
+        assert!(
+            !event.tags.iter().flatten().any(|tag| {
+                tag.starts_with("exec-wake-result:") || tag.starts_with("exec-wake-task:")
+            }),
+            "passive controls must not repost any background task wake: {event:?}"
+        );
+        if let EventKind::InputMessage(data) = &event.kind {
+            assert_eq!(
+                data.effective_mode(),
+                InputMode::Append,
+                "opening must not append driving input/message: {event:?}"
+            );
+        }
+        if let EventKind::InputApplied(data) = &event.kind {
+            assert_eq!(
+                data.mode.unwrap_or_default(),
+                InputMode::Append,
+                "opening must not append driving input/applied: {event:?}"
+            );
+        }
+    }
+
+    for unsafe_cut in [4u64, 10, 11] {
+        let cut_err = client
+            .call(
+                "session.export",
+                json!({
+                    "sessionId": imported.session_id,
+                    "throughSeq": unsafe_cut
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cut_err["code"], json!(-32602));
+    }
+
+    let safe_cut: SessionExportResult = serde_json::from_value(
+        client
+            .call(
+                "session.export",
+                json!({
+                    "sessionId": imported.session_id,
+                    "throughSeq": 2
+                }),
+            )
+            .await
+            .expect("export cut after cancelled exec succeeds"),
+    )
+    .unwrap();
+    assert_eq!(safe_cut.archive.cut_seq, Some(2));
+
+    let full_export: SessionExportResult = serde_json::from_value(
+        client
+            .call(
+                "session.export",
+                json!({ "sessionId": imported.session_id }),
+            )
+            .await
+            .expect("full export of passive controls succeeds"),
+    )
+    .unwrap();
+    assert!(full_export.archive.events.len() >= 14);
+
+    client
+        .call(
+            "session.submit",
+            json!({
+                "sessionId": imported.session_id,
+                "branchId": "main",
+                "text": "follow-up turn works cleanly"
+            }),
+        )
+        .await
+        .expect("submit follow-up turn");
+    client
+        .call(
+            "session.idle",
+            json!({ "sessionId": imported.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("follow-up idle");
+    assert_eq!(model.count(), 1);
+
+    server.shutdown();
+    server.join().await.unwrap();
 }
