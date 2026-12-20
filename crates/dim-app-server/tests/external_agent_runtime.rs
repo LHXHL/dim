@@ -4086,3 +4086,329 @@ async fn security_rejections_for_inactive_turns_forged_facts_unknown_fields_and_
     server.shutdown();
     server.join().await.expect("server shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn portable_export_excludes_driver_cursor_and_import_checks_driver_prior_history() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::RecordChoiceWithTool {
+            call_id: "lookup-portable".into(),
+            choice: "A".into(),
+            tool_output: "portable-tool-output".into(),
+            summary_text: "Portable summary A".into(),
+            resume_token: Some("tok-portable-source".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let no_history_state = MockDriverState::with_options(
+        "no-history",
+        "No History Driver",
+        false,
+        MockTurnBehavior::SimpleText {
+            text: "should not run".into(),
+            resume_token: None,
+        },
+    );
+    let _no_history_plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@no-history".into(),
+        state: no_history_state.clone(),
+    });
+    wait_for_agent(&mut client, "external:no-history", true).await;
+
+    let source_session =
+        create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": source_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "Select Portable Choice A"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": source_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    assert_eq!(state.tool_executions.load(Ordering::SeqCst), 1);
+
+    let source_turn_session_id = {
+        let turns = state.recorded_turns.lock().unwrap();
+        assert_eq!(turns.len(), 1);
+        turns[0].session_id.clone()
+    };
+
+    use dim_agent_runtime::TimelineStore;
+    let store = server
+        .service::<dim_app_server::storage::SessionStore>()
+        .expect("session store");
+    let timeline = store.timeline_store();
+    let head = timeline
+        .head(&dim_agent_runtime::TimelineKey {
+            session_id: source_session.clone(),
+            branch_id: ROOT_BRANCH_ID.to_owned(),
+        })
+        .await
+        .expect("head");
+    let stored_reply = timeline
+        .query(
+            &dim_agent_runtime::TimelineReadScope {
+                key: dim_agent_runtime::TimelineKey {
+                    session_id: source_session.clone(),
+                    branch_id: ROOT_BRANCH_ID.to_owned(),
+                },
+                through: head,
+                segments: vec![dim_agent_runtime::TimelineReadSegment {
+                    branch_id: ROOT_BRANCH_ID.to_owned(),
+                    from: 1,
+                    through: head,
+                    stored_through: head,
+                    tail: Vec::new(),
+                }],
+            },
+            &dim_agent_runtime::QuerySpec {
+                filter: None,
+                select: dim_agent_runtime::QuerySelect::Events,
+                group_by: Vec::new(),
+                pick: None,
+                order_by: Vec::new(),
+            },
+            Some(&dim_agent_runtime::QueryPage {
+                limit: std::num::NonZeroU64::new(512).unwrap(),
+                after: None,
+            }),
+        )
+        .await
+        .expect("query stored timeline");
+    let dim_agent_runtime::QueryOutput::Events {
+        events: stored_events,
+    } = stored_reply.result
+    else {
+        panic!("expected events");
+    };
+    assert!(
+        stored_events
+            .iter()
+            .any(|row| row.event.kind.key() == "external_agent/cursor"),
+        "source external-driver session should persist external_agent/cursor on its timeline"
+    );
+
+    let exported = client
+        .rpc("session.export", json!({ "sessionId": source_session }))
+        .await;
+    assert_ok(&exported);
+    let archive = exported["result"]["archive"].clone();
+    let exported_events = archive["events"].as_array().unwrap();
+    assert!(!exported_events.is_empty());
+    assert!(
+        exported_events
+            .iter()
+            .all(|ev| ev["type"] != "external_agent"),
+        "portable export must exclude external_agent/cursor recovery state: {exported_events:?}"
+    );
+
+    let mut poisoned_archive = archive.clone();
+    let next_seq = (exported_events.len() as u64) + 1;
+    poisoned_archive["events"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": "injected-driver-cursor",
+            "sequence": next_seq,
+            "create_at": 1_700_000_000_999u64,
+            "type": "external_agent",
+            "name": "cursor",
+            "data": {
+                "dimSessionId": source_session,
+                "dimBranchId": ROOT_BRANCH_ID,
+                "externalSessionId": source_turn_session_id,
+                "resumeToken": "tok-portable-source"
+            }
+        }));
+    let rejected_cursor = client
+        .rpc(
+            "session.import",
+            json!({
+                "cwd": dir.path().to_string_lossy(),
+                "agentId": "external:mock",
+                "importKey": "ext-portable-idem",
+                "archive": poisoned_archive
+            }),
+        )
+        .await;
+    assert_eq!(rejected_cursor["error"]["code"], json!(-32602));
+
+    let rejected_no_history = client
+        .rpc(
+            "session.import",
+            json!({
+                "cwd": dir.path().to_string_lossy(),
+                "agentId": "external:no-history",
+                "importKey": "ext-portable-idem",
+                "archive": archive
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&rejected_no_history), "unsupported");
+
+    let summaries_before = client.rpc("session.summaries", json!({})).await;
+    assert_ok(&summaries_before);
+    assert_eq!(
+        summaries_before["result"].as_array().unwrap().len(),
+        1,
+        "rejected imports must not publish any Session"
+    );
+
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "Imported follow-up reply".into(),
+        resume_token: Some("tok-imported-followup".into()),
+    });
+    let imported = client
+        .rpc(
+            "session.import",
+            json!({
+                "cwd": dir.path().to_string_lossy(),
+                "agentId": "external:mock",
+                "importKey": "ext-portable-idem",
+                "archive": archive
+            }),
+        )
+        .await;
+    assert_ok(&imported);
+    let imported_session = imported["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ne!(imported_session, source_session);
+
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({ "sessionId": imported_session }))
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": imported_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    assert_eq!(
+        state.recorded_turns.lock().unwrap().len(),
+        1,
+        "import and attach must not invoke the external driver"
+    );
+    assert_eq!(
+        state.tool_executions.load(Ordering::SeqCst),
+        1,
+        "import and attach must not replay historical tools"
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": imported_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "Continue from portable archive"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": imported_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    assert_eq!(
+        state.tool_executions.load(Ordering::SeqCst),
+        1,
+        "follow-up turn must not replay historical tools"
+    );
+    assert_eq!(no_history_state.recorded_turns.lock().unwrap().len(), 0);
+
+    {
+        let turns = state.recorded_turns.lock().unwrap();
+        assert_eq!(turns.len(), 2);
+        let followup = &turns[1];
+        assert_ne!(
+            followup.session_id, source_turn_session_id,
+            "imported session must start a fresh external driver session"
+        );
+        assert!(
+            followup.resume_token.is_none(),
+            "imported session must not carry source driver resumeToken"
+        );
+        assert!(
+            followup.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::User
+                    && msg.parts.iter().any(|part| {
+                        matches!(part, ExternalHistoryPart::Text { text } if text.contains("Select Portable Choice A"))
+                    })
+            }),
+            "first follow-up must receive imported user history: {:?}",
+            followup.prior_history
+        );
+        assert!(
+            followup.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::Assistant
+                    && msg.parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            ExternalHistoryPart::ToolUse { call_id, name, .. }
+                                if call_id == "lookup-portable" && name == "lookup"
+                        )
+                    })
+            }),
+            "first follow-up must receive imported tool_use history: {:?}",
+            followup.prior_history
+        );
+        assert!(
+            followup.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::ToolResult && msg.parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        ExternalHistoryPart::ToolResult {
+                            call_id,
+                            content: ToolContent::Text(text),
+                            ..
+                        } if call_id == "lookup-portable" && text.contains("portable-tool-output")
+                    )
+                })
+            }),
+            "first follow-up must receive imported tool_result history: {:?}",
+            followup.prior_history
+        );
+        assert!(
+            followup.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::Assistant
+                    && msg.parts.iter().any(|part| {
+                        matches!(part, ExternalHistoryPart::Text { text } if text.contains("Portable summary A"))
+                    })
+            }),
+            "first follow-up must receive imported assistant summary: {:?}",
+            followup.prior_history
+        );
+    }
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}

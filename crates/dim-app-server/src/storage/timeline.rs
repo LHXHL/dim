@@ -1961,6 +1961,135 @@ impl SessionStore {
         })
         .await
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the imported Session fields commit in one atomic transaction"
+    )]
+    pub(crate) async fn import_session(
+        &self,
+        session_id: &str,
+        config: &SessionConfig,
+        agent_id: &str,
+        protocol_version: u32,
+        origin: SessionOrigin,
+        title: Option<String>,
+        records: Vec<StoredEvent>,
+        launch: Option<LaunchKeyInput>,
+    ) -> Result<()> {
+        dim_agent_runtime::check_session_id(session_id)?;
+        dim_agent_runtime::check_new_session_id(session_id)?;
+        let session = session_id.to_owned();
+        let config = config.clone();
+        let agent = agent_id.to_owned();
+        let ownership = self.ownership.lock().await;
+        self.reject_deletion(Path::new(&config.cwd), &ownership)
+            .await?;
+        if !tokio::fs::metadata(&config.cwd)
+            .await
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(AgentError::InvalidInput(format!(
+                "the Session workspace {} no longer exists",
+                config.cwd
+            )));
+        }
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .import_session(
+                        &session,
+                        &config,
+                        &agent,
+                        protocol_version,
+                        origin,
+                        title.as_deref(),
+                        &records,
+                        launch.as_ref(),
+                    )
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        let prepared = prepare_import_events(&records)?;
+        let batch = TimelineBatch {
+            key: TimelineKey {
+                session_id: session.clone(),
+                branch_id: ROOT_BRANCH_ID.into(),
+            },
+            events: records,
+            #[cfg(test)]
+            fault: None,
+        };
+        write_with_output_root(sqlite, move |connection, output_root| {
+            if create_session(connection, output_root, &session, &config, None, origin)? {
+                return Ok(true);
+            }
+            connection
+                .execute(
+                    "INSERT INTO session_owners VALUES (?1, ?2, ?3)",
+                    params![session, agent, protocol_version],
+                )
+                .map_err(error)?;
+            if !batch.events.is_empty() {
+                for row in &prepared.content {
+                    codec::insert_content(
+                        connection,
+                        &session,
+                        &row.hash,
+                        row.kind,
+                        &row.body,
+                        true,
+                    )?;
+                }
+                let mut outputs = BTreeMap::new();
+                let mut non_output_branches = BTreeSet::new();
+                write_batch(
+                    connection,
+                    &batch,
+                    &prepared.lists,
+                    ROOT_BRANCH_ID,
+                    &mut outputs,
+                    &mut non_output_branches,
+                )?;
+                for (branch, output) in &mut outputs {
+                    flush_output(connection, &session, branch, output)?;
+                }
+            }
+            super::catalog::refresh(connection, &session, ROOT_BRANCH_ID)?;
+            super::text::initialize_session_text_index(connection, &session)?;
+            if let Some(title) = &title {
+                connection
+                    .execute(
+                        "INSERT INTO session_metadata (session_id, revision, title, title_source) VALUES (?1, 1, ?2, 'manual')",
+                        params![session, title],
+                    )
+                    .map_err(error)?;
+            }
+            if let Some(launch) = &launch {
+                record_launch_key(
+                    connection,
+                    &launch.launch_id,
+                    &launch.fingerprint,
+                    &session,
+                    &launch.policy,
+                    launch.worktree.as_deref(),
+                    launch.reserved_at_ms,
+                    sql_sequence(dim_agent_runtime::core::unix_millis())?,
+                )?;
+                connection
+                    .execute(
+                        "UPDATE session_launch_keys SET published = 1 WHERE launch_id = ?1 AND session_id = ?2",
+                        params![launch.launch_id, session],
+                    )
+                    .map_err(error)?;
+            }
+            Ok(false)
+        })
+        .await
+    }
     pub async fn associate_worktree(
         &self,
         session_id: &str,
@@ -3189,6 +3318,97 @@ pub(super) fn insert_timeline_event_row(
         ])
         .map_err(error)?;
     Ok(())
+}
+
+struct PreparedImport {
+    lists: Vec<Vec<Option<ListReferences>>>,
+    content: Vec<ContentRow>,
+}
+
+fn prepare_import_events(records: &[StoredEvent]) -> Result<PreparedImport> {
+    let mut lists = Vec::with_capacity(records.len());
+    let mut content = Vec::new();
+    let mut fresh: HashMap<String, Option<String>> = HashMap::new();
+    let mut previous: Option<Previous> = None;
+    for record in records {
+        let Some(request) = codec::request(&record.event.kind) else {
+            lists.push(Vec::new());
+            continue;
+        };
+        let keep = previous
+            .as_ref()
+            .map_or(0, |prev| codec::prefix(prev, request));
+        let parent = match &previous {
+            Some(prev) if keep > 0 => {
+                let mut address = prev
+                    .refs
+                    .list
+                    .clone()
+                    .ok_or_else(|| error("request list length mismatch"))?;
+                let mut steps = prev.refs.length - keep;
+                while steps > 0 {
+                    address = fresh
+                        .get(&address)
+                        .and_then(|parent| parent.clone())
+                        .ok_or_else(|| error("request list length mismatch"))?;
+                    steps -= 1;
+                }
+                Some(address)
+            }
+            _ => None,
+        };
+        let refs = codec::encode_list_sqlite(
+            request,
+            keep,
+            parent,
+            previous.as_ref(),
+            &mut content,
+            &mut fresh,
+        )?;
+        let current = Previous {
+            sequence: record.event.sequence,
+            values: Values::Written(request.clone()),
+            refs: refs.clone(),
+        };
+        let mut record_lists = vec![Some(refs)];
+        for draft in codec::drafts(&record.trace) {
+            let list = codec::request(&draft.kind)
+                .map(|draft_req| {
+                    let keep = codec::prefix(&current, draft_req);
+                    let parent = if keep > 0 {
+                        let mut address = current
+                            .refs
+                            .list
+                            .clone()
+                            .ok_or_else(|| error("request list length mismatch"))?;
+                        let mut steps = current.refs.length - keep;
+                        while steps > 0 {
+                            address = fresh
+                                .get(&address)
+                                .and_then(|parent| parent.clone())
+                                .ok_or_else(|| error("request list length mismatch"))?;
+                            steps -= 1;
+                        }
+                        Some(address)
+                    } else {
+                        None
+                    };
+                    codec::encode_list_sqlite(
+                        draft_req,
+                        keep,
+                        parent,
+                        Some(&current),
+                        &mut content,
+                        &mut fresh,
+                    )
+                })
+                .transpose()?;
+            record_lists.push(list);
+        }
+        lists.push(record_lists);
+        previous = Some(current);
+    }
+    Ok(PreparedImport { lists, content })
 }
 
 pub fn insert_imported_event(

@@ -19,6 +19,10 @@ path = "tests/facts_flow.rs"
 name = "face_flow"
 path = "tests/face_flow.rs"
 
+[[test]]
+name = "portable_flow"
+path = "tests/portable_flow.rs"
+
 [dependencies]
 dim-agent-types.workspace = true
 rutis.workspace = true
