@@ -700,6 +700,12 @@ fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
             "PRAGMA foreign_keys=OFF;
              DROP INDEX IF EXISTS timeline_member_nodes_by_session;
              DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
              DROP INDEX IF EXISTS timeline_history_anchors;
              DROP INDEX IF EXISTS timeline_events_by_kind;
              DROP INDEX IF EXISTS timeline_policy_turns;

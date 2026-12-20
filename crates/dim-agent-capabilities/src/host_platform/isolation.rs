@@ -1,6 +1,8 @@
 use super::{
-    HostPlatform, Isolation, ProcessSpec, ProcessSpecError, SystemServices, TemporaryDirectory,
+    HostPlatform, Isolation, ProcessSpec, ProcessSpecError, SandboxGrant, SystemServices,
+    TemporaryDirectory,
 };
+use dim_agent_types::grant::{GrantKind, GrantMode};
 use std::path::Path;
 use std::{ffi::OsString, path::PathBuf};
 
@@ -84,9 +86,119 @@ async fn existing_roots(paths: &[PathBuf]) -> (Vec<(PathBuf, PathBuf)>, Vec<(Pat
     (directories, regular)
 }
 
+#[derive(Default)]
+struct ResolvedGrants {
+    read_dirs: Vec<(PathBuf, PathBuf)>,
+    read_files: Vec<(PathBuf, PathBuf)>,
+    write_dirs: Vec<(PathBuf, PathBuf)>,
+    write_files: Vec<(PathBuf, PathBuf)>,
+}
+
+fn push_unique(list: &mut Vec<(PathBuf, PathBuf)>, entry: (PathBuf, PathBuf)) {
+    if !list.contains(&entry) {
+        list.push(entry);
+    }
+}
+
+async fn resolve_sandbox_grants(
+    platform: &HostPlatform,
+    grants: &[SandboxGrant],
+) -> ResolvedGrants {
+    let mut resolved = ResolvedGrants::default();
+    for grant in grants {
+        let path = PathBuf::from(&grant.path);
+        if !path.is_absolute() {
+            continue;
+        }
+        if grant.mode == GrantMode::Write
+            && super::is_platform_protected_product_home_grant_write(platform, &path)
+        {
+            continue;
+        }
+        let Ok(canonical) = crate::workspace_tools::files::canonical_prefix(path.clone()) else {
+            continue;
+        };
+        if grant.mode == GrantMode::Write
+            && super::is_platform_protected_product_home_grant_write(platform, &canonical)
+        {
+            continue;
+        }
+        let entry = (path, canonical.clone());
+        match tokio::fs::metadata(&canonical).await {
+            Ok(metadata) => match (grant.kind, grant.mode) {
+                (GrantKind::Dir, GrantMode::Read) if metadata.is_dir() => {
+                    push_unique(&mut resolved.read_dirs, entry);
+                }
+                (GrantKind::Dir, GrantMode::Write) if metadata.is_dir() => {
+                    push_unique(&mut resolved.write_dirs, entry);
+                }
+                (GrantKind::File, GrantMode::Read) if metadata.is_file() => {
+                    push_unique(&mut resolved.read_files, entry);
+                }
+                (GrantKind::File, GrantMode::Write) if metadata.is_file() => {
+                    push_unique(&mut resolved.write_files, entry);
+                }
+                _ => {}
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if tokio::fs::symlink_metadata(&canonical)
+                    .await
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                {
+                    #[cfg(target_os = "macos")]
+                    match (grant.kind, grant.mode) {
+                        (GrantKind::Dir, GrantMode::Read) => {
+                            push_unique(&mut resolved.read_dirs, entry);
+                        }
+                        (GrantKind::Dir, GrantMode::Write) => {
+                            push_unique(&mut resolved.write_dirs, entry);
+                        }
+                        (GrantKind::File, GrantMode::Read) => {
+                            push_unique(&mut resolved.read_files, entry);
+                        }
+                        (GrantKind::File, GrantMode::Write) => {
+                            push_unique(&mut resolved.write_files, entry);
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    resolved
+        .read_dirs
+        .sort_by_key(|(path, _)| path.components().count());
+    resolved
+        .write_dirs
+        .sort_by_key(|(path, _)| path.components().count());
+    resolved
+}
+
 struct SensitiveDenylist {
     dirs: Vec<PathBuf>,
     files: Vec<PathBuf>,
+}
+
+impl SensitiveDenylist {
+    fn contains_dir(&self, dest: &Path, src: &Path) -> bool {
+        self.dirs
+            .iter()
+            .any(|dir| dest.starts_with(dir) || src.starts_with(dir))
+    }
+
+    fn contains_file(&self, dest: &Path, src: &Path) -> bool {
+        self.contains_dir(dest, src) || self.files.iter().any(|file| dest == file || src == file)
+    }
+}
+
+#[derive(Default)]
+struct ModelAMounts {
+    outer_writable_dirs: Vec<(PathBuf, PathBuf)>,
+    outer_writable_files: Vec<(PathBuf, PathBuf)>,
+    inner_read_only_dirs: Vec<(PathBuf, PathBuf)>,
+    inner_read_only_files: Vec<(PathBuf, PathBuf)>,
+    inner_writable_dirs: Vec<(PathBuf, PathBuf)>,
+    inner_writable_files: Vec<(PathBuf, PathBuf)>,
 }
 
 async fn compact_sensitive_denylist(
@@ -107,11 +219,13 @@ async fn compact_sensitive_denylist(
 
     let product_homes = super::protected_product_homes(platform);
     let mut candidate_dirs: Vec<PathBuf> = product_homes.clone();
-    for rel in [".ssh", ".aws", ".gnupg", ".kube"] {
+    for rel in [".ssh", ".aws", ".gnupg", ".kube", ".azure", ".terraform.d"] {
         candidate_dirs.push(home.join(rel));
     }
     candidate_dirs.push(xdg_config.join("gh"));
     candidate_dirs.push(home.join(".config").join("gh"));
+    candidate_dirs.push(xdg_config.join("gcloud"));
+    candidate_dirs.push(home.join(".config").join("gcloud"));
 
     #[cfg(target_os = "macos")]
     {
@@ -137,14 +251,23 @@ async fn compact_sensitive_denylist(
         }
     }
 
-    let candidate_files = vec![
+    let mut candidate_files = vec![
         home.join(".netrc"),
         home.join(".git-credentials"),
         home.join(".npmrc"),
         home.join(".cargo").join("credentials.toml"),
         home.join(".cargo").join("credentials"),
         home.join(".pypirc"),
+        home.join(".docker").join("config.json"),
+        home.join(".terraformrc"),
     ];
+    if let Some(docker_config) = super::env_var(env, "DOCKER_CONFIG")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        candidate_files.push(docker_config.join("config.json"));
+    }
 
     let is_workspace_exact = |candidate: &Path| {
         workspaces
@@ -158,7 +281,10 @@ async fn compact_sensitive_denylist(
         if !path.is_absolute() {
             continue;
         }
-        let canonical = tokio::fs::canonicalize(&path).await.ok();
+        let canonical = tokio::fs::canonicalize(&path)
+            .await
+            .ok()
+            .or_else(|| crate::workspace_tools::files::canonical_prefix(path.clone()).ok());
         let targets = std::iter::once(path).chain(canonical);
         for target in targets {
             if !is_product_home(&target) && is_workspace_exact(&target) {
@@ -176,7 +302,10 @@ async fn compact_sensitive_denylist(
         if !path.is_absolute() {
             continue;
         }
-        let canonical = tokio::fs::canonicalize(&path).await.ok();
+        let canonical = tokio::fs::canonicalize(&path)
+            .await
+            .ok()
+            .or_else(|| crate::workspace_tools::files::canonical_prefix(path.clone()).ok());
         for target in std::iter::once(path).chain(canonical) {
             if !files.contains(&target) {
                 files.push(target);
@@ -193,8 +322,7 @@ impl HostPlatform {
         mut spec: ProcessSpec,
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
-        grant_read_paths: &[PathBuf],
-        grant_write_paths: &[PathBuf],
+        grants: &[SandboxGrant],
     ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
     {
         let invalid = |reason| ProcessSpecError {
@@ -218,32 +346,20 @@ impl HostPlatform {
             return Ok((spec, None, None));
         }
 
-        let writable_base: Vec<PathBuf> = workspaces
-            .iter()
-            .map(PathBuf::as_path)
-            .chain(output_dir)
-            .map(Path::to_path_buf)
-            .collect();
-        let (mut writable_dirs, _) = roots(writable_base, false).await.map_err(invalid)?;
-
-        let safe_write_grants: Vec<PathBuf> = grant_write_paths
-            .iter()
-            .filter(|path| !super::is_platform_protected_product_home_grant_write(self, path))
-            .cloned()
-            .collect();
-        let (grant_w_dirs, writable_files) = existing_roots(&safe_write_grants).await;
-        for entry in grant_w_dirs {
-            if !writable_dirs.contains(&entry) {
-                writable_dirs.push(entry);
+        let (workspace_dirs, _) = roots(workspaces.to_vec(), false).await.map_err(invalid)?;
+        let output_dirs = match output_dir {
+            Some(dir) => {
+                roots(vec![dir.to_path_buf()], false)
+                    .await
+                    .map_err(invalid)?
+                    .0
             }
-        }
-        writable_dirs.sort_by_key(|(path, _)| path.components().count());
-
-        let mut exempt_read_candidates = toolchain_roots(self);
-        exempt_read_candidates.extend(grant_read_paths.iter().cloned());
-        let (read_only_dirs, read_only_files) = existing_roots(&exempt_read_candidates).await;
-
-        let sensitive = compact_sensitive_denylist(self, &spec.env, &writable_dirs).await;
+            None => Vec::new(),
+        };
+        let product_homes = super::protected_product_homes(self);
+        let sensitive = compact_sensitive_denylist(self, &spec.env, &workspace_dirs).await;
+        let resolved_grants = resolve_sandbox_grants(self, grants).await;
+        let (toolchain_dirs, _) = existing_roots(&toolchain_roots(self)).await;
 
         let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
         let temporary = temporary_directory(&name, cfg!(not(target_os = "macos")))
@@ -258,7 +374,82 @@ impl HostPlatform {
         let destination = temporary.path.clone();
         #[cfg(not(target_os = "macos"))]
         let destination = Path::new("/tmp").join(name);
-        writable_dirs.push((destination.clone(), temporary.path.clone()));
+
+        let is_inside_product_home = |dest: &Path, src: &Path| {
+            product_homes
+                .iter()
+                .any(|home| dest.starts_with(home) || src.starts_with(home))
+        };
+        let is_strict_child_of_product_home = |dest: &Path, src: &Path| {
+            product_homes.iter().any(|home| {
+                (dest.starts_with(home) && dest != home) || (src.starts_with(home) && src != home)
+            })
+        };
+
+        let mut mounts = ModelAMounts::default();
+        for (dest, src) in workspace_dirs {
+            if is_inside_product_home(&dest, &src) {
+                if super::is_managed_worktree_path(self, &src)
+                    || super::is_managed_worktree_path(self, &dest)
+                {
+                    push_unique(&mut mounts.inner_writable_dirs, (dest, src));
+                }
+            } else if sensitive.contains_dir(&dest, &src) {
+                push_unique(&mut mounts.inner_writable_dirs, (dest, src));
+            } else {
+                push_unique(&mut mounts.outer_writable_dirs, (dest, src));
+            }
+        }
+        for (dest, src) in output_dirs {
+            if is_inside_product_home(&dest, &src) {
+                if is_strict_child_of_product_home(&dest, &src) {
+                    push_unique(&mut mounts.inner_writable_dirs, (dest, src));
+                }
+            } else if sensitive.contains_dir(&dest, &src) {
+                push_unique(&mut mounts.inner_writable_dirs, (dest, src));
+            } else {
+                push_unique(&mut mounts.outer_writable_dirs, (dest, src));
+            }
+        }
+        let temp_entry = (destination.clone(), temporary.path.clone());
+        if sensitive.contains_dir(&temp_entry.0, &temp_entry.1) {
+            push_unique(&mut mounts.inner_writable_dirs, temp_entry);
+        } else {
+            push_unique(&mut mounts.outer_writable_dirs, temp_entry);
+        }
+        for entry in toolchain_dirs {
+            push_unique(&mut mounts.inner_read_only_dirs, entry);
+        }
+        for entry in resolved_grants.read_dirs {
+            push_unique(&mut mounts.inner_read_only_dirs, entry);
+        }
+        for entry in resolved_grants.read_files {
+            push_unique(&mut mounts.inner_read_only_files, entry);
+        }
+        for (dest, src) in resolved_grants.write_dirs {
+            if sensitive.contains_dir(&dest, &src) {
+                push_unique(&mut mounts.inner_writable_dirs, (dest, src));
+            } else {
+                push_unique(&mut mounts.outer_writable_dirs, (dest, src));
+            }
+        }
+        for (dest, src) in resolved_grants.write_files {
+            if sensitive.contains_file(&dest, &src) {
+                push_unique(&mut mounts.inner_writable_files, (dest, src));
+            } else {
+                push_unique(&mut mounts.outer_writable_files, (dest, src));
+            }
+        }
+        mounts
+            .outer_writable_dirs
+            .sort_by_key(|(path, _)| path.components().count());
+        mounts
+            .inner_read_only_dirs
+            .sort_by_key(|(path, _)| path.components().count());
+        mounts
+            .inner_writable_dirs
+            .sort_by_key(|(path, _)| path.components().count());
+
         spec.env.retain(|(name, value)| {
             name != "TMPDIR" && super::is_agent_allowed_env(name, value, &settings.env)
         });
@@ -268,10 +459,7 @@ impl HostPlatform {
             self,
             spec,
             &sensitive,
-            &read_only_dirs,
-            &read_only_files,
-            &writable_dirs,
-            &writable_files,
+            &mounts,
             settings.network,
             temporary.stubs.as_deref(),
         )?;
@@ -372,26 +560,68 @@ async fn temporary_directory(name: &str, with_stubs: bool) -> std::io::Result<Te
 }
 
 #[cfg(target_os = "macos")]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each parameter is a distinct Model A Seatbelt mount category"
-)]
+struct SeatbeltProfile {
+    profile: String,
+    args: Vec<OsString>,
+    network: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl SeatbeltProfile {
+    fn allow(
+        &mut self,
+        prefix: &str,
+        index: usize,
+        entry: &(PathBuf, PathBuf),
+        write: bool,
+        filter: &str,
+    ) {
+        let (destination, source) = entry;
+        for (alias, path) in std::iter::once(source)
+            .chain((destination != source).then_some(destination))
+            .enumerate()
+        {
+            let name = format!("{prefix}_{index}_{alias}");
+            let mut parameter = OsString::from(format!("{name}="));
+            parameter.push(path);
+            self.args.extend(["-D".into(), parameter]);
+            self.profile.push_str(&format!(
+                "(allow file-read-metadata (path-ancestors (param \"{name}\")))\
+                 (allow file-read* {}({filter} (param \"{name}\")))",
+                if write { "file-write* file-link " } else { "" }
+            ));
+            if self.network && filter == "subpath" {
+                self.profile.push_str(&format!(
+                    "(allow network-outbound (remote unix-socket (subpath (param \"{name}\"))))"
+                ));
+                if write {
+                    self.profile.push_str(&format!(
+                        "(allow network-bind network-inbound (local unix-socket (subpath (param \"{name}\"))))"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn prepare_model_a(
     _host: &HostPlatform,
     mut spec: ProcessSpec,
     sensitive: &SensitiveDenylist,
-    read_only: &[(PathBuf, PathBuf)],
-    read_only_files: &[(PathBuf, PathBuf)],
-    writable: &[(PathBuf, PathBuf)],
-    writable_files: &[(PathBuf, PathBuf)],
+    mounts: &ModelAMounts,
     network: bool,
     _stubs: Option<&Path>,
 ) -> Result<ProcessSpec, ProcessSpecError> {
-    let mut profile = String::from(
-        "(version 1)(deny default)(allow process*)(allow sysctl-read)\
-         (allow file-read*)\
-         (allow file-write* (literal \"/dev/null\"))",
-    );
+    let mut builder = SeatbeltProfile {
+        profile: String::from(
+            "(version 1)(deny default)(allow process*)(allow sysctl-read)\
+             (allow file-read*)\
+             (allow file-write* (literal \"/dev/null\"))",
+        ),
+        args: Vec::new(),
+        network,
+    };
     for command in [
         libc::TIOCGETD,
         libc::TIOCGETA,
@@ -403,11 +633,24 @@ fn prepare_model_a(
         libc::TIOCGPGRP,
         libc::TIOCSPGRP,
     ] {
-        profile.push_str(&format!(
+        builder.profile.push_str(&format!(
             "(allow file-ioctl (require-all (regex #\"^/dev/(ttys[0-9]+|tty)$\") (ioctl-command {command})))"
         ));
     }
-    let mut args: Vec<OsString> = Vec::new();
+    for (index, (entry, filter)) in mounts
+        .outer_writable_dirs
+        .iter()
+        .map(|root| (root, "subpath"))
+        .chain(
+            mounts
+                .outer_writable_files
+                .iter()
+                .map(|file| (file, "literal")),
+        )
+        .enumerate()
+    {
+        builder.allow("ROOT_OUTER", index, entry, true, filter);
+    }
     for (index, (path, filter)) in sensitive
         .dirs
         .iter()
@@ -418,73 +661,61 @@ fn prepare_model_a(
         let name = format!("DENY_{index}");
         let mut parameter = OsString::from(format!("{name}="));
         parameter.push(path);
-        args.extend(["-D".into(), parameter]);
-        profile.push_str(&format!("(deny file-read* ({filter} (param \"{name}\")))"));
+        builder.args.extend(["-D".into(), parameter]);
+        builder.profile.push_str(&format!(
+            "(deny file-read* file-write* file-link ({filter} (param \"{name}\")))"
+        ));
     }
-    for (index, ((destination, source), write, filter)) in read_only
+    for (index, (entry, write, filter)) in mounts
+        .inner_read_only_dirs
         .iter()
         .map(|root| (root, false, "subpath"))
-        .chain(read_only_files.iter().map(|file| (file, false, "literal")))
-        .chain(writable.iter().map(|root| (root, true, "subpath")))
-        .chain(writable_files.iter().map(|file| (file, true, "literal")))
+        .chain(
+            mounts
+                .inner_read_only_files
+                .iter()
+                .map(|file| (file, false, "literal")),
+        )
+        .chain(
+            mounts
+                .inner_writable_dirs
+                .iter()
+                .map(|root| (root, true, "subpath")),
+        )
+        .chain(
+            mounts
+                .inner_writable_files
+                .iter()
+                .map(|file| (file, true, "literal")),
+        )
         .enumerate()
     {
-        for (alias, path) in std::iter::once(source)
-            .chain((destination != source).then_some(destination))
-            .enumerate()
-        {
-            let name = format!("ROOT_{index}_{alias}");
-            let mut parameter = OsString::from(format!("{name}="));
-            parameter.push(path);
-            args.extend(["-D".into(), parameter]);
-            profile.push_str(&format!(
-                "(allow file-read-metadata (path-ancestors (param \"{name}\")))\
-                 (allow file-read* {}({filter} (param \"{name}\")))",
-                if write { "file-write* " } else { "" }
-            ));
-            if network && filter == "subpath" {
-                profile.push_str(&format!(
-                    "(allow network-outbound (remote unix-socket (subpath (param \"{name}\"))))"
-                ));
-                if write {
-                    profile.push_str(&format!(
-                        "(allow network-bind network-inbound (local unix-socket (subpath (param \"{name}\"))))"
-                    ));
-                }
-            }
-        }
+        builder.allow("ROOT_INNER", index, entry, write, filter);
     }
     if network {
-        profile.push_str(
+        builder.profile.push_str(
             "(allow network* (local ip) (remote ip))\
              (allow file-read-metadata (literal \"/var\"))\
              (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))",
         );
     }
-    args.extend([
+    builder.args.extend([
         "-p".into(),
-        profile.into(),
+        builder.profile.into(),
         spec.executable.into_os_string(),
     ]);
-    args.append(&mut spec.args);
+    builder.args.append(&mut spec.args);
     spec.executable = "/usr/bin/sandbox-exec".into();
-    spec.args = args;
+    spec.args = builder.args;
     Ok(spec)
 }
 
 #[cfg(not(target_os = "macos"))]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "each parameter is a distinct Model A bubblewrap mount category"
-)]
 fn prepare_model_a(
     host: &HostPlatform,
     mut spec: ProcessSpec,
     sensitive: &SensitiveDenylist,
-    read_only: &[(PathBuf, PathBuf)],
-    read_only_files: &[(PathBuf, PathBuf)],
-    writable: &[(PathBuf, PathBuf)],
-    writable_files: &[(PathBuf, PathBuf)],
+    mounts: &ModelAMounts,
     network: bool,
     stubs: Option<&Path>,
 ) -> Result<ProcessSpec, ProcessSpecError> {
@@ -525,11 +756,21 @@ fn prepare_model_a(
         "/tmp".into(),
     ]);
 
-    let exempted: Vec<&Path> = read_only
+    args.extend(binds(&[], &[], &mounts.outer_writable_dirs));
+    for (destination, source) in &mounts.outer_writable_files {
+        args.extend([
+            "--bind".into(),
+            source.as_os_str().into(),
+            destination.as_os_str().into(),
+        ]);
+    }
+
+    let exempted: Vec<&Path> = mounts
+        .inner_read_only_dirs
         .iter()
-        .chain(read_only_files)
-        .chain(writable)
-        .chain(writable_files)
+        .chain(&mounts.inner_read_only_files)
+        .chain(&mounts.inner_writable_dirs)
+        .chain(&mounts.inner_writable_files)
         .flat_map(|(dest, src)| [dest.as_path(), src.as_path()])
         .collect();
 
@@ -575,8 +816,12 @@ fn prepare_model_a(
         ]);
     }
 
-    args.extend(binds(read_only, read_only_files, writable));
-    for (destination, source) in writable_files {
+    args.extend(binds(
+        &mounts.inner_read_only_dirs,
+        &mounts.inner_read_only_files,
+        &mounts.inner_writable_dirs,
+    ));
+    for (destination, source) in &mounts.inner_writable_files {
         args.extend([
             "--bind".into(),
             source.as_os_str().into(),

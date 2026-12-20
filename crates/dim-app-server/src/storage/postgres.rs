@@ -30,14 +30,17 @@ const ADD_BRANCH_TITLE: &str = "ALTER TABLE timeline_branches ADD COLUMN title B
      ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
          CHECK (branch_id <> 'main' OR title IS NULL)";
 
-const ADD_WORKSPACE_GRANTS: &str = "CREATE TABLE IF NOT EXISTS workspace_grants (
+const ADD_WORKSPACE_GRANTS: &str =
+    "ALTER TABLE session_grants DROP CONSTRAINT IF EXISTS session_grants_pkey;
+ALTER TABLE session_grants ADD PRIMARY KEY (session_id, path, kind);
+CREATE TABLE IF NOT EXISTS workspace_grants (
     workspace_root TEXT COLLATE \"C\" NOT NULL,
     path TEXT COLLATE \"C\" NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')),
     mode TEXT NOT NULL CHECK (mode IN ('read', 'write')),
     created_at_ms BIGINT NOT NULL,
     last_used_ms BIGINT,
-    PRIMARY KEY (workspace_root, path)
+    PRIMARY KEY (workspace_root, path, kind)
 );
 CREATE INDEX IF NOT EXISTS workspace_grants_by_workspace ON workspace_grants (workspace_root);";
 

@@ -1,8 +1,13 @@
 use crate::{
     host::{CancelledFn, call_until_cancelled},
+    host_platform::HostPlatform,
     mcp_names::LegacyAlias,
-    permission::{AdmitDecisionRequest, Decision, DecisionError, Permission, PermissionState},
+    permission::{
+        AdmitDecisionRequest, Decision, DecisionError, GrantEligibility, Permission,
+        PermissionState,
+    },
     session_broadcast::AttentionSource,
+    session_grants::{BoundGrantTarget, SessionGrantsHost},
     tool_registry::McpBindingOwner,
     workspace_tools::is_human_required_tool,
 };
@@ -15,6 +20,7 @@ use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
     ApprovalRespondData, ApprovalToolMeta, BranchSource, EventDraft, EventKind, McpToolOrigin,
     McpToolOwner, McpToolSource, PendingRequestSummary, PermissionRisk,
+    grant::{GrantMode, GrantScope},
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -112,6 +118,8 @@ pub struct DecideRequest {
     pub decision: ApprovalDecision,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub delegated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_scope: Option<GrantScope>,
 }
 
 impl DecideRequest {
@@ -120,6 +128,7 @@ impl DecideRequest {
             approval_id: approval_id.into(),
             decision,
             delegated: false,
+            grant_scope: None,
         }
     }
 
@@ -128,7 +137,13 @@ impl DecideRequest {
             approval_id: approval_id.into(),
             decision,
             delegated: true,
+            grant_scope: None,
         }
+    }
+
+    pub fn with_grant_scope(mut self, scope: GrantScope) -> Self {
+        self.grant_scope = Some(scope);
+        self
     }
 }
 
@@ -141,6 +156,10 @@ pub enum DecideError {
     Cancelled,
     #[error("Approval requires a direct human decision")]
     HumanRequired,
+    #[error("{reason}")]
+    InvalidGrant { reason: String },
+    #[error("{reason}")]
+    GrantFailed { reason: String },
     #[error("branch is closed")]
     Closed,
 }
@@ -154,20 +173,37 @@ impl From<crate::permission::DecisionError> for AdmitError {
     }
 }
 
+struct PendingGrantCommit {
+    scope: GrantScope,
+    target: BoundGrantTarget,
+    reply: oneshot::Sender<Result<(), DecideError>>,
+}
+
+struct SettledDecision {
+    decision: ApprovalDecision,
+    grant: Option<PendingGrantCommit>,
+}
+
+struct PendingResponse {
+    waiter: oneshot::Sender<Result<(), DecideError>>,
+    grant_scope: Option<GrantScope>,
+}
+
 struct Pending {
     sequence: u64,
     started_at: u64,
     request: ApprovalRequestData,
     human_required: bool,
+    grant: GrantEligibility,
     cancel: CancellationToken,
-    response: oneshot::Sender<Option<ApprovalDecision>>,
+    response: oneshot::Sender<Option<SettledDecision>>,
 }
 
 #[derive(Default)]
 struct Inner {
     closed: bool,
     pending: Vec<Pending>,
-    responses: HashMap<String, oneshot::Sender<Result<(), DecideError>>>,
+    responses: HashMap<String, PendingResponse>,
     settled: VecDeque<String>,
 }
 
@@ -178,6 +214,9 @@ pub struct Approval {
     permission: Arc<Permission>,
     policy: Arc<StateCell<PermissionState>>,
     metas: Arc<StateCell<ApprovalToolMetas>>,
+    ctx: Ctx,
+    grants: Option<Key<SessionGrantsHost>>,
+    platform: Option<Key<HostPlatform>>,
     inner: Mutex<Inner>,
 }
 #[rutis::service]
@@ -218,17 +257,46 @@ impl Approval {
             if item.human_required && request.delegated {
                 return Err(DecideError::HumanRequired);
             }
+            if request.grant_scope.is_some() {
+                if request.decision != ApprovalDecision::Allow {
+                    return Err(DecideError::InvalidGrant {
+                        reason: "grantScope is only valid when decision is allow".into(),
+                    });
+                }
+                if request.delegated {
+                    return Err(DecideError::HumanRequired);
+                }
+                if let GrantEligibility::Unsupported(reason) = &item.grant {
+                    return Err(DecideError::InvalidGrant {
+                        reason: (*reason).into(),
+                    });
+                }
+                if self
+                    .grants
+                    .as_ref()
+                    .and_then(|key| self.ctx.get_at(key))
+                    .is_none()
+                {
+                    return Err(DecideError::GrantFailed {
+                        reason: "Session grants storage is unavailable".into(),
+                    });
+                }
+            }
         }
         let (waiter, result) = oneshot::channel();
         let id = uuid::Uuid::now_v7().to_string();
         {
-            // The response is consumed only after it is published, so the
-            // waiter registered here, under the same lock, is in place first.
             let mut inner = self.inner.lock().unwrap();
             if inner.closed {
                 return Err(DecideError::Closed);
             }
-            inner.responses.insert(id.clone(), waiter);
+            inner.responses.insert(
+                id.clone(),
+                PendingResponse {
+                    waiter,
+                    grant_scope: request.grant_scope,
+                },
+            );
             let committed = self.timeline.append(
                 EventDraft::from(EventKind::ApprovalRespond(ApprovalRespondData {
                     approval_id: request.approval_id,
@@ -289,9 +357,9 @@ impl Approval {
         } = request;
         let risk = risk.as_deref();
         let mut policies = self.policy.subscribe();
-        let admission = self
+        let evaluation = self
             .permission
-            .judge_admission(
+            .evaluate_admission(
                 &AdmitDecisionRequest {
                     call: call.clone(),
                     risk: risk.map(str::to_owned),
@@ -301,6 +369,8 @@ impl Approval {
                 pinned.as_ref(),
             )
             .await?;
+        let admission = evaluation.reply;
+        let bound_grant = evaluation.grant;
         let reason = match admission.decision {
             Decision::Allow if cancel.is_cancelled() => {
                 return Err(AdmitError::Cancelled {
@@ -359,6 +429,7 @@ impl Approval {
                     started_at: event.create_at,
                     request: data.clone(),
                     human_required,
+                    grant: bound_grant,
                     cancel: cancel.clone(),
                     response,
                 });
@@ -528,37 +599,113 @@ impl Approval {
             Ok(None) => Err(AdmitError::Cancelled {
                 reason: CANCELLED.into(),
             }),
-            Ok(Some(ApprovalDecision::Deny)) => Err(AdmitError::Denied {
-                reason: "Tool execution denied by user".into(),
-            }),
-            Ok(Some(ApprovalDecision::Allow)) => {
+            Ok(Some(SettledDecision {
+                decision: ApprovalDecision::Deny,
+                grant,
+            })) => {
+                if let Some(commit) = grant {
+                    let _ = commit.reply.send(Err(DecideError::InvalidGrant {
+                        reason: "grantScope is only valid when decision is allow".into(),
+                    }));
+                }
+                Err(AdmitError::Denied {
+                    reason: "Tool execution denied by user".into(),
+                })
+            }
+            Ok(Some(SettledDecision {
+                decision: ApprovalDecision::Allow,
+                grant,
+            })) => {
                 match self
                     .permission
                     .judge_call(&checked, risk, cancel, pinned.as_ref())
                     .await
                 {
                     Ok(Decision::Deny { reason }) => {
+                        if let Some(commit) = grant {
+                            let _ = commit.reply.send(Err(DecideError::Cancelled));
+                        }
                         self.cancelled(approval_id, &reason);
                         Err(AdmitError::Denied { reason })
                     }
                     Ok(_) if cancel.is_cancelled() => {
+                        if let Some(commit) = grant {
+                            let _ = commit.reply.send(Err(DecideError::Cancelled));
+                        }
                         self.cancelled(approval_id, CANCELLED);
                         Err(AdmitError::Cancelled {
                             reason: CANCELLED.into(),
                         })
                     }
-                    Ok(_) => Ok(()),
+                    Ok(_) => {
+                        if let Some(commit) = grant {
+                            match self.persist_bound_grant(commit.scope, commit.target).await {
+                                Ok(()) => {
+                                    let _ = commit.reply.send(Ok(()));
+                                }
+                                Err(error) => {
+                                    let reason = error.to_string();
+                                    let _ = commit.reply.send(Err(error));
+                                    self.cancelled(approval_id, &reason);
+                                    return Err(AdmitError::Denied { reason });
+                                }
+                            }
+                        }
+                        if cancel.is_cancelled() {
+                            self.cancelled(approval_id, CANCELLED);
+                            return Err(AdmitError::Cancelled {
+                                reason: CANCELLED.into(),
+                            });
+                        }
+                        Ok(())
+                    }
                     Err(DecisionError::Closed) => {
+                        if let Some(commit) = grant {
+                            let _ = commit.reply.send(Err(DecideError::Closed));
+                        }
                         self.cancelled(approval_id, CAPABILITY_RELOADING);
                         Err(AdmitError::Closed)
                     }
                     Err(error) => {
+                        if let Some(commit) = grant {
+                            let _ = commit.reply.send(Err(DecideError::Cancelled));
+                        }
                         self.cancelled(approval_id, CANCELLED);
                         Err(error.into())
                     }
                 }
             }
         }
+    }
+
+    async fn persist_bound_grant(
+        &self,
+        scope: GrantScope,
+        target: BoundGrantTarget,
+    ) -> Result<(), DecideError> {
+        if target.mode == GrantMode::Write
+            && let Some(platform) = self.platform.as_ref().and_then(|key| self.ctx.get_at(key))
+            && crate::host_platform::is_platform_protected_product_home_grant_write(
+                &platform,
+                &target.path,
+            )
+        {
+            return Err(DecideError::InvalidGrant {
+                reason: "Write grants cannot target Dim's product home directory".into(),
+            });
+        }
+        let Some(grants) = self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) else {
+            return Err(DecideError::GrantFailed {
+                reason: "Session grants storage is unavailable".into(),
+            });
+        };
+        grants
+            .0
+            .persist_grant(scope, target)
+            .await
+            .map_err(|error| DecideError::GrantFailed {
+                reason: error.to_string(),
+            })
     }
     async fn rebuild(&self) -> dim_agent_runtime::Result<u64> {
         let through = self.timeline.committed();
@@ -658,22 +805,75 @@ impl Approval {
             return;
         };
         let mut inner = self.inner.lock().unwrap();
+        let mut pending_response = inner.responses.remove(&event.id);
         let mut cancelled = false;
-        let result = match settle(&mut inner, &self.metas, &data.approval_id) {
+        let mut changed = true;
+        let reply_now = match settle(&mut inner, &self.metas, &data.approval_id) {
             Some(item) if item.cancel.is_cancelled() => {
                 let _ = item.response.send(None);
                 cancelled = true;
-                Err(DecideError::Cancelled)
+                Some(Err(DecideError::Cancelled))
             }
             Some(item) => {
-                let _ = item.response.send(Some(data.decision));
-                Ok(())
+                let requested_scope = pending_response.as_ref().and_then(|resp| resp.grant_scope);
+                match (requested_scope, data.decision, item.grant) {
+                    (Some(scope), ApprovalDecision::Allow, GrantEligibility::Eligible(target)) => {
+                        if let Some(resp) = pending_response.take() {
+                            if let Err(Some(SettledDecision {
+                                grant: Some(commit),
+                                ..
+                            })) = item.response.send(Some(SettledDecision {
+                                decision: ApprovalDecision::Allow,
+                                grant: Some(PendingGrantCommit {
+                                    scope,
+                                    target,
+                                    reply: resp.waiter,
+                                }),
+                            })) {
+                                let _ = commit.reply.send(Err(DecideError::Cancelled));
+                                cancelled = true;
+                            }
+                            None
+                        } else {
+                            let _ = item.response.send(Some(SettledDecision {
+                                decision: ApprovalDecision::Allow,
+                                grant: None,
+                            }));
+                            Some(Ok(()))
+                        }
+                    }
+                    (Some(_), ApprovalDecision::Deny, _) => {
+                        let _ = item.response.send(Some(SettledDecision {
+                            decision: ApprovalDecision::Deny,
+                            grant: None,
+                        }));
+                        Some(Err(DecideError::InvalidGrant {
+                            reason: "grantScope is only valid when decision is allow".into(),
+                        }))
+                    }
+                    (Some(_), ApprovalDecision::Allow, GrantEligibility::Unsupported(reason)) => {
+                        let _ = item.response.send(None);
+                        cancelled = true;
+                        Some(Err(DecideError::InvalidGrant {
+                            reason: reason.into(),
+                        }))
+                    }
+                    (None, decision, _) => {
+                        let _ = item.response.send(Some(SettledDecision {
+                            decision,
+                            grant: None,
+                        }));
+                        Some(Ok(()))
+                    }
+                }
             }
-            None => Err(DecideError::Unknown),
+            None => {
+                changed = false;
+                Some(Err(DecideError::Unknown))
+            }
         };
-        let changed = result != Err(DecideError::Unknown);
-        if let Some(waiter) = inner.responses.remove(&event.id) {
-            let _ = waiter.send(result);
+        if let (Some(resp), Some(result)) = (pending_response, reply_now) {
+            let _ = resp.waiter.send(result);
         }
         drop(inner);
         if changed {
@@ -773,6 +973,8 @@ pub struct ApprovalPlugin {
     permission: Key<Permission>,
     policy: Key<StateCell<PermissionState>>,
     metas: Key<StateCell<ApprovalToolMetas>>,
+    grants: Option<Key<SessionGrantsHost>>,
+    platform: Option<Key<HostPlatform>>,
 }
 impl ApprovalPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -784,6 +986,14 @@ impl ApprovalPlugin {
             permission: names.key()?,
             policy: names.state_cell()?,
             metas: names.state_cell()?,
+            grants: names
+                .registered::<SessionGrantsHost>()
+                .then(|| names.key::<SessionGrantsHost>())
+                .transpose()?,
+            platform: names
+                .registered::<HostPlatform>()
+                .then(|| names.key::<HostPlatform>())
+                .transpose()?,
         })
     }
 }
@@ -817,6 +1027,9 @@ impl DynPlugin for ApprovalPlugin {
                 permission,
                 policy,
                 metas,
+                ctx: ctx.clone(),
+                grants: self.grants.clone(),
+                platform: self.platform.clone(),
                 inner: Mutex::new(Inner::default()),
             });
             let closing = service.clone();

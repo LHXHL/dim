@@ -348,7 +348,13 @@ struct Worker {
     compact_requests: Vec<u64>,
     suggestion_methods: Option<bool>,
     suggestion_throttle_noted: bool,
-    isolation_env: Option<Vec<String>>,
+    isolation_preserved: Option<PreservedExecution>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PreservedExecution {
+    strict: bool,
+    env: Vec<String>,
 }
 
 struct MemberDetailRead {
@@ -1420,7 +1426,7 @@ impl Worker {
             compact_requests: Vec::new(),
             suggestion_methods: None,
             suggestion_throttle_noted: false,
-            isolation_env: None,
+            isolation_preserved: None,
         }
     }
 
@@ -2641,7 +2647,7 @@ impl Worker {
         sandbox: bool,
         network: bool,
     ) {
-        if self.isolation_env.is_none() {
+        if self.isolation_preserved.is_none() {
             match self
                 .client
                 .typed::<serde_json::Value>(
@@ -2650,14 +2656,15 @@ impl Worker {
                 )
                 .await
             {
-                Ok(value) => self.isolation_env = Some(execution_env(&value)),
+                Ok(value) => self.isolation_preserved = Some(execution_preserved(&value)),
                 Err(error) => {
                     self.send(Update::Isolation(Err(error.to_string())));
                     return;
                 }
             }
         }
-        let document = isolation_update_document(sandbox, network, self.isolation_env.as_deref());
+        let document =
+            isolation_update_document(sandbox, network, self.isolation_preserved.as_ref());
         let response = self
             .client
             .typed::<serde_json::Value>(
@@ -2672,7 +2679,7 @@ impl Worker {
             .await
             .map_err(|error| error.to_string());
         if let Ok(value) = &response {
-            self.isolation_env = Some(execution_env(value));
+            self.isolation_preserved = Some(execution_preserved(value));
         }
         self.send(Update::Isolation(response.and_then(execution_snapshot)));
     }
@@ -3750,7 +3757,7 @@ impl Worker {
                         .await
                         .map_err(|error| error.to_string());
                     if let Ok(value) = &response {
-                        self.isolation_env = Some(execution_env(value));
+                        self.isolation_preserved = Some(execution_preserved(value));
                     }
                     self.send(Update::Isolation(response.and_then(execution_snapshot)));
                     if self.client.supports(&["host.execution.backend"]) {
@@ -8004,9 +8011,13 @@ struct SessionSummary {
     closed: bool,
 }
 
-fn execution_env(value: &serde_json::Value) -> Vec<String> {
-    value
-        .get("document")
+fn execution_preserved(value: &serde_json::Value) -> PreservedExecution {
+    let document = value.get("document");
+    let strict = document
+        .and_then(|document| document.get("strict"))
+        .and_then(|strict| strict.as_bool())
+        .unwrap_or(false);
+    let env = document
         .and_then(|document| document.get("env"))
         .and_then(|env| env.as_array())
         .map(|items| {
@@ -8015,17 +8026,23 @@ fn execution_env(value: &serde_json::Value) -> Vec<String> {
                 .filter_map(|item| item.as_str().map(str::to_owned))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    PreservedExecution { strict, env }
 }
 
 fn isolation_update_document(
     sandbox: bool,
     network: bool,
-    env: Option<&[String]>,
+    preserved: Option<&PreservedExecution>,
 ) -> serde_json::Value {
     let mut document = json!({"sandbox": sandbox, "network": network});
-    if let Some(env) = env.filter(|env| !env.is_empty()) {
-        document["env"] = json!(env);
+    if let Some(preserved) = preserved {
+        if preserved.strict {
+            document["strict"] = json!(true);
+        }
+        if !preserved.env.is_empty() {
+            document["env"] = json!(preserved.env);
+        }
     }
     document
 }
@@ -9839,23 +9856,39 @@ mod tests {
     }
 
     #[test]
-    fn isolation_update_document_preserves_configured_env_across_save_and_reset() {
+    fn isolation_update_document_preserves_configured_strict_and_env_across_save_and_reset() {
         let read = json!({
             "revision": "r1",
-            "document": {"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]}
+            "document": {
+                "sandbox": true,
+                "network": true,
+                "strict": true,
+                "env": ["DIM_OPTIN_VAR"]
+            }
         });
-        let env = execution_env(&read);
-        assert_eq!(env, vec!["DIM_OPTIN_VAR".to_string()]);
+        let preserved = execution_preserved(&read);
+        assert!(preserved.strict);
+        assert_eq!(preserved.env, vec!["DIM_OPTIN_VAR".to_string()]);
         assert_eq!(
-            isolation_update_document(true, false, Some(&env)),
-            json!({"sandbox": true, "network": false, "env": ["DIM_OPTIN_VAR"]})
+            isolation_update_document(true, false, Some(&preserved)),
+            json!({
+                "sandbox": true,
+                "network": false,
+                "strict": true,
+                "env": ["DIM_OPTIN_VAR"]
+            })
         );
         assert_eq!(
-            isolation_update_document(false, false, Some(&env)),
-            json!({"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]})
+            isolation_update_document(false, false, Some(&preserved)),
+            json!({
+                "sandbox": false,
+                "network": false,
+                "strict": true,
+                "env": ["DIM_OPTIN_VAR"]
+            })
         );
         assert_eq!(
-            isolation_update_document(true, false, Some(&[])),
+            isolation_update_document(true, false, Some(&PreservedExecution::default())),
             json!({"sandbox": true, "network": false})
         );
     }

@@ -1001,12 +1001,7 @@ pub struct Idle {
     pub branch_id: Option<String>,
 }
 pub use dim_agent_types::ApprovalDecision;
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ApprovalGrantScope {
-    Session,
-    Workspace,
-}
+pub use dim_agent_types::grant::GrantScope as ApprovalGrantScope;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalRespond {

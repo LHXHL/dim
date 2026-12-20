@@ -156,12 +156,12 @@ impl WorkspaceTools {
     pub(crate) async fn local_sandbox_grants(
         &self,
         cancel: CancellationToken,
-    ) -> Result<(Vec<String>, Vec<String>), HostError> {
+    ) -> Result<Vec<crate::host_platform::SandboxGrant>, HostError> {
         let Some(grants) = self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(Vec::new());
         };
         let active = grants.0.grants(cancel).await?;
-        Ok(crate::session_grants::split_sandbox_grants(&active))
+        Ok(crate::session_grants::sandbox_grants(&active))
     }
 
     fn environments(&self) -> Arc<SessionEnvironments> {

@@ -1467,7 +1467,7 @@ impl SessionStore {
                     connection
                         .execute(
                             "INSERT INTO session_grants (session_id, path, kind, mode) VALUES (?1, ?2, ?3, ?4) \
-                             ON CONFLICT(session_id, path) DO UPDATE SET kind=excluded.kind, \
+                             ON CONFLICT(session_id, path, kind) DO UPDATE SET \
                              mode=CASE WHEN session_grants.mode='write' THEN 'write' ELSE excluded.mode END",
                             params![id, path, kind, mode],
                         )
@@ -1529,7 +1529,7 @@ impl SessionStore {
                     connection
                         .execute(
                             "INSERT INTO workspace_grants (workspace_root, path, kind, mode, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
-                             ON CONFLICT(workspace_root, path) DO UPDATE SET kind=excluded.kind, \
+                             ON CONFLICT(workspace_root, path, kind) DO UPDATE SET \
                              mode=CASE WHEN workspace_grants.mode='write' THEN 'write' ELSE excluded.mode END",
                             params![root, path, kind, mode, now],
                         )
@@ -1581,7 +1581,7 @@ impl SessionStore {
                 let mut grants = Vec::new();
                 if let Some(root) = root {
                     let mut query = connection
-                        .prepare("SELECT workspace_root, path, kind, mode FROM workspace_grants WHERE workspace_root=?1 ORDER BY workspace_root, path")
+                        .prepare("SELECT workspace_root, path, kind, mode FROM workspace_grants WHERE workspace_root=?1 ORDER BY workspace_root, path, kind")
                         .map_err(error)?;
                     let rows = query
                         .query_map([root], |row| {
@@ -1604,7 +1604,7 @@ impl SessionStore {
                     }
                 } else {
                     let mut query = connection
-                        .prepare("SELECT workspace_root, path, kind, mode FROM workspace_grants ORDER BY workspace_root, path")
+                        .prepare("SELECT workspace_root, path, kind, mode FROM workspace_grants ORDER BY workspace_root, path, kind")
                         .map_err(error)?;
                     let rows = query
                         .query_map([], |row| {
@@ -1637,19 +1637,16 @@ impl SessionStore {
     ) -> Result<Vec<SessionGrant>> {
         let session = self.grants(session_id).await?;
         let workspace = self.workspace_grants(Some(workspace_root)).await?;
-        let mut merged: BTreeMap<PathBuf, SessionGrant> = BTreeMap::new();
+        let mut merged: BTreeMap<(PathBuf, GrantKind), SessionGrant> = BTreeMap::new();
         for grant in session
             .into_iter()
             .chain(workspace.into_iter().map(|grant| grant.as_session_grant()))
         {
             merged
-                .entry(grant.path.clone())
+                .entry((grant.path.clone(), grant.kind))
                 .and_modify(|existing| {
                     if grant.mode == GrantMode::Write {
                         existing.mode = GrantMode::Write;
-                    }
-                    if grant.kind == GrantKind::Dir {
-                        existing.kind = GrantKind::Dir;
                     }
                 })
                 .or_insert(grant);
@@ -1795,7 +1792,7 @@ impl SessionStore {
         };
         sqlite.run_read(move |connection| {
                 let mut query = connection
-                    .prepare("SELECT path, kind, mode FROM session_grants WHERE session_id=?1 ORDER BY path")
+                    .prepare("SELECT path, kind, mode FROM session_grants WHERE session_id=?1 ORDER BY path, kind")
                     .map_err(error)?;
                 let rows = query
                     .query_map([id], |row| {

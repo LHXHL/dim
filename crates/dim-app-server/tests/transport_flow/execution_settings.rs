@@ -10,7 +10,8 @@ async fn execution_settings_decide_the_next_process_boundary() {
     use dim_agent_types::{PermissionPolicy, PermissionPreset};
     use std::os::unix::fs::DirBuilderExt;
 
-    let home = std::path::PathBuf::from("/tmp").join(format!("ex-{}", uuid::Uuid::new_v4()));
+    let root = std::path::PathBuf::from("/tmp").join(format!("ex-{}", uuid::Uuid::new_v4()));
+    let home = root.join("dimcode");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -19,7 +20,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     let unreadable = home.join("execution.json");
     std::fs::create_dir(&unreadable).unwrap();
     let native = home.join("rust");
-    let work = home.join("work");
+    let work = root.join("work");
     std::fs::create_dir_all(work.join(".dimcode")).unwrap();
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_local_execution(
@@ -92,7 +93,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
 
     let branch = json!({"sessionId":sid,"branchId":"main"});
-    let outside = home.join("outside.txt");
+    let outside = root.join("outside.txt");
     macro_rules! run {
         ($input:expr) => {{
             assert_ok(
@@ -257,7 +258,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
                 )
                 .await,
         );
-        let full_outside = home.join("full-access-outside.txt");
+        let full_outside = root.join("full-access-outside.txt");
         let full_written =
             run!(json!({"command": format!("printf full > {}", full_outside.display())}));
         assert_eq!(full_written.is_error, None, "{full_written:?}");
@@ -343,5 +344,5 @@ async fn execution_settings_decide_the_next_process_boundary() {
 
     server.shutdown();
     server.join().await.unwrap();
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&root);
 }

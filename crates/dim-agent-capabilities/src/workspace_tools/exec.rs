@@ -1848,9 +1848,9 @@ pub(super) async fn execute(
         None => vec![tools.cwd.clone()],
     };
     let confine = local_confine(tools, &context.branch_id);
-    let (grant_read_paths, grant_write_paths) = match confine {
+    let grants = match confine {
         SpawnConfine::Settings => tools.local_sandbox_grants(cancel.clone()).await?,
-        SpawnConfine::Unsandboxed | SpawnConfine::None => (Vec::new(), Vec::new()),
+        SpawnConfine::Unsandboxed | SpawnConfine::None => Vec::new(),
     };
     let spawn = match platform
         .spawn(
@@ -1863,8 +1863,7 @@ pub(super) async fn execute(
                     .iter()
                     .map(|root| root.to_string_lossy().into_owned())
                     .collect(),
-                grant_read_paths,
-                grant_write_paths,
+                grants,
                 output_dir: tools.output_dir.to_string_lossy().into_owned(),
                 timeout_ms: effective_timeout,
                 confine,
@@ -2363,8 +2362,7 @@ async fn execute_remote(
             cwd: cwd_text,
             workspace: env_cwd.to_owned(),
             roots: vec![env_cwd.to_owned()],
-            grant_read_paths: Vec::new(),
-            grant_write_paths: Vec::new(),
+            grants: Vec::new(),
             output_dir,
             timeout_ms: effective_timeout,
             confine: SpawnConfine::Settings,

@@ -3,7 +3,7 @@ CREATE TABLE session_grants (
     path TEXT COLLATE "C" NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')),
     mode TEXT NOT NULL CHECK (mode IN ('read', 'write')),
-    PRIMARY KEY (session_id, path)
+    PRIMARY KEY (session_id, path, kind)
 );
 CREATE TABLE workspace_grants (
     workspace_root TEXT COLLATE "C" NOT NULL,
@@ -12,7 +12,7 @@ CREATE TABLE workspace_grants (
     mode TEXT NOT NULL CHECK (mode IN ('read', 'write')),
     created_at_ms BIGINT NOT NULL,
     last_used_ms BIGINT,
-    PRIMARY KEY (workspace_root, path)
+    PRIMARY KEY (workspace_root, path, kind)
 );
 CREATE INDEX workspace_grants_by_workspace ON workspace_grants (workspace_root);
 CREATE TABLE worktree_directories (

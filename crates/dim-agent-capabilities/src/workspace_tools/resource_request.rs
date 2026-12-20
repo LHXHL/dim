@@ -144,19 +144,70 @@ pub(super) async fn execute(
             resolved.display()
         )));
     }
+    let exists = tokio::fs::symlink_metadata(&resolved).await.is_ok();
+    let parent_exists = match resolved.parent() {
+        Some(parent) => tokio::fs::metadata(parent)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir()),
+        None => false,
+    };
+    let (message, sandbox_missing_target) = if exists {
+        (
+            format!(
+                "Granted {mode_label} access to {kind_label} {}. Re-run your command or file operation to use it.",
+                resolved.display()
+            ),
+            false,
+        )
+    } else if tools.host.os == crate::host_platform::Os::Linux {
+        let msg = match (request.kind, request.mode, parent_exists) {
+            (GrantKind::File, GrantMode::Write, true) => format!(
+                "Granted write access to file {} for local file tools. Because this file does not exist yet, Linux bubblewrap cannot bind-mount it for sandboxed shell commands until it exists on disk. Create it with the `write` tool first, or request write access to an existing ancestor directory.",
+                resolved.display()
+            ),
+            (GrantKind::File, GrantMode::Write, false) => format!(
+                "Granted write access to file {}, but its parent directory does not exist yet. A file grant cannot create missing parent directories, and Linux bubblewrap cannot bind-mount a missing path for sandboxed shell commands. Request directory write access to an existing ancestor directory if you need to create parent directories.",
+                resolved.display()
+            ),
+            (GrantKind::Dir, GrantMode::Write, _) => format!(
+                "Granted write access to dir {} for local file tools. Because this directory does not exist yet, Linux bubblewrap cannot bind-mount it for sandboxed shell commands until it exists on disk. Request write access to an existing ancestor directory if a sandboxed shell command needs to create it.",
+                resolved.display()
+            ),
+            (_, GrantMode::Read, _) => format!(
+                "Granted read access to {kind_label} {}, but the path does not exist yet; Linux bubblewrap only mounts paths that already exist when a sandboxed command starts.",
+                resolved.display()
+            ),
+        };
+        (msg, true)
+    } else if !parent_exists {
+        (
+            format!(
+                "Granted {mode_label} access to {kind_label} {}, but its parent directory does not exist yet. This grant covers only the exact target path and does not authorize creating missing parent directories; create the parent directory or request directory access for the existing ancestor.",
+                resolved.display()
+            ),
+            true,
+        )
+    } else {
+        (
+            format!(
+                "Granted {mode_label} access to {kind_label} {}. Re-run your command or file operation to use it.",
+                resolved.display()
+            ),
+            false,
+        )
+    };
     let structured = json!({
         "path": resolved.to_string_lossy(),
         "kind": kind_label,
         "mode": mode_label,
         "granted": true,
+        "exists": exists,
+        "sandboxMissingTarget": sandbox_missing_target,
     })
     .as_object()
     .cloned();
     Ok(ToolResult {
         structured_content: structured,
-        ..ToolResult::text(format!(
-            "Granted {mode_label} access to {kind_label} {}. Re-run your command or file operation to use it.",
-            resolved.display()
-        ))
+        ..ToolResult::text(message)
     })
 }

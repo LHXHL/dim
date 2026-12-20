@@ -2,15 +2,17 @@ import { describe, expect, it } from "vitest"
 import { buildIsolationDocument, readExecutionSettings, readWorkspaceGrants } from "../rpc/general-settings"
 
 describe("permissions settings isolation", () => {
-  it("preserves execution.env across save and reset", () => {
+  it("preserves execution.strict and execution.env across save and reset", () => {
     const execution = readExecutionSettings({
       revision: "r1",
       document: {
         sandbox: false,
         network: false,
+        strict: true,
         env: ["DIM_OPTIN_VAR", "SECOND_OPTIN_VAR"],
       },
     })
+    expect(execution.strict).toBe(true)
     expect(execution.env).toEqual(["DIM_OPTIN_VAR", "SECOND_OPTIN_VAR"])
 
     expect(
@@ -18,6 +20,7 @@ describe("permissions settings isolation", () => {
     ).toEqual({
       sandbox: true,
       network: false,
+      strict: true,
       env: ["DIM_OPTIN_VAR", "SECOND_OPTIN_VAR"],
     })
 
@@ -26,15 +29,17 @@ describe("permissions settings isolation", () => {
     ).toEqual({
       sandbox: true,
       network: true,
+      strict: true,
       env: ["DIM_OPTIN_VAR", "SECOND_OPTIN_VAR"],
     })
   })
 
-  it("omits env when none is configured", () => {
+  it("omits strict and env when unset or default", () => {
     const execution = readExecutionSettings({
       revision: "r1",
       document: { sandbox: false, network: false },
     })
+    expect(execution.strict).toBeUndefined()
     expect(execution.env).toBeUndefined()
     expect(
       buildIsolationDocument(execution, { sandbox: true, network: false }, false),

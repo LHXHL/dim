@@ -53,13 +53,22 @@ export type PendingRequestSummary = {
 
 export type ApprovalDecision = "allow" | "deny"
 
+export type GrantScope = "session" | "workspace"
+
 export type DecideRequest = {
   approvalId: string
   decision: ApprovalDecision
   delegated?: boolean
+  grantScope?: GrantScope | null
 }
 
-export type DecideError = "unknown" | "cancelled" | "humanRequired" | "closed"
+export type DecideError =
+  | "unknown"
+  | "cancelled"
+  | "humanRequired"
+  | { invalidGrant: { reason: string } }
+  | { grantFailed: { reason: string } }
+  | "closed"
 
 export type AdmitRequest = {
   call: ApprovalCallData
@@ -622,6 +631,16 @@ export type HostInfo = {
   execShell: ShellStatus
 }
 
+export type GrantKind = "file" | "dir"
+
+export type GrantMode = "read" | "write"
+
+export type SandboxGrant = {
+  path: string
+  kind: GrantKind
+  mode: GrantMode
+}
+
 export type SpawnConfine = "settings" | "unsandboxed" | "none"
 
 export type SpawnStdin = "null" | "pipe"
@@ -638,8 +657,7 @@ export type SpawnRequest = {
   cwd: string
   workspace: string
   roots: string[]
-  grantReadPaths?: string[]
-  grantWritePaths?: string[]
+  grants?: SandboxGrant[]
   outputDir: string
   timeoutMs?: number | bigint | null
   confine?: SpawnConfine
@@ -696,8 +714,7 @@ export type ShellRequest = {
   cwd: string
   workspace: string
   roots: string[]
-  grantReadPaths?: string[]
-  grantWritePaths?: string[]
+  grants?: SandboxGrant[]
   outputDir: string
   cols: number
   rows: number
@@ -3634,10 +3651,6 @@ export type SessionMetadata = {
 
 export type MetadataError = "conflict" | "not_found" | { storage: string }
 
-export type GrantKind = "file" | "dir"
-
-export type GrantMode = "read" | "write"
-
 export type WorkspaceGrant = {
   workspaceRoot: string
   path: string
@@ -4393,7 +4406,7 @@ export type CodeModeSlotsErrorThrown = RustError<"CodeModeSlotsError", "closed" 
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
 
 /** What a method returning `Err(DecideError)` throws. */
-export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "humanRequired" | "closed", DecideError>
+export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "humanRequired" | "invalidGrant" | "grantFailed" | "closed", DecideError>
 
 /** What a method returning `Err(DecisionError)` throws. */
 export type DecisionErrorThrown = RustError<"DecisionError", "cancelled" | "closed", DecisionError>

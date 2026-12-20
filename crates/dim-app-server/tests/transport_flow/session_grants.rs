@@ -923,3 +923,731 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_overlap_protection()
+{
+    use dim_agent_capabilities::{
+        model_provider::ModelProviderPlugin,
+        permission::{Decision, DecisionRequest, Permission},
+        shell_session::{CallContext, ShellCommandRequest, ShellSession},
+        workspace_tools::{REQUEST_RESOURCE_ACCESS_TOOL, WorkspaceToolsConfig},
+    };
+    use dim_agent_runtime::SessionConfig;
+    use dim_agent_types::{ApprovalCallData, PermissionPolicy, PermissionPreset, ToolContent};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let root = std::path::PathBuf::from("/tmp").join(format!("rv-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let root = root.canonicalize().unwrap();
+    let fake_home = root.join("home");
+    let product_home = fake_home.join(".dimcode");
+    let native = product_home.join("rust");
+    let work = root.join("work");
+    let work_sub = work.join("subdir");
+    let shared_dir = root.join("shared");
+    let private_dir = root.join("private");
+    let race_dir = root.join("race");
+    let cancel_ws_dir = root.join("cancel-ws");
+    let target_a = root.join("sym-target-a");
+    let target_b = root.join("sym-target-b");
+    let mixed_same_session = root.join("mixed-session");
+    let mixed_cross_scope = root.join("mixed-cross");
+    let mixed_same_workspace = root.join("mixed-workspace");
+    let missing_parent_root = root.join("missing-parent-root");
+    for dir in [
+        &product_home,
+        &work,
+        &work_sub,
+        &shared_dir,
+        &private_dir,
+        &race_dir,
+        &cancel_ws_dir,
+        &target_a,
+        &target_b,
+        &mixed_same_session,
+        &mixed_cross_scope,
+        &mixed_same_workspace,
+        &missing_parent_root,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let sym_link = root.join("sym-grant");
+    std::os::unix::fs::symlink(&target_a, &sym_link).unwrap();
+    std::fs::write(product_home.join("config.json"), "dim-config-secret").unwrap();
+    std::fs::write(mixed_same_session.join("child.txt"), "s-read").unwrap();
+    std::fs::write(mixed_cross_scope.join("child.txt"), "c-read").unwrap();
+    std::fs::write(mixed_same_workspace.join("child.txt"), "w-read").unwrap();
+
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: native.join("outputs"),
+        },
+        dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::session_grants::install(&mut builder);
+    dim_agent_capabilities::file_access::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(product_home.clone()),
+            target_home: Some(native.clone()),
+            unix_path: Some(native.join("daemon.sock")),
+            websocket_address: Some(([127, 0, 0, 1], 0).into()),
+            session_defaults: SessionConfig {
+                tools: Some(vec![
+                    "read".into(),
+                    "write".into(),
+                    "exec".into(),
+                    REQUEST_RESOURCE_ACCESS_TOOL.into(),
+                ]),
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    allowed_tools: vec!["exec".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client_a = Client::new_version(&server, false, 4).await;
+    let mut client_b = Client::new_version(&server, false, 4).await;
+    let caps = dim_agent_types::CatalogCapabilities::with_limits(32000, 2048);
+    let entry =
+        json!({"modelId":"alpha","displayName":"alpha","status":"active","capabilities":caps});
+    assert_ok(&client_a.rpc("provider.create",json!({"providerId":"018ec73f-0000-7000-8000-000000000097","displayName":"Fixture","connection":{"driverKind":"openai-compatible","baseUrl":"https://model.example/v1","auth":{"type":"bearer"},"credential":{"action":"set","value":"fixture-access"}},"models":[entry],"enabled":true})).await);
+    assert_ok(
+        &client_a
+            .rpc(
+                "provider.select",
+                json!({"providerId":"018ec73f-0000-7000-8000-000000000097","modelId":"alpha"}),
+            )
+            .await,
+    );
+
+    let created_a = client_a.rpc("session.create", json!({"cwd": work})).await;
+    assert_ok(&created_a);
+    let sid_a = created_a["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session_a = server.agent().unwrap().get_session(&sid_a).unwrap();
+    let branch_a = json!({"sessionId": sid_a, "branchId": "main"});
+    assert_ok(
+        &client_a
+            .rpc("session.attach", json!({"sessionId": sid_a}))
+            .await,
+    );
+
+    let created_b = client_b.rpc("session.create", json!({"cwd": work})).await;
+    assert_ok(&created_b);
+    let sid_b = created_b["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session_b = server.agent().unwrap().get_session(&sid_b).unwrap();
+    assert_ok(
+        &client_b
+            .rpc("session.attach", json!({"sessionId": sid_b}))
+            .await,
+    );
+
+    let latest_tool_result = |session: &dim_agent_runtime::Session| {
+        let session = session.clone();
+        async move {
+            chain_events(&session, "main", ..)
+                .await
+                .unwrap()
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    EventKind::ToolResult(data) => Some(data.results[0].result.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        }
+    };
+
+    assert_ok(
+        &client_a
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid_a, "branchId": "main", "text": format!("tool:{REQUEST_RESOURCE_ACCESS_TOOL} {}", json!({"path": race_dir, "kind": "dir", "mode": "write", "reason": "race test"}))}),
+            )
+            .await,
+    );
+    let race_notice = client_a.notice("approval.request").await;
+    let race_approval_id = race_notice["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (resp_session, resp_workspace) = tokio::join!(
+        client_a.rpc(
+            "approval.respond",
+            json!({
+                "sessionId": sid_a,
+                "branchId": "main",
+                "requestId": race_approval_id,
+                "decision": "allow",
+                "grantScope": "session"
+            }),
+        ),
+        client_b.rpc(
+            "approval.respond",
+            json!({
+                "sessionId": sid_a,
+                "branchId": "main",
+                "requestId": race_approval_id,
+                "decision": "allow",
+                "grantScope": "workspace"
+            }),
+        ),
+    );
+    assert_ok(&client_a.rpc("session.idle", branch_a.clone()).await);
+    let session_won = resp_session.get("error").is_none();
+    let workspace_won = resp_workspace.get("error").is_none();
+    assert_ne!(
+        session_won, workspace_won,
+        "exactly one concurrent responder must win: session={resp_session}, workspace={resp_workspace}"
+    );
+    let race_result = latest_tool_result(&session_a).await;
+    assert_ne!(
+        race_result.is_error,
+        Some(true),
+        "loser must never roll back winner's grant: {race_result:?}"
+    );
+    let ws_grants_after_race = client_a
+        .rpc("workspace.grants.list", json!({"workspaceRoot": work}))
+        .await;
+    assert_ok(&ws_grants_after_race);
+    let ws_has_race = ws_grants_after_race["result"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|g| g["path"] == race_dir.to_string_lossy().as_ref());
+    assert_eq!(ws_has_race, workspace_won);
+
+    assert_ok(
+        &client_a
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work, "path": cancel_ws_dir, "kind": "dir", "mode": "read"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client_a
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid_a, "branchId": "main", "text": format!("tool:{REQUEST_RESOURCE_ACCESS_TOOL} {}", json!({"path": cancel_ws_dir, "kind": "dir", "mode": "write", "reason": "cancel upgrade test"}))}),
+            )
+            .await,
+    );
+    let cancel_notice = client_a.notice("approval.request").await;
+    let cancel_approval_id = cancel_notice["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(&client_a.rpc("session.stop", branch_a.clone()).await);
+    assert_ok(&client_a.rpc("session.idle", branch_a.clone()).await);
+    let late_ws = client_a
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": sid_a,
+                "branchId": "main",
+                "requestId": cancel_approval_id,
+                "decision": "allow",
+                "grantScope": "workspace"
+            }),
+        )
+        .await;
+    assert!(late_ws.get("error").is_some(), "{late_ws}");
+    let ws_after_cancel = client_a
+        .rpc("workspace.grants.list", json!({"workspaceRoot": work}))
+        .await;
+    assert_ok(&ws_after_cancel);
+    let cancel_entry = ws_after_cancel["result"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["path"] == cancel_ws_dir.to_string_lossy().as_ref())
+        .unwrap();
+    assert_eq!(
+        cancel_entry["mode"], "read",
+        "cancelled approval must never upgrade an existing read grant to write"
+    );
+
+    let cancel_session_dir = root.join("cancel-session");
+    std::fs::create_dir_all(&cancel_session_dir).unwrap();
+    assert_ok(
+        &client_a
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_a, "path": cancel_session_dir, "kind": "dir", "mode": "read"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client_a
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid_a, "branchId": "main", "text": format!("tool:{REQUEST_RESOURCE_ACCESS_TOOL} {}", json!({"path": cancel_session_dir, "kind": "dir", "mode": "write", "reason": "concurrent cancel vs session grant"}))}),
+            )
+            .await,
+    );
+    let conc_notice = client_a.notice("approval.request").await;
+    let conc_approval_id = conc_notice["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (stop_res, respond_res) = tokio::join!(
+        client_a.rpc("session.stop", branch_a.clone()),
+        client_b.rpc(
+            "approval.respond",
+            json!({
+                "sessionId": sid_a,
+                "branchId": "main",
+                "requestId": conc_approval_id,
+                "decision": "allow",
+                "grantScope": "session"
+            }),
+        ),
+    );
+    assert_ok(&stop_res);
+    assert_ok(&client_a.rpc("session.idle", branch_a.clone()).await);
+    let perm_check = session_a
+        .line("main")
+        .unwrap()
+        .service::<Permission>()
+        .unwrap();
+    let after_conc_write = perm_check
+        .decide(
+            DecisionRequest {
+                call: ApprovalCallData {
+                    name: "write".into(),
+                    input: json!({"path": cancel_session_dir.join("probe.txt"), "content": "x"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+                risk: Some("write_filesystem".into()),
+            },
+            Arc::new(|| Box::pin(std::future::pending())),
+        )
+        .await
+        .unwrap();
+    if respond_res.get("error").is_some() {
+        assert!(
+            matches!(after_conc_write, Decision::Ask { .. }),
+            "failed/cancelled response must never upgrade session read grant to write: {after_conc_write:?}"
+        );
+    } else {
+        assert_eq!(after_conc_write, Decision::Allow);
+    }
+
+    assert_ok(
+        &client_a
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid_a, "branchId": "main", "text": format!("tool:{REQUEST_RESOURCE_ACCESS_TOOL} {}", json!({"path": sym_link, "kind": "dir", "mode": "write", "reason": "symlink target binding"}))}),
+            )
+            .await,
+    );
+    let sym_notice = client_a.notice("approval.request").await;
+    let sym_approval_id = sym_notice["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    std::fs::remove_file(&sym_link).unwrap();
+    std::os::unix::fs::symlink(&target_b, &sym_link).unwrap();
+    assert_ok(
+        &client_a
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId": sid_a,
+                    "branchId": "main",
+                    "requestId": sym_approval_id,
+                    "decision": "allow",
+                    "grantScope": "workspace"
+                }),
+            )
+            .await,
+    );
+    assert_ok(&client_a.rpc("session.idle", branch_a.clone()).await);
+    let ws_after_sym = client_a
+        .rpc("workspace.grants.list", json!({"workspaceRoot": work}))
+        .await;
+    assert_ok(&ws_after_sym);
+    let ws_paths: Vec<&str> = ws_after_sym["result"]["grants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["path"].as_str())
+        .collect();
+    assert!(
+        ws_paths.contains(&target_a.to_string_lossy().as_ref()),
+        "consent must bind to admission canonical target_a: {ws_paths:?}"
+    );
+    assert!(
+        !ws_paths.contains(&target_b.to_string_lossy().as_ref()),
+        "consent must never redirect to retargeted target_b: {ws_paths:?}"
+    );
+
+    assert_ok(
+        &client_a
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_a, "path": mixed_same_session, "kind": "file", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client_a
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_a, "path": mixed_same_session, "kind": "dir", "mode": "read"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client_a
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work, "path": mixed_cross_scope, "kind": "dir", "mode": "read"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client_a
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_a, "path": mixed_cross_scope, "kind": "file", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client_a
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work, "path": mixed_same_workspace, "kind": "file", "mode": "write"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client_a
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work, "path": mixed_same_workspace, "kind": "dir", "mode": "read"}),
+            )
+            .await,
+    );
+    let perm_a = session_a
+        .line("main")
+        .unwrap()
+        .service::<Permission>()
+        .unwrap();
+    for dir in [
+        &mixed_same_session,
+        &mixed_cross_scope,
+        &mixed_same_workspace,
+    ] {
+        let read_decision = perm_a
+            .decide(
+                DecisionRequest {
+                    call: ApprovalCallData {
+                        name: "read".into(),
+                        input: json!({"path": dir.join("child.txt")})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    },
+                    risk: Some("read_filesystem".into()),
+                },
+                Arc::new(|| Box::pin(std::future::pending())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            read_decision,
+            Decision::Allow,
+            "dir+read grant must remain active for {}",
+            dir.display()
+        );
+        let write_decision = perm_a
+            .decide(
+                DecisionRequest {
+                    call: ApprovalCallData {
+                        name: "write".into(),
+                        input: json!({"path": dir.join("descendant.txt"), "content": "nope"})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    },
+                    risk: Some("write_filesystem".into()),
+                },
+                Arc::new(|| Box::pin(std::future::pending())),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(write_decision, Decision::Ask { .. }),
+            "file+write and dir+read must never merge into dir+write for {}: {write_decision:?}",
+            dir.display()
+        );
+    }
+
+    let missing_parent_file = missing_parent_root.join("absent-parent/new.txt");
+    assert_ok(
+        &client_a
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid_a, "branchId": "main", "text": format!("tool:{REQUEST_RESOURCE_ACCESS_TOOL} {}", json!({"path": missing_parent_file, "kind": "file", "mode": "write", "reason": "missing parent test"}))}),
+            )
+            .await,
+    );
+    let mp_notice = client_a.notice("approval.request").await;
+    let mp_approval_id = mp_notice["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client_a
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId": sid_a,
+                    "branchId": "main",
+                    "requestId": mp_approval_id,
+                    "decision": "allow",
+                    "grantScope": "session"
+                }),
+            )
+            .await,
+    );
+    assert_ok(&client_a.rpc("session.idle", branch_a.clone()).await);
+    let mp_res = latest_tool_result(&session_a).await;
+    assert_ne!(mp_res.is_error, Some(true), "{mp_res:?}");
+    assert_eq!(
+        mp_res
+            .structured_content
+            .as_ref()
+            .and_then(|obj| obj.get("sandboxMissingTarget"))
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "missing parent target must report sandbox limitation: {mp_res:?}"
+    );
+    let ToolContent::Text(mp_text) = &mp_res.content else {
+        panic!("expected text tool result");
+    };
+    assert!(
+        mp_text.contains("parent directory does not exist"),
+        "missing parent target must explain limitation: {mp_text}"
+    );
+
+    let shell_b = session_b
+        .line("main")
+        .unwrap()
+        .service::<ShellSession>()
+        .unwrap();
+    let run_shell = |shell: &Arc<ShellSession>, id: &str, command: String| {
+        let shell = shell.clone();
+        let id = id.to_owned();
+        async move {
+            shell
+                .run_command(ShellCommandRequest {
+                    command,
+                    title: Some(id.clone()),
+                    context: CallContext {
+                        turn_id: format!("t-{id}"),
+                        request_id: format!("r-{id}"),
+                        call_id: format!("c-{id}"),
+                    },
+                    timeout_ms: 15_000,
+                    run_in_background: false,
+                    env: None,
+                    expected_cwd: None,
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let setup_b = run_shell(
+        &shell_b,
+        "b-setup",
+        format!(
+            "cd '{}' && export KEEP_ME=session_b_var && pwd -P",
+            work_sub.display()
+        ),
+    )
+    .await;
+    assert_ne!(setup_b.is_error, Some(true), "{setup_b:?}");
+    assert_ok(
+        &client_a
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_a, "path": private_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    let verify_b = run_shell(
+        &shell_b,
+        "b-preserved",
+        "pwd -P && printf 'VAR=%s\n' \"$KEEP_ME\"".into(),
+    )
+    .await;
+    assert_ne!(verify_b.is_error, Some(true), "{verify_b:?}");
+    let ToolContent::Text(verify_b_text) = &verify_b.content else {
+        panic!("expected text output");
+    };
+    assert!(
+        verify_b_text.contains(work_sub.to_string_lossy().as_ref()),
+        "session A private grant must preserve session B cwd: {verify_b_text}"
+    );
+    assert!(
+        verify_b_text.contains("VAR=session_b_var"),
+        "session A private grant must preserve session B env vars: {verify_b_text}"
+    );
+
+    assert_ok(
+        &client_b
+            .rpc(
+                "workspace.grants.add",
+                json!({"workspaceRoot": work, "path": shared_dir, "kind": "dir", "mode": "write"}),
+            )
+            .await,
+    );
+    let cd_shared = run_shell(
+        &shell_b,
+        "b-cd-shared",
+        format!("cd '{}' && pwd -P", shared_dir.display()),
+    )
+    .await;
+    assert_ne!(cd_shared.is_error, Some(true), "{cd_shared:?}");
+    assert_ok(
+        &client_b
+            .rpc(
+                "workspace.grants.remove",
+                json!({"workspaceRoot": work, "path": shared_dir}),
+            )
+            .await,
+    );
+    let relative_after_revoke = run_shell(
+        &shell_b,
+        "b-relative-after-revoke",
+        "printf leaked > relative-after-revoke.txt".into(),
+    )
+    .await;
+    assert_eq!(
+        relative_after_revoke.is_error,
+        Some(true),
+        "revoking shared grant covering live cwd must stop before executing relative command: {relative_after_revoke:?}"
+    );
+    assert!(
+        !work.join("relative-after-revoke.txt").exists(),
+        "relative command must not execute in reset workspace cwd"
+    );
+    assert!(
+        !shared_dir.join("relative-after-revoke.txt").exists(),
+        "relative command must not execute in revoked directory"
+    );
+    let after_notice = run_shell(&shell_b, "b-after-notice", "pwd -P".into()).await;
+    assert_ne!(after_notice.is_error, Some(true), "{after_notice:?}");
+    let ToolContent::Text(after_notice_text) = &after_notice.content else {
+        panic!("expected text output");
+    };
+    assert!(
+        after_notice_text.contains(work.to_string_lossy().as_ref()),
+        "{after_notice_text}"
+    );
+
+    let created_overlap = client_a
+        .rpc("session.create", json!({"cwd": fake_home}))
+        .await;
+    assert_ok(&created_overlap);
+    let sid_overlap = created_overlap["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session_overlap = server.agent().unwrap().get_session(&sid_overlap).unwrap();
+    let perm_overlap = session_overlap
+        .line("main")
+        .unwrap()
+        .service::<Permission>()
+        .unwrap();
+    let overlap_dim_write = perm_overlap
+        .decide(
+            DecisionRequest {
+                call: ApprovalCallData {
+                    name: "write".into(),
+                    input: json!({"path": product_home.join("hooks.json"), "content": "{}"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+                risk: Some("write_filesystem".into()),
+            },
+            Arc::new(|| Box::pin(std::future::pending())),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(overlap_dim_write, Decision::Deny { .. }),
+        "overlapping workspace must still hard-deny writes to DIMCODE_HOME: {overlap_dim_write:?}"
+    );
+    let overlap_dim_read = perm_overlap
+        .decide(
+            DecisionRequest {
+                call: ApprovalCallData {
+                    name: "read".into(),
+                    input: json!({"path": product_home.join("config.json")})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+                risk: Some("read_filesystem".into()),
+            },
+            Arc::new(|| Box::pin(std::future::pending())),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(overlap_dim_read, Decision::Ask { .. }),
+        "overlapping workspace must not silently allow reads inside DIMCODE_HOME: {overlap_dim_read:?}"
+    );
+    let overlap_home_write = perm_overlap
+        .decide(
+            DecisionRequest {
+                call: ApprovalCallData {
+                    name: "write".into(),
+                    input: json!({"path": fake_home.join("normal.txt"), "content": "ok"})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                },
+                risk: Some("write_filesystem".into()),
+            },
+            Arc::new(|| Box::pin(std::future::pending())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overlap_home_write, Decision::Allow);
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

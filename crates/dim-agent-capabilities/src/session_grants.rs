@@ -1,39 +1,53 @@
-use crate::host::HostFuture;
-use dim_agent_types::grant::{GrantMode, SessionGrant};
+use crate::{
+    host::{HostError, HostFuture},
+    host_platform::SandboxGrant,
+};
+use dim_agent_types::grant::{GrantKind, GrantMode, GrantScope, SessionGrant};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundGrantTarget {
+    pub workspace_root: PathBuf,
+    pub path: PathBuf,
+    pub kind: GrantKind,
+    pub mode: GrantMode,
+}
+
 pub trait ReadSessionGrants: Send + Sync + 'static {
     fn grants(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<SessionGrant>>;
     fn revision(&self) -> u64 {
         0
     }
+    fn persist_grant(&self, _scope: GrantScope, _target: BoundGrantTarget) -> HostFuture<'_, ()> {
+        Box::pin(async {
+            Err(HostError::failed(
+                "Session grants persistence is unavailable",
+            ))
+        })
+    }
 }
 
 pub struct SessionGrantsHost(pub Arc<dyn ReadSessionGrants>);
 
-pub fn split_sandbox_grants(grants: &[SessionGrant]) -> (Vec<String>, Vec<String>) {
-    let mut read_paths = Vec::new();
-    let mut write_paths = Vec::new();
-    for grant in grants {
-        let text = grant.path.to_string_lossy().into_owned();
-        match grant.mode {
-            GrantMode::Read => {
-                if !read_paths.contains(&text) {
-                    read_paths.push(text);
-                }
-            }
-            GrantMode::Write => {
-                if !write_paths.contains(&text) {
-                    write_paths.push(text);
-                }
-            }
-        }
-    }
-    (read_paths, write_paths)
+pub fn sandbox_grants(grants: &[SessionGrant]) -> Vec<SandboxGrant> {
+    let mut entries: Vec<SandboxGrant> = grants
+        .iter()
+        .filter_map(|grant| {
+            let path = grant.path.to_str()?.to_owned();
+            Some(SandboxGrant {
+                path,
+                kind: grant.kind,
+                mode: grant.mode,
+            })
+        })
+        .collect();
+    entries.sort();
+    entries.dedup();
+    entries
 }
 
 pub fn resolve_grant_path(cwd: &Path, path: &str) -> Result<PathBuf, String> {

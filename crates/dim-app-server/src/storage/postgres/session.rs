@@ -269,7 +269,7 @@ impl PostgresStorage {
             .await?
             .execute(
                 "INSERT INTO session_grants(session_id, path, kind, mode) VALUES ($1,$2,$3,$4)
-             ON CONFLICT(session_id, path) DO UPDATE SET kind=excluded.kind,
+             ON CONFLICT(session_id, path, kind) DO UPDATE SET
              mode=CASE WHEN session_grants.mode='write' THEN 'write' ELSE excluded.mode END",
                 &[&id, &path, &kind, &mode],
             )
@@ -295,7 +295,7 @@ impl PostgresStorage {
             .client()
             .await?
             .query(
-                "SELECT path,kind,mode FROM session_grants WHERE session_id=$1 ORDER BY path",
+                "SELECT path,kind,mode FROM session_grants WHERE session_id=$1 ORDER BY path,kind",
                 &[&id],
             )
             .await
@@ -329,7 +329,7 @@ impl PostgresStorage {
             .await?
             .execute(
                 "INSERT INTO workspace_grants(workspace_root, path, kind, mode, created_at_ms) VALUES ($1,$2,$3,$4,$5)
-             ON CONFLICT(workspace_root, path) DO UPDATE SET kind=excluded.kind,
+             ON CONFLICT(workspace_root, path, kind) DO UPDATE SET
              mode=CASE WHEN workspace_grants.mode='write' THEN 'write' ELSE excluded.mode END",
                 &[&workspace_root, &path, &kind, &mode, &now],
             )
@@ -362,14 +362,14 @@ impl PostgresStorage {
         let rows = match workspace_root {
             Some(root) => client
                 .query(
-                    "SELECT workspace_root,path,kind,mode FROM workspace_grants WHERE workspace_root=$1 ORDER BY workspace_root,path",
+                    "SELECT workspace_root,path,kind,mode FROM workspace_grants WHERE workspace_root=$1 ORDER BY workspace_root,path,kind",
                     &[&root],
                 )
                 .await
                 .map_err(db_error)?,
             None => client
                 .query(
-                    "SELECT workspace_root,path,kind,mode FROM workspace_grants ORDER BY workspace_root,path",
+                    "SELECT workspace_root,path,kind,mode FROM workspace_grants ORDER BY workspace_root,path,kind",
                     &[],
                 )
                 .await

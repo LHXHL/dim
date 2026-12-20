@@ -514,7 +514,7 @@ const V57_ADDITIONS: &[&str] = &[
 const V64_ADDITIONS: &[&str] =
     &["CREATE INDEX timeline_member_nodes_by_session ON timeline_member_nodes(session_id)"];
 const V66_ADDITIONS: &[&str] = &[
-    "CREATE TABLE workspace_grants (workspace_root TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), created_at_ms INTEGER NOT NULL, last_used_ms INTEGER, PRIMARY KEY (workspace_root, path))",
+    "CREATE TABLE workspace_grants (workspace_root TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), created_at_ms INTEGER NOT NULL, last_used_ms INTEGER, PRIMARY KEY (workspace_root, path, kind))",
     "CREATE INDEX workspace_grants_by_workspace ON workspace_grants (workspace_root)",
 ];
 
@@ -792,6 +792,12 @@ fn downgrade_v62_to_v61(connection: &Connection) {
         .execute_batch(
             "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
              DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);
@@ -924,6 +930,16 @@ fn schema_of(version: u32) -> Vec<String> {
             version < 61 || !sql.starts_with("CREATE INDEX timeline_tool_use_starts ")
         })
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
+        .map(|sql| {
+            if version >= 66 && sql.starts_with("CREATE TABLE session_grants ") {
+                sql.replace(
+                    "PRIMARY KEY (session_id, path)",
+                    "PRIMARY KEY (session_id, path, kind)",
+                )
+            } else {
+                sql
+            }
+        })
         .map(|sql| {
             if version >= 38 {
                 match sql.as_str() {
@@ -9716,6 +9732,8 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
             SESSION_WORKTREES_V55
         } else if name == "timeline_content" {
             "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, refs TEXT, encoding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))"
+        } else if name == "session_grants" {
+            "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path, kind))"
         } else {
             sql.as_str()
         };
@@ -12301,6 +12319,12 @@ async fn sqlite_upgrades_format_64_to_65_as_pure_marker_and_persists_input_refer
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 64));
              INSERT INTO agent_store_format VALUES (64);",

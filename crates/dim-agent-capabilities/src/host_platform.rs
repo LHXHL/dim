@@ -589,6 +589,14 @@ pub struct OutputPageReply {
     pub reset: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SandboxGrant {
+    pub path: String,
+    pub kind: dim_agent_types::grant::GrantKind,
+    pub mode: dim_agent_types::grant::GrantMode,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShellRequest {
@@ -597,9 +605,7 @@ pub struct ShellRequest {
     pub workspace: String,
     pub roots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub grant_read_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub grant_write_paths: Vec<String>,
+    pub grants: Vec<SandboxGrant>,
     pub output_dir: String,
     pub cols: u16,
     pub rows: u16,
@@ -776,9 +782,7 @@ pub struct SpawnRequest {
     pub workspace: String,
     pub roots: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub grant_read_paths: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub grant_write_paths: Vec<String>,
+    pub grants: Vec<SandboxGrant>,
     pub output_dir: String,
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -1348,19 +1352,14 @@ impl HostPlatform {
         let workspace = PathBuf::from(&request.workspace);
         let output_dir = PathBuf::from(&request.output_dir);
         let roots: Vec<PathBuf> = request.roots.iter().map(PathBuf::from).collect();
-        let grant_read_paths: Vec<PathBuf> =
-            request.grant_read_paths.iter().map(PathBuf::from).collect();
-        let grant_write_paths: Vec<PathBuf> = request
-            .grant_write_paths
-            .iter()
-            .map(PathBuf::from)
-            .collect();
         if !cwd.is_absolute()
             || !workspace.is_absolute()
             || !output_dir.is_absolute()
             || roots.iter().any(|root| !root.is_absolute())
-            || grant_read_paths.iter().any(|path| !path.is_absolute())
-            || grant_write_paths.iter().any(|path| !path.is_absolute())
+            || request
+                .grants
+                .iter()
+                .any(|grant| !Path::new(&grant.path).is_absolute())
         {
             return Err(HostPlatformError::Invalid(
                 "execution paths must be absolute".into(),
@@ -1441,8 +1440,7 @@ impl HostPlatform {
             task_id: &request.task_id,
             spec,
             roots: &roots,
-            grant_read_paths: &grant_read_paths,
-            grant_write_paths: &grant_write_paths,
+            grants: &request.grants,
             output_dir: &output_dir,
             timeout: request.timeout_ms,
             confine: request.confine,
@@ -1696,19 +1694,14 @@ impl HostPlatform {
         let workspace = PathBuf::from(&request.workspace);
         let output_dir = PathBuf::from(&request.output_dir);
         let roots: Vec<PathBuf> = request.roots.iter().map(PathBuf::from).collect();
-        let grant_read_paths: Vec<PathBuf> =
-            request.grant_read_paths.iter().map(PathBuf::from).collect();
-        let grant_write_paths: Vec<PathBuf> = request
-            .grant_write_paths
-            .iter()
-            .map(PathBuf::from)
-            .collect();
         if !cwd.is_absolute()
             || !workspace.is_absolute()
             || !output_dir.is_absolute()
             || roots.iter().any(|root| !root.is_absolute())
-            || grant_read_paths.iter().any(|path| !path.is_absolute())
-            || grant_write_paths.iter().any(|path| !path.is_absolute())
+            || request
+                .grants
+                .iter()
+                .any(|grant| !Path::new(&grant.path).is_absolute())
         {
             return Err(HostPlatformError::Invalid(
                 "execution paths must be absolute".into(),
@@ -1722,8 +1715,7 @@ impl HostPlatform {
                 &request.task_id,
                 &cwd,
                 &roots,
-                &grant_read_paths,
-                &grant_write_paths,
+                &request.grants,
                 &output_dir,
                 request.confine,
                 PtySize {
@@ -2243,8 +2235,7 @@ impl HostPlatform {
         mut spec: ProcessSpec,
         _workspaces: &[PathBuf],
         _output_dir: Option<&Path>,
-        _grant_read_paths: &[PathBuf],
-        _grant_write_paths: &[PathBuf],
+        _grants: &[SandboxGrant],
     ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
     {
         let settings = self.execution_settings().await?;
@@ -2322,6 +2313,20 @@ pub(crate) fn is_platform_protected_product_home_grant_write(
 ) -> bool {
     let homes = protected_product_homes(platform);
     overlaps_protected_homes(homes.iter().map(PathBuf::as_path), path)
+}
+
+pub(crate) fn is_managed_worktree_path(platform: &HostPlatform, path: &Path) -> bool {
+    let canonical = crate::workspace_tools::files::canonical_prefix(path.to_path_buf()).ok();
+    protected_product_homes(platform).iter().any(|home| {
+        let root = home.join("worktrees");
+        let under = |candidate: &Path| {
+            candidate
+                .strip_prefix(&root)
+                .ok()
+                .is_some_and(|rel| rel.components().any(|c| matches!(c, Component::Normal(_))))
+        };
+        under(path) || canonical.as_deref().is_some_and(under)
+    })
 }
 
 const RUNTIME_BIN_ENV_KEYS: [&str; 5] = [
@@ -4946,8 +4951,7 @@ pub(crate) mod shell {
             id: &str,
             cwd: &Path,
             roots: &[PathBuf],
-            grant_read_paths: &[PathBuf],
-            grant_write_paths: &[PathBuf],
+            grants: &[super::SandboxGrant],
             directory: &Path,
             confine: super::SpawnConfine,
             size: PtySize,
@@ -5021,14 +5025,8 @@ pub(crate) mod shell {
             };
             let (spec, temporary, _) = match confine {
                 super::SpawnConfine::Settings => {
-                    self.prepare_isolated_process(
-                        spec,
-                        roots,
-                        Some(directory),
-                        grant_read_paths,
-                        grant_write_paths,
-                    )
-                    .await?
+                    self.prepare_isolated_process(spec, roots, Some(directory), grants)
+                        .await?
                 }
                 super::SpawnConfine::Unsandboxed | super::SpawnConfine::None => (spec, None, None),
             };
@@ -5958,7 +5956,7 @@ mod tests {
             .await
             .unwrap();
         let (spec, temporary, _) = platform
-            .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None, &[], &[])
+            .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None, &[])
             .await
             .unwrap();
         let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();

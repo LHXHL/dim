@@ -6,7 +6,7 @@ use crate::{
 };
 use dim_agent_capabilities::{
     host::{HostError, HostFuture},
-    host_platform::HostPlatform,
+    host_platform::{HostPlatform, is_protected_product_home_grant_write},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     permission::{PermissionRules, ReadCommandRules},
     session_grants::resolve_grant_path,
@@ -351,10 +351,8 @@ impl DynPlugin for PermissionRulesPlugin {
                                                 error.to_string(),
                                             )
                                         })?;
-                                        if dim_agent_capabilities::host_platform::is_protected_product_home_grant_write(
-                                            &info.protected_product_homes,
-                                            &path,
-                                        ) {
+                                        let homes = &info.protected_product_homes;
+                                        if is_protected_product_home_grant_write(homes, &path) {
                                             return Err(RpcError::invalid(
                                                 "Write grants cannot target Dim's product home directory",
                                             ));

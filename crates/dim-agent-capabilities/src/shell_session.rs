@@ -257,6 +257,7 @@ struct Inner {
     cwd: Option<PathBuf>,
     generation: u64,
     grants_revision: u64,
+    sandbox_grants: Vec<crate::host_platform::SandboxGrant>,
     confine: crate::host_platform::SpawnConfine,
     dialect: ShellDialect,
     shell_exe: Option<PathBuf>,
@@ -326,6 +327,7 @@ impl ShellSession {
                 cwd: None,
                 generation: 0,
                 grants_revision: 0,
+                sandbox_grants: Vec::new(),
                 confine: crate::host_platform::SpawnConfine::Settings,
                 dialect: ShellDialect::Posix,
                 shell_exe: None,
@@ -907,17 +909,115 @@ impl ShellSession {
             .map_or(0, |grants| grants.0.revision())
     }
 
-    async fn local_sandbox_grants(&self) -> Result<(u64, Vec<String>, Vec<String>), HostError> {
+    async fn local_sandbox_grants(
+        &self,
+    ) -> Result<(u64, Vec<crate::host_platform::SandboxGrant>), HostError> {
         if !self.host.is_local() {
-            return Ok((0, Vec::new(), Vec::new()));
+            return Ok((0, Vec::new()));
         }
         let Some(grants) = self.grants.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) else {
-            return Ok((0, Vec::new(), Vec::new()));
+            return Ok((0, Vec::new()));
         };
         let revision = grants.0.revision();
         let active = grants.0.grants(self.lifecycle.clone()).await?;
-        let (read_paths, write_paths) = crate::session_grants::split_sandbox_grants(&active);
-        Ok((revision, read_paths, write_paths))
+        let entries = crate::session_grants::sandbox_grants(&active);
+        Ok((revision, entries))
+    }
+
+    async fn run_internal_shell_command(&self, command: &str) -> Option<(i32, String)> {
+        let dialect = {
+            let inner = self.inner.lock().await;
+            inner.shell.as_ref()?;
+            inner.dialect
+        };
+        let (start, end) = marker_pair();
+        let start_marker = start.full();
+        let end_marker = end.full();
+        let wrapped = match dialect {
+            ShellDialect::Posix => posix_command(command, &start, &end),
+            ShellDialect::Pwsh => pwsh_command(command, &start, &end),
+        };
+        let command_id = format!("probe-{}", uuid::Uuid::new_v4().simple());
+        self.start_command(&command_id, &start_marker, &end_marker, &wrapped)
+            .await
+            .ok()?;
+        let reply = self
+            .host
+            .wait(
+                WaitRequest {
+                    task_id: command_id.clone(),
+                    timeout_ms: Some(5_000),
+                },
+                Some(self.lifecycle.clone()),
+            )
+            .await
+            .ok()?;
+        let output = self
+            .host
+            .output(OutputRequest {
+                task_id: command_id.clone(),
+                cursor: None,
+                limit: Some(OUTPUT_LIMIT_BYTES),
+            })
+            .await
+            .ok()
+            .map(|page| page.text)
+            .unwrap_or_default();
+        let _ = self
+            .host
+            .settle(TaskRequest {
+                task_id: command_id,
+            })
+            .await;
+        reply.exit_code.map(|code| (code, output))
+    }
+
+    async fn probe_live_cwd(&self) -> Option<PathBuf> {
+        let dialect = {
+            let inner = self.inner.lock().await;
+            inner.dialect
+        };
+        let command = match dialect {
+            ShellDialect::Posix => "pwd -P",
+            ShellDialect::Pwsh => "(Get-Location -PSProvider FileSystem).Path",
+        };
+        let (code, output) = self.run_internal_shell_command(command).await?;
+        if code != 0 {
+            return None;
+        }
+        let line = output
+            .lines()
+            .rev()
+            .map(|line| line.trim_end_matches('\r'))
+            .find(|line| !line.is_empty())?;
+        let path = PathBuf::from(line);
+        if !path.is_absolute() {
+            return None;
+        }
+        Some(std::fs::canonicalize(&path).unwrap_or(path))
+    }
+
+    async fn restore_live_cwd(&self, dir: &Path) -> bool {
+        let Some(dir_str) = dir.to_str() else {
+            return false;
+        };
+        let dialect = {
+            let inner = self.inner.lock().await;
+            inner.dialect
+        };
+        let command = match dialect {
+            ShellDialect::Posix => format!("cd -- '{}'", dir_str.replace('\'', "'\\''")),
+            ShellDialect::Pwsh => {
+                format!(
+                    "Set-Location -LiteralPath '{}'",
+                    dir_str.replace('\'', "''")
+                )
+            }
+        };
+        matches!(
+            self.run_internal_shell_command(&command).await,
+            Some((0, _))
+        )
     }
 
     async fn ensure_shell(
@@ -939,6 +1039,54 @@ impl ShellSession {
             crate::host_platform::SpawnConfine::Unsandboxed
             | crate::host_platform::SpawnConfine::None => 0,
         };
+        let mut prefetched_grants: Option<(u64, Vec<crate::host_platform::SandboxGrant>)> = None;
+        let mut boundary_restart = false;
+        {
+            let inner = self.inner.lock().await;
+            if self.lifecycle.is_cancelled() {
+                return Err(HostError::Cancelled("shell session closed".into()));
+            }
+            let alive = inner
+                .shell
+                .as_ref()
+                .is_some_and(|id| self.host.task_alive(id));
+            if alive && inner.cwd.as_ref() == Some(&desired_cwd) {
+                if inner.confine == live_confine && inner.grants_revision == live_grants_revision {
+                    return Ok(ShellReady::Ready(None));
+                }
+                if inner.confine == live_confine
+                    && live_confine == crate::host_platform::SpawnConfine::Settings
+                {
+                    drop(inner);
+                    let (rev_now, current_grants) = self.local_sandbox_grants().await?;
+                    let mut inner = self.inner.lock().await;
+                    if self.lifecycle.is_cancelled() {
+                        return Err(HostError::Cancelled("shell session closed".into()));
+                    }
+                    let still_alive = inner
+                        .shell
+                        .as_ref()
+                        .is_some_and(|id| self.host.task_alive(id));
+                    if still_alive
+                        && inner.cwd.as_ref() == Some(&desired_cwd)
+                        && inner.confine == live_confine
+                        && inner.sandbox_grants == current_grants
+                    {
+                        inner.grants_revision = rev_now;
+                        return Ok(ShellReady::Ready(None));
+                    }
+                    prefetched_grants = Some((rev_now, current_grants));
+                    boundary_restart = still_alive && inner.cwd.as_ref() == Some(&desired_cwd);
+                } else {
+                    boundary_restart = true;
+                }
+            }
+        }
+        let previous_live_cwd = if boundary_restart && self.host.is_local() {
+            self.probe_live_cwd().await
+        } else {
+            None
+        };
         let (previous, stale_shell) = {
             let mut inner = self.inner.lock().await;
             if self.lifecycle.is_cancelled() {
@@ -948,13 +1096,6 @@ impl ShellSession {
                 .shell
                 .as_ref()
                 .is_some_and(|id| self.host.task_alive(id));
-            if alive
-                && inner.cwd.as_ref() == Some(&desired_cwd)
-                && inner.confine == live_confine
-                && inner.grants_revision == live_grants_revision
-            {
-                return Ok(ShellReady::Ready(None));
-            }
             let stale = if alive { inner.shell.take() } else { None };
             if stale.is_some() {
                 inner.cwd = None;
@@ -971,7 +1112,7 @@ impl ShellSession {
             let inner = self.inner.lock().await;
             inner.had_reset.then(|| "[shell was reset]".to_owned())
         };
-        let roots = if self.host.is_local() {
+        let roots_paths = if self.host.is_local() {
             match self.facts.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) {
                 Some(facts) => {
                     facts
@@ -1006,7 +1147,7 @@ impl ShellSession {
             .to_str()
             .ok_or_else(|| HostError::failed("the shell output directory is not UTF-8"))?
             .to_owned();
-        let roots = roots
+        let roots = roots_paths
             .iter()
             .map(|root| {
                 root.to_str()
@@ -1014,10 +1155,13 @@ impl ShellSession {
                     .ok_or_else(|| HostError::failed("a shell workspace root is not UTF-8"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (grants_revision, grant_read_paths, grant_write_paths) = match live_confine {
-            crate::host_platform::SpawnConfine::Settings => self.local_sandbox_grants().await?,
+        let (grants_revision, sandbox_grants) = match live_confine {
+            crate::host_platform::SpawnConfine::Settings => match prefetched_grants {
+                Some((rev, grants)) if rev == self.current_grants_revision() => (rev, grants),
+                _ => self.local_sandbox_grants().await?,
+            },
             crate::host_platform::SpawnConfine::Unsandboxed
-            | crate::host_platform::SpawnConfine::None => (0, Vec::new(), Vec::new()),
+            | crate::host_platform::SpawnConfine::None => (0, Vec::new()),
         };
         if let Err(refused) = self.verify_scope(scope) {
             return Ok(ShellReady::Refused(refused));
@@ -1029,8 +1173,7 @@ impl ShellSession {
                 cwd: cwd.clone(),
                 workspace: cwd,
                 roots,
-                grant_read_paths,
-                grant_write_paths,
+                grants: sandbox_grants.clone(),
                 output_dir,
                 cols: 500,
                 rows: 50,
@@ -1088,13 +1231,14 @@ impl ShellSession {
             }
             inner.generation += 1;
             inner.grants_revision = grants_revision;
+            inner.sandbox_grants = sandbox_grants.clone();
             inner.confine = live_confine;
             inner.shell_exe = Some(PathBuf::from(exe));
             inner.dialect = dialect;
             inner.shell_exit = None;
             inner.had_reset = false;
             inner.shell = Some(task_id.clone());
-            inner.cwd = Some(desired_cwd);
+            inner.cwd = Some(desired_cwd.clone());
             inner.generation
         };
         let this = self.clone();
@@ -1141,6 +1285,38 @@ impl ShellSession {
         self.send_initial(&format!("{init}{shell_extra}"))
             .await
             .map_err(HostError::failed)?;
+        if boundary_restart && self.host.is_local() {
+            let canonical_desired =
+                std::fs::canonicalize(&desired_cwd).unwrap_or_else(|_| desired_cwd.clone());
+            match previous_live_cwd {
+                Some(prev) if prev == canonical_desired => {
+                    return Ok(ShellReady::Ready(
+                        reset_note.or_else(|| Some("[shell was reset]".to_owned())),
+                    ));
+                }
+                Some(prev) => {
+                    if live_cwd_within_boundary(&prev, live_confine, &roots_paths, &sandbox_grants)
+                        && self.restore_live_cwd(&prev).await
+                    {
+                        return Ok(ShellReady::Ready(Some(format!(
+                            "[shell was reset; working directory restored to {}]",
+                            prev.display()
+                        ))));
+                    }
+                    return Ok(ShellReady::Refused(Box::new(ToolResult::error(format!(
+                        "The persistent shell was reset to {} because its access boundary changed and the previous working directory ({}) is outside the new boundary or could not be restored. The command was not executed; verify your working directory and resend it.",
+                        desired_cwd.display(),
+                        prev.display()
+                    )))));
+                }
+                None => {
+                    return Ok(ShellReady::Refused(Box::new(ToolResult::error(format!(
+                        "The persistent shell was reset to {} because its access boundary changed and the previous working directory could not be verified. The command was not executed; verify your working directory and resend it.",
+                        desired_cwd.display()
+                    )))));
+                }
+            }
+        }
         Ok(ShellReady::Ready(reset_note))
     }
 
@@ -2065,6 +2241,30 @@ fn pwsh_background(
     out.push_str(task_id);
     out.push_str("')");
     out
+}
+
+fn live_cwd_within_boundary(
+    live_cwd: &Path,
+    confine: crate::host_platform::SpawnConfine,
+    roots: &[PathBuf],
+    grants: &[crate::host_platform::SandboxGrant],
+) -> bool {
+    if confine != crate::host_platform::SpawnConfine::Settings {
+        return live_cwd.is_dir();
+    }
+    let canonical = std::fs::canonicalize(live_cwd).unwrap_or_else(|_| live_cwd.to_path_buf());
+    let in_roots = roots.iter().any(|root| {
+        let root_canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        canonical.starts_with(&root_canonical)
+    });
+    let in_dir_grants = grants.iter().any(|grant| {
+        grant.kind == dim_agent_types::grant::GrantKind::Dir && {
+            let grant_path = PathBuf::from(&grant.path);
+            let grant_canonical = std::fs::canonicalize(&grant_path).unwrap_or(grant_path);
+            canonical.starts_with(&grant_canonical)
+        }
+    });
+    in_roots || in_dir_grants
 }
 
 fn base64_encode(data: &str) -> String {

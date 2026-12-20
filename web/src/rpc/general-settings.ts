@@ -305,26 +305,31 @@ export function readModelRecording(value: unknown): ModelRecording {
   return { revision: string(source.revision), enabled: boolean(object(source.document).enabled) }
 }
 
-export type ExecutionSettings = { revision: string; sandbox: boolean; network: boolean; env?: string[] }
+export type ExecutionSettings = { revision: string; sandbox: boolean; network: boolean; strict?: boolean; env?: string[] }
 export function readExecutionSettings(value: unknown): ExecutionSettings {
   const source = object(value)
   const document = object(source.document)
+  const strict = document.strict === undefined ? undefined : boolean(document.strict)
   const env = document.env === undefined ? undefined : array(document.env, string)
   return {
     revision: string(source.revision),
     sandbox: boolean(document.sandbox),
     network: boolean(document.network),
+    ...(strict !== undefined ? { strict } : {}),
     ...(env !== undefined ? { env } : {}),
   }
 }
 export function buildIsolationDocument(
-  execution: Pick<ExecutionSettings, "env">,
+  execution: Pick<ExecutionSettings, "strict" | "env">,
   isolation: Pick<ExecutionSettings, "sandbox" | "network">,
   reset: boolean,
-): { sandbox: boolean; network: boolean; env?: string[] } {
-  const document: { sandbox: boolean; network: boolean; env?: string[] } = reset
+): { sandbox: boolean; network: boolean; strict?: boolean; env?: string[] } {
+  const document: { sandbox: boolean; network: boolean; strict?: boolean; env?: string[] } = reset
     ? { sandbox: true, network: true }
     : { sandbox: isolation.sandbox, network: isolation.network }
+  if (execution.strict) {
+    document.strict = true
+  }
   if (execution.env && execution.env.length > 0) {
     document.env = execution.env
   }

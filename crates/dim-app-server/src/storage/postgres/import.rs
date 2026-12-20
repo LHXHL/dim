@@ -43,9 +43,9 @@ const TABLES: &[Table] = &[
         repository: String, root: String, last_used_at_ms: Option<i64>),
     table!(session_worktrees, "session_id,repository,root",
         session_id: String, repository: String, root: String, subtree: String, source_cwd: Option<String>),
-    table!(session_grants, "session_id,path",
+    table!(session_grants, "session_id,path,kind",
         session_id: String, path: String, kind: String, mode: String),
-    table!(workspace_grants, "workspace_root,path",
+    table!(workspace_grants, "workspace_root,path,kind",
         workspace_root: String, path: String, kind: String, mode: String,
         created_at_ms: i64, last_used_ms: Option<i64>),
     table!(session_files, "file_id", file_id: String, node: Option<String>, writer: Option<String>),
@@ -82,11 +82,11 @@ fn fingerprint(connection: &mut Connection) -> Result<String> {
     ];
     let records = TABLES.iter().chain([&CATALOG]).map(|t| (t.name, t.key));
     for (table, key) in records.chain(timelines) {
-        hash.update([0xfc]);
-        hash.update(table.as_bytes());
         if table == "workspace_grants" && !sqlite_table_exists(connection, table)? {
             continue;
         }
+        hash.update([0xfc]);
+        hash.update(table.as_bytes());
         let mut query = connection
             .prepare(&format!("SELECT * FROM {table} ORDER BY {key}"))
             .map_err(error)?;
@@ -395,4 +395,115 @@ pub(in crate::storage) async fn import_locked(path: &Path, pg: &PostgresStorage)
     let result = transfer(&db, pg, path).await;
     db.close().await?;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::SqliteStorage;
+
+    fn pre_v66_fingerprint(connection: &mut Connection) -> String {
+        let mut hash = Sha256::new();
+        let timelines = [
+            ("timeline_branches", "session_id,branch_id"),
+            ("timeline_content", "session_id,hash"),
+            ("timeline_events", "session_id,branch_id,sequence"),
+            (
+                "timeline_snapshots",
+                "session_id,branch_id,interpreter,sequence",
+            ),
+        ];
+        let records = TABLES
+            .iter()
+            .filter(|t| t.name != "workspace_grants")
+            .chain([&CATALOG])
+            .map(|t| {
+                let key = if t.name == "session_grants" {
+                    "session_id,path"
+                } else {
+                    t.key
+                };
+                (t.name, key)
+            });
+        for (table, key) in records.chain(timelines) {
+            hash.update([0xfc]);
+            hash.update(table.as_bytes());
+            let mut query = connection
+                .prepare(&format!("SELECT * FROM {table} ORDER BY {key}"))
+                .unwrap();
+            let count = query.column_count();
+            let mut rows = query.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                hash.update([0xfd]);
+                for i in 0..count {
+                    match row.get_ref(i).unwrap() {
+                        ValueRef::Null => hash.update([0]),
+                        ValueRef::Integer(integer) => {
+                            hash.update([1]);
+                            hash.update(integer.to_be_bytes());
+                        }
+                        ValueRef::Text(text) => {
+                            hash.update([2]);
+                            hash.update((text.len() as u64).to_be_bytes());
+                            hash.update(text);
+                        }
+                        ValueRef::Blob(blob) => {
+                            hash.update([3]);
+                            hash.update((blob.len() as u64).to_be_bytes());
+                            hash.update(blob);
+                        }
+                        _ => panic!("unexpected sqlite field type"),
+                    }
+                }
+            }
+        }
+        format!("{:x}", hash.finalize())
+    }
+
+    #[tokio::test]
+    async fn pre_v66_fingerprint_matches_previous_release_for_resumable_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pre-v66.sqlite");
+        let db = SqliteStorage::open(db_path.clone()).unwrap();
+        db.close().await.unwrap();
+
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO agent_sessions(session_id, config, created_at_ms, origin)
+             VALUES ('s1', '{}', 1, 'client');
+             INSERT INTO session_grants(session_id, path, kind, mode)
+             VALUES ('s1', '/tmp/a', 'dir', 'read');
+             DROP TABLE workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
+             DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 65));
+             INSERT INTO agent_store_format VALUES (65);",
+        )
+        .unwrap();
+        let expected_v65 = pre_v66_fingerprint(&mut conn);
+        let actual_v65 = fingerprint(&mut conn).unwrap();
+        assert_eq!(
+            actual_v65, expected_v65,
+            "pre-v66 sources without workspace_grants must keep the exact previous-release fingerprint"
+        );
+
+        conn.execute_batch(
+            "CREATE TABLE workspace_grants (workspace_root TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), created_at_ms INTEGER NOT NULL, last_used_ms INTEGER, PRIMARY KEY (workspace_root, path, kind));",
+        )
+        .unwrap();
+        let with_empty_table = fingerprint(&mut conn).unwrap();
+        assert_ne!(with_empty_table, actual_v65);
+        conn.execute(
+            "INSERT INTO workspace_grants(workspace_root, path, kind, mode, created_at_ms) VALUES ('/work', '/extra', 'dir', 'write', 42)",
+            [],
+        )
+        .unwrap();
+        let with_grant_row = fingerprint(&mut conn).unwrap();
+        assert_ne!(with_grant_row, with_empty_table);
+    }
 }

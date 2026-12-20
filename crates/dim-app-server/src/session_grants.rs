@@ -1,12 +1,12 @@
 use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     environment::{LOCAL_TARGET, SessionEnvironments},
-    host_platform::HostPlatform,
+    host_platform::{HostPlatform, is_protected_product_home_grant_write},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    session_grants::{ReadSessionGrants, SessionGrantsHost, resolve_grant_path},
+    session_grants::{BoundGrantTarget, ReadSessionGrants, SessionGrantsHost, resolve_grant_path},
 };
 use dim_agent_runtime::{AgentBuilder, Names, SessionScope};
-use dim_agent_types::grant::{GrantKind, GrantMode, SessionGrant};
+use dim_agent_types::grant::{GrantKind, GrantMode, GrantScope, SessionGrant};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use serde::Deserialize;
@@ -55,6 +55,34 @@ impl ReadSessionGrants for StoreGrants {
 
     fn revision(&self) -> u64 {
         self.store.grants_revision()
+    }
+
+    fn persist_grant(
+        &self,
+        scope: GrantScope,
+        target: BoundGrantTarget,
+    ) -> BoxFuture<'_, Result<(), dim_agent_capabilities::host::HostError>> {
+        Box::pin(async move {
+            let result = match scope {
+                GrantScope::Session => {
+                    self.store
+                        .add_grant(&self.session_id, target.path, target.kind, target.mode)
+                        .await
+                }
+                GrantScope::Workspace => {
+                    self.store
+                        .add_workspace_grant(
+                            target.workspace_root,
+                            target.path,
+                            target.kind,
+                            target.mode,
+                        )
+                        .await
+                }
+            };
+            result
+                .map_err(|error| dim_agent_capabilities::host::HostError::failed(error.to_string()))
+        })
     }
 }
 
@@ -153,12 +181,12 @@ impl DynPlugin for SessionGrantsPlugin {
                                             error.to_string(),
                                         )
                                     })?;
-                                    if dim_agent_capabilities::host_platform::is_protected_product_home_grant_write(
-                                        &info.protected_product_homes,
-                                        &path,
-                                    ) && !(p.kind == GrantKind::Dir
-                                        && is_modality_task_dir(&info.protected_product_homes, &path))
-                                    {
+                                    let homes = &info.protected_product_homes;
+                                    let blocked =
+                                        is_protected_product_home_grant_write(homes, &path)
+                                            && !(p.kind == GrantKind::Dir
+                                                && is_modality_task_dir(homes, &path));
+                                    if blocked {
                                         return Err(RpcError::invalid(
                                             "Write grants cannot target Dim's product home directory",
                                         ));

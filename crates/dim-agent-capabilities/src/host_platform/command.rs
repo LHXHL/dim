@@ -4,8 +4,8 @@ use super::output::{
 };
 use super::{
     HostPlatform, HostPlatformError, Isolation, OutputRecord, ProcessSpec, ProcessSpecError,
-    ProcessTree, SpawnConfine, SpawnStdin, StderrSink, StdoutSink, TaskFailure, TaskKind,
-    TaskRecord, TaskStatus, Terminal, signal_name,
+    ProcessTree, SandboxGrant, SpawnConfine, SpawnStdin, StderrSink, StdoutSink, TaskFailure,
+    TaskKind, TaskRecord, TaskStatus, Terminal, signal_name,
 };
 use std::{
     collections::VecDeque,
@@ -145,8 +145,7 @@ pub(super) struct StartCommand<'a> {
     pub task_id: &'a str,
     pub spec: ProcessSpec,
     pub roots: &'a [PathBuf],
-    pub grant_read_paths: &'a [PathBuf],
-    pub grant_write_paths: &'a [PathBuf],
+    pub grants: &'a [SandboxGrant],
     pub output_dir: &'a Path,
     pub timeout: Option<u64>,
     pub confine: SpawnConfine,
@@ -165,8 +164,7 @@ impl HostPlatform {
             task_id,
             spec,
             roots,
-            grant_read_paths,
-            grant_write_paths,
+            grants,
             output_dir,
             timeout,
             confine,
@@ -205,14 +203,8 @@ impl HostPlatform {
         }
         let (spec, temporary, isolation) = match confine {
             SpawnConfine::Settings => {
-                self.prepare_isolated_process(
-                    spec,
-                    roots,
-                    None,
-                    grant_read_paths,
-                    grant_write_paths,
-                )
-                .await?
+                self.prepare_isolated_process(spec, roots, None, grants)
+                    .await?
             }
             SpawnConfine::Unsandboxed | SpawnConfine::None => (spec, None, None),
         };

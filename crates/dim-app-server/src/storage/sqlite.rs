@@ -261,7 +261,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "session_grants",
-        "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path))",
+        "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path, kind))",
     ),
     (
         "session_output_owners",
@@ -310,6 +310,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
 ];
 
 const LEGACY_V61_OVERRIDES: &[(&str, &str)] = &[
+    ("session_grants", SESSION_GRANTS_BEFORE_V66),
     (
         "timeline_content",
         "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
@@ -512,13 +513,21 @@ const UPGRADES: [(u32, &[&str]); 47] = [
 pub(super) const WORKSPACE_GRANTS_SCHEMA: &[(&str, &str)] = &[
     (
         "workspace_grants",
-        "CREATE TABLE workspace_grants (workspace_root TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), created_at_ms INTEGER NOT NULL, last_used_ms INTEGER, PRIMARY KEY (workspace_root, path))",
+        "CREATE TABLE workspace_grants (workspace_root TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), created_at_ms INTEGER NOT NULL, last_used_ms INTEGER, PRIMARY KEY (workspace_root, path, kind))",
     ),
     (
         "workspace_grants_by_workspace",
         "CREATE INDEX workspace_grants_by_workspace ON workspace_grants (workspace_root)",
     ),
 ];
+
+const SESSION_GRANTS_BEFORE_V66: &str = "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path))";
+const V66_SESSION_GRANTS: &str = "PRAGMA legacy_alter_table=ON;
+ALTER TABLE session_grants RENAME TO session_grants_v65;
+CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path, kind));
+INSERT INTO session_grants (session_id, path, kind, mode) SELECT session_id, path, kind, mode FROM session_grants_v65;
+DROP TABLE session_grants_v65;
+PRAGMA legacy_alter_table=OFF;";
 
 pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u32) -> Result<()> {
     debug_assert!((FORMAT_BEFORE_CONTENT_COMPRESSION..FORMAT).contains(&from));
@@ -528,6 +537,14 @@ pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u3
         .any(|(name, sql)| name == "timeline_content" && sql == TIMELINE_CONTENT_BEFORE_V63)
     {
         connection.execute_batch(V63_COLUMNS).map_err(storage)?;
+    }
+    if actual
+        .iter()
+        .any(|(name, sql)| name == "session_grants" && sql == SESSION_GRANTS_BEFORE_V66)
+    {
+        connection
+            .execute_batch(V66_SESSION_GRANTS)
+            .map_err(storage)?;
     }
     for (name, sql) in super::members::INDEXES
         .iter()
@@ -587,6 +604,9 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
                     "agent_store_format" => format_table(version),
                     "timeline_content" if version == FORMAT_BEFORE_CONTENT_COMPRESSION => {
                         TIMELINE_CONTENT_BEFORE_V63.to_owned()
+                    }
+                    "session_grants" if version < FORMAT_WORKSPACE_GRANTS => {
+                        SESSION_GRANTS_BEFORE_V66.to_owned()
                     }
                     _ => (*sql).to_owned(),
                 };

@@ -56,6 +56,12 @@ fn as_previous_format(connection: &Connection) {
         .execute_batch(
             "DROP INDEX timeline_member_nodes_by_session;
              DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 63));
              INSERT INTO agent_store_format VALUES (63);",
@@ -64,11 +70,26 @@ fn as_previous_format(connection: &Connection) {
 }
 
 fn marker_text(sql: &str, version: u32) -> String {
-    sql.replace(
-        &format!("(version = {STORE_FORMAT})"),
-        &format!("(version = {version})"),
-    )
-    .replace("(version = 63)", &format!("(version = {version})"))
+    let text = sql
+        .replace(
+            &format!("(version = {STORE_FORMAT})"),
+            &format!("(version = {version})"),
+        )
+        .replace("(version = 63)", &format!("(version = {version})"));
+    if !text.starts_with("CREATE TABLE session_grants ") {
+        return text;
+    }
+    if version < STORE_FORMAT {
+        text.replace(
+            "PRIMARY KEY (session_id, path, kind)",
+            "PRIMARY KEY (session_id, path)",
+        )
+    } else {
+        text.replace(
+            "PRIMARY KEY (session_id, path)",
+            "PRIMARY KEY (session_id, path, kind)",
+        )
+    }
 }
 
 async fn member_session(store: &SqliteTimelineStore, session: &str, inputs: u64) {
