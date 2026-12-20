@@ -100,7 +100,28 @@ pub struct ToolProgress {
     pub arguments: String,
 }
 
-pub struct ModelProvider {
+pub struct ModelProvider(ProviderDriver);
+
+enum ProviderDriver {
+    Native(Arc<NativeModelProvider>),
+    External {
+        progress: Arc<StateCell<ModelProgress>>,
+        unloading: CancellationToken,
+    },
+}
+
+pub fn external_model_provider(
+    unloading: CancellationToken,
+) -> (Arc<ModelProvider>, Arc<StateCell<ModelProgress>>) {
+    let progress = Arc::new(StateCell::new(ModelProgress::default()));
+    let service = Arc::new(ModelProvider(ProviderDriver::External {
+        progress: progress.clone(),
+        unloading,
+    }));
+    (service, progress)
+}
+
+struct NativeModelProvider {
     state: Mutex<ModelState>,
     tasks: TaskTracker,
     errors: Mutex<Vec<AgentError>>,
@@ -119,7 +140,10 @@ pub(crate) struct TurnReservation<'a>(std::sync::MutexGuard<'a, ModelState>);
 
 impl<'a> TurnReservation<'a> {
     pub(crate) fn acquire(provider: &'a ModelProvider) -> Option<Self> {
-        let state = provider.state.lock().unwrap();
+        let ProviderDriver::Native(native) = &provider.0 else {
+            return None;
+        };
+        let state = native.state.lock().unwrap();
         if state.closed || state.current.is_some() || state.prepared.is_some() {
             return None;
         }
@@ -136,7 +160,7 @@ impl<'a> TurnReservation<'a> {
     }
 }
 
-impl ModelProvider {
+impl NativeModelProvider {
     fn prepared_connection(
         &self,
         call: &ModelCallData,
@@ -695,7 +719,10 @@ impl ModelProvider {
 #[rutis::service]
 impl ModelProvider {
     pub fn progress(&self) -> ModelProgress {
-        self.progress.get()
+        match &self.0 {
+            ProviderDriver::Native(native) => native.progress.get(),
+            ProviderDriver::External { progress, .. } => progress.get(),
+        }
     }
 
     #[allow(
@@ -711,13 +738,24 @@ impl ModelProvider {
         >,
         cancelled: CancelledFn,
     ) {
-        observe_cell(&self.progress, &self.unloading, listener, cancelled).await;
+        match &self.0 {
+            ProviderDriver::Native(native) => {
+                observe_cell(&native.progress, &native.unloading, listener, cancelled).await
+            }
+            ProviderDriver::External {
+                progress,
+                unloading,
+            } => observe_cell(progress, unloading, listener, cancelled).await,
+        }
     }
 }
 
 #[cfg(feature = "testing")]
 pub fn set_progress_for_test(provider: &ModelProvider, progress: ModelProgress) {
-    provider.progress.set(progress);
+    match &provider.0 {
+        ProviderDriver::Native(native) => native.progress.set(progress),
+        ProviderDriver::External { progress: cell, .. } => cell.set(progress),
+    }
 }
 
 pub struct ModelProviderPlugin {
@@ -785,7 +823,7 @@ impl DynPlugin for ModelProviderPlugin {
             };
             let files = self.files.as_ref().and_then(|key| ctx.get_at(key));
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            let service = Arc::new(ModelProvider {
+            let native = Arc::new(NativeModelProvider {
                 state: Mutex::new(ModelState::default()),
                 tasks: TaskTracker::new(),
                 errors: Mutex::new(Vec::new()),
@@ -799,7 +837,7 @@ impl DynPlugin for ModelProviderPlugin {
                 unloading: CancellationToken::new(),
                 progress: Arc::new(StateCell::new(ModelProgress::default())),
             });
-            let owner = service.clone();
+            let owner = native.clone();
             ctx.effect(move || async move {
                 {
                     let mut state = owner.state.lock().unwrap();
@@ -813,7 +851,7 @@ impl DynPlugin for ModelProviderPlugin {
                 owner.unloading.cancel();
                 AgentError::aggregate(owner.errors.lock().unwrap().clone()).map_err(Into::into)
             })?;
-            let owner = service.clone();
+            let owner = native.clone();
             let failures = dispatcher.clone();
             let lifecycle = ctx.cancellation_token();
             let read = owner.clone();
@@ -908,7 +946,10 @@ impl DynPlugin for ModelProviderPlugin {
                     }),
                 )
                 .await?;
-            ctx.provide_at(self.service.clone(), service)?;
+            ctx.provide_at(
+                self.service.clone(),
+                Arc::new(ModelProvider(ProviderDriver::Native(native))),
+            )?;
             Ok(Effect::Done)
         })
     }

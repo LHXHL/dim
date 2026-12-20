@@ -649,6 +649,7 @@ pub(crate) struct Assembly {
     optional_plugins: HashSet<usize>,
     pub parts: Arc<crate::parts::PartRegistry>,
     required_parts: Arc<HashSet<String>>,
+    excluded_parts: Arc<HashSet<String>>,
     required_rows: Arc<Mutex<RequiredRows>>,
     extensions: Vec<(String, Vec<(String, ExtensionMake)>)>,
     pub catalog: Arc<rutis_loader::ServiceCatalog>,
@@ -709,6 +710,7 @@ impl AgentBuilder {
                 optional_plugins: Default::default(),
                 parts: Arc::default(),
                 required_parts: Arc::default(),
+                excluded_parts: Arc::default(),
                 required_rows: Arc::default(),
                 extensions: vec![],
                 catalog: Arc::default(),
@@ -835,7 +837,15 @@ impl AgentBuilder {
         })
     }
     pub fn require_part(&mut self, name: impl Into<String>) -> &mut Self {
-        Arc::make_mut(&mut self.assembly.required_parts).insert(name.into());
+        let name = name.into();
+        Arc::make_mut(&mut self.assembly.excluded_parts).remove(&name);
+        Arc::make_mut(&mut self.assembly.required_parts).insert(name);
+        self
+    }
+    pub fn exclude_part(&mut self, name: impl Into<String>) -> &mut Self {
+        let name = name.into();
+        Arc::make_mut(&mut self.assembly.required_parts).remove(&name);
+        Arc::make_mut(&mut self.assembly.excluded_parts).insert(name);
         self
     }
     pub fn requires_part(&self, name: &str) -> bool {
@@ -1469,6 +1479,7 @@ impl DynPlugin for SessionScopePlugin {
                 scope: crate::PartScope::Session,
                 registry: owner.assembly.parts.clone(),
                 required: owner.assembly.required_parts.clone(),
+                excluded: owner.assembly.excluded_parts.clone(),
                 catalog: owner.assembly.catalog.clone(),
                 build: self.build.clone(),
                 session: owner.config.clone(),
@@ -1629,6 +1640,7 @@ impl DynPlugin for BranchScopePlugin {
                 scope: crate::PartScope::Branch,
                 registry: session.assembly.parts.clone(),
                 required: session.assembly.required_parts.clone(),
+                excluded: session.assembly.excluded_parts.clone(),
                 catalog: session.assembly.catalog.clone(),
                 build: self.build.clone(),
                 session: session.config.clone(),
