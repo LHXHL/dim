@@ -82,10 +82,7 @@ impl ApprovalRespondData {
         if trimmed.len() > Self::MAX_REASON_BYTES {
             return Err("reason exceeds 2 KiB");
         }
-        if decision != ApprovalDecision::Deny {
-            return Ok(None);
-        }
-        Ok(Some(trimmed.to_owned()))
+        Ok((decision == ApprovalDecision::Deny).then(|| trimmed.to_owned()))
     }
 }
 

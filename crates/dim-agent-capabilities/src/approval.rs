@@ -174,6 +174,7 @@ struct Pending {
     request: ApprovalRequestData,
     cancel: CancellationToken,
     response: oneshot::Sender<Option<ApprovalOutcome>>,
+    responded: bool,
 }
 
 #[derive(Default)]
@@ -220,28 +221,24 @@ impl Approval {
             .map_err(|reason| DecideError::Invalid {
                 reason: reason.into(),
             })?;
-        {
-            let inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Err(DecideError::Closed);
-            }
-            if !inner
-                .pending
-                .iter()
-                .any(|item| item.request.approval_id == request.approval_id)
-            {
-                return Err(DecideError::Unknown);
-            }
-        }
         let (waiter, result) = oneshot::channel();
         let id = uuid::Uuid::now_v7().to_string();
         {
-            // The response is consumed only after it is published, so the
-            // waiter registered here, under the same lock, is in place first.
             let mut inner = self.inner.lock().unwrap();
             if inner.closed {
                 return Err(DecideError::Closed);
             }
+            let Some(pending_index) = inner
+                .pending
+                .iter()
+                .position(|item| item.request.approval_id == request.approval_id)
+            else {
+                return Err(DecideError::Unknown);
+            };
+            if inner.pending[pending_index].responded {
+                return Err(DecideError::Unknown);
+            }
+            inner.pending[pending_index].responded = true;
             inner.responses.insert(id.clone(), waiter);
             let committed = self.timeline.append(
                 EventDraft::from(EventKind::ApprovalRespond(ApprovalRespondData {
@@ -253,6 +250,7 @@ impl Approval {
             );
             if committed.is_err() {
                 inner.responses.remove(&id);
+                inner.pending[pending_index].responded = false;
                 return Err(DecideError::Closed);
             }
         }
@@ -374,6 +372,7 @@ impl Approval {
                     request: data.clone(),
                     cancel: cancel.clone(),
                     response,
+                    responded: false,
                 });
             } else {
                 let mut metas = self.metas.get();

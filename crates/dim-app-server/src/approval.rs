@@ -96,6 +96,7 @@ mod tests {
         ToolContent, ToolDefinition, ToolResult,
     };
     use futures_util::{SinkExt, StreamExt};
+    use rutis::host::CtxHost;
     use serde_json::{Value, json};
     use std::{
         collections::VecDeque,
@@ -167,7 +168,7 @@ mod tests {
             }
         }
 
-        async fn rpc(&mut self, method: &str, params: Value) -> Value {
+        async fn send_only(&mut self, method: &str, params: Value) -> u64 {
             self.next_id += 1;
             let id = self.next_id;
             let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -175,6 +176,10 @@ mod tests {
                 .send(Message::Text(frame.to_string().into()))
                 .await
                 .unwrap();
+            id
+        }
+
+        async fn wait_reply(&mut self, id: u64) -> Value {
             loop {
                 let message = self.read_frame().await;
                 if message.get("id") == Some(&json!(id)) {
@@ -182,6 +187,11 @@ mod tests {
                 }
                 self.notices.push_back(message);
             }
+        }
+
+        async fn rpc(&mut self, method: &str, params: Value) -> Value {
+            let id = self.send_only(method, params).await;
+            self.wait_reply(id).await
         }
 
         async fn notice(&mut self, method: &str) -> Value {
@@ -266,7 +276,6 @@ mod tests {
                     .is_some()
             );
 
-            // 1. Deny with reason: null / oversized fail cleanly without settling, then trimmed reason succeeds.
             session
                 .submit("tool:confirm {}".into(), InputMode::Queue, "main")
                 .await
@@ -348,7 +357,6 @@ mod tests {
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-            // 2. Deny with whitespace-only reason omits reason and preserves verbatim denial output.
             session
                 .submit("tool:confirm {}".into(), InputMode::Queue, "main")
                 .await
@@ -394,7 +402,6 @@ mod tests {
                 ("Tool execution denied by user".into(), Some(true))
             );
 
-            // 3. Allow ignores reason and runs the tool without denial text.
             session
                 .submit("tool:confirm {}".into(), InputMode::Queue, "main")
                 .await
@@ -446,5 +453,249 @@ mod tests {
         })
         .await
         .expect("rpc approval denial reason flow completed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn competing_approval_responses_emit_one_authoritative_reason() {
+        const GATE_INPUT: &str = "approval competing dispatch gate";
+
+        #[derive(Default)]
+        struct Gate {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        struct GatePlugin(Arc<Gate>, rutis::host::Key<dim_agent_runtime::Dispatcher>);
+        impl rutis::host::DynPlugin for GatePlugin {
+            fn name(&self) -> &str {
+                "approval-competing-gate"
+            }
+            fn injects(&self) -> Vec<rutis::host::TypeKey> {
+                vec![self.1.erase()]
+            }
+            fn apply<'a>(
+                &'a self,
+                ctx: &'a rutis::Ctx,
+            ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+                Box::pin(async move {
+                    let dispatcher = ctx.require_at(&self.1)?;
+                    let gate = self.0.clone();
+                    dispatcher.listen(
+                        ctx,
+                        "approval-competing-gate".to_owned(),
+                        vec!["input/message".to_owned()],
+                        Arc::new(move |event| {
+                            let hold = matches!(
+                                &event.kind,
+                                EventKind::InputMessage(data)
+                                    if matches!(
+                                        data.user.as_ref().map(|user| user.content.as_slice()),
+                                        Some([dim_agent_types::ContentBlock::Text { text }])
+                                            if text == GATE_INPUT
+                                    )
+                            );
+                            let gate = gate.clone();
+                            Box::pin(async move {
+                                if hold {
+                                    gate.entered.notify_one();
+                                    gate.release.notified().await;
+                                }
+                                Ok(())
+                            })
+                        }),
+                    )?;
+                    Ok(rutis::host::Effect::Done)
+                })
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(Gate::default());
+            let mut builder = AgentBuilder::new(AgentConfig::default());
+            builder.timeline_store(TimelineStoreBinding::new(Arc::new(
+                MemoryTimelineStore::default(),
+            )));
+            defaults::install(&mut builder);
+            defaults::mock_model_hosts(&mut builder);
+            defaults::tool_host(
+                &mut builder,
+                Arc::new(ConfirmTool {
+                    calls: calls.clone(),
+                }),
+            );
+            let gate_for_plugin = gate.clone();
+            builder.require_feature(
+                dim_agent_runtime::Feature::new("approval-competing-gate").branch(
+                    "approval-competing-gate",
+                    move |names| Ok(Box::new(GatePlugin(gate_for_plugin.clone(), names.key()?))),
+                ),
+            );
+            let server = serve(builder, ServerConfig::default()).await.unwrap();
+            let address = server.websocket_address.unwrap();
+            let agent = server.agent().unwrap();
+            let mut a = WsClient::connect(address).await;
+            let mut b = WsClient::connect(address).await;
+
+            let created = a
+                .rpc(
+                    "session.create",
+                    json!({
+                        "cwd": std::env::temp_dir(),
+                        "tools": ["confirm"],
+                        "permissionPolicy": {"preset": "workspace-write"}
+                    }),
+                )
+                .await;
+            let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+            let session = agent.get_session(&sid).unwrap();
+            assert!(
+                a.rpc("session.attach", json!({"sessionId": sid}))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+            assert!(
+                b.rpc("session.attach", json!({"sessionId": sid}))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+
+            session
+                .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            let request_id = a.notice("approval.request").await["params"]["requestId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                b.notice("approval.request").await["params"]["requestId"],
+                request_id
+            );
+
+            session
+                .submit(GATE_INPUT.into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            gate.entered.notified().await;
+
+            let first = a
+                .send_only(
+                    "approval.respond",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "requestId": request_id,
+                        "decision": "deny",
+                        "reason": "use pnpm instead of npm"
+                    }),
+                )
+                .await;
+            loop {
+                let committed = chain_events(&session, "main", ..)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|event| matches!(event.kind, EventKind::ApprovalRespond(_)))
+                    .count();
+                if committed >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let competing = b
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "requestId": request_id,
+                        "decision": "deny",
+                        "reason": "losing second client reason"
+                    }),
+                )
+                .await;
+            assert_eq!(competing["error"]["code"], -32602, "{competing}");
+
+            gate.release.notify_one();
+            let accepted = a.wait_reply(first).await;
+            assert!(accepted.get("result").is_some(), "{accepted}");
+
+            let resolved_b = b.notice("approval.resolved").await;
+            let expected_notice = json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": request_id,
+                "decision": "deny",
+                "reason": "use pnpm instead of npm"
+            });
+            assert_eq!(resolved_b["params"], expected_notice);
+            assert_eq!(a.notice("approval.resolved").await["params"], expected_notice);
+
+            session.idle("main").await.unwrap();
+            assert!(a.rpc("daemon.ping", json!({})).await.get("result").is_some());
+            assert!(b.rpc("daemon.ping", json!({})).await.get("result").is_some());
+            for notices in [&a.notices, &b.notices] {
+                assert!(
+                    notices
+                        .iter()
+                        .all(|notice| notice["method"] != "approval.resolved"),
+                    "rejected competing response must not emit a second approval.resolved: {notices:?}"
+                );
+            }
+
+            let history = chain_events(&session, "main", ..).await.unwrap();
+            let responds: Vec<_> = history
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    EventKind::ApprovalRespond(data) => Some(data.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(responds.len(), 1, "expected exactly one ApprovalRespond: {responds:?}");
+            assert_eq!(responds[0].approval_id, request_id);
+            assert_eq!(responds[0].decision, ApprovalDecision::Deny);
+            assert_eq!(
+                responds[0].reason.as_deref(),
+                Some("use pnpm instead of npm")
+            );
+            assert_eq!(
+                last_tool_result(&history),
+                (
+                    "Tool execution denied by user: use pnpm instead of npm".into(),
+                    Some(true)
+                )
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            let first_turn = history
+                .iter()
+                .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+                .expect("recorded turn")
+                .id
+                .clone();
+            let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
+            let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
+                .answer("later-turn", &recall_args);
+            let ToolContent::Text(recall_text) = recall.content else {
+                panic!("expected text recall content");
+            };
+            assert!(
+                recall_text.contains("denied by the user: \"use pnpm instead of npm\""),
+                "{recall_text}"
+            );
+            assert!(
+                !recall_text.contains("losing second client reason"),
+                "recall must not contain losing caller reason: {recall_text}"
+            );
+
+            session.close().await.unwrap();
+            server.shutdown();
+            server.join().await.unwrap();
+        })
+        .await
+        .expect("competing approval response flow completed");
     }
 }

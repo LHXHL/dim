@@ -551,17 +551,26 @@ async fn decisions_are_consumed_in_order_on_both_transports_and_survive_disconne
         let first = a
             .send(
                 "approval.respond",
-                json!({"sessionId":session.id(),"requestId":request_id,"decision":"deny"}),
+                json!({
+                    "sessionId": session.id(),
+                    "requestId": request_id,
+                    "decision": "deny",
+                    "reason": "use pnpm instead of npm"
+                }),
             )
             .await;
         wait_events(&session, "approval/respond", 1).await;
         let second = b
             .send(
                 "approval.respond",
-                json!({"sessionId":session.id(),"requestId":request_id,"decision":"allow"}),
+                json!({
+                    "sessionId": session.id(),
+                    "requestId": request_id,
+                    "decision": "allow"
+                }),
             )
             .await;
-        wait_events(&session, "approval/respond", 2).await;
+        assert_eq!(b.response(second).await["error"]["code"], -32602);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(
             tokio::time::timeout(Duration::from_millis(30), a.response(first))
@@ -571,10 +580,24 @@ async fn decisions_are_consumed_in_order_on_both_transports_and_survive_disconne
         );
         probe.release.notify_one();
         assert_ok(&a.response(first).await);
-        assert_eq!(b.response(second).await["error"]["code"], -32602);
         session.idle("main").await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(result_count(&session).await, 1);
+        let responds: Vec<_> = chain_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ApprovalRespond(data) => Some(data.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(responds.len(), 1);
+        assert_eq!(responds[0].decision, ApprovalDecision::Deny);
+        assert_eq!(
+            responds[0].reason.as_deref(),
+            Some("use pnpm instead of npm")
+        );
 
         *probe.decision.lock().unwrap() = Some(ApprovalDecision::Allow);
         let request_id = request(&mut a, &session).await;
@@ -588,7 +611,7 @@ async fn decisions_are_consumed_in_order_on_both_transports_and_survive_disconne
             json!({"sessionId":session.id(),"requestId":request_id,"decision":"deny"}),
         )
         .await;
-        wait_events(&session, "approval/respond", 3).await;
+        wait_events(&session, "approval/respond", 2).await;
         drop(a);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         probe.release.notify_one();
@@ -663,30 +686,52 @@ async fn another_client_learns_each_committed_response_on_both_transports() {
         let first = a
             .send(
                 "approval.respond",
-                json!({"sessionId":session.id(),"branchId":"main","requestId":request_id,"decision":"deny"}),
+                json!({
+                    "sessionId": session.id(),
+                    "branchId": "main",
+                    "requestId": request_id,
+                    "decision": "deny",
+                    "reason": "keep local"
+                }),
             )
             .await;
         wait_events(&session, "approval/respond", 2).await;
         let second = b
             .send(
                 "approval.respond",
-                json!({"sessionId":session.id(),"branchId":"main","requestId":request_id,"decision":"allow"}),
+                json!({
+                    "sessionId": session.id(),
+                    "branchId": "main",
+                    "requestId": request_id,
+                    "decision": "deny",
+                    "reason": "losing reason"
+                }),
             )
             .await;
-        wait_events(&session, "approval/respond", 3).await;
+        assert_eq!(b.response(second).await["error"]["code"], -32602);
         probe.release.notify_one();
         assert_ok(&a.response(first).await);
-        assert_eq!(b.response(second).await["error"]["code"], -32602);
-        let decisions = [
-            b.notice("approval.resolved").await,
-            b.notice("approval.resolved").await,
-        ]
-        .map(|notice| {
-            assert_eq!(notice["params"]["requestId"], request_id);
-            notice["params"]["decision"].clone()
-        });
-        assert_eq!(decisions, [json!("deny"), json!("allow")]);
+        let resolved = b.notice("approval.resolved").await;
+        assert_eq!(
+            resolved["params"],
+            json!({
+                "sessionId": session.id(),
+                "branchId": "main",
+                "requestId": request_id,
+                "decision": "deny",
+                "reason": "keep local"
+            })
+        );
+        assert_eq!(a.notice("approval.resolved").await, resolved);
         session.idle("main").await.unwrap();
+        settle_notices(&mut b).await;
+        assert!(
+            b.notices
+                .iter()
+                .all(|notice| notice["method"] != "approval.resolved"),
+            "competing rejected response must not publish a second approval.resolved: {:?}",
+            b.notices
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(b.notices.iter().all(|notice| {
             notice["method"] != "session.event" || notice["params"]["event"]["type"] != "approval"

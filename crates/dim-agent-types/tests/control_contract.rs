@@ -379,10 +379,12 @@ fn approval_respond_reason_normalization_and_backward_compatibility() {
     let too_long = "x".repeat(ApprovalRespondData::MAX_REASON_BYTES + 1);
     assert!(
         ApprovalRespondData::normalize_reason(ApprovalDecision::Deny, Some(too_long.clone()))
-            .is_err()
+            .is_err(),
+        "a denial reason exceeding MAX_REASON_BYTES must be rejected"
     );
     assert!(
-        ApprovalRespondData::normalize_reason(ApprovalDecision::Allow, Some(too_long)).is_err()
+        ApprovalRespondData::normalize_reason(ApprovalDecision::Allow, Some(too_long)).is_err(),
+        "the 2 KiB limit applies before allow discards the reason"
     );
     assert_eq!(
         ApprovalRespondData::normalize_reason(ApprovalDecision::Allow, Some("looks good".into())),

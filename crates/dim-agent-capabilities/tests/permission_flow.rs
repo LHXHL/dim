@@ -3516,7 +3516,6 @@ async fn approval_denial_reason_persists_and_reaches_model_tool_result() {
                 .unwrap()
         };
 
-        // 1. Deny with reason (trimmed) persists on Timeline and flows into model-visible ToolResult.
         submit_exec(&session, "npm install").await;
         let id = approval_request(&session, "npm install").await;
         let oversized = "x".repeat(ApprovalRespondData::MAX_REASON_BYTES + 1);
@@ -3557,7 +3556,6 @@ async fn approval_denial_reason_persists_and_reaches_model_tool_result() {
         );
         assert_eq!(tools.calls.load(Ordering::SeqCst), 0);
 
-        // 2. Deny without reason preserves existing output verbatim and omits reason from JSON.
         submit_exec(&session, "rm -rf build").await;
         let id = approval_request(&session, "rm -rf build").await;
         approval
@@ -3582,7 +3580,6 @@ async fn approval_denial_reason_persists_and_reaches_model_tool_result() {
             "Tool result: Tool execution denied by user"
         );
 
-        // 3. Deny with whitespace-only reason normalizes to None and preserves output verbatim.
         submit_exec(&session, "git reset --hard").await;
         let id = approval_request(&session, "git reset --hard").await;
         approval
@@ -3600,7 +3597,6 @@ async fn approval_denial_reason_persists_and_reaches_model_tool_result() {
             "Tool execution denied by user"
         );
 
-        // 4. Allow with reason ignores/clears reason and runs tool without denial text.
         submit_exec(&session, "pnpm test").await;
         let id = approval_request(&session, "pnpm test").await;
         approval

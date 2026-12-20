@@ -3338,3 +3338,72 @@ async fn a_child_branch_pages_through_its_inherited_prefix() {
     .await
     .expect("the child branch pages flow");
 }
+
+#[test]
+fn approval_denial_reason_keeps_first_authoritative_response_in_recall() {
+    let mut recorded = Recorded::new();
+    recorded.at(14, 3);
+    let input = recorded.push(input_message("go"));
+    let turn = recorded.push(turn_start("t1"));
+    recorded.push(consumed(&input));
+
+    recorded.at(14, 4);
+    recorded.push(model_start("t1", "r1"));
+    let denied = recorded.push(call_start("t1", "r1", "c1", "shell"));
+    recorded.push(call_input(
+        "t1",
+        "r1",
+        "c1",
+        "shell",
+        json!({"command": "npm install"}),
+    ));
+    recorded.push(EventKind::ApprovalRequest(ApprovalRequestData {
+        approval_id: "a1".into(),
+        source: BranchSource::Tool {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            call_id: "c1".into(),
+        },
+        call: ApprovalCallData {
+            name: "shell".into(),
+            input: JsonObject::new(),
+        },
+        reason: "starts a process".into(),
+        env: None,
+    }));
+    recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
+        approval_id: "a1".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("use pnpm instead of npm".into()),
+    }));
+    recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
+        approval_id: "a1".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("losing duplicate reason".into()),
+    }));
+    recorded.push(model_end("t1", "r1", output_tool_use()));
+    recorded.push(results(
+        "t1",
+        "r1",
+        Some("dispatch"),
+        &[(
+            "c1",
+            "Tool execution denied by user: use pnpm instead of npm",
+            true,
+        )],
+    ));
+    recorded.push(turn_ends("t1", completed_turn()));
+
+    let (page, error) = recorded.answer("t9", json!({"open": turn}));
+    assert!(!error, "{page}");
+    assert!(
+        page.contains(&format!(
+            "14:04 {denied} you called shell command=\"npm install\" → denied by the user: \"use pnpm instead of npm\""
+        )),
+        "{page}"
+    );
+    assert!(
+        !page.contains("losing duplicate reason"),
+        "a trailing duplicate response must never overwrite the accepted denial reason: {page}"
+    );
+}

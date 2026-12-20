@@ -571,7 +571,7 @@ impl<'a> Narrative<'a> {
         let mut inputs: HashMap<&'a str, (usize, &'a InputMessageData)> = HashMap::new();
         let mut replies: HashMap<&'a str, usize> = HashMap::new();
         let mut calls: HashMap<(&'a str, &'a str), usize> = HashMap::new();
-        let mut approvals: HashMap<&'a str, usize> = HashMap::new();
+        let mut approvals: HashMap<&'a str, (usize, bool)> = HashMap::new();
         let mut tasks: HashMap<&'a str, usize> = HashMap::new();
         let mut collaborations: HashMap<&'a str, usize> = HashMap::new();
         let mut summary = None;
@@ -728,29 +728,35 @@ impl<'a> Narrative<'a> {
                         && let Some(position) =
                             calls.get(&(request_id.as_str(), call_id.as_str())).copied()
                     {
-                        approvals.insert(data.approval_id.as_str(), position);
+                        approvals.insert(data.approval_id.as_str(), (position, false));
                         joined = true;
                     }
                 }
                 EventKind::ApprovalRespond(data) => {
-                    if let Some(position) = approvals.get(data.approval_id.as_str()).copied() {
-                        if let Some(call) = call_at(&mut things, position) {
-                            call.approval = match data.decision {
-                                ApprovalDecision::Deny => Some(Approval::Denied(
-                                    data.reason
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|reason| !reason.is_empty())
-                                        .map(str::to_owned),
-                                )),
-                                ApprovalDecision::Allow => None,
-                            };
+                    if let Some((position, responded)) =
+                        approvals.get_mut(data.approval_id.as_str())
+                    {
+                        if !*responded {
+                            *responded = true;
+                            let position = *position;
+                            if let Some(call) = call_at(&mut things, position) {
+                                call.approval = match data.decision {
+                                    ApprovalDecision::Deny => Some(Approval::Denied(
+                                        data.reason
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|reason| !reason.is_empty())
+                                            .map(str::to_owned),
+                                    )),
+                                    ApprovalDecision::Allow => None,
+                                };
+                            }
                         }
                         joined = true;
                     }
                 }
                 EventKind::ApprovalCancelled(data) => {
-                    if let Some(position) = approvals.get(data.approval_id.as_str()).copied() {
+                    if let Some((position, _)) = approvals.remove(data.approval_id.as_str()) {
                         if let Some(call) = call_at(&mut things, position) {
                             call.approval = Some(Approval::Cancelled(data.reason.clone()));
                         }
