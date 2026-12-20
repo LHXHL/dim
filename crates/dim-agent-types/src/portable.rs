@@ -335,7 +335,10 @@ fn is_forbidden_authority_extension(ext: &ExtensionEvent) -> bool {
 }
 
 fn is_runtime_recovery_extension(ext: &ExtensionEvent) -> bool {
-    matches!(ext.domain(), "prompt-state" | "context-usage")
+    matches!(
+        ext.domain(),
+        "prompt-state" | "context-usage" | "external_agent"
+    )
 }
 
 fn sanitize_event_payload(
@@ -2022,4 +2025,110 @@ pub fn portable_provenance_event(
         });
     }
     Ok(provenance_event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InputMessageData, InputMode};
+
+    #[test]
+    fn export_excludes_and_import_rejects_external_agent_cursor_recovery_state() {
+        let cursor = ExtensionEvent::new(
+            "external_agent",
+            "cursor",
+            json!({
+                "dimSessionId": "src-session",
+                "dimBranchId": "main",
+                "externalSessionId": "ext-sess-1",
+                "resumeToken": "opaque-tok-1"
+            }),
+        )
+        .unwrap();
+        let raw = vec![
+            (
+                ROOT_BRANCH_ID.to_owned(),
+                AgentEvent {
+                    id: "in-1".into(),
+                    sequence: 1,
+                    create_at: 1_700_000_000_001,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::InputMessage(InputMessageData::text(
+                        "hello",
+                        Some(InputMode::Append),
+                    )),
+                },
+            ),
+            (
+                ROOT_BRANCH_ID.to_owned(),
+                AgentEvent {
+                    id: "cur-1".into(),
+                    sequence: 2,
+                    create_at: 1_700_000_000_002,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::Extension(cursor.clone()),
+                },
+            ),
+            (
+                ROOT_BRANCH_ID.to_owned(),
+                AgentEvent {
+                    id: "in-2".into(),
+                    sequence: 3,
+                    create_at: 1_700_000_000_003,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::InputMessage(InputMessageData::text(
+                        "world",
+                        Some(InputMode::Append),
+                    )),
+                },
+            ),
+        ];
+
+        let sanitized = sanitize_portable_chain(&raw);
+        assert_eq!(sanitized.len(), 2);
+        assert_eq!(sanitized[0].id, "in-1");
+        assert_eq!(sanitized[0].sequence, 1);
+        assert_eq!(sanitized[1].id, "in-2");
+        assert_eq!(sanitized[1].sequence, 2);
+        assert!(
+            sanitized
+                .iter()
+                .all(|ev| ev.kind.key() != "external_agent/cursor")
+        );
+
+        let clean_archive = PortableSessionArchive {
+            format_version: PORTABLE_ARCHIVE_VERSION,
+            title: None,
+            source_session_id: Some("src-session".into()),
+            source_branch_id: Some(ROOT_BRANCH_ID.to_owned()),
+            cut_seq: Some(3),
+            exported_at_ms: Some(1_700_000_000_010),
+            events: sanitized,
+        };
+        validate_portable_archive(&clean_archive).unwrap();
+
+        let poisoned_archive = PortableSessionArchive {
+            format_version: PORTABLE_ARCHIVE_VERSION,
+            title: None,
+            source_session_id: None,
+            source_branch_id: None,
+            cut_seq: None,
+            exported_at_ms: None,
+            events: vec![AgentEvent {
+                id: "cur-injected".into(),
+                sequence: 1,
+                create_at: 1_700_000_000_001,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::Extension(cursor),
+            }],
+        };
+        assert!(matches!(
+            validate_portable_archive(&poisoned_archive),
+            Err(PortableArchiveError::ForbiddenRuntimeState { index: 0, .. })
+        ));
+    }
 }

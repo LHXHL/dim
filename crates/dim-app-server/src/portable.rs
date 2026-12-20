@@ -707,6 +707,18 @@ pub(crate) async fn rpc_import(
             None => agent_unknown(),
         }
     })?;
+    if let Some(driver) = &host.driver
+        && !driver.prior_history
+    {
+        return Err(RpcError::app(
+            -32000,
+            "unsupported",
+            format!(
+                "External agent driver `{}` does not support importing with prior history",
+                driver.driver_id
+            ),
+        ));
+    }
     let origin = match params.origin {
         None | Some(SessionOrigin::Client) => SessionOrigin::Client,
         Some(SessionOrigin::Acp) => SessionOrigin::Acp,
@@ -772,15 +784,33 @@ pub(crate) async fn rpc_import(
         }
     }
 
-    rpc.session_model(
-        &mut config,
-        &host.profile,
-        params.model.clone(),
-        ModelPreferenceUpdate::default(),
-        None,
-        scope,
-    )
-    .await?;
+    if let Some(driver) = host.driver.as_ref() {
+        config.model = dim_agent_types::ModelSelection {
+            provider_id: params
+                .model
+                .as_ref()
+                .and_then(|model| model.provider.clone())
+                .unwrap_or_else(|| driver.driver_id.clone()),
+            model_id: params
+                .model
+                .as_ref()
+                .and_then(|model| model.model_id.clone())
+                .unwrap_or_default(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        };
+    } else {
+        rpc.session_model(
+            &mut config,
+            &host.profile,
+            params.model.clone(),
+            ModelPreferenceUpdate::default(),
+            None,
+            scope,
+        )
+        .await?;
+    }
 
     let mut records: Vec<StoredEvent> = Vec::with_capacity(params.archive.events.len() + 3);
     for event in &params.archive.events {

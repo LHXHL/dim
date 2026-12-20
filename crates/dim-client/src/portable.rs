@@ -236,37 +236,23 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn client_wrappers_send_session_export_and_import_rpcs() {
-        use std::collections::VecDeque;
-        use std::path::PathBuf;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (read, write) = tokio::io::split(client_io);
-        let mut client = Client {
-            config: crate::ConnectionConfig {
-                endpoint: PathBuf::from("/tmp/test.sock"),
-                server: crate::Server {
-                    program: PathBuf::from("dim"),
-                    embedded: true,
-                },
+        let mut client = Client::from_io(
+            read,
+            write,
+            crate::HandshakeConfig {
                 profile: None,
                 client_kind: "other",
                 client_name: "dim-client-test",
                 protocol_version: 4,
             },
-            read: BufReader::new(Box::new(read)),
-            write: Box::new(write),
-            next_id: 0,
-            frame: Vec::new(),
-            notices: VecDeque::new(),
-            features: vec!["session.export".into(), "session.import".into()],
-            instance_id: "inst-1".into(),
-            server_version: "0.1.0".into(),
-            build_id: None,
-        };
+        );
+        client.features = vec!["session.export".into(), "session.import".into()];
 
         let server = tokio::spawn(async move {
             let (s_read, mut s_write) = tokio::io::split(server_io);
