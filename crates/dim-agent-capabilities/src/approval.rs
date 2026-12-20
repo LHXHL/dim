@@ -369,6 +369,7 @@ impl Approval {
                     request: data.clone(),
                     cancel: cancel.clone(),
                     response,
+                    responded: false,
                 });
             } else {
                 let mut metas = self.metas.get();
@@ -428,16 +429,25 @@ impl Approval {
             Ok(None) => Err(AdmitError::Cancelled {
                 reason: CANCELLED.into(),
             }),
-            Ok(Some(ApprovalDecision::Deny)) => Err(AdmitError::Denied {
-                reason: "Tool execution denied by user".into(),
+            Ok(Some(ApprovalOutcome {
+                decision: ApprovalDecision::Deny,
+                reason,
+            })) => Err(AdmitError::Denied {
+                reason: denied_by_user_message(reason.as_deref()),
             }),
-            Ok(Some(ApprovalDecision::Allow)) if cancel.is_cancelled() => {
+            Ok(Some(ApprovalOutcome {
+                decision: ApprovalDecision::Allow,
+                ..
+            })) if cancel.is_cancelled() => {
                 self.cancelled(approval_id, CANCELLED);
                 Err(AdmitError::Cancelled {
                     reason: CANCELLED.into(),
                 })
             }
-            Ok(Some(ApprovalDecision::Allow)) => Ok(()),
+            Ok(Some(ApprovalOutcome {
+                decision: ApprovalDecision::Allow,
+                ..
+            })) => Ok(()),
         }
     }
 
