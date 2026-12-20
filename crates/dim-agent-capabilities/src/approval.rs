@@ -7,18 +7,18 @@ use crate::{
 };
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue, StateCell, Timeline,
-    TimelineQuery, TimelineQueryScope,
+    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, StateCell,
+    Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
     ApprovalRespondData, ApprovalToolMeta, BranchSource, EventDraft, EventKind, McpToolOrigin,
-    McpToolOwner, McpToolSource, PendingRequestSummary, PermissionRisk,
+    McpToolOwner, McpToolSource, PendingRequestSummary, PermissionRisk, TimelinePosition,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     sync::{Arc, Mutex},
 };
@@ -593,6 +593,7 @@ impl Approval {
     }
     async fn rebuild(&self) -> dim_agent_runtime::Result<u64> {
         let through = self.timeline.committed();
+        let mut cancelled_ids = HashSet::new();
         let mut request = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: None,
@@ -665,6 +666,7 @@ impl Approval {
                         "an approval request has no approval identity",
                     ));
                 };
+                cancelled_ids.insert(approval_id.clone());
                 self.timeline.append(
                     EventKind::ApprovalCancelled(ApprovalCancelledData {
                         approval_id,
@@ -682,7 +684,277 @@ impl Approval {
                 .expect("identity queries are paged")
                 .after = Some(next);
         }
+        for approval_id in self
+            .unsettled_open_tool_approvals(through, &cancelled_ids)
+            .await?
+        {
+            self.timeline.append(
+                EventKind::ApprovalCancelled(ApprovalCancelledData {
+                    approval_id,
+                    reason: "Approval cancelled: execution did not survive recovery".into(),
+                })
+                .into(),
+            )?;
+        }
         Ok(through)
+    }
+    async fn unsettled_open_tool_approvals(
+        &self,
+        through: u64,
+        already_cancelled: &HashSet<String>,
+    ) -> dim_agent_runtime::Result<Vec<String>> {
+        let mut batches = TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: Some(through),
+            include_publishing: true,
+            query: QuerySpec {
+                filter: Some(QueryFilter::And {
+                    conditions: vec![
+                        QueryFilter::Compare {
+                            left: QueryOperand::Field {
+                                path: "kind".into(),
+                            },
+                            comparison: QueryComparison::Eq,
+                            right: QueryOperand::Value {
+                                value: "step/tool-call".into(),
+                            },
+                        },
+                        QueryFilter::Not {
+                            condition: Box::new(QueryFilter::Exists {
+                                condition: Box::new(QueryFilter::And {
+                                    conditions: vec![
+                                        QueryFilter::Compare {
+                                            left: QueryOperand::Field {
+                                                path: "kind".into(),
+                                            },
+                                            comparison: QueryComparison::Eq,
+                                            right: QueryOperand::Value {
+                                                value: "step/tool-result".into(),
+                                            },
+                                        },
+                                        QueryFilter::Compare {
+                                            left: QueryOperand::Field {
+                                                path: "data.call_event_id".into(),
+                                            },
+                                            comparison: QueryComparison::Eq,
+                                            right: QueryOperand::Outer { path: "id".into() },
+                                        },
+                                    ],
+                                }),
+                            }),
+                        },
+                    ],
+                }),
+                select: QuerySelect::Fields {
+                    fields: vec![
+                        "position.sequence".into(),
+                        "data.request_id".into(),
+                        "data.calls[].id".into(),
+                    ],
+                },
+                group_by: Vec::new(),
+                pick: None,
+                order_by: Vec::new(),
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::new(256).expect("a page contains operations"),
+                after: None,
+            }),
+        };
+        let mut open_calls: HashSet<(String, String)> = HashSet::new();
+        let mut min_seq: Option<u64> = None;
+        loop {
+            let reply = self.timeline.query(batches.clone()).await?;
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("open tool batch query selects fields")
+            };
+            for row in rows {
+                let Ok(
+                    [
+                        QueryValue::Value { value: sequence },
+                        QueryValue::Value {
+                            value: serde_json::Value::String(request_id),
+                        },
+                        QueryValue::Elements { values: calls },
+                    ],
+                ) = <[_; 3]>::try_from(row.values)
+                else {
+                    return Err(AgentError::fault(
+                        "Approval",
+                        "an open tool batch has invalid operation identities",
+                    ));
+                };
+                let Some(sequence) = sequence.as_u64() else {
+                    return Err(AgentError::fault(
+                        "Approval",
+                        "an open tool batch has an invalid sequence",
+                    ));
+                };
+                min_seq = Some(min_seq.map_or(sequence, |current| current.min(sequence)));
+                for call in calls {
+                    let QueryValue::Value {
+                        value: serde_json::Value::String(call_id),
+                    } = call
+                    else {
+                        return Err(AgentError::fault(
+                            "Approval",
+                            "an open tool call has no identity",
+                        ));
+                    };
+                    open_calls.insert((request_id.clone(), call_id));
+                }
+            }
+            let Some(next) = reply.next else {
+                break;
+            };
+            batches
+                .page
+                .as_mut()
+                .expect("open tool batch queries are paged")
+                .after = Some(next);
+        }
+        let Some(min_seq) = min_seq else {
+            return Ok(Vec::new());
+        };
+        let boundary = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: Some(min_seq),
+                include_publishing: true,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        values: vec!["turn/start".into(), "turn/end".into()],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["position.sequence".into()],
+                    },
+                    group_by: Vec::new(),
+                    pick: Some(QueryPick::Last),
+                    order_by: Vec::new(),
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = boundary.result else {
+            unreachable!("turn boundary query selects sequence")
+        };
+        let from = match rows.into_iter().next() {
+            Some(row) => {
+                let Some(QueryValue::Value { value }) = row.values.into_iter().next() else {
+                    return Err(AgentError::fault(
+                        "Approval",
+                        "a turn boundary has no sequence",
+                    ));
+                };
+                let Some(sequence) = value.as_u64() else {
+                    return Err(AgentError::fault(
+                        "Approval",
+                        "a turn boundary has an invalid sequence",
+                    ));
+                };
+                Some(TimelinePosition {
+                    branch_id: self.branch_id.clone(),
+                    sequence,
+                })
+            }
+            None => None,
+        };
+        let mut events = TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from,
+            through: Some(through),
+            include_publishing: true,
+            query: QuerySpec {
+                filter: Some(QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "kind".into(),
+                    },
+                    values: vec![
+                        "turn/start".into(),
+                        "turn/end".into(),
+                        "stop/interrupt".into(),
+                        "approval/request".into(),
+                        "approval/respond".into(),
+                        "approval/cancelled".into(),
+                    ],
+                }),
+                select: QuerySelect::Events,
+                group_by: Vec::new(),
+                pick: None,
+                order_by: Vec::new(),
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::new(256).expect("a page contains events"),
+                after: None,
+            }),
+        };
+        let mut turn_interrupted = false;
+        let mut pending_order = Vec::new();
+        let mut pending = HashSet::new();
+        let mut responded = HashSet::new();
+        loop {
+            let reply = self.timeline.query(events.clone()).await?;
+            let QueryOutput::Events { events: rows } = reply.result else {
+                unreachable!("open approval scan selects events")
+            };
+            for row in rows {
+                match &row.event.kind {
+                    EventKind::TurnStart(_) | EventKind::TurnEnd(_) => {
+                        turn_interrupted = false;
+                    }
+                    EventKind::StopInterrupt(_) => {
+                        turn_interrupted = true;
+                    }
+                    EventKind::ApprovalRequest(data) => {
+                        if let BranchSource::Tool {
+                            request_id,
+                            call_id,
+                            ..
+                        } = &data.source
+                            && open_calls.contains(&(request_id.clone(), call_id.clone()))
+                            && !already_cancelled.contains(&data.approval_id)
+                            && pending.insert(data.approval_id.clone())
+                        {
+                            pending_order.push(data.approval_id.clone());
+                        }
+                    }
+                    EventKind::ApprovalRespond(data) => {
+                        if pending.contains(&data.approval_id)
+                            && responded.insert(data.approval_id.clone())
+                            && data.decision == ApprovalDecision::Allow
+                            && !turn_interrupted
+                        {
+                            pending.remove(&data.approval_id);
+                        }
+                    }
+                    EventKind::ApprovalCancelled(data) => {
+                        pending.remove(&data.approval_id);
+                    }
+                    _ => {}
+                }
+            }
+            let Some(next) = reply.next else {
+                break;
+            };
+            events
+                .page
+                .as_mut()
+                .expect("open approval scan is paged")
+                .after = Some(next);
+        }
+        Ok(pending_order
+            .into_iter()
+            .filter(|approval_id| pending.contains(approval_id))
+            .collect())
     }
     fn consume(&self, event: &AgentEvent) {
         let EventKind::ApprovalRespond(data) = &event.kind else {

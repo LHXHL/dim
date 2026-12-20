@@ -1416,4 +1416,446 @@ mod tests {
         .await
         .expect("caller-cancelled approval response flow completed");
     }
+
+    #[tokio::test]
+    async fn recovered_stopped_snapshot_excludes_rejected_reason_and_keeps_accepted_denial() {
+        const GATE_INPUT: &str = "approval recovery snapshot gate";
+
+        #[derive(Default)]
+        struct Gate {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        struct GatePlugin(Arc<Gate>, rutis::host::Key<dim_agent_runtime::Dispatcher>);
+        impl rutis::host::DynPlugin for GatePlugin {
+            fn name(&self) -> &str {
+                "approval-recovery-gate"
+            }
+            fn injects(&self) -> Vec<rutis::host::TypeKey> {
+                vec![self.1.erase()]
+            }
+            fn apply<'a>(
+                &'a self,
+                ctx: &'a rutis::Ctx,
+            ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+                Box::pin(async move {
+                    let dispatcher = ctx.require_at(&self.1)?;
+                    let gate = self.0.clone();
+                    dispatcher.listen(
+                        ctx,
+                        "approval-recovery-gate".to_owned(),
+                        vec!["input/message".to_owned()],
+                        Arc::new(move |event| {
+                            let hold = matches!(
+                                &event.kind,
+                                EventKind::InputMessage(data)
+                                    if matches!(
+                                        data.user.as_ref().map(|user| user.content.as_slice()),
+                                        Some([dim_agent_types::ContentBlock::Text { text }])
+                                            if text == GATE_INPUT
+                                    )
+                            );
+                            let gate = gate.clone();
+                            Box::pin(async move {
+                                if hold {
+                                    gate.entered.notify_one();
+                                    gate.release.notified().await;
+                                }
+                                Ok(())
+                            })
+                        }),
+                    )?;
+                    Ok(rutis::host::Effect::Done)
+                })
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let dir = tempfile::tempdir().unwrap();
+            let live_path = dir.path().join("live.db");
+            let snapshot_path = dir.path().join("snapshot.db");
+
+            let live_calls = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(Gate::default());
+            let live_db = crate::storage::SqliteStorage::open(live_path.clone()).unwrap();
+            let live_store = crate::storage::SqliteTimelineStore::new(live_db.clone());
+            let mut builder = AgentBuilder::new(AgentConfig::default());
+            builder.timeline_store(TimelineStoreBinding::new(live_store.clone()));
+            defaults::install(&mut builder);
+            defaults::mock_model_hosts(&mut builder);
+            defaults::tool_host(
+                &mut builder,
+                Arc::new(ConfirmTool {
+                    calls: live_calls.clone(),
+                }),
+            );
+            let gate_for_plugin = gate.clone();
+            builder.require_feature(
+                dim_agent_runtime::Feature::new("approval-recovery-gate")
+                    .branch("approval-recovery-gate", move |names| {
+                        Ok(Box::new(GatePlugin(gate_for_plugin.clone(), names.key()?)))
+                    }),
+            );
+            let live_server = serve(builder, ServerConfig::default()).await.unwrap();
+            let live_addr = live_server.websocket_address.unwrap();
+            let live_agent = live_server.agent().unwrap();
+            let mut client = WsClient::connect(live_addr).await;
+            let mut stop_client = WsClient::connect(live_addr).await;
+
+            let created = client
+                .rpc(
+                    "session.create",
+                    json!({
+                        "cwd": dir.path(),
+                        "tools": ["confirm"],
+                        "permissionPolicy": {"preset": "workspace-write"}
+                    }),
+                )
+                .await;
+            let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+            let live_session = live_agent.get_session(&sid).unwrap();
+            assert!(
+                client
+                    .rpc("session.attach", json!({"sessionId": sid}))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+
+            live_session
+                .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            let request_id = client.notice("approval.request").await["params"]["requestId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            live_session
+                .submit(GATE_INPUT.into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            gate.entered.notified().await;
+
+            let stop_id = stop_client
+                .send_only("session.stop", json!({"sessionId": sid}))
+                .await;
+            let mut dispatch = live_session.dispatch_watch("main").unwrap();
+            loop {
+                let events = chain_events(&live_session, "main", ..).await.unwrap();
+                if events
+                    .iter()
+                    .any(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
+                {
+                    break;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(50), dispatch.changed()).await;
+            }
+
+            let respond_id = client
+                .send_only(
+                    "approval.respond",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "requestId": request_id,
+                        "decision": "deny",
+                        "reason": "rejected before crash recovery"
+                    }),
+                )
+                .await;
+            let durable_seq = loop {
+                let events = chain_events(&live_session, "main", ..).await.unwrap();
+                if let Some(respond) = events
+                    .iter()
+                    .find(|event| matches!(event.kind, EventKind::ApprovalRespond(_)))
+                {
+                    break respond.sequence;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(50), dispatch.changed()).await;
+            };
+            let key = dim_agent_runtime::TimelineKey {
+                session_id: sid.clone(),
+                branch_id: "main".into(),
+            };
+            while dim_agent_runtime::TimelineStore::head(live_store.as_ref(), &key)
+                .await
+                .unwrap()
+                < durable_seq
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            let pre_snapshot = chain_events(&live_session, "main", ..).await.unwrap();
+            assert!(
+                pre_snapshot
+                    .iter()
+                    .all(|event| !matches!(event.kind, EventKind::ApprovalCancelled(_))),
+                "snapshot must be captured before dispatch cancels the approval"
+            );
+            assert!(
+                pre_snapshot
+                    .iter()
+                    .all(|event| !matches!(event.kind, EventKind::ToolResult(_))),
+                "snapshot must be captured before dispatch settles tool results"
+            );
+
+            {
+                let conn = rusqlite::Connection::open(&live_path).unwrap();
+                conn.execute("VACUUM INTO ?1", [snapshot_path.to_str().unwrap()])
+                    .unwrap();
+            }
+
+            gate.release.notify_one();
+            let respond_reply = client.wait_reply(respond_id).await;
+            assert_eq!(respond_reply["error"]["code"], -32602, "{respond_reply}");
+            assert!(
+                stop_client
+                    .wait_reply(stop_id)
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+            assert_eq!(
+                client.notice("approval.cancelled").await["params"]["requestId"],
+                request_id
+            );
+            live_session.idle("main").await.unwrap();
+            assert_eq!(live_calls.load(Ordering::SeqCst), 0);
+
+            live_session
+                .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            let accepted_id = client.notice("approval.request").await["params"]["requestId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let accepted = client
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "requestId": accepted_id,
+                        "decision": "deny",
+                        "reason": "accepted denial survives reopen"
+                    }),
+                )
+                .await;
+            assert!(accepted.get("result").is_some(), "{accepted}");
+            assert_eq!(
+                client.notice("approval.resolved").await["params"],
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "requestId": accepted_id,
+                    "decision": "deny",
+                    "reason": "accepted denial survives reopen"
+                })
+            );
+            live_session.idle("main").await.unwrap();
+            assert_eq!(live_calls.load(Ordering::SeqCst), 0);
+            live_session.close().await.unwrap();
+            live_server.shutdown();
+            live_server.join().await.unwrap();
+            live_store.close().await.unwrap();
+            live_db.close().await.unwrap();
+
+            let restored_calls = Arc::new(AtomicUsize::new(0));
+            let snapshot_db = crate::storage::SqliteStorage::open(snapshot_path.clone()).unwrap();
+            let snapshot_store = crate::storage::SqliteTimelineStore::new(snapshot_db.clone());
+            let mut restored_builder = AgentBuilder::new(AgentConfig::default());
+            restored_builder.timeline_store(TimelineStoreBinding::new(snapshot_store.clone()));
+            defaults::install(&mut restored_builder);
+            defaults::mock_model_hosts(&mut restored_builder);
+            defaults::tool_host(
+                &mut restored_builder,
+                Arc::new(ConfirmTool {
+                    calls: restored_calls.clone(),
+                }),
+            );
+            let restored_server = serve(restored_builder, ServerConfig::default())
+                .await
+                .unwrap();
+            let restored_agent = restored_server.agent().unwrap();
+            let restored_session = restored_agent
+                .restore_session(sid.clone(), Default::default())
+                .await
+                .unwrap();
+            restored_session.idle("main").await.unwrap();
+            assert_eq!(restored_calls.load(Ordering::SeqCst), 0);
+
+            let restored_history = chain_events(&restored_session, "main", ..).await.unwrap();
+            let cancelled: Vec<_> = restored_history
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    EventKind::ApprovalCancelled(data) if data.approval_id == request_id => {
+                        Some(data.clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                cancelled.len(),
+                1,
+                "recovery must cancel the unsettled stopped approval: {restored_history:?}"
+            );
+            let first_turn = restored_history
+                .iter()
+                .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+                .expect("recovered turn")
+                .id
+                .clone();
+            let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
+            let recall =
+                dim_agent_capabilities::narrative::testing::Narrative::new(&restored_history)
+                    .answer("later-turn", &recall_args);
+            let ToolContent::Text(recall_text) = recall.content else {
+                panic!("expected text recall content");
+            };
+            assert!(
+                !recall_text.contains("rejected before crash recovery"),
+                "recovered recall must omit rejected reason: {recall_text}"
+            );
+            assert!(
+                recall_text.contains("approval cancelled:"),
+                "recovered recall must report cancellation: {recall_text}"
+            );
+
+            restored_session.close().await.unwrap();
+            restored_server.shutdown();
+            restored_server.join().await.unwrap();
+            snapshot_store.close().await.unwrap();
+            snapshot_db.close().await.unwrap();
+
+            let snapshot_reopen_calls = Arc::new(AtomicUsize::new(0));
+            let snapshot_reopen_db = crate::storage::SqliteStorage::open(snapshot_path).unwrap();
+            let snapshot_reopen_store =
+                crate::storage::SqliteTimelineStore::new(snapshot_reopen_db.clone());
+            let mut snapshot_reopen_builder = AgentBuilder::new(AgentConfig::default());
+            snapshot_reopen_builder
+                .timeline_store(TimelineStoreBinding::new(snapshot_reopen_store.clone()));
+            defaults::install(&mut snapshot_reopen_builder);
+            defaults::mock_model_hosts(&mut snapshot_reopen_builder);
+            defaults::tool_host(
+                &mut snapshot_reopen_builder,
+                Arc::new(ConfirmTool {
+                    calls: snapshot_reopen_calls.clone(),
+                }),
+            );
+            let snapshot_reopen_server = serve(snapshot_reopen_builder, ServerConfig::default())
+                .await
+                .unwrap();
+            let snapshot_reopen_session = snapshot_reopen_server
+                .agent()
+                .unwrap()
+                .restore_session(sid.clone(), Default::default())
+                .await
+                .unwrap();
+            snapshot_reopen_session.idle("main").await.unwrap();
+            assert_eq!(snapshot_reopen_calls.load(Ordering::SeqCst), 0);
+            let snapshot_reopen_history = chain_events(&snapshot_reopen_session, "main", ..)
+                .await
+                .unwrap();
+            assert_eq!(
+                snapshot_reopen_history
+                    .iter()
+                    .filter(|event| matches!(
+                        &event.kind,
+                        EventKind::ApprovalCancelled(data) if data.approval_id == request_id
+                    ))
+                    .count(),
+                1,
+                "reopening an already-recovered store must remain idempotent"
+            );
+            snapshot_reopen_session.close().await.unwrap();
+            snapshot_reopen_server.shutdown();
+            snapshot_reopen_server.join().await.unwrap();
+            snapshot_reopen_store.close().await.unwrap();
+            snapshot_reopen_db.close().await.unwrap();
+
+            let reopened_calls = Arc::new(AtomicUsize::new(0));
+            let reopened_db = crate::storage::SqliteStorage::open(live_path).unwrap();
+            let reopened_store = crate::storage::SqliteTimelineStore::new(reopened_db.clone());
+            let mut reopened_builder = AgentBuilder::new(AgentConfig::default());
+            reopened_builder.timeline_store(TimelineStoreBinding::new(reopened_store.clone()));
+            defaults::install(&mut reopened_builder);
+            defaults::mock_model_hosts(&mut reopened_builder);
+            defaults::tool_host(
+                &mut reopened_builder,
+                Arc::new(ConfirmTool {
+                    calls: reopened_calls.clone(),
+                }),
+            );
+            let reopened_server = serve(reopened_builder, ServerConfig::default())
+                .await
+                .unwrap();
+            let reopened_agent = reopened_server.agent().unwrap();
+            let reopened_session = reopened_agent
+                .restore_session(sid, Default::default())
+                .await
+                .unwrap();
+            reopened_session.idle("main").await.unwrap();
+            assert_eq!(reopened_calls.load(Ordering::SeqCst), 0);
+
+            let reopened_history = chain_events(&reopened_session, "main", ..).await.unwrap();
+            assert!(
+                reopened_history.iter().all(|event| !matches!(
+                    &event.kind,
+                    EventKind::ApprovalCancelled(data) if data.approval_id == accepted_id
+                )),
+                "completed accepted denial must not be cancelled on reopen"
+            );
+            assert!(
+                reopened_history.iter().any(|event| matches!(
+                    &event.kind,
+                    EventKind::ApprovalRespond(data)
+                        if data.approval_id == accepted_id
+                            && data.decision == ApprovalDecision::Deny
+                            && data.reason.as_deref() == Some("accepted denial survives reopen")
+                )),
+                "accepted denial reason must persist across reopen"
+            );
+            assert_eq!(
+                last_tool_result(&reopened_history),
+                (
+                    "Tool execution denied by user: accepted denial survives reopen".into(),
+                    Some(true)
+                )
+            );
+            let accepted_turn = reopened_history
+                .iter()
+                .rev()
+                .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+                .expect("accepted denial turn")
+                .id
+                .clone();
+            let accepted_recall_args =
+                serde_json::from_value(json!({"open": accepted_turn})).unwrap();
+            let accepted_recall =
+                dim_agent_capabilities::narrative::testing::Narrative::new(&reopened_history)
+                    .answer("later-turn", &accepted_recall_args);
+            let ToolContent::Text(accepted_recall_text) = accepted_recall.content else {
+                panic!("expected text recall content");
+            };
+            assert!(
+                accepted_recall_text
+                    .contains("denied by the user: \"accepted denial survives reopen\""),
+                "{accepted_recall_text}"
+            );
+            assert!(
+                !accepted_recall_text.contains("rejected before crash recovery"),
+                "{accepted_recall_text}"
+            );
+
+            reopened_session.close().await.unwrap();
+            reopened_server.shutdown();
+            reopened_server.join().await.unwrap();
+            reopened_store.close().await.unwrap();
+            reopened_db.close().await.unwrap();
+        })
+        .await
+        .expect("recovered stopped approval snapshot flow completed");
+    }
 }

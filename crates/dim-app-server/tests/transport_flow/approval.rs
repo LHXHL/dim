@@ -1569,6 +1569,258 @@ async fn caller_cancelled_denial_never_publishes_rejected_reason_on_both_transpo
         server.join().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn recovered_stopped_denial_snapshot_omits_rejected_reason_on_both_transports() {
+    for ws in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let live_path = dir.path().join("live.db");
+        let snapshot_path = dir.path().join("snapshot.db");
+
+        let live_db = dim_app_server::storage::SqliteStorage::open(live_path.clone()).unwrap();
+        let live_store = dim_app_server::storage::SqliteTimelineStore::new(live_db.clone());
+        let probe = Arc::new(Probe::default());
+        let (server, session, mut client, calls) =
+            setup_store(ws, probe.clone(), 4, live_store.clone()).await;
+        let sid = session.id().to_owned();
+
+        let request_id = request_v2(&mut client, &session).await;
+        gate(&session, &probe).await;
+        let stopped = client.send("session.stop", json!({"sessionId": sid})).await;
+        wait_events(&session, "stop/interrupt", 1).await;
+        let rejected = client
+            .send(
+                "approval.respond",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "requestId": request_id,
+                    "decision": "deny",
+                    "reason": "rejected after stop before crash"
+                }),
+            )
+            .await;
+        wait_events(&session, "approval/respond", 1).await;
+        let pre_snapshot = chain_events(&session, "main", ..).await.unwrap();
+        let durable_seq = pre_snapshot
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::ApprovalRespond(_)))
+            .expect("durable approval response")
+            .sequence;
+        let timeline = probe.timeline.lock().unwrap().clone().unwrap();
+        timeline.published(durable_seq).await.unwrap();
+        {
+            let conn = rusqlite::Connection::open(&live_path).unwrap();
+            conn.execute("VACUUM INTO ?1", [snapshot_path.to_str().unwrap()])
+                .unwrap();
+        }
+
+        probe.release.notify_one();
+        let rejected = client.response(rejected).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        assert_ok(&client.response(stopped).await);
+        assert_eq!(
+            client.notice("approval.cancelled").await["params"]["requestId"],
+            request_id
+        );
+        session.idle("main").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let accepted_id = request_v2(&mut client, &session).await;
+        assert_ok(
+            &client
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "requestId": accepted_id,
+                        "decision": "deny",
+                        "reason": "accepted reason survives reopen"
+                    }),
+                )
+                .await,
+        );
+        let resolved = client.notice("approval.resolved").await;
+        assert_eq!(resolved["params"]["requestId"], accepted_id);
+        assert_eq!(
+            resolved["params"]["reason"],
+            "accepted reason survives reopen"
+        );
+        session.idle("main").await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        session.close().await.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+        live_store.close().await.unwrap();
+        live_db.close().await.unwrap();
+
+        let restored_calls = Arc::new(AtomicUsize::new(0));
+        let restored_probe = Arc::new(Probe::default());
+        let restored_db = dim_app_server::storage::SqliteStorage::open(snapshot_path).unwrap();
+        let restored_store = dim_app_server::storage::SqliteTimelineStore::new(restored_db.clone());
+        let mut restored_builder = AgentBuilder::new(AgentConfig::default());
+        restored_builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(
+            restored_store.clone(),
+        ));
+        restored_builder.session_value(Arc::new(PermissionRules::new(restored_probe)));
+        dim_agent_capabilities::prompt_sources::install_fixed(
+            &mut restored_builder,
+            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+            None,
+        );
+        defaults::install_with_prompt_capability(
+            &mut restored_builder,
+            dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+        );
+        defaults::mock_model_hosts(&mut restored_builder);
+        defaults::tool_host(
+            &mut restored_builder,
+            Arc::new(ConfirmTool {
+                calls: restored_calls.clone(),
+                seen: Arc::new(Mutex::new(vec![])),
+            }),
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let socket_dir = tempfile::Builder::new()
+            .prefix("dim-approval-recover-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("a socket directory under /tmp");
+        let restored_server = serve(
+            restored_builder,
+            ServerConfig {
+                unix_path: Some(socket_dir.path().join("s")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let restored_agent = restored_server.agent().unwrap();
+        let restored_session = restored_agent
+            .restore_session(sid.clone(), Default::default())
+            .await
+            .unwrap();
+        restored_session.idle("main").await.unwrap();
+        assert_eq!(restored_calls.load(Ordering::SeqCst), 0);
+
+        let restored_history = chain_events(&restored_session, "main", ..).await.unwrap();
+        assert_eq!(
+            restored_history
+                .iter()
+                .filter(|event| matches!(
+                    &event.kind,
+                    EventKind::ApprovalCancelled(data) if data.approval_id == request_id
+                ))
+                .count(),
+            1,
+            "recovered snapshot must cancel the unsettled stopped approval"
+        );
+        let first_turn = restored_history
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+            .expect("recovered turn")
+            .id
+            .clone();
+        let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
+        let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&restored_history)
+            .answer("later-turn", &recall_args);
+        let dim_agent_types::ToolContent::Text(recall_text) = recall.content else {
+            panic!("expected text recall content");
+        };
+        assert!(
+            !recall_text.contains("rejected after stop before crash"),
+            "recovered recall must omit rejected reason: {recall_text}"
+        );
+        restored_session.close().await.unwrap();
+        restored_server.shutdown();
+        restored_server.join().await.unwrap();
+        restored_store.close().await.unwrap();
+        restored_db.close().await.unwrap();
+
+        let reopened_calls = Arc::new(AtomicUsize::new(0));
+        let reopened_probe = Arc::new(Probe::default());
+        let reopened_db = dim_app_server::storage::SqliteStorage::open(live_path).unwrap();
+        let reopened_store = dim_app_server::storage::SqliteTimelineStore::new(reopened_db.clone());
+        let mut reopened_builder = AgentBuilder::new(AgentConfig::default());
+        reopened_builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(
+            reopened_store.clone(),
+        ));
+        reopened_builder.session_value(Arc::new(PermissionRules::new(reopened_probe)));
+        dim_agent_capabilities::prompt_sources::install_fixed(
+            &mut reopened_builder,
+            Arc::new(dim_agent_capabilities::host::EmptyPromptHost),
+            None,
+        );
+        defaults::install_with_prompt_capability(
+            &mut reopened_builder,
+            dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+        );
+        defaults::mock_model_hosts(&mut reopened_builder);
+        defaults::tool_host(
+            &mut reopened_builder,
+            Arc::new(ConfirmTool {
+                calls: reopened_calls.clone(),
+                seen: Arc::new(Mutex::new(vec![])),
+            }),
+        );
+        let reopened_socket_dir = tempfile::Builder::new()
+            .prefix("dim-approval-reopen-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("a socket directory under /tmp");
+        let reopened_server = serve(
+            reopened_builder,
+            ServerConfig {
+                unix_path: Some(reopened_socket_dir.path().join("s")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let reopened_agent = reopened_server.agent().unwrap();
+        let reopened_session = reopened_agent
+            .restore_session(sid, Default::default())
+            .await
+            .unwrap();
+        reopened_session.idle("main").await.unwrap();
+        assert_eq!(reopened_calls.load(Ordering::SeqCst), 0);
+
+        let reopened_history = chain_events(&reopened_session, "main", ..).await.unwrap();
+        assert!(
+            reopened_history.iter().all(|event| !matches!(
+                &event.kind,
+                EventKind::ApprovalCancelled(data) if data.approval_id == accepted_id
+            )),
+            "completed accepted denial must not be cancelled on reopen"
+        );
+        let accepted_turn = reopened_history
+            .iter()
+            .rev()
+            .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+            .expect("accepted turn")
+            .id
+            .clone();
+        let accepted_recall_args = serde_json::from_value(json!({"open": accepted_turn})).unwrap();
+        let accepted_recall =
+            dim_agent_capabilities::narrative::testing::Narrative::new(&reopened_history)
+                .answer("later-turn", &accepted_recall_args);
+        let dim_agent_types::ToolContent::Text(accepted_recall_text) = accepted_recall.content
+        else {
+            panic!("expected text recall content");
+        };
+        assert!(
+            accepted_recall_text
+                .contains("denied by the user: \"accepted reason survives reopen\""),
+            "{accepted_recall_text}"
+        );
+        reopened_session.close().await.unwrap();
+        reopened_server.shutdown();
+        reopened_server.join().await.unwrap();
+        reopened_store.close().await.unwrap();
+        reopened_db.close().await.unwrap();
+    }
+}
 #[tokio::test]
 async fn dispatcher_failure_releases_an_accepted_response_waiter() {
     for ws in [false, true] {
