@@ -3998,3 +3998,545 @@ async fn scope_aligned_admission_and_nested_tool_history_flow() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_replay() {
+    let home = IsolatedHome::new("dim-portable-approval-rt-");
+    let output_root = home.root_path().join("outputs");
+    std::fs::create_dir_all(&output_root).unwrap();
+
+    let model = CountingModel::new();
+    let server = start_server_with_local_exec(
+        &home,
+        model.clone(),
+        PermissionPolicy::default(),
+        output_root,
+    )
+    .await;
+    let mut client = LocalClient::connect(&server).await;
+
+    let ev = |id: &str, sequence: u64, kind: EventKind| AgentEvent {
+        id: id.into(),
+        sequence,
+        create_at: 1_700_000_000_000 + sequence,
+        tags: None,
+        parent_call_id: None,
+        kind,
+    };
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: PORTABLE_ARCHIVE_VERSION,
+        title: Some("Approval round-trip".into()),
+        source_session_id: Some("src-approval-rt".into()),
+        source_branch_id: Some("main".into()),
+        cut_seq: Some(events.len() as u64),
+        exported_at_ms: Some(1_700_000_000_999),
+        events,
+    };
+
+    // Unstripped settled history: Turn 1 stop-before-denial (committed rejected respond followed
+    // by approval/cancelled) + Turn 2 accepted denial with bounded reason.
+    let settled_events = vec![
+        ev(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("run tool 1", Some(InputMode::Queue))),
+        ),
+        ev(
+            "ia-1",
+            2,
+            EventKind::InputApplied(InputAppliedData {
+                input_id: "in-1".into(),
+                mode: Some(InputMode::Queue),
+            }),
+        ),
+        ev(
+            "ic-1",
+            3,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "in-1".into(),
+            }),
+        ),
+        ev(
+            "ts-1",
+            4,
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "t1".into(),
+            }),
+        ),
+        ev(
+            "ms-1",
+            5,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+            }),
+        ),
+        ev(
+            "tus-1",
+            6,
+            EventKind::ToolUseStart(ToolUseStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "c1".into(),
+                name: "confirm".into(),
+            }),
+        ),
+        ev(
+            "tu-1",
+            7,
+            EventKind::ToolUse(ToolUseData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call: ToolCall {
+                    id: "c1".into(),
+                    name: "confirm".into(),
+                    input: Map::new(),
+                },
+            }),
+        ),
+        ev(
+            "moe-1",
+            8,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::ToolUse,
+                },
+            }),
+        ),
+        ev(
+            "tc-1",
+            9,
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "confirm".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        ev(
+            "ap-req-1",
+            10,
+            EventKind::ApprovalRequest(ApprovalRequestData {
+                approval_id: "ap-stopped".into(),
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "confirm".into(),
+                    input: Map::new(),
+                },
+                reason: "confirm".into(),
+                env: None,
+            }),
+        ),
+        ev(
+            "stop-1",
+            11,
+            EventKind::StopInterrupt(StopInterruptData {
+                reason: "user stop".into(),
+                scope: InterruptScope::Turn,
+            }),
+        ),
+        ev(
+            "ap-res-1",
+            12,
+            EventKind::ApprovalRespond(ApprovalRespondData {
+                approval_id: "ap-stopped".into(),
+                decision: ApprovalDecision::Deny,
+                reason: Some("rejected after stop".into()),
+            }),
+        ),
+        ev(
+            "ap-can-1",
+            13,
+            EventKind::ApprovalCancelled(ApprovalCancelledData {
+                approval_id: "ap-stopped".into(),
+                reason: "Tool execution cancelled".into(),
+            }),
+        ),
+        ev(
+            "tr-1",
+            14,
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("tc-1".into()),
+                results: vec![ToolCallResult {
+                    call_id: "c1".into(),
+                    result: ToolResult::error("Tool execution cancelled"),
+                }],
+            }),
+        ),
+        ev(
+            "te-1",
+            15,
+            EventKind::TurnEnd(TurnEndData {
+                turn_id: "t1".into(),
+                outcome: TurnOutcome::Cancelled {
+                    reason: "user stop".into(),
+                },
+            }),
+        ),
+        ev(
+            "in-2",
+            16,
+            EventKind::InputMessage(InputMessageData::text("run tool 2", Some(InputMode::Queue))),
+        ),
+        ev(
+            "ia-2",
+            17,
+            EventKind::InputApplied(InputAppliedData {
+                input_id: "in-2".into(),
+                mode: Some(InputMode::Queue),
+            }),
+        ),
+        ev(
+            "ic-2",
+            18,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "in-2".into(),
+            }),
+        ),
+        ev(
+            "ts-2",
+            19,
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "t2".into(),
+            }),
+        ),
+        ev(
+            "ms-2",
+            20,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "t2".into(),
+                request_id: "r2".into(),
+            }),
+        ),
+        ev(
+            "tus-2",
+            21,
+            EventKind::ToolUseStart(ToolUseStartData {
+                turn_id: "t2".into(),
+                request_id: "r2".into(),
+                call_id: "c2".into(),
+                name: "confirm".into(),
+            }),
+        ),
+        ev(
+            "tu-2",
+            22,
+            EventKind::ToolUse(ToolUseData {
+                turn_id: "t2".into(),
+                request_id: "r2".into(),
+                call: ToolCall {
+                    id: "c2".into(),
+                    name: "confirm".into(),
+                    input: Map::new(),
+                },
+            }),
+        ),
+        ev(
+            "moe-2",
+            23,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t2".into(),
+                request_id: "r2".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::ToolUse,
+                },
+            }),
+        ),
+        ev(
+            "tc-2",
+            24,
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t2".into(),
+                request_id: "r2".into(),
+                calls: vec![ToolCall {
+                    id: "c2".into(),
+                    name: "confirm".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        ev(
+            "ap-req-2",
+            25,
+            EventKind::ApprovalRequest(ApprovalRequestData {
+                approval_id: "ap-accepted".into(),
+                source: BranchSource::Tool {
+                    turn_id: "t2".into(),
+                    request_id: "r2".into(),
+                    call_id: "c2".into(),
+                },
+                call: ApprovalCallData {
+                    name: "confirm".into(),
+                    input: Map::new(),
+                },
+                reason: "confirm".into(),
+                env: None,
+            }),
+        ),
+        ev(
+            "ap-res-2",
+            26,
+            EventKind::ApprovalRespond(ApprovalRespondData {
+                approval_id: "ap-accepted".into(),
+                decision: ApprovalDecision::Deny,
+                reason: Some("accepted reason".into()),
+            }),
+        ),
+        ev(
+            "tr-2",
+            27,
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t2".into(),
+                request_id: "r2".into(),
+                call_event_id: Some("tc-2".into()),
+                results: vec![ToolCallResult {
+                    call_id: "c2".into(),
+                    result: ToolResult::error("Tool execution denied by user: accepted reason"),
+                }],
+            }),
+        ),
+        ev(
+            "ms-3",
+            28,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "t2".into(),
+                request_id: "r3".into(),
+            }),
+        ),
+        ev(
+            "txt-3",
+            29,
+            EventKind::Text(TextData {
+                turn_id: "t2".into(),
+                request_id: "r3".into(),
+                delta: "understood".into(),
+            }),
+        ),
+        ev(
+            "moe-3",
+            30,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t2".into(),
+                request_id: "r3".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+        ev(
+            "te-2",
+            31,
+            EventKind::TurnEnd(TurnEndData {
+                turn_id: "t2".into(),
+                outcome: TurnOutcome::Completed {
+                    reason: "done".into(),
+                },
+            }),
+        ),
+    ];
+
+    // 1. Unresolved cuts (after approval/request or after stop+respond before settlement) fail
+    //    before publishing any Session or reserving importKey.
+    for cut_len in [10usize, 12] {
+        let err = client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "approval-roundtrip-key",
+                    "archive": mk_archive(settled_events[..cut_len].to_vec()),
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err["code"], json!(-32602));
+    }
+    assert_eq!(
+        client
+            .call("session.summaries", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 2. Direct import of unstripped settled response-then-cancellation archive succeeds (reusing
+    //    importKey), opens silently with zero replay, omits rejected feedback in recall, and
+    //    preserves the accepted denial reason.
+    let imported: SessionImportResult = serde_json::from_value(
+        client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "approval-roundtrip-key",
+                    "archive": mk_archive(settled_events),
+                }),
+            )
+            .await
+            .expect("settled respond-then-cancel archive imports cleanly"),
+    )
+    .unwrap();
+    client
+        .call(
+            "session.attach",
+            json!({ "sessionId": imported.session_id }),
+        )
+        .await
+        .expect("attach imported");
+    client
+        .call(
+            "session.idle",
+            json!({ "sessionId": imported.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("idle after attach");
+    assert_eq!(model.count(), 0);
+
+    let stored = read_stored_main_events(&server, &imported.session_id).await;
+    for event in &stored[32..] {
+        let kind = event.kind.key();
+        assert!(
+            !matches!(
+                kind,
+                "turn/start"
+                    | "turn/end"
+                    | "step/tool-result"
+                    | "approval/cancelled"
+                    | "input/deleted"
+            ),
+            "settled approval import must not trigger recovery writes: {event:?}"
+        );
+    }
+    let stored_arc: Vec<Arc<AgentEvent>> = stored.iter().cloned().map(Arc::new).collect();
+    let recall_t1 = serde_json::from_value(json!({ "open": "ts-1" })).unwrap();
+    let ToolContent::Text(t1_text) =
+        dim_agent_capabilities::narrative::testing::Narrative::new(&stored_arc)
+            .answer("later-turn", &recall_t1)
+            .content
+    else {
+        panic!("expected recall text for turn 1");
+    };
+    assert!(
+        !t1_text.contains("rejected after stop"),
+        "turn 1 recall must not attribute rejected feedback: {t1_text}"
+    );
+    let recall_t2 = serde_json::from_value(json!({ "open": "ts-2" })).unwrap();
+    let ToolContent::Text(t2_text) =
+        dim_agent_capabilities::narrative::testing::Narrative::new(&stored_arc)
+            .answer("later-turn", &recall_t2)
+            .content
+    else {
+        panic!("expected recall text for turn 2");
+    };
+    assert!(
+        t2_text.contains("denied by the user: \"accepted reason\""),
+        "turn 2 recall must preserve accepted denial reason: {t2_text}"
+    );
+
+    // 3. Re-exporting the imported session strips the superseded rejected approval/respond while
+    //    preserving cancellation and the accepted denial reason, and re-imports cleanly.
+    let re_exported: SessionExportResult = serde_json::from_value(
+        client
+            .call(
+                "session.export",
+                json!({ "sessionId": imported.session_id }),
+            )
+            .await
+            .expect("re-export settled approval session"),
+    )
+    .unwrap();
+    let re_exported_json = serde_json::to_string(&re_exported.archive).unwrap();
+    assert!(
+        !re_exported_json.contains("rejected after stop"),
+        "re-export must strip superseded rejected feedback: {re_exported_json}"
+    );
+    assert!(
+        re_exported_json.contains("accepted reason"),
+        "re-export must keep accepted denial reason: {re_exported_json}"
+    );
+
+    let re_imported: SessionImportResult = serde_json::from_value(
+        client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "archive": re_exported.archive,
+                }),
+            )
+            .await
+            .expect("re-import stripped archive"),
+    )
+    .unwrap();
+    client
+        .call(
+            "session.attach",
+            json!({ "sessionId": re_imported.session_id }),
+        )
+        .await
+        .expect("attach re-imported");
+    client
+        .call(
+            "session.idle",
+            json!({ "sessionId": re_imported.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("idle re-imported");
+    assert_eq!(model.count(), 0);
+
+    let re_stored = read_stored_main_events(&server, &re_imported.session_id).await;
+    let re_stored_arc: Vec<Arc<AgentEvent>> = re_stored.iter().cloned().map(Arc::new).collect();
+    let ToolContent::Text(re_t1_text) =
+        dim_agent_capabilities::narrative::testing::Narrative::new(&re_stored_arc)
+            .answer("later-turn", &recall_t1)
+            .content
+    else {
+        panic!("expected recall text for re-imported turn 1");
+    };
+    assert!(!re_t1_text.contains("rejected after stop"));
+    let ToolContent::Text(re_t2_text) =
+        dim_agent_capabilities::narrative::testing::Narrative::new(&re_stored_arc)
+            .answer("later-turn", &recall_t2)
+            .content
+    else {
+        panic!("expected recall text for re-imported turn 2");
+    };
+    assert!(re_t2_text.contains("denied by the user: \"accepted reason\""));
+
+    client
+        .call(
+            "session.submit",
+            json!({
+                "sessionId": re_imported.session_id,
+                "branchId": "main",
+                "text": "continue after approval round-trip"
+            }),
+        )
+        .await
+        .expect("follow-up submit");
+    client
+        .call(
+            "session.idle",
+            json!({ "sessionId": re_imported.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("follow-up idle");
+    assert_eq!(model.count(), 1);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}

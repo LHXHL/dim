@@ -258,17 +258,31 @@ pub fn sanitize_portable_events(events: &[AgentEvent]) -> Vec<AgentEvent> {
 }
 
 pub fn sanitize_portable_chain(chain: &[(String, AgentEvent)]) -> Vec<AgentEvent> {
+    let mut cancelled_at: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, (_, event)) in chain.iter().enumerate() {
+        if let EventKind::ApprovalCancelled(data) = &event.kind {
+            cancelled_at.insert(data.approval_id.as_str(), idx);
+        }
+    }
+
     let mut kept_entries: Vec<(String, u64, AgentEvent)> = Vec::with_capacity(chain.len());
     let mut stripped_positions: BTreeMap<String, usize> = BTreeMap::new();
     let mut seq_maps: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut branch_order: Vec<String> = Vec::new();
     let mut any_shifted = false;
 
-    for (branch_id, event) in chain {
+    for (idx, (branch_id, event)) in chain.iter().enumerate() {
         if !branch_order.iter().any(|seen| seen == branch_id) {
             branch_order.push(branch_id.clone());
         }
-        if is_excluded_on_export(&event.kind) {
+        let superseded_approval_respond = matches!(
+            &event.kind,
+            EventKind::ApprovalRespond(data)
+                if cancelled_at
+                    .get(data.approval_id.as_str())
+                    .is_some_and(|&cancel_idx| cancel_idx > idx)
+        );
+        if is_excluded_on_export(&event.kind) || superseded_approval_respond {
             stripped_positions.insert(event.id.clone(), kept_entries.len());
             any_shifted = true;
             continue;
@@ -656,8 +670,15 @@ pub fn validate_portable_archive(
     let mut settled_inputs: BTreeSet<String> = BTreeSet::new();
     let mut withdrawn_unapplied_inputs: BTreeMap<String, usize> = BTreeMap::new();
     let mut pending_driving_inputs: BTreeMap<String, usize> = BTreeMap::new();
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ApprovalValidationState {
+        Open(usize),
+        Responded,
+        Cancelled,
+    }
+
     let mut open_turn: Option<(String, usize)> = None;
-    let mut open_approvals: BTreeMap<String, usize> = BTreeMap::new();
+    let mut approvals: BTreeMap<String, ApprovalValidationState> = BTreeMap::new();
     let mut open_execs: BTreeMap<String, usize> = BTreeMap::new();
     let mut unwoken_exec_ends: BTreeMap<String, usize> = BTreeMap::new();
     let mut branch_interrupted = false;
@@ -1346,15 +1367,16 @@ pub fn validate_portable_archive(
                         reason: "approval/request approval_id must not be empty".into(),
                     });
                 }
-                if open_approvals
-                    .insert(data.approval_id.clone(), index)
-                    .is_some()
-                {
+                if approvals.contains_key(&data.approval_id) {
                     return Err(PortableArchiveError::InvalidEvent {
                         index,
-                        reason: format!("duplicate open approval_id `{}`", data.approval_id),
+                        reason: format!("duplicate approval_id `{}`", data.approval_id),
                     });
                 }
+                approvals.insert(
+                    data.approval_id.clone(),
+                    ApprovalValidationState::Open(index),
+                );
             }
             EventKind::ApprovalRespond(data) => {
                 if let Some(reason) = &data.reason {
@@ -1377,18 +1399,28 @@ pub fn validate_portable_archive(
                         }
                     }
                 }
-                if open_approvals.remove(&data.approval_id).is_none() {
-                    return Err(PortableArchiveError::InvalidEvent {
-                        index,
-                        reason: format!(
-                            "approval/respond references unknown or already-resolved approval_id `{}`",
-                            data.approval_id
-                        ),
-                    });
+                match approvals.get_mut(&data.approval_id) {
+                    Some(state @ ApprovalValidationState::Open(_)) => {
+                        *state = ApprovalValidationState::Responded;
+                    }
+                    _ => {
+                        return Err(PortableArchiveError::InvalidEvent {
+                            index,
+                            reason: format!(
+                                "approval/respond references unknown or already-resolved approval_id `{}`",
+                                data.approval_id
+                            ),
+                        });
+                    }
                 }
             }
-            EventKind::ApprovalCancelled(data) => {
-                if open_approvals.remove(&data.approval_id).is_none() {
+            EventKind::ApprovalCancelled(data) => match approvals.get_mut(&data.approval_id) {
+                Some(
+                    state @ (ApprovalValidationState::Open(_) | ApprovalValidationState::Responded),
+                ) => {
+                    *state = ApprovalValidationState::Cancelled;
+                }
+                _ => {
                     return Err(PortableArchiveError::InvalidEvent {
                         index,
                         reason: format!(
@@ -1397,7 +1429,7 @@ pub fn validate_portable_archive(
                         ),
                     });
                 }
-            }
+            },
             EventKind::ExecStarted(data) => {
                 if data.task_id.trim().is_empty() {
                     return Err(PortableArchiveError::InvalidEvent {
@@ -1625,7 +1657,12 @@ pub fn validate_portable_archive(
             reason: format!("turn `{turn_id}` has no matching turn/end"),
         });
     }
-    if let Some((approval_id, req_index)) = open_approvals.into_iter().next() {
+    if let Some((approval_id, req_index)) =
+        approvals.into_iter().find_map(|(id, state)| match state {
+            ApprovalValidationState::Open(req_index) => Some((id, req_index)),
+            ApprovalValidationState::Responded | ApprovalValidationState::Cancelled => None,
+        })
+    {
         return Err(PortableArchiveError::IncompleteExecution {
             index: Some(req_index),
             reason: format!("approval request `{approval_id}` is unresolved"),
@@ -2224,6 +2261,131 @@ mod tests {
                 Some("x".repeat(crate::ApprovalRespondData::MAX_REASON_BYTES + 1)),
             )),
             Err(PortableArchiveError::InvalidEvent { index: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn settled_respond_then_cancelled_approval_strips_on_export_and_validates_both_forms() {
+        let req = |id: &str, seq: u64, approval_id: &str| AgentEvent {
+            id: id.into(),
+            sequence: seq,
+            create_at: 1_700_000_000_000 + seq,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::ApprovalRequest(crate::ApprovalRequestData {
+                approval_id: approval_id.into(),
+                source: crate::BranchSource::User {
+                    operation_id: format!("op-{approval_id}"),
+                },
+                call: crate::ApprovalCallData {
+                    name: "shell".into(),
+                    input: crate::JsonObject::new(),
+                },
+                reason: "confirm".into(),
+                env: None,
+            }),
+        };
+        let respond = |id: &str, seq: u64, approval_id: &str, reason: Option<&str>| AgentEvent {
+            id: id.into(),
+            sequence: seq,
+            create_at: 1_700_000_000_000 + seq,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::ApprovalRespond(crate::ApprovalRespondData {
+                approval_id: approval_id.into(),
+                decision: crate::ApprovalDecision::Deny,
+                reason: reason.map(str::to_owned),
+            }),
+        };
+        let cancel = |id: &str, seq: u64, approval_id: &str| AgentEvent {
+            id: id.into(),
+            sequence: seq,
+            create_at: 1_700_000_000_000 + seq,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::ApprovalCancelled(crate::ApprovalCancelledData {
+                approval_id: approval_id.into(),
+                reason: "Tool execution cancelled".into(),
+            }),
+        };
+        let wrap = |events: Vec<AgentEvent>| PortableSessionArchive {
+            format_version: PORTABLE_ARCHIVE_VERSION,
+            title: None,
+            source_session_id: None,
+            source_branch_id: None,
+            cut_seq: None,
+            exported_at_ms: None,
+            events,
+        };
+
+        // Raw native history: a1 stopped/cancelled after committed response, a2 accepted denial.
+        let raw_events = vec![
+            req("req-1", 1, "ap-stopped"),
+            respond("res-1", 2, "ap-stopped", Some("rejected after stop")),
+            cancel("can-1", 3, "ap-stopped"),
+            req("req-2", 4, "ap-accepted"),
+            respond("res-2", 5, "ap-accepted", Some("accepted reason")),
+        ];
+
+        // 1. Direct validation accepts an unstripped settled response-then-cancellation history.
+        validate_portable_archive(&wrap(raw_events.clone())).unwrap();
+
+        // 2. Export strips the superseded response (omitting rejected feedback) while keeping
+        //    cancellation and the accepted denial reason.
+        let exported = build_portable_archive(&raw_events, PortableExportMetadata::default());
+        validate_portable_archive(&exported).unwrap();
+        let exported_json = serde_json::to_string(&exported).unwrap();
+        assert!(!exported_json.contains("rejected after stop"));
+        assert!(exported_json.contains("accepted reason"));
+        assert_eq!(exported.events.len(), 4);
+        assert!(matches!(
+            &exported.events[1].kind,
+            EventKind::ApprovalCancelled(data) if data.approval_id == "ap-stopped"
+        ));
+        assert!(matches!(
+            &exported.events[3].kind,
+            EventKind::ApprovalRespond(data)
+                if data.approval_id == "ap-accepted"
+                    && data.reason.as_deref() == Some("accepted reason")
+        ));
+
+        // 3. Unresolved cuts and invalid transitions remain rejected.
+        assert!(matches!(
+            validate_portable_archive(&wrap(vec![req("req-open", 1, "ap-open")])),
+            Err(PortableArchiveError::IncompleteExecution { index: Some(0), .. })
+        ));
+        assert!(matches!(
+            validate_portable_archive(&wrap(vec![
+                req("req-dup", 1, "ap-dup"),
+                respond("res-dup-1", 2, "ap-dup", None),
+                respond("res-dup-2", 3, "ap-dup", None),
+            ])),
+            Err(PortableArchiveError::InvalidEvent { index: 2, .. })
+        ));
+        assert!(matches!(
+            validate_portable_archive(&wrap(vec![
+                req("req-after-can", 1, "ap-after-can"),
+                cancel("can-first", 2, "ap-after-can"),
+                respond("res-late", 3, "ap-after-can", None),
+            ])),
+            Err(PortableArchiveError::InvalidEvent { index: 2, .. })
+        ));
+        assert!(matches!(
+            validate_portable_archive(&wrap(vec![
+                req("req-can2", 1, "ap-can2"),
+                cancel("can-1", 2, "ap-can2"),
+                cancel("can-2", 3, "ap-can2"),
+            ])),
+            Err(PortableArchiveError::InvalidEvent { index: 2, .. })
+        ));
+        assert!(matches!(
+            validate_portable_archive(&wrap(vec![
+                req("req-reused-1", 1, "ap-reuse"),
+                cancel("can-reused-1", 2, "ap-reuse"),
+                req("req-reused-2", 3, "ap-reuse"),
+                cancel("can-reused-2", 4, "ap-reuse"),
+            ])),
+            Err(PortableArchiveError::InvalidEvent { index: 2, .. })
         ));
     }
 }

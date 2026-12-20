@@ -1434,6 +1434,202 @@ async fn stopped_denial_never_publishes_rejected_reason_on_both_transports() {
 }
 
 #[tokio::test]
+async fn stopped_denial_and_accepted_denial_portable_export_on_both_transports() {
+    for ws in [false, true] {
+        let probe = Arc::new(Probe::default());
+        let (server, session, mut client, calls) = setup_version(ws, probe.clone(), 4).await;
+
+        // Turn 1: stop wins over a committed denial carrying feedback; approval settles cancelled.
+        let stopped_request_id = request_v2(&mut client, &session).await;
+        gate(&session, &probe).await;
+        let stopped = client
+            .send("session.stop", json!({"sessionId": session.id()}))
+            .await;
+        wait_events(&session, "stop/interrupt", 1).await;
+        let rejected = client
+            .send(
+                "approval.respond",
+                json!({
+                    "sessionId": session.id(),
+                    "branchId": "main",
+                    "requestId": stopped_request_id,
+                    "decision": "deny",
+                    "reason": "rejected after stop"
+                }),
+            )
+            .await;
+        wait_events(&session, "approval/respond", 1).await;
+        probe.release.notify_one();
+        let rejected = client.response(rejected).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        assert_ok(&client.response(stopped).await);
+        assert_eq!(
+            client.notice("approval.cancelled").await["params"]["requestId"],
+            stopped_request_id
+        );
+        session.idle("main").await.unwrap();
+        settle_notices(&mut client).await;
+
+        let turn1_history = chain_events(&session, "main", ..).await.unwrap();
+        let turn1_end_seq = turn1_history.last().expect("turn 1 end").sequence;
+        let approval_req_seq = turn1_history
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::ApprovalRequest(_)))
+            .expect("approval request")
+            .sequence;
+        let rejected_respond_event: AgentEvent = turn1_history
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::ApprovalRespond(_)))
+            .expect("committed rejected approval/respond")
+            .as_ref()
+            .clone();
+
+        // Unresolved cuts (after approval/request or after stop+respond before settlement) must fail.
+        let cut_after_req = client
+            .rpc(
+                "session.export",
+                json!({"sessionId": session.id(), "throughSeq": approval_req_seq}),
+            )
+            .await;
+        assert_eq!(cut_after_req["error"]["code"], -32602, "{cut_after_req}");
+        let cut_after_rejected_respond = client
+            .rpc(
+                "session.export",
+                json!({"sessionId": session.id(), "throughSeq": rejected_respond_event.sequence}),
+            )
+            .await;
+        assert_eq!(
+            cut_after_rejected_respond["error"]["code"], -32602,
+            "{cut_after_rejected_respond}"
+        );
+
+        // Turn 1 export succeeds cleanly once settled.
+        let turn1_exported = client
+            .rpc(
+                "session.export",
+                json!({"sessionId": session.id(), "throughSeq": turn1_end_seq}),
+            )
+            .await;
+        assert_ok(&turn1_exported);
+        let turn1_archive: dim_agent_types::portable::PortableSessionArchive =
+            serde_json::from_value(turn1_exported["result"]["archive"].clone())
+                .expect("decode turn 1 archive");
+        dim_agent_types::portable::validate_portable_archive(&turn1_archive).unwrap();
+        let turn1_json = serde_json::to_string(&turn1_archive).unwrap();
+        assert!(
+            !turn1_json.contains("rejected after stop"),
+            "export must not carry superseded rejected feedback: {turn1_json}"
+        );
+
+        // Unstripped settled response-then-cancellation archive also validates cleanly,
+        // while an unresolved cut after approval/request is rejected.
+        let mut unstripped_turn1 = turn1_archive.clone();
+        let cancel_idx = unstripped_turn1
+            .events
+            .iter()
+            .position(|event| matches!(event.kind, EventKind::ApprovalCancelled(_)))
+            .expect("approval/cancelled in turn 1 archive");
+        unstripped_turn1
+            .events
+            .insert(cancel_idx, rejected_respond_event);
+        for (idx, event) in unstripped_turn1.events.iter_mut().enumerate() {
+            event.sequence = (idx as u64) + 1;
+        }
+        dim_agent_types::portable::validate_portable_archive(&unstripped_turn1).unwrap();
+
+        let mut unresolved_turn1 = turn1_archive;
+        let req_idx = unresolved_turn1
+            .events
+            .iter()
+            .position(|event| matches!(event.kind, EventKind::ApprovalRequest(_)))
+            .expect("approval/request in turn 1 archive");
+        unresolved_turn1.events.truncate(req_idx + 1);
+        assert!(matches!(
+            dim_agent_types::portable::validate_portable_archive(&unresolved_turn1),
+            Err(dim_agent_types::portable::PortableArchiveError::IncompleteExecution { .. })
+        ));
+
+        // Turn 2: accepted denial with reason.
+        client.notices.clear();
+        let accepted_id = request_v2(&mut client, &session).await;
+        assert_ok(
+            &client
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": session.id(),
+                        "branchId": "main",
+                        "requestId": accepted_id,
+                        "decision": "deny",
+                        "reason": "accepted reason"
+                    }),
+                )
+                .await,
+        );
+        let resolved = client.notice("approval.resolved").await;
+        assert_eq!(resolved["params"]["requestId"], accepted_id);
+        assert_eq!(resolved["params"]["reason"], "accepted reason");
+        session.idle("main").await.unwrap();
+
+        // Full two-turn export succeeds, omits rejected feedback, and preserves accepted denial reason.
+        let full_exported = client
+            .rpc("session.export", json!({"sessionId": session.id()}))
+            .await;
+        assert_ok(&full_exported);
+        let full_archive: dim_agent_types::portable::PortableSessionArchive =
+            serde_json::from_value(full_exported["result"]["archive"].clone())
+                .expect("decode full archive");
+        dim_agent_types::portable::validate_portable_archive(&full_archive).unwrap();
+        let full_json = serde_json::to_string(&full_archive).unwrap();
+        assert!(
+            !full_json.contains("rejected after stop"),
+            "full export must omit rejected feedback: {full_json}"
+        );
+        assert!(
+            full_json.contains("accepted reason"),
+            "full export must preserve accepted denial reason: {full_json}"
+        );
+        let full_turns: Vec<String> = full_archive
+            .events
+            .iter()
+            .filter_map(|event| match event.kind {
+                EventKind::TurnStart(_) => Some(event.id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(full_turns.len(), 2);
+        let full_arc: Vec<Arc<AgentEvent>> =
+            full_archive.events.iter().cloned().map(Arc::new).collect();
+        let turn1_recall_args = serde_json::from_value(json!({"open": full_turns[0]})).unwrap();
+        let dim_agent_types::ToolContent::Text(turn1_recall) =
+            dim_agent_capabilities::narrative::testing::Narrative::new(&full_arc)
+                .answer("later-turn", &turn1_recall_args)
+                .content
+        else {
+            panic!("expected text recall");
+        };
+        assert!(!turn1_recall.contains("rejected after stop"));
+        let turn2_recall_args = serde_json::from_value(json!({"open": full_turns[1]})).unwrap();
+        let dim_agent_types::ToolContent::Text(turn2_recall) =
+            dim_agent_capabilities::narrative::testing::Narrative::new(&full_arc)
+                .answer("later-turn", &turn2_recall_args)
+                .content
+        else {
+            panic!("expected text recall");
+        };
+        assert!(
+            turn2_recall.contains("denied by the user: \"accepted reason\""),
+            "{turn2_recall}"
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        session.close().await.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn caller_cancelled_denial_never_publishes_rejected_reason_on_both_transports() {
     for ws in [false, true] {
         let probe = Arc::new(Probe::default());
