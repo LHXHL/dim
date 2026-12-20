@@ -690,6 +690,16 @@ pub fn validate_portable_archive(
                 reason: "event id must not be empty".into(),
             });
         }
+        if event
+            .parent_call_id
+            .as_deref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return Err(PortableArchiveError::InvalidEvent {
+                index,
+                reason: "event parent_call_id must not be empty when present".into(),
+            });
+        }
         if !seen_ids.insert(event.id.clone()) {
             return Err(PortableArchiveError::DuplicateEventId {
                 index,
@@ -870,9 +880,7 @@ pub fn validate_portable_archive(
                         }
                     }
                 }
-                if event.parent_call_id.is_none()
-                    && (data.effective_mode() != InputMode::Append || data.handover.is_some())
-                {
+                if data.effective_mode() != InputMode::Append || data.handover.is_some() {
                     pending_driving_inputs.insert(event.id.clone(), index);
                 }
             }
@@ -897,10 +905,7 @@ pub fn validate_portable_archive(
                 }
                 applied_inputs.insert(data.input_id.clone());
                 let applied_mode = data.mode.unwrap_or_default();
-                if event.parent_call_id.is_none()
-                    && applied_mode != InputMode::Append
-                    && !settled_inputs.contains(&data.input_id)
-                {
+                if applied_mode != InputMode::Append && !settled_inputs.contains(&data.input_id) {
                     pending_driving_inputs
                         .entry(data.input_id.clone())
                         .or_insert(index);
@@ -944,8 +949,7 @@ pub fn validate_portable_archive(
                         ),
                     });
                 }
-                if event.parent_call_id.is_none()
-                    && !applied_inputs.contains(&data.input_id)
+                if !applied_inputs.contains(&data.input_id)
                     && !settled_inputs.contains(&data.input_id)
                 {
                     withdrawn_unapplied_inputs
@@ -968,88 +972,88 @@ pub fn validate_portable_archive(
                         reason: "turn/start turn_id must not be empty".into(),
                     });
                 }
-                if event.parent_call_id.is_none() {
-                    if let Some((existing, _)) = &open_turn {
+                if let Some((existing, _)) = &open_turn {
+                    return Err(PortableArchiveError::IncompleteExecution {
+                        index: Some(index),
+                        reason: format!(
+                            "turn `{}` started before previous turn `{existing}` ended",
+                            data.turn_id
+                        ),
+                    });
+                }
+                open_turn = Some((data.turn_id.clone(), index));
+            }
+            EventKind::TurnEnd(data) => {
+                match open_turn.take() {
+                    Some((existing, _)) if existing == data.turn_id => {}
+                    Some((existing, _)) => {
                         return Err(PortableArchiveError::IncompleteExecution {
                             index: Some(index),
                             reason: format!(
-                                "turn `{}` started before previous turn `{existing}` ended",
+                                "turn/end `{}` does not match open turn `{existing}`",
                                 data.turn_id
                             ),
                         });
                     }
-                    open_turn = Some((data.turn_id.clone(), index));
-                }
-            }
-            EventKind::TurnEnd(data) => {
-                if event.parent_call_id.is_none() {
-                    match open_turn.take() {
-                        Some((existing, _)) if existing == data.turn_id => {}
-                        Some((existing, _)) => {
-                            return Err(PortableArchiveError::IncompleteExecution {
-                                index: Some(index),
-                                reason: format!(
-                                    "turn/end `{}` does not match open turn `{existing}`",
-                                    data.turn_id
-                                ),
-                            });
-                        }
-                        None => {
-                            return Err(PortableArchiveError::IncompleteExecution {
-                                index: Some(index),
-                                reason: format!(
-                                    "turn/end `{}` has no matching turn/start",
-                                    data.turn_id
-                                ),
-                            });
-                        }
+                    None => {
+                        return Err(PortableArchiveError::IncompleteExecution {
+                            index: Some(index),
+                            reason: format!(
+                                "turn/end `{}` has no matching turn/start",
+                                data.turn_id
+                            ),
+                        });
                     }
-                    if let Some(root_scope) = scopes.get(&None) {
-                        if let Some(((turn_id, request_id), _)) =
-                            root_scope.open_prepares.iter().next()
-                        {
-                            return Err(PortableArchiveError::IncompleteExecution {
-                                index: Some(index),
-                                reason: format!(
-                                    "turn ended while context/prepare for turn `{turn_id}` request `{request_id}` was still open"
-                                ),
-                            });
-                        }
-                        if let Some(((turn_id, request_id), _)) =
-                            root_scope.open_model_calls.iter().next()
-                        {
-                            return Err(PortableArchiveError::IncompleteExecution {
-                                index: Some(index),
-                                reason: format!(
-                                    "turn ended while model/call for turn `{turn_id}` request `{request_id}` was still open"
-                                ),
-                            });
-                        }
-                        if let Some((request_id, _)) = &root_scope.open_model {
-                            return Err(PortableArchiveError::IncompleteExecution {
-                                index: Some(index),
-                                reason: format!(
-                                    "turn ended while model request `{request_id}` was still open"
-                                ),
-                            });
-                        }
-                        if let Some((call_id, _)) = root_scope.open_calls.iter().next() {
-                            return Err(PortableArchiveError::BrokenToolIntegrity {
-                                index: Some(index),
-                                reason: format!("turn ended with unfinished tool call `{call_id}`"),
-                            });
-                        }
-                        if let Some((call_id, _)) = root_scope
-                            .request_uses
-                            .iter()
-                            .chain(root_scope.request_started.iter())
-                            .next()
-                        {
-                            return Err(PortableArchiveError::BrokenToolIntegrity {
-                                index: Some(index),
-                                reason: format!("turn ended with uncompleted tool use `{call_id}`"),
-                            });
-                        }
+                }
+                for scope in scopes.values() {
+                    if let Some(((turn_id, request_id), _)) = scope.open_prepares.iter().next() {
+                        return Err(PortableArchiveError::IncompleteExecution {
+                            index: Some(index),
+                            reason: format!(
+                                "turn ended while context/prepare for turn `{turn_id}` request `{request_id}` was still open"
+                            ),
+                        });
+                    }
+                    if let Some(((turn_id, request_id), _)) = scope.open_model_calls.iter().next() {
+                        return Err(PortableArchiveError::IncompleteExecution {
+                            index: Some(index),
+                            reason: format!(
+                                "turn ended while model/call for turn `{turn_id}` request `{request_id}` was still open"
+                            ),
+                        });
+                    }
+                    if let Some((request_id, _)) = &scope.open_model {
+                        return Err(PortableArchiveError::IncompleteExecution {
+                            index: Some(index),
+                            reason: format!(
+                                "turn ended while model request `{request_id}` was still open"
+                            ),
+                        });
+                    }
+                    if let Some((call_id, _)) = scope.open_calls.iter().next() {
+                        return Err(PortableArchiveError::BrokenToolIntegrity {
+                            index: Some(index),
+                            reason: format!("turn ended with unfinished tool call `{call_id}`"),
+                        });
+                    }
+                    if let Some((batch_id, _)) = scope.open_batches.iter().next() {
+                        return Err(PortableArchiveError::BrokenToolIntegrity {
+                            index: Some(index),
+                            reason: format!(
+                                "turn ended with unfinished tool call batch `{batch_id}`"
+                            ),
+                        });
+                    }
+                    if let Some((call_id, _)) = scope
+                        .request_uses
+                        .iter()
+                        .chain(scope.request_started.iter())
+                        .next()
+                    {
+                        return Err(PortableArchiveError::BrokenToolIntegrity {
+                            index: Some(index),
+                            reason: format!("turn ended with uncompleted tool use `{call_id}`"),
+                        });
                     }
                 }
             }

@@ -147,10 +147,14 @@ struct IsolatedHome {
 
 impl IsolatedHome {
     fn new(prefix: &str) -> Self {
-        let root = tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir()
-            .expect("isolated temp home");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(prefix);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let root = builder.tempdir().expect("isolated temp home");
         let workspace = root.path().join("workspace");
         std::fs::create_dir_all(&workspace).expect("workspace dir");
         let workspace = workspace.canonicalize().expect("canonical workspace");
@@ -209,6 +213,12 @@ async fn start_server_with_local_exec(
 ) -> RunningServer {
     let target = home.root_path().join("target");
     std::fs::create_dir_all(&target).expect("target home dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+            .expect("private target home dir");
+    }
     let models = Arc::new(
         dim_agent_aimux::AimuxModels::from_config(
             serde_json::from_value(json!({
@@ -242,7 +252,12 @@ async fn start_server_with_local_exec(
     }
     #[cfg(unix)]
     {
-        config.unix_path = Some(home.root_path().join("daemon.sock"));
+        use std::os::unix::fs::PermissionsExt;
+        let socket_dir = home.root_path().join("s");
+        std::fs::create_dir_all(&socket_dir).expect("socket dir");
+        std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private socket dir");
+        config.unix_path = Some(socket_dir.join("d.sock"));
     }
     config.session_defaults = SessionConfig {
         model: ModelSelection {
@@ -3478,6 +3493,505 @@ async fn rest_point_alignment_prevents_recovery_turns_and_settlement_on_attach()
         )
         .await
         .expect("follow-up idle");
+    assert_eq!(model.count(), 1);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_aligned_admission_and_nested_tool_history_flow() {
+    let home = IsolatedHome::new("dim-portable-scope-");
+    let output_root = home.root_path().join("outputs");
+    std::fs::create_dir_all(&output_root).unwrap();
+
+    let model = CountingModel::new();
+    let server = start_server_with_local_exec(
+        &home,
+        model.clone(),
+        PermissionPolicy::default(),
+        output_root,
+    )
+    .await;
+    let mut client = LocalClient::connect(&server).await;
+
+    let scoped = |id: &str, sequence: u64, parent: Option<&str>, kind: EventKind| AgentEvent {
+        id: id.into(),
+        sequence,
+        create_at: 1_700_000_000_000 + sequence,
+        tags: None,
+        parent_call_id: parent.map(str::to_owned),
+        kind,
+    };
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: Some("src-scope".into()),
+        source_branch_id: Some("main".into()),
+        cut_seq: Some(events.len() as u64),
+        exported_at_ms: Some(1_700_000_000_000),
+        events,
+    };
+
+    let unsafe_scoped_archives = [
+        mk_archive(vec![
+            scoped(
+                "in-append",
+                1,
+                None,
+                EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+            ),
+            scoped(
+                "ia-queued-parent",
+                2,
+                Some("outer-1"),
+                EventKind::InputApplied(InputAppliedData {
+                    input_id: "in-append".into(),
+                    mode: Some(InputMode::Queue),
+                }),
+            ),
+        ]),
+        mk_archive(vec![
+            scoped(
+                "in-append-default",
+                1,
+                None,
+                EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+            ),
+            scoped(
+                "ia-default-parent",
+                2,
+                Some("outer-1"),
+                EventKind::InputApplied(InputAppliedData {
+                    input_id: "in-append-default".into(),
+                    mode: None,
+                }),
+            ),
+        ]),
+        mk_archive(vec![
+            scoped(
+                "in-withdraw-target",
+                1,
+                None,
+                EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+            ),
+            scoped(
+                "wd-parent",
+                2,
+                Some("outer-1"),
+                EventKind::InputWithdraw(InputWithdrawData {
+                    input_id: "in-withdraw-target".into(),
+                    reason: Some("cancel".into()),
+                    steer: None,
+                }),
+            ),
+        ]),
+        mk_archive(vec![scoped(
+            "ts-parent-only",
+            1,
+            Some("outer-1"),
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "t-parent".into(),
+            }),
+        )]),
+    ];
+
+    for bad_archive in unsafe_scoped_archives {
+        let err = client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "scope-reuse-key",
+                    "archive": bad_archive
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err["code"], json!(-32602));
+    }
+    assert_eq!(
+        client
+            .call("session.summaries", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let valid_nested_archive = mk_archive(vec![
+        scoped(
+            "in-append",
+            1,
+            None,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        scoped(
+            "ia-append-parent",
+            2,
+            Some("outer-1"),
+            EventKind::InputApplied(InputAppliedData {
+                input_id: "in-append".into(),
+                mode: Some(InputMode::Append),
+            }),
+        ),
+        scoped(
+            "in-user",
+            3,
+            None,
+            EventKind::InputMessage(InputMessageData::text(
+                "run nested check",
+                Some(InputMode::Queue),
+            )),
+        ),
+        scoped(
+            "ia-user",
+            4,
+            None,
+            EventKind::InputApplied(InputAppliedData {
+                input_id: "in-user".into(),
+                mode: Some(InputMode::Queue),
+            }),
+        ),
+        scoped(
+            "ic-user",
+            5,
+            None,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "in-user".into(),
+            }),
+        ),
+        scoped(
+            "ts-1",
+            6,
+            None,
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "t1".into(),
+            }),
+        ),
+        scoped(
+            "ms-1",
+            7,
+            None,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+            }),
+        ),
+        scoped(
+            "tus-1",
+            8,
+            None,
+            EventKind::ToolUseStart(ToolUseStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "outer-1".into(),
+                name: "codemode".into(),
+            }),
+        ),
+        scoped(
+            "tu-1",
+            9,
+            None,
+            EventKind::ToolUse(ToolUseData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call: ToolCall {
+                    id: "outer-1".into(),
+                    name: "codemode".into(),
+                    input: Map::new(),
+                },
+            }),
+        ),
+        scoped(
+            "moe-1",
+            10,
+            None,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::ToolUse,
+                },
+            }),
+        ),
+        scoped(
+            "tc-outer",
+            11,
+            None,
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "outer-1".into(),
+                    name: "codemode".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        scoped(
+            "tstart-outer",
+            12,
+            None,
+            EventKind::ToolStart(ToolStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: "tc-outer".into(),
+                call_id: "outer-1".into(),
+            }),
+        ),
+        scoped(
+            "tc-inner",
+            13,
+            Some("outer-1"),
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "inner-1".into(),
+                    name: "read".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        scoped(
+            "tstart-inner",
+            14,
+            Some("outer-1"),
+            EventKind::ToolStart(ToolStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: "tc-inner".into(),
+                call_id: "inner-1".into(),
+            }),
+        ),
+        scoped(
+            "ap-req-inner",
+            15,
+            Some("outer-1"),
+            EventKind::ApprovalRequest(ApprovalRequestData {
+                approval_id: "ap-inner-1".into(),
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "inner-1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "read".into(),
+                    input: Map::new(),
+                },
+                reason: "confirm".into(),
+                env: None,
+            }),
+        ),
+        scoped(
+            "ap-res-inner",
+            16,
+            Some("outer-1"),
+            EventKind::ApprovalRespond(ApprovalRespondData {
+                approval_id: "ap-inner-1".into(),
+                decision: ApprovalDecision::Allow,
+            }),
+        ),
+        scoped(
+            "tcomp-inner",
+            17,
+            Some("outer-1"),
+            EventKind::ToolCompleted(ToolCompletedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: "tc-inner".into(),
+                call_id: "inner-1".into(),
+                result: ToolResult::text("inner ok"),
+            }),
+        ),
+        scoped(
+            "tr-inner",
+            18,
+            Some("outer-1"),
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("tc-inner".into()),
+                results: vec![ToolCallResult {
+                    call_id: "inner-1".into(),
+                    result: ToolResult::text("inner ok"),
+                }],
+            }),
+        ),
+        scoped(
+            "tcomp-outer",
+            19,
+            None,
+            EventKind::ToolCompleted(ToolCompletedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: "tc-outer".into(),
+                call_id: "outer-1".into(),
+                result: ToolResult::text("outer ok"),
+            }),
+        ),
+        scoped(
+            "tr-outer",
+            20,
+            None,
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("tc-outer".into()),
+                results: vec![ToolCallResult {
+                    call_id: "outer-1".into(),
+                    result: ToolResult::text("outer ok"),
+                }],
+            }),
+        ),
+        scoped(
+            "ms-2",
+            21,
+            None,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "t1".into(),
+                request_id: "r2".into(),
+            }),
+        ),
+        scoped(
+            "txt-2",
+            22,
+            None,
+            EventKind::Text(TextData {
+                turn_id: "t1".into(),
+                request_id: "r2".into(),
+                delta: "nested completed".into(),
+            }),
+        ),
+        scoped(
+            "moe-2",
+            23,
+            None,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t1".into(),
+                request_id: "r2".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::EndTurn,
+                },
+            }),
+        ),
+        scoped(
+            "te-1",
+            24,
+            None,
+            EventKind::TurnEnd(TurnEndData {
+                turn_id: "t1".into(),
+                outcome: TurnOutcome::Completed {
+                    reason: "done".into(),
+                },
+            }),
+        ),
+    ]);
+
+    let imported: SessionImportResult = serde_json::from_value(
+        client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "scope-reuse-key",
+                    "archive": valid_nested_archive
+                }),
+            )
+            .await
+            .expect("nested tool history imports cleanly with reused key"),
+    )
+    .unwrap();
+    assert_eq!(imported.sequence, 25);
+
+    client
+        .call(
+            "session.attach",
+            json!({ "sessionId": imported.session_id }),
+        )
+        .await
+        .expect("attach nested tool session");
+    client
+        .call(
+            "session.idle",
+            json!({ "sessionId": imported.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("idle after attach");
+    assert_eq!(model.count(), 0);
+
+    let after_attach = read_stored_main_events(&server, &imported.session_id).await;
+    for event in &after_attach[25..] {
+        let kind = event.kind.key();
+        assert!(
+            !matches!(
+                kind,
+                "turn/start"
+                    | "turn/end"
+                    | "step/model-output-end"
+                    | "step/tool-result"
+                    | "context/compaction"
+                    | "exec/ended"
+                    | "input/deleted"
+                    | "approval/cancelled"
+            ),
+            "nested tool history must open without historical settlement: {event:?}"
+        );
+    }
+
+    for unsafe_cut in [15u64, 17, 20] {
+        let cut_err = client
+            .call(
+                "session.export",
+                json!({
+                    "sessionId": imported.session_id,
+                    "throughSeq": unsafe_cut
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(cut_err["code"], json!(-32602));
+    }
+
+    let exported: SessionExportResult = serde_json::from_value(
+        client
+            .call(
+                "session.export",
+                json!({ "sessionId": imported.session_id }),
+            )
+            .await
+            .expect("nested tool history exports cleanly"),
+    )
+    .unwrap();
+    assert!(
+        exported
+            .archive
+            .events
+            .iter()
+            .any(|event| event.parent_call_id.as_deref() == Some("outer-1"))
+    );
+
+    client
+        .call(
+            "session.submit",
+            json!({
+                "sessionId": imported.session_id,
+                "branchId": "main",
+                "text": "follow-up after nested tool history"
+            }),
+        )
+        .await
+        .expect("submit follow-up");
+    client
+        .call(
+            "session.idle",
+            json!({ "sessionId": imported.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("idle follow-up");
     assert_eq!(model.count(), 1);
 
     server.shutdown();

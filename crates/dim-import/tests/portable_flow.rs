@@ -2493,3 +2493,432 @@ fn native_recovery_rest_point_invariants_reject_unsafe_histories_and_allow_contr
         Err(PortableArchiveError::BrokenToolIntegrity { index: Some(1), .. })
     ));
 }
+
+#[test]
+fn scope_rule_matches_native_recovery_and_retains_nested_tool_histories() {
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events,
+    };
+    let scoped = |id: &str, sequence: u64, parent: Option<&str>, kind: EventKind| AgentEvent {
+        id: id.into(),
+        sequence,
+        create_at: 1_700_000_000_000 + sequence,
+        tags: None,
+        parent_call_id: parent.map(str::to_owned),
+        kind,
+    };
+
+    let parent_scoped_queued_applied = mk_archive(vec![
+        scoped(
+            "in-1",
+            1,
+            None,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        scoped(
+            "ia-1",
+            2,
+            Some("outer-1"),
+            EventKind::InputApplied(InputAppliedData {
+                input_id: "in-1".into(),
+                mode: Some(InputMode::Queue),
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&parent_scoped_queued_applied),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(1), .. })
+    ));
+
+    let parent_scoped_default_applied = mk_archive(vec![
+        scoped(
+            "in-1",
+            1,
+            None,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        scoped(
+            "ia-1",
+            2,
+            Some("outer-1"),
+            EventKind::InputApplied(InputAppliedData {
+                input_id: "in-1".into(),
+                mode: None,
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&parent_scoped_default_applied),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(1), .. })
+    ));
+
+    let parent_scoped_append_applied = mk_archive(vec![
+        scoped(
+            "in-1",
+            1,
+            None,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        scoped(
+            "ia-1",
+            2,
+            Some("outer-1"),
+            EventKind::InputApplied(InputAppliedData {
+                input_id: "in-1".into(),
+                mode: Some(InputMode::Append),
+            }),
+        ),
+    ]);
+    validate_portable_archive(&parent_scoped_append_applied).unwrap();
+
+    let parent_scoped_driving_input = mk_archive(vec![scoped(
+        "in-q",
+        1,
+        Some("outer-1"),
+        EventKind::InputMessage(InputMessageData::text("queued", Some(InputMode::Queue))),
+    )]);
+    assert!(matches!(
+        validate_portable_archive(&parent_scoped_driving_input),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(0), .. })
+    ));
+
+    let parent_scoped_withdraw = mk_archive(vec![
+        scoped(
+            "in-1",
+            1,
+            None,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        scoped(
+            "wd-1",
+            2,
+            Some("outer-1"),
+            EventKind::InputWithdraw(InputWithdrawData {
+                input_id: "in-1".into(),
+                reason: Some("cancel".into()),
+                steer: None,
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&parent_scoped_withdraw),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(1), .. })
+    ));
+
+    let parent_scoped_open_turn = mk_archive(vec![scoped(
+        "ts-1",
+        1,
+        Some("outer-1"),
+        EventKind::TurnStart(TurnStartData {
+            turn_id: "t-scoped".into(),
+        }),
+    )]);
+    assert!(matches!(
+        validate_portable_archive(&parent_scoped_open_turn),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(0), .. })
+    ));
+
+    let blank_parent_call_id = mk_archive(vec![scoped(
+        "in-blank",
+        1,
+        Some("   "),
+        EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+    )]);
+    assert!(matches!(
+        validate_portable_archive(&blank_parent_call_id),
+        Err(PortableArchiveError::InvalidEvent { index: 0, .. })
+    ));
+
+    let turn_ends_with_open_nested_tool = mk_archive(vec![
+        scoped(
+            "ts-1",
+            1,
+            None,
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "t1".into(),
+            }),
+        ),
+        scoped(
+            "tc-outer",
+            2,
+            None,
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "outer-1".into(),
+                    name: "codemode".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        scoped(
+            "tc-inner",
+            3,
+            Some("outer-1"),
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "inner-1".into(),
+                    name: "read".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        scoped(
+            "tr-outer",
+            4,
+            None,
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("tc-outer".into()),
+                results: vec![ToolCallResult {
+                    call_id: "outer-1".into(),
+                    result: ToolResult::text("outer done"),
+                }],
+            }),
+        ),
+        scoped(
+            "te-1",
+            5,
+            None,
+            EventKind::TurnEnd(TurnEndData {
+                turn_id: "t1".into(),
+                outcome: TurnOutcome::Completed {
+                    reason: "done".into(),
+                },
+            }),
+        ),
+        scoped(
+            "tr-inner",
+            6,
+            Some("outer-1"),
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("tc-inner".into()),
+                results: vec![ToolCallResult {
+                    call_id: "inner-1".into(),
+                    result: ToolResult::text("too late"),
+                }],
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&turn_ends_with_open_nested_tool),
+        Err(PortableArchiveError::BrokenToolIntegrity { index: Some(4), .. })
+    ));
+
+    let valid_nested_events = vec![
+        scoped(
+            "ts-1",
+            1,
+            None,
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "t1".into(),
+            }),
+        ),
+        scoped(
+            "ms-1",
+            2,
+            None,
+            EventKind::ModelStart(ModelStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+            }),
+        ),
+        scoped(
+            "tus-1",
+            3,
+            None,
+            EventKind::ToolUseStart(ToolUseStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "outer-1".into(),
+                name: "codemode".into(),
+            }),
+        ),
+        scoped(
+            "tu-1",
+            4,
+            None,
+            EventKind::ToolUse(ToolUseData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call: ToolCall {
+                    id: "outer-1".into(),
+                    name: "codemode".into(),
+                    input: Map::new(),
+                },
+            }),
+        ),
+        scoped(
+            "moe-1",
+            5,
+            None,
+            EventKind::ModelOutputEnd(ModelOutputEndData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                outcome: ModelOutputOutcome::Completed {
+                    finish_reason: FinishReason::ToolUse,
+                },
+            }),
+        ),
+        scoped(
+            "tc-outer",
+            6,
+            None,
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "outer-1".into(),
+                    name: "codemode".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        scoped(
+            "tstart-outer",
+            7,
+            None,
+            EventKind::ToolStart(ToolStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: "tc-outer".into(),
+                call_id: "outer-1".into(),
+            }),
+        ),
+        scoped(
+            "tc-inner",
+            8,
+            Some("outer-1"),
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "inner-1".into(),
+                    name: "read".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        scoped(
+            "tstart-inner",
+            9,
+            Some("outer-1"),
+            EventKind::ToolStart(ToolStartData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: "tc-inner".into(),
+                call_id: "inner-1".into(),
+            }),
+        ),
+        scoped(
+            "ap-req-inner",
+            10,
+            Some("outer-1"),
+            EventKind::ApprovalRequest(ApprovalRequestData {
+                approval_id: "ap-inner-1".into(),
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "inner-1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "read".into(),
+                    input: Map::new(),
+                },
+                reason: "confirm".into(),
+                env: None,
+            }),
+        ),
+        scoped(
+            "ap-res-inner",
+            11,
+            Some("outer-1"),
+            EventKind::ApprovalRespond(ApprovalRespondData {
+                approval_id: "ap-inner-1".into(),
+                decision: ApprovalDecision::Allow,
+            }),
+        ),
+        scoped(
+            "tcomp-inner",
+            12,
+            Some("outer-1"),
+            EventKind::ToolCompleted(ToolCompletedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: "tc-inner".into(),
+                call_id: "inner-1".into(),
+                result: ToolResult::text("inner ok"),
+            }),
+        ),
+        scoped(
+            "tr-inner",
+            13,
+            Some("outer-1"),
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("tc-inner".into()),
+                results: vec![ToolCallResult {
+                    call_id: "inner-1".into(),
+                    result: ToolResult::text("inner ok"),
+                }],
+            }),
+        ),
+        scoped(
+            "tcomp-outer",
+            14,
+            None,
+            EventKind::ToolCompleted(ToolCompletedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: "tc-outer".into(),
+                call_id: "outer-1".into(),
+                result: ToolResult::text("outer ok"),
+            }),
+        ),
+        scoped(
+            "tr-outer",
+            15,
+            None,
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("tc-outer".into()),
+                results: vec![ToolCallResult {
+                    call_id: "outer-1".into(),
+                    result: ToolResult::text("outer ok"),
+                }],
+            }),
+        ),
+        scoped(
+            "te-1",
+            16,
+            None,
+            EventKind::TurnEnd(TurnEndData {
+                turn_id: "t1".into(),
+                outcome: TurnOutcome::Completed {
+                    reason: "done".into(),
+                },
+            }),
+        ),
+    ];
+    validate_portable_archive(&mk_archive(valid_nested_events.clone())).unwrap();
+
+    let truncated_nested = mk_archive(valid_nested_events[..12].to_vec());
+    assert!(matches!(
+        validate_portable_archive(&truncated_nested),
+        Err(PortableArchiveError::BrokenToolIntegrity { .. })
+    ));
+}
