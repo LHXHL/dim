@@ -11,7 +11,10 @@ impl Client {
         if !self.supports(&[UPLOAD]) {
             return Err("The target does not support attachment uploads".into());
         }
-        let mut channel = Self::connect(self.connection_config()).await?;
+        let config = self
+            .local_connection_config()
+            .ok_or("Attachment uploads require a direct daemon endpoint")?;
+        let mut channel = Self::connect(config).await?;
         if channel.instance_id() != self.instance_id() || !channel.supports(&[UPLOAD]) {
             return Err("The target changed before the file could be uploaded".into());
         }

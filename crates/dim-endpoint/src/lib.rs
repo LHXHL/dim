@@ -298,7 +298,7 @@ pub async fn start_links(config: EndpointLinksConfig) -> Result<RunningEndpoint,
         let go_runtimes = root.plugin(BinaryRuntimes::<Go>::new(
             go_resolver,
             &config.project_dir,
-            links::go_spawner(),
+            links::PluginStderr::endpoint(&config.link_rows).spawner(),
         ));
         wait_fiber_active(&go_runtimes, PLUGIN_WAIT_TIMEOUT).await?;
 
@@ -343,7 +343,19 @@ enum CliAction {
 }
 
 pub fn run_cli(args: impl IntoIterator<Item = String>) -> Result<(), EndpointError> {
-    match parse_cli_action(args)? {
+    let action = parse_cli_action(args)?;
+    if !matches!(action, CliAction::Version) {
+        let filter = std::env::var("RUST_LOG")
+            .map(tracing_subscriber::EnvFilter::new)
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error,dim_endpoint=warn"));
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .try_init();
+    }
+
+    match action {
         CliAction::Version => {
             println!("dim-endpoint {}", env!("CARGO_PKG_VERSION"));
             Ok(())

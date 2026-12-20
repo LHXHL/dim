@@ -18,6 +18,7 @@ pub mod endpoint;
 pub mod environment;
 mod exec_shell_settings;
 mod execution_settings;
+pub mod external_agents;
 pub mod grok_oauth;
 pub mod hooks_settings;
 pub mod links;
@@ -430,6 +431,18 @@ impl RunningServer {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_unregistered_removal())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_external_driver_unload(&self) -> Option<Arc<UnregisteredRemovalHold>> {
+        self.root
+            .get::<external_agents::ExternalTurnRegistry>()
+            .map(|registry| registry.hold_next_driver_unload())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_external_driver_publish(&self) -> Option<Arc<UnregisteredRemovalHold>> {
+        self.root
+            .get::<agents::AgentIndex>()
+            .map(|index| index.hold_next_external_publish())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_removal(&self) -> Option<Arc<WorktreeCreationHold>> {
@@ -1651,6 +1664,16 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     rows.push(register_part(&mut builtins, builder.catalog(), |_| {
         Ok(Box::new(collaboration::CollaborationDirectoryPlugin))
     })?);
+    builder.exclude_part(external_agents::EXTERNAL_PROXY_BRANCH_PART);
+    rows.push(register_part(
+        &mut builtins,
+        builder.catalog(),
+        move |names| {
+            Ok(Box::new(external_agents::ExternalTurnSinkPlugin::new(
+                names,
+            )?))
+        },
+    )?);
     {
         let (assembly, config, root) = (builder.clone(), config.clone(), root.clone());
         rows.push(register_part(
@@ -1663,6 +1686,18 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     config.clone(),
                     root.clone(),
                 )?))
+            },
+        )?);
+    }
+    {
+        let root = root.clone();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(
+                    external_agents::ExternalAgentsSupervisorPlugin::new(names, root.clone())?,
+                ))
             },
         )?);
     }
@@ -1999,6 +2034,9 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         methods::ManagementMethods,
     >());
     register::<environment::ExecutionEnvironments>(catalog, None);
+    register::<external_agents::ExternalTurnRegistry>(catalog, None);
+    register::<external_agents::ExternalTurnSink>(catalog, None);
+    catalog.register_shared(dim_agent_capabilities::external_agent::SERVICE_EXTERNAL_TURN_SINK);
     register::<sandbox_settings::SandboxSettings>(catalog, None);
     register::<e2b_environment::E2bEnvironments>(catalog, None);
     register::<runtime_manager::RuntimeService>(catalog, None);
@@ -2033,6 +2071,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("contextUsage", "hot-path"),
         ("e2bEnvironments", "owner-api"),
         ("executionEnvironments", "owner-api"),
+        ("externalTurnRegistry", "owner-api"),
         ("fileReads", "hot-path"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
