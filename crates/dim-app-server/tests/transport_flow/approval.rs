@@ -1546,7 +1546,7 @@ async fn stopped_denial_and_accepted_denial_portable_export_on_both_transports()
         unresolved_turn1.events.truncate(req_idx + 1);
         assert!(matches!(
             dim_agent_types::portable::validate_portable_archive(&unresolved_turn1),
-            Err(dim_agent_types::portable::PortableArchiveError::IncompleteExecution { .. })
+            Err(dim_agent_types::portable::PortableArchiveError::BrokenToolIntegrity { .. })
         ));
 
         // Turn 2: accepted denial with reason.
