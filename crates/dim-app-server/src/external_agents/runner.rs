@@ -11,9 +11,11 @@ use dim_agent_capabilities::agent_loop::{AgentLoop, external_agent_loop};
 use dim_agent_capabilities::approval::Approval;
 use dim_agent_capabilities::environment::SessionEnvironments;
 use dim_agent_capabilities::external_agent::{
-    ExecutionContext, ExternalAgentError, SessionCloseReply, SessionCloseRequest,
+    ExecutionContext, ExternalAgentError, ExternalHistoryMessage, ExternalHistoryPart,
+    ExternalHistoryRole, SessionCloseReply, SessionCloseRequest,
     TurnOutcome as ExternalTurnOutcome, TurnRunReply, TurnRunRequest, normalize_utf8_path,
 };
+use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_capabilities::model_provider::{
     ModelProgress, ModelProvider, external_model_provider,
 };
@@ -28,25 +30,27 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventDraft, EventKind, ExtensionEvent, FinishReason,
-    InputAppliedData, InputConsumedData, InputMessageData, InputMode, ModelOutputEndData,
-    ModelOutputOutcome, ModelStartData, TurnEndData, TurnOutcome, TurnStartData, UserInput,
+    InputAppliedData, InputConsumedData, InputMessageData, InputMode, Message, MessageContent,
+    MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role, ToolCallResult,
+    ToolResult, ToolResultData, TurnEndData, TurnOutcome, TurnStartData, UserInput,
 };
 use futures_util::FutureExt;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
-use rutis_bridge::session::{
-    HostDispatch, Value as SessionValue, call_service, decode_value, host_key, settle,
-};
+use rutis_bridge::session::{Value as SessionValue, decode_value, settle};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use super::sink::{ActiveTurn, ExternalTurnRegistry};
 use super::{
     CURSOR_EXTENSION_DOMAIN, CURSOR_EXTENSION_NAME, EXTERNAL_DRIVER_BINDING_KEY,
-    EXTERNAL_PROXY_BRANCH_PART, ExternalDriverBinding,
+    EXTERNAL_PROXY_BRANCH_PART, ExternalDriverBinding, call_dispatch,
 };
 
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const TURN_RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -93,7 +97,8 @@ struct RunnerState {
     session_id: String,
     branch_id: String,
     driver_id: String,
-    service_name: String,
+    generation: u64,
+    prior_history: bool,
     session_config: SessionConfig,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
@@ -154,6 +159,8 @@ impl RunnerState {
         let mut messages: HashMap<String, InputMessageData> = HashMap::new();
         let mut open_turn: Option<String> = None;
         let mut open_request: Option<String> = None;
+        let mut last_request: Option<String> = None;
+        let mut open_tools: Vec<String> = Vec::new();
         let mut ending = false;
         let mut interrupted_at = 0u64;
 
@@ -182,6 +189,8 @@ impl RunnerState {
                                 "turn/end".into(),
                                 "step/model-start".into(),
                                 "step/model-output-end".into(),
+                                "step/tool-use-start".into(),
+                                "step/tool-result".into(),
                                 format!("{CURSOR_EXTENSION_DOMAIN}/{CURSOR_EXTENSION_NAME}").into(),
                             ],
                         }),
@@ -227,10 +236,13 @@ impl RunnerState {
                     EventKind::TurnStart(data) => {
                         open_turn = Some(data.turn_id.clone());
                         open_request = None;
+                        last_request = None;
+                        open_tools.clear();
                     }
                     EventKind::ModelStart(data) => {
                         if open_turn.as_deref() == Some(data.turn_id.as_str()) {
                             open_request = Some(data.request_id.clone());
+                            last_request = Some(data.request_id.clone());
                         }
                     }
                     EventKind::ModelOutputEnd(data) => {
@@ -238,10 +250,24 @@ impl RunnerState {
                             open_request = None;
                         }
                     }
+                    EventKind::ToolUseStart(data) => {
+                        if open_turn.as_deref() == Some(data.turn_id.as_str()) {
+                            open_tools.push(data.call_id.clone());
+                        }
+                    }
+                    EventKind::ToolResult(data) => {
+                        if open_turn.as_deref() == Some(data.turn_id.as_str()) {
+                            for item in &data.results {
+                                open_tools.retain(|id| id != &item.call_id);
+                            }
+                        }
+                    }
                     EventKind::TurnEnd(data) => {
                         if open_turn.as_deref() == Some(data.turn_id.as_str()) {
                             open_turn = None;
                             open_request = None;
+                            last_request = None;
+                            open_tools.clear();
                         }
                     }
                     EventKind::Extension(ext)
@@ -282,6 +308,22 @@ impl RunnerState {
                         },
                     },
                 )));
+            }
+            if !open_tools.is_empty() {
+                let request_id = last_request.unwrap_or_else(|| turn_id.clone());
+                let results = open_tools
+                    .into_iter()
+                    .map(|call_id| ToolCallResult {
+                        call_id,
+                        result: ToolResult::error(CAPABILITY_RELOADING),
+                    })
+                    .collect();
+                drafts.push(EventDraft::from(EventKind::ToolResult(ToolResultData {
+                    turn_id: turn_id.clone(),
+                    request_id,
+                    call_event_id: None,
+                    results,
+                })));
             }
             drafts.push(EventDraft::from(EventKind::TurnEnd(TurnEndData {
                 turn_id,
@@ -441,7 +483,8 @@ impl RunnerState {
             turn_id: turn_id.clone(),
             request_id: request_id.clone(),
         })));
-        self.timeline.append_batch(drafts)?;
+        let appended = self.timeline.append_batch(drafts)?;
+        let turn_start_seq = appended[0].sequence;
         let cancel = self.lifecycle.child_token();
         *slot = Some(RunningTurn {
             turn_id: turn_id.clone(),
@@ -457,6 +500,7 @@ impl RunnerState {
             let outcome = AssertUnwindSafe(runner.execute_turn(
                 turn_id.clone(),
                 request_id.clone(),
+                turn_start_seq,
                 input_ids,
                 cancel,
             ))
@@ -464,19 +508,38 @@ impl RunnerState {
             .await;
             if let Err(panic) = outcome {
                 let message = dim_agent_runtime::panic_message(panic);
-                runner.registry.unregister(&turn_id);
-                runner.progress_cell.set(ModelProgress::default());
-                let _ = runner.settle_turn(
-                    &turn_id,
-                    &request_id,
-                    ModelOutputOutcome::Failed {
-                        error: message.clone(),
-                        budget: None,
-                        presentation: None,
-                        failure: None,
-                    },
-                    TurnOutcome::Failed { error: message },
-                );
+                let active = runner.registry.unregister(&turn_id);
+                if let Some(active) = active {
+                    active.cancel.cancel();
+                    active.wait_callbacks_drained().await;
+                    runner.progress_cell.set(ModelProgress::default());
+                    let drafts = active.take_settlement_drafts(
+                        ModelOutputOutcome::Failed {
+                            error: message.clone(),
+                            budget: None,
+                            presentation: None,
+                            failure: None,
+                        },
+                        TurnOutcome::Failed {
+                            error: message.clone(),
+                        },
+                        &message,
+                    );
+                    let _ = runner.settle_turn_drafts(&turn_id, drafts);
+                } else {
+                    runner.progress_cell.set(ModelProgress::default());
+                    let _ = runner.settle_turn_raw(
+                        &turn_id,
+                        &request_id,
+                        ModelOutputOutcome::Failed {
+                            error: message.clone(),
+                            budget: None,
+                            presentation: None,
+                            failure: None,
+                        },
+                        TurnOutcome::Failed { error: message },
+                    );
+                }
             }
         });
         Ok(())
@@ -541,6 +604,22 @@ impl RunnerState {
             EventKind::InputMessage(data) => Some(data.clone()),
             _ => None,
         })
+    }
+
+    async fn project_prior_history(
+        &self,
+        through: u64,
+    ) -> dim_agent_runtime::Result<Vec<ExternalHistoryMessage>> {
+        if through == 0 && self.timeline.ancestors().is_empty() {
+            return Ok(Vec::new());
+        }
+        let (_, entries) = HistoryRenderer::default()
+            .rendered_context(&self.timeline, through)
+            .await?;
+        Ok(entries
+            .iter()
+            .filter_map(|entry| project_history_message(&entry.message))
+            .collect())
     }
 
     fn current_model_and_reasoning(&self) -> (Option<String>, Option<String>) {
@@ -613,18 +692,45 @@ impl RunnerState {
         &self,
         turn_id: String,
         request_id: String,
+        turn_start_seq: u64,
         input_ids: Vec<String>,
         cancel: CancellationToken,
     ) {
         let input = self.collect_user_input(&input_ids).await;
-        let (external_session_id, resume_token) = {
+        let (external_session_id, resume_token, was_used) = {
             let mut cursor = self.cursor.lock().unwrap();
+            let was_used = cursor.used;
             let session_id = cursor
                 .external_session_id
                 .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
                 .clone();
             cursor.used = true;
-            (session_id, cursor.resume_token.clone())
+            (session_id, cursor.resume_token.clone(), was_used)
+        };
+        let prior_history = if self.prior_history && !was_used && resume_token.is_none() {
+            match self
+                .project_prior_history(turn_start_seq.saturating_sub(1))
+                .await
+            {
+                Ok(history) => history,
+                Err(error) => {
+                    let message = format!("failed to project prior history: {error}");
+                    let _ = self.settle_turn_raw(
+                        &turn_id,
+                        &request_id,
+                        ModelOutputOutcome::Failed {
+                            error: message.clone(),
+                            budget: None,
+                            presentation: None,
+                            failure: None,
+                        },
+                        TurnOutcome::Failed { error: message },
+                    );
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
         };
         let (model_id, reasoning_effort) = self.current_model_and_reasoning();
         let permission_preset = self
@@ -636,7 +742,7 @@ impl RunnerState {
             Ok(execution) => execution,
             Err(error) => {
                 let message = error.to_string();
-                let _ = self.settle_turn(
+                let _ = self.settle_turn_raw(
                     &turn_id,
                     &request_id,
                     ModelOutputOutcome::Failed {
@@ -651,8 +757,9 @@ impl RunnerState {
             }
         };
         let driver_failed = Arc::new(Mutex::new(None::<String>));
+        let driver_failed_notify = Arc::new(Notify::new());
         let active = Arc::new(ActiveTurn::new(
-            self.driver_id.clone(),
+            self.generation,
             turn_id.clone(),
             request_id.clone(),
             self.branch_id.clone(),
@@ -662,8 +769,9 @@ impl RunnerState {
             self.progress_cell.clone(),
             cancel.clone(),
             driver_failed.clone(),
+            driver_failed_notify.clone(),
         ));
-        self.registry.register(active);
+        self.registry.register(active.clone());
 
         let request = TurnRunRequest {
             session_id: external_session_id.clone(),
@@ -674,11 +782,16 @@ impl RunnerState {
             permission_preset,
             execution,
             resume_token: resume_token.clone(),
+            prior_history,
             ephemeral_mcp_servers: Vec::new(),
         };
 
-        let result = self.invoke_turn_run(&request, &cancel).await;
+        let result = self
+            .invoke_turn_run(&request, &cancel, &driver_failed, &driver_failed_notify)
+            .await;
+        active.close_admission();
         self.registry.unregister(&turn_id);
+        active.wait_callbacks_drained().await;
         self.progress_cell.set(ModelProgress::default());
 
         let failed_reason = driver_failed.lock().unwrap().clone();
@@ -695,11 +808,8 @@ impl RunnerState {
                 let next_token = reply.resume_token.clone();
                 let should_persist = {
                     let mut cursor = self.cursor.lock().unwrap();
-                    let changed = !cursor.persisted
-                        || (next_token.is_some() && cursor.resume_token != next_token);
-                    if let Some(token) = next_token {
-                        cursor.resume_token = Some(token);
-                    }
+                    let changed = !cursor.persisted || cursor.resume_token != next_token;
+                    cursor.resume_token = next_token;
                     let token_to_save = cursor.resume_token.clone();
                     if changed {
                         cursor.persisted = true;
@@ -713,43 +823,47 @@ impl RunnerState {
                 }
                 match reply.outcome {
                     ExternalTurnOutcome::Completed => {
-                        let _ = self.settle_turn(
-                            &turn_id,
-                            &request_id,
+                        let drafts = active.take_settlement_drafts(
                             ModelOutputOutcome::Completed {
                                 finish_reason: FinishReason::EndTurn,
                             },
                             TurnOutcome::Completed {
                                 reason: "end_turn".into(),
                             },
+                            "Tool call ended without result",
                         );
+                        let _ = self.settle_turn_drafts(&turn_id, drafts);
                     }
                     ExternalTurnOutcome::Cancelled => {
                         let reason = interrupted_reason.unwrap_or_else(|| "Turn cancelled".into());
-                        let _ = self.settle_turn(
-                            &turn_id,
-                            &request_id,
+                        let drafts = active.take_settlement_drafts(
                             ModelOutputOutcome::Cancelled {
                                 reason: reason.clone(),
                             },
-                            TurnOutcome::Cancelled { reason },
+                            TurnOutcome::Cancelled {
+                                reason: reason.clone(),
+                            },
+                            &reason,
                         );
+                        let _ = self.settle_turn_drafts(&turn_id, drafts);
                     }
                 }
             }
             TurnCallResult::Cancelled => {
                 if let Some(error) = failed_reason {
-                    let _ = self.settle_turn(
-                        &turn_id,
-                        &request_id,
+                    let drafts = active.take_settlement_drafts(
                         ModelOutputOutcome::Failed {
                             error: error.clone(),
                             budget: None,
                             presentation: None,
                             failure: None,
                         },
-                        TurnOutcome::Failed { error },
+                        TurnOutcome::Failed {
+                            error: error.clone(),
+                        },
+                        &error,
                     );
+                    let _ = self.settle_turn_drafts(&turn_id, drafts);
                 } else {
                     let reason = interrupted_reason.unwrap_or_else(|| {
                         if self.closed.load(Ordering::Acquire) {
@@ -758,29 +872,51 @@ impl RunnerState {
                             "Interrupted by user".into()
                         }
                     });
-                    let _ = self.settle_turn(
-                        &turn_id,
-                        &request_id,
+                    let drafts = active.take_settlement_drafts(
                         ModelOutputOutcome::Cancelled {
                             reason: reason.clone(),
                         },
-                        TurnOutcome::Cancelled { reason },
+                        TurnOutcome::Cancelled {
+                            reason: reason.clone(),
+                        },
+                        &reason,
                     );
+                    let _ = self.settle_turn_drafts(&turn_id, drafts);
                 }
             }
-            TurnCallResult::Failed(error) => {
-                let message = failed_reason.unwrap_or(error);
-                let _ = self.settle_turn(
-                    &turn_id,
-                    &request_id,
+            TurnCallResult::DriverFailed => {
+                let message = failed_reason.unwrap_or_else(|| {
+                    format!("External agent driver `{}` disconnected", self.driver_id)
+                });
+                let drafts = active.take_settlement_drafts(
                     ModelOutputOutcome::Failed {
                         error: message.clone(),
                         budget: None,
                         presentation: None,
                         failure: None,
                     },
-                    TurnOutcome::Failed { error: message },
+                    TurnOutcome::Failed {
+                        error: message.clone(),
+                    },
+                    &message,
                 );
+                let _ = self.settle_turn_drafts(&turn_id, drafts);
+            }
+            TurnCallResult::Failed(error) => {
+                let message = failed_reason.unwrap_or(error);
+                let drafts = active.take_settlement_drafts(
+                    ModelOutputOutcome::Failed {
+                        error: message.clone(),
+                        budget: None,
+                        presentation: None,
+                        failure: None,
+                    },
+                    TurnOutcome::Failed {
+                        error: message.clone(),
+                    },
+                    &message,
+                );
+                let _ = self.settle_turn_drafts(&turn_id, drafts);
             }
         }
     }
@@ -789,15 +925,16 @@ impl RunnerState {
         &self,
         request: &TurnRunRequest,
         cancel: &CancellationToken,
+        driver_failed: &Mutex<Option<String>>,
+        driver_failed_notify: &Notify,
     ) -> TurnCallResult {
+        if driver_failed.lock().unwrap().is_some() {
+            return TurnCallResult::DriverFailed;
+        }
         if cancel.is_cancelled() {
             return TurnCallResult::Cancelled;
         }
-        let Some(dispatch) = self
-            .registry
-            .root()
-            .get_at::<dyn HostDispatch>(&host_key(&self.service_name))
-        else {
+        let Some(dispatch) = self.registry.dispatch_for_generation(self.generation) else {
             return TurnCallResult::Failed(format!(
                 "External agent driver `{}` is unavailable",
                 self.driver_id
@@ -807,26 +944,85 @@ impl RunnerState {
             Ok(value) => value,
             Err(error) => return TurnCallResult::Failed(error.to_string()),
         };
-        let reply = match dispatch.invoke("turnRun", SessionValue::List(vec![encoded.into()])) {
+        let cancel_signal = cancel.clone();
+        let cancelled_arg = SessionValue::callback(move |_| {
+            let signal = cancel_signal.clone();
+            Ok(SessionValue::future(async move {
+                signal.cancelled().await;
+                Ok(SessionValue::Undefined)
+            }))
+        });
+        let reply = match dispatch.invoke(
+            "turnRun",
+            SessionValue::List(vec![encoded.into(), cancelled_arg]),
+        ) {
             Ok(reply) => reply,
             Err(error) => {
                 return TurnCallResult::Failed(ExternalAgentError::from_bridge(&error).to_string());
             }
         };
-        let settled = tokio::select! {
+
+        let failed_notified = driver_failed_notify.notified();
+        tokio::pin!(failed_notified);
+        failed_notified.as_mut().enable();
+        if driver_failed.lock().unwrap().is_some() {
+            return TurnCallResult::DriverFailed;
+        }
+
+        let settled = settle(reply);
+        tokio::pin!(settled);
+        let turn_deadline = tokio::time::sleep(TURN_RUN_TIMEOUT);
+        tokio::pin!(turn_deadline);
+
+        enum WaitBranch {
+            Settled(Result<SessionValue, rutis_bridge::session::Error>),
+            Cancelled,
+            TimedOut,
+            DriverFailed,
+        }
+
+        let branch = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return TurnCallResult::Cancelled,
-            settled = settle(reply) => settled,
+            _ = &mut failed_notified => WaitBranch::DriverFailed,
+            result = &mut settled => WaitBranch::Settled(result),
+            _ = cancel.cancelled() => WaitBranch::Cancelled,
+            _ = &mut turn_deadline => WaitBranch::TimedOut,
         };
-        let value = match settled {
-            Ok(value) => value,
-            Err(error) => {
-                return TurnCallResult::Failed(ExternalAgentError::from_bridge(&error).to_string());
+
+        match branch {
+            WaitBranch::DriverFailed => TurnCallResult::DriverFailed,
+            WaitBranch::Settled(result) => decode_turn_result(result, false),
+            WaitBranch::Cancelled => {
+                let cleanup = tokio::select! {
+                    biased;
+                    _ = &mut failed_notified => return TurnCallResult::DriverFailed,
+                    result = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, &mut settled) => result,
+                };
+                match cleanup {
+                    Ok(result) => decode_turn_result(result, true),
+                    Err(_) => TurnCallResult::Failed(
+                        ExternalAgentError::CleanupTimeout {
+                            message: format!(
+                                "External agent driver `{}` exceeded cancellation cleanup timeout",
+                                self.driver_id
+                            ),
+                        }
+                        .to_string(),
+                    ),
+                }
             }
-        };
-        match decode_value::<TurnRunReply>(value) {
-            Ok(reply) => TurnCallResult::Replied(reply),
-            Err(error) => TurnCallResult::Failed(format!("invalid turnRun reply: {error}")),
+            WaitBranch::TimedOut => {
+                cancel.cancel();
+                let _ = tokio::select! {
+                    biased;
+                    _ = &mut failed_notified => return TurnCallResult::DriverFailed,
+                    result = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, &mut settled) => result,
+                };
+                TurnCallResult::Failed(format!(
+                    "External agent turn timed out after {}s",
+                    TURN_RUN_TIMEOUT.as_secs()
+                ))
+            }
         }
     }
 
@@ -847,23 +1043,13 @@ impl RunnerState {
         }
     }
 
-    fn settle_turn(
+    fn settle_turn_raw(
         &self,
         turn_id: &str,
         request_id: &str,
         model_outcome: ModelOutputOutcome,
         turn_outcome: TurnOutcome,
     ) -> dim_agent_runtime::Result<()> {
-        {
-            let mut slot = self.turn.lock().unwrap();
-            let Some(turn) = slot.as_mut().filter(|turn| turn.turn_id == turn_id) else {
-                return Ok(());
-            };
-            if turn.ending {
-                return Ok(());
-            }
-            turn.ending = true;
-        }
         let drafts = vec![
             EventDraft::from(EventKind::ModelOutputEnd(ModelOutputEndData {
                 turn_id: turn_id.to_owned(),
@@ -875,6 +1061,24 @@ impl RunnerState {
                 outcome: turn_outcome,
             })),
         ];
+        self.settle_turn_drafts(turn_id, drafts)
+    }
+
+    fn settle_turn_drafts(
+        &self,
+        turn_id: &str,
+        drafts: Vec<EventDraft>,
+    ) -> dim_agent_runtime::Result<()> {
+        {
+            let mut slot = self.turn.lock().unwrap();
+            let Some(turn) = slot.as_mut().filter(|turn| turn.turn_id == turn_id) else {
+                return Ok(());
+            };
+            if turn.ending {
+                return Ok(());
+            }
+            turn.ending = true;
+        }
         if let Err(error) = self.timeline.append_batch(drafts) {
             if !matches!(
                 error,
@@ -898,18 +1102,15 @@ impl RunnerState {
         let Some(session_id) = session_id else {
             return;
         };
-        let root = self.registry.root();
-        if root
-            .get_at::<dyn HostDispatch>(&host_key(&self.service_name))
-            .is_none()
-        {
+        let Some(dispatch) = self.registry.dispatch_for_generation(self.generation) else {
             return;
-        }
+        };
+        let service_name = format!("externalAgent@{}", self.driver_id);
         let _ = tokio::time::timeout(
             SESSION_CLOSE_TIMEOUT,
-            call_service::<SessionCloseReply>(
-                root,
-                &self.service_name,
+            call_dispatch::<SessionCloseReply>(
+                dispatch,
+                &service_name,
                 "sessionClose",
                 (SessionCloseRequest { session_id },),
             ),
@@ -918,9 +1119,77 @@ impl RunnerState {
     }
 }
 
+fn decode_turn_result(
+    result: Result<SessionValue, rutis_bridge::session::Error>,
+    cancelled: bool,
+) -> TurnCallResult {
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            let ext_err = ExternalAgentError::from_bridge(&error);
+            if cancelled && matches!(ext_err, ExternalAgentError::TurnInactive { .. }) {
+                return TurnCallResult::Cancelled;
+            }
+            return TurnCallResult::Failed(ext_err.to_string());
+        }
+    };
+    match decode_value::<TurnRunReply>(value) {
+        Ok(reply) => TurnCallResult::Replied(reply),
+        Err(error) => TurnCallResult::Failed(format!("invalid turnRun reply: {error}")),
+    }
+}
+
+fn project_history_message(message: &Message) -> Option<ExternalHistoryMessage> {
+    let role = match message.role {
+        Role::User => ExternalHistoryRole::User,
+        Role::Assistant => ExternalHistoryRole::Assistant,
+        Role::ToolResult => ExternalHistoryRole::ToolResult,
+    };
+    let parts = match &message.content {
+        MessageContent::Text(text) => {
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![ExternalHistoryPart::Text { text: text.clone() }]
+            }
+        }
+        MessageContent::Parts(raw_parts) => raw_parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::Text { text, .. } => {
+                    Some(ExternalHistoryPart::Text { text: text.clone() })
+                }
+                MessagePart::Image { source } => Some(ExternalHistoryPart::Image {
+                    source: source.clone(),
+                }),
+                MessagePart::ToolUse {
+                    id, name, input, ..
+                } => Some(ExternalHistoryPart::ToolUse {
+                    call_id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                }),
+                MessagePart::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } => Some(ExternalHistoryPart::ToolResult {
+                    call_id: tool_use_id.clone(),
+                    content: content.clone(),
+                    is_error: *is_error,
+                }),
+                MessagePart::Thinking { .. } => None,
+            })
+            .collect(),
+    };
+    (!parts.is_empty()).then_some(ExternalHistoryMessage { role, parts })
+}
+
 enum TurnCallResult {
     Replied(TurnRunReply),
     Cancelled,
+    DriverFailed,
     Failed(String),
 }
 
@@ -1017,7 +1286,8 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 session_id: identity.session_id,
                 branch_id: identity.branch_id,
                 driver_id: binding.driver_id.clone(),
-                service_name: binding.service_name.clone(),
+                generation: binding.generation,
+                prior_history: binding.prior_history,
                 session_config,
                 timeline,
                 dispatcher: dispatcher.clone(),

@@ -1,14 +1,18 @@
+use std::sync::Arc;
+
 use dim_agent_capabilities::external_agent::{
     ConfigListReply, ConfigListRequest, ConfigPatchReply, ConfigPatchRequest, DescribeReply,
     ExternalAgentError, ProbeReply, ProbeRequest, external_agent_service_name, normalize_utf8_path,
 };
 use dim_agent_capabilities::methods::RpcError;
-use rutis::Ctx;
-use rutis_bridge::session::call_service;
+use rutis_bridge::session::HostDispatch;
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::AgentHost;
 use crate::protocol::{AgentDriverConfigList, AgentDriverConfigPatch};
+
+use super::call_dispatch;
+use super::sink::ExternalTurnRegistry;
 
 pub(crate) fn map_external_error_to_rpc(error: ExternalAgentError) -> RpcError {
     RpcError::app(-32000, error.code(), error.message())
@@ -18,8 +22,11 @@ fn map_bridge_error(error: rutis_bridge::session::Error) -> RpcError {
     map_external_error_to_rpc(ExternalAgentError::from_bridge(&error))
 }
 
-fn require_driver(host: &AgentHost) -> Result<(&DescribeReply, String), RpcError> {
-    let Some(driver) = host.driver.as_ref() else {
+fn require_driver<'a>(
+    registry: &ExternalTurnRegistry,
+    host: &'a AgentHost,
+) -> Result<(&'a DescribeReply, String, Arc<dyn HostDispatch>), RpcError> {
+    let (Some(driver), Some(generation)) = (host.driver.as_ref(), host.driver_generation) else {
         return Err(RpcError::app(
             -32000,
             "agent_not_external",
@@ -28,19 +35,29 @@ fn require_driver(host: &AgentHost) -> Result<(&DescribeReply, String), RpcError
     };
     let service_name =
         external_agent_service_name(&driver.driver_id).map_err(map_external_error_to_rpc)?;
-    Ok((driver, service_name))
+    let dispatch = registry
+        .dispatch_for_generation(generation)
+        .ok_or_else(|| {
+            map_external_error_to_rpc(ExternalAgentError::Unavailable {
+                message: format!(
+                    "External agent driver `{}` is unavailable",
+                    driver.driver_id
+                ),
+            })
+        })?;
+    Ok((driver, service_name, dispatch))
 }
 
 pub(crate) async fn driver_probe(
-    root: &Ctx,
+    registry: &ExternalTurnRegistry,
     host: &AgentHost,
     cancel: &CancellationToken,
 ) -> Result<ProbeReply, RpcError> {
-    let (_, service_name) = require_driver(host)?;
+    let (_, service_name, dispatch) = require_driver(registry, host)?;
     let reply = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(RpcError::reloading()),
-        result = call_service::<ProbeReply>(root, &service_name, "probe", (ProbeRequest {},)) => {
+        result = call_dispatch::<ProbeReply>(dispatch, &service_name, "probe", (ProbeRequest {},)) => {
             result.map_err(map_bridge_error)?
         }
     };
@@ -48,12 +65,12 @@ pub(crate) async fn driver_probe(
 }
 
 pub(crate) async fn driver_config_list(
-    root: &Ctx,
+    registry: &ExternalTurnRegistry,
     host: &AgentHost,
     params: AgentDriverConfigList,
     cancel: &CancellationToken,
 ) -> Result<ConfigListReply, RpcError> {
-    let (driver, service_name) = require_driver(host)?;
+    let (driver, service_name, dispatch) = require_driver(registry, host)?;
     if params.domain.trim().is_empty() {
         return Err(RpcError::invalid("domain must not be empty"));
     }
@@ -78,7 +95,12 @@ pub(crate) async fn driver_config_list(
     let reply = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(RpcError::reloading()),
-        result = call_service::<ConfigListReply>(root, &service_name, "configList", (request,)) => {
+        result = call_dispatch::<ConfigListReply>(
+            dispatch,
+            &service_name,
+            "configList",
+            (request,),
+        ) => {
             result.map_err(map_bridge_error)?
         }
     };
@@ -86,12 +108,12 @@ pub(crate) async fn driver_config_list(
 }
 
 pub(crate) async fn driver_config_patch(
-    root: &Ctx,
+    registry: &ExternalTurnRegistry,
     host: &AgentHost,
     params: AgentDriverConfigPatch,
     cancel: &CancellationToken,
 ) -> Result<ConfigPatchReply, RpcError> {
-    let (driver, service_name) = require_driver(host)?;
+    let (driver, service_name, dispatch) = require_driver(registry, host)?;
     if params.domain.trim().is_empty() {
         return Err(RpcError::invalid("domain must not be empty"));
     }
@@ -116,7 +138,12 @@ pub(crate) async fn driver_config_patch(
     let reply = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(RpcError::reloading()),
-        result = call_service::<ConfigPatchReply>(root, &service_name, "configPatch", (request,)) => {
+        result = call_dispatch::<ConfigPatchReply>(
+            dispatch,
+            &service_name,
+            "configPatch",
+            (request,),
+        ) => {
             result.map_err(map_bridge_error)?
         }
     };

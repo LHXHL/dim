@@ -226,6 +226,7 @@ pub struct AgentHost {
     pub profile: AgentProfile,
     pub owner: Option<String>,
     pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    pub driver_generation: Option<u64>,
     pub(crate) ctx: Ctx,
 }
 
@@ -394,12 +395,12 @@ struct Inner {
     sessions: HashMap<String, Arc<SessionSlot>>,
     unavailable_agents: HashMap<String, String>,
     unavailable_sessions: HashMap<String, String>,
-    pending: HashMap<String, Arc<AgentHost>>,
-    closing: HashMap<String, Arc<AgentHost>>,
+    pending: HashMap<(String, Option<u64>), Arc<AgentHost>>,
+    closing: HashMap<(String, Option<u64>), Arc<AgentHost>>,
     versions: HashMap<String, (String, u32)>,
     owners: HashMap<String, Owner>,
     loads: u64,
-    instances: HashMap<String, FiberView>,
+    instances: HashMap<(String, Option<u64>), FiberView>,
 }
 
 impl Inner {
@@ -437,10 +438,22 @@ impl Inner {
     }
     fn owner(&self, id: &str) -> Option<Arc<AgentHost>> {
         if let Some((agent, _)) = self.versions.get(id) {
+            if let Some(entry) = self.agents.get(agent)
+                && entry.host.agent.get_session(id).is_some()
+            {
+                return Some(entry.host.clone());
+            }
+            if let Some(host) = self
+                .closing
+                .values()
+                .find(|host| host.agent_id == *agent && host.agent.get_session(id).is_some())
+            {
+                return Some(host.clone());
+            }
             if let Some(entry) = self.agents.get(agent) {
                 return Some(entry.host.clone());
             }
-            if let Some(host) = self.closing.get(agent) {
+            if let Some(host) = self.closing.values().find(|host| host.agent_id == *agent) {
                 return Some(host.clone());
             }
         }
@@ -490,22 +503,64 @@ impl AgentDirectory {
     }
     fn register(&self, host: Arc<AgentHost>) {
         let mut inner = self.inner.lock().expect("agent index");
-        match inner.instances.get(&host.agent_id).cloned() {
-            Some(view) if !inner.pending.contains_key(&host.agent_id) => {
-                inner
+        let key = (host.agent_id.clone(), host.driver_generation);
+        match inner.instances.get(&key).cloned() {
+            Some(view) if !inner.pending.contains_key(&key) => {
+                let same_slot = inner
                     .agents
-                    .insert(host.agent_id.clone(), Entry { host, view });
+                    .get(&host.agent_id)
+                    .is_none_or(|entry| entry.host.driver_generation == host.driver_generation);
+                if same_slot {
+                    inner
+                        .agents
+                        .insert(host.agent_id.clone(), Entry { host, view });
+                }
             }
             _ => {
-                inner.pending.insert(host.agent_id.clone(), host);
+                inner.pending.insert(key, host);
             }
         }
     }
-    fn forget(&self, agent_id: &str) {
+    fn forget_key(&self, agent_id: &str, generation: Option<u64>) {
         let mut inner = self.inner.lock().expect("agent index");
-        inner.agents.remove(agent_id);
-        inner.pending.remove(agent_id);
-        inner.versions.retain(|_, (owner, _)| owner != agent_id);
+        let removed_active = inner
+            .agents
+            .get(agent_id)
+            .is_some_and(|entry| entry.host.driver_generation == generation);
+        if removed_active {
+            inner.agents.remove(agent_id);
+        }
+        inner.pending.remove(&(agent_id.to_owned(), generation));
+        if !inner.agents.contains_key(agent_id) {
+            inner.versions.retain(|_, (owner, _)| owner != agent_id);
+        }
+    }
+    fn forget_host(&self, host: &Arc<AgentHost>, own_sessions: &HashSet<String>) {
+        let mut inner = self.inner.lock().expect("agent index");
+        if inner
+            .agents
+            .get(&host.agent_id)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.host, host))
+        {
+            inner.agents.remove(&host.agent_id);
+        }
+        let key = (host.agent_id.clone(), host.driver_generation);
+        if inner
+            .pending
+            .get(&key)
+            .is_some_and(|pending| Arc::ptr_eq(pending, host))
+        {
+            inner.pending.remove(&key);
+        }
+        if inner.agents.contains_key(&host.agent_id) {
+            inner
+                .versions
+                .retain(|session_id, _| !own_sessions.contains(session_id));
+        } else {
+            inner
+                .versions
+                .retain(|_, (owner, _)| owner != &host.agent_id);
+        }
     }
     fn own(self: &Arc<Self>, id: &str, agent: &str, cwd: &str) -> ProjectOwnership {
         let load = self.inner.lock().expect("agent index").own(id, agent, cwd);
@@ -531,16 +586,27 @@ impl AgentDirectory {
             crate::settings::release_project(&settings, Path::new(&cwd));
         }
     }
+    #[cfg(test)]
     fn settle_agent(&self, agent: &str) {
+        self.settle_agent_sessions(agent, None);
+    }
+    fn settle_agent_sessions(&self, agent: &str, own_sessions: Option<&HashSet<String>>) {
         let released = {
             let mut inner = self.inner.lock().expect("agent index");
+            let scoped = own_sessions.filter(|_| inner.agents.contains_key(agent));
             let removed: Vec<String> = inner
                 .owners
-                .values()
-                .filter(|owner| owner.agent == agent)
-                .map(|owner| owner.cwd.clone())
+                .iter()
+                .filter(|(session_id, owner)| {
+                    owner.agent == agent
+                        && scoped.is_none_or(|sessions| sessions.contains(*session_id))
+                })
+                .map(|(_, owner)| owner.cwd.clone())
                 .collect();
-            inner.owners.retain(|_, owner| owner.agent != agent);
+            inner.owners.retain(|session_id, owner| {
+                owner.agent != agent
+                    || scoped.is_some_and(|sessions| !sessions.contains(session_id))
+            });
             let mut released: Vec<String> =
                 removed.into_iter().filter(|cwd| !inner.owns(cwd)).collect();
             released.sort();
@@ -1055,7 +1121,7 @@ impl AgentIndex {
         } = &mut *inner;
         versions.retain(|session, (agent, _)| {
             unavailable_sessions.contains_key(session)
-                || closing.contains_key(agent)
+                || closing.keys().any(|(id, _)| id == agent)
                 || hosts.iter().any(|host| {
                     host.agent_id == *agent && host.agent.get_session(session).is_some()
                 })
@@ -1227,7 +1293,8 @@ impl AgentIndex {
             .lock()
             .expect("agent index")
             .instances
-            .contains_key(agent_id)
+            .keys()
+            .any(|(id, _)| id == agent_id)
     }
     pub(crate) fn closed(&self, id: &str) -> bool {
         self.directory.inner.lock().expect("agent index").closed(id)
@@ -2691,6 +2758,18 @@ impl AgentIndex {
                 AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
             );
         }
+        if let Some(driver) = &usage.host.driver
+            && !driver.prior_history
+        {
+            return Err(RpcError::app(
+                -32000,
+                "unsupported",
+                format!(
+                    "External agent driver `{}` does not support forking with prior history",
+                    driver.driver_id
+                ),
+            ));
+        }
         let root = self.line(source, ROOT_BRANCH_ID)?;
         let checked = fork::validate_cut(&root, at).await;
         if session.is_closing() {
@@ -2807,34 +2886,38 @@ impl AgentIndex {
         }
         Ok(())
     }
+    async fn close_entry(&self, entry: Entry) -> Result<(), AgentOpError> {
+        let key = (entry.host.agent_id.clone(), entry.host.driver_generation);
+        let own_sessions: HashSet<String> = entry
+            .host
+            .agent
+            .sessions()
+            .into_iter()
+            .map(|session| session.id().to_owned())
+            .collect();
+        let closed = entry.host.agent.close().await;
+        let unloaded = entry.view.shutdown().await;
+        {
+            let mut inner = self.directory.inner.lock().expect("agent index");
+            inner.instances.remove(&key);
+            inner.closing.remove(&key);
+        }
+        self.directory
+            .settle_agent_sessions(&key.0, Some(&own_sessions));
+        unloaded.map_err(AgentOpError::Unload)?;
+        closed.map_err(AgentOpError::Settle)
+    }
     pub async fn close(&self, agent_id: &str) -> Result<(), AgentOpError> {
         let entry = {
             let mut inner = self.directory.inner.lock().expect("agent index");
             let Some(entry) = inner.agents.remove(agent_id) else {
                 return Err(AgentOpError::Unknown(agent_id.to_owned()));
             };
-            inner
-                .closing
-                .insert(agent_id.to_owned(), entry.host.clone());
+            let key = (agent_id.to_owned(), entry.host.driver_generation);
+            inner.closing.insert(key, entry.host.clone());
             entry
         };
-        let closed = entry.host.agent.close().await;
-        let unloaded = entry.view.shutdown().await;
-        self.directory
-            .inner
-            .lock()
-            .expect("agent index")
-            .instances
-            .remove(agent_id);
-        self.directory
-            .inner
-            .lock()
-            .expect("agent index")
-            .closing
-            .remove(agent_id);
-        self.directory.settle_agent(agent_id);
-        unloaded.map_err(AgentOpError::Unload)?;
-        closed.map_err(AgentOpError::Settle)
+        self.close_entry(entry).await
     }
     pub async fn settle_all(&self) -> Vec<AgentError> {
         self.stopping.cancel();
@@ -2859,14 +2942,11 @@ impl AgentIndex {
 
     pub(crate) async fn register_external(
         &self,
-        driver_id: String,
-        service_name: String,
+        binding: crate::external_agents::ExternalDriverBinding,
         driver: dim_agent_capabilities::external_agent::DescribeReply,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
-        let agent_id = crate::external_agents::external_agent_id(&driver_id);
-        if self.running(&agent_id) {
-            let _ = self.unregister_external(&agent_id).await;
-        }
+        let agent_id = crate::external_agents::external_agent_id(&binding.driver_id);
+        let generation = binding.generation;
         let mut builder = self.builder.clone();
         builder
             .exclude_part("Loop")
@@ -2875,10 +2955,7 @@ impl AgentIndex {
             .require_part(crate::external_agents::EXTERNAL_PROXY_BRANCH_PART)
             .session_private_value(
                 crate::external_agents::EXTERNAL_DRIVER_BINDING_KEY,
-                Arc::new(crate::external_agents::ExternalDriverBinding {
-                    driver_id,
-                    service_name,
-                }),
+                Arc::new(binding),
             );
         let profile = AgentProfile {
             name: driver.display_name.clone(),
@@ -2887,15 +2964,39 @@ impl AgentIndex {
             tools: None,
             model: None,
         };
-        self.load_with(builder, agent_id, false, profile, None, Some(driver))
-            .await
+        self.load_with(
+            builder,
+            agent_id,
+            false,
+            profile,
+            None,
+            Some(driver),
+            Some(generation),
+        )
+        .await
     }
 
-    pub(crate) async fn unregister_external(&self, agent_id: &str) -> Result<(), AgentOpError> {
-        match self.close(agent_id).await {
-            Ok(()) | Err(AgentOpError::Unknown(_)) => Ok(()),
-            Err(error) => Err(error),
-        }
+    pub(crate) async fn unregister_external(
+        &self,
+        agent_id: &str,
+        generation: u64,
+    ) -> Result<(), AgentOpError> {
+        let entry = {
+            let mut inner = self.directory.inner.lock().expect("agent index");
+            let matches = inner
+                .agents
+                .get(agent_id)
+                .is_some_and(|entry| entry.host.driver_generation == Some(generation));
+            if !matches {
+                return Ok(());
+            }
+            let entry = inner.agents.remove(agent_id).expect("checked present");
+            inner
+                .closing
+                .insert((agent_id.to_owned(), Some(generation)), entry.host.clone());
+            entry
+        };
+        self.close_entry(entry).await
     }
 
     async fn load(
@@ -2912,10 +3013,15 @@ impl AgentIndex {
             profile,
             owner,
             None,
+            None,
         )
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "agent load specification fields for native and external agents"
+    )]
     async fn load_with(
         &self,
         builder: AgentBuilder,
@@ -2924,6 +3030,7 @@ impl AgentIndex {
         profile: AgentProfile,
         owner: Option<String>,
         driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+        driver_generation: Option<u64>,
     ) -> Result<Arc<AgentHost>, AgentOpError> {
         let (loader, root) = self
             .loader
@@ -2937,6 +3044,7 @@ impl AgentIndex {
             profile,
             owner,
             driver,
+            driver_generation,
         };
         let deadline = tokio::time::Instant::now() + self.startup_timeout;
         let timed_out = || AgentError::Build(format!("agent {agent_id} initialization timed out"));
@@ -2979,16 +3087,17 @@ impl AgentIndex {
             let _ = creation_task.await;
             return Err(AgentError::Reloading("process admission".into()).into());
         }
+        let key = (agent_id.clone(), driver_generation);
         let instance = match tokio::time::timeout_at(deadline, created_rx).await {
             Ok(Ok(Ok(instance))) => instance,
             Ok(Ok(Err(error))) => {
-                self.forget(&agent_id);
+                self.directory.forget_key(&agent_id, driver_generation);
                 drop(finish_guard);
                 let _ = creation_task.await;
                 return Err(error);
             }
             Ok(Err(_)) => {
-                self.forget(&agent_id);
+                self.directory.forget_key(&agent_id, driver_generation);
                 drop(finish_guard);
                 let _ = creation_task.await;
                 return Err(AgentOpError::Build(AgentError::fault(
@@ -2997,7 +3106,7 @@ impl AgentIndex {
                 )));
             }
             Err(_) => {
-                self.forget(&agent_id);
+                self.directory.forget_key(&agent_id, driver_generation);
                 return Err(timed_out().into());
             }
         };
@@ -3012,15 +3121,15 @@ impl AgentIndex {
             let mut inner = self.directory.inner.lock().expect("agent index");
             let host = inner
                 .pending
-                .remove(&agent_id)
+                .remove(&key)
                 .ok_or_else(|| AgentError::Build(format!("agent {agent_id} did not register")))?;
-            inner.instances.insert(agent_id.clone(), view.clone());
+            inner.instances.insert(key.clone(), view.clone());
             Ok(host)
         });
         let host = match host {
             Ok(host) => host,
             Err(error) => {
-                self.forget(&agent_id);
+                self.directory.forget_key(&agent_id, driver_generation);
                 let _ = view.shutdown().await;
                 drop(finish_guard);
                 let _ = creation_task.await;
@@ -3032,7 +3141,7 @@ impl AgentIndex {
                 .save(&agent_id, &host.profile, default, host.owner.as_deref())
                 .await
         {
-            self.forget(&agent_id);
+            self.directory.forget_key(&agent_id, driver_generation);
             let settled = host.agent.close().await;
             let unloaded = view.shutdown().await;
             self.directory
@@ -3040,7 +3149,7 @@ impl AgentIndex {
                 .lock()
                 .expect("agent index")
                 .instances
-                .remove(&agent_id);
+                .remove(&key);
             drop(finish_guard);
             let _ = creation_task.await;
             return Err(AgentOpError::Build(
@@ -3053,24 +3162,29 @@ impl AgentIndex {
                 .expect_err("Agent record write failed"),
             ));
         }
-        self.directory
-            .inner
-            .lock()
-            .expect("agent index")
-            .agents
-            .insert(
+        let replaced = {
+            let mut inner = self.directory.inner.lock().expect("agent index");
+            let previous = inner.agents.insert(
                 agent_id,
                 Entry {
                     host: host.clone(),
                     view,
                 },
             );
+            if let Some(prev) = &previous {
+                inner.closing.insert(
+                    (prev.host.agent_id.clone(), prev.host.driver_generation),
+                    prev.host.clone(),
+                );
+            }
+            previous
+        };
+        if let Some(previous) = replaced {
+            let _ = self.close_entry(previous).await;
+        }
         drop(finish_guard);
         let _ = creation_task.await;
         Ok(host)
-    }
-    pub(crate) fn forget(&self, agent_id: &str) {
-        self.directory.forget(agent_id);
     }
 }
 
@@ -3337,6 +3451,7 @@ struct AgentSpec {
     profile: AgentProfile,
     owner: Option<String>,
     driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    driver_generation: Option<u64>,
 }
 
 pub(crate) fn register(builtins: &mut Modules) {
@@ -3382,15 +3497,22 @@ impl Plugin for AgentScopePlugin {
             profile: spec.profile.clone(),
             owner: spec.owner.clone(),
             driver: spec.driver.clone(),
+            driver_generation: spec.driver_generation,
             ctx: sessions,
         });
         let owner = host.clone();
         let unloading = directory.clone();
         let agent_id = spec.agent_id.clone();
         ctx.effect(move || async move {
-            unloading.forget(&agent_id);
+            let own_sessions: HashSet<String> = owner
+                .agent
+                .sessions()
+                .into_iter()
+                .map(|session| session.id().to_owned())
+                .collect();
+            unloading.forget_host(&owner, &own_sessions);
             let closed = owner.agent.close().await;
-            unloading.settle_agent(&agent_id);
+            unloading.settle_agent_sessions(&agent_id, Some(&own_sessions));
             closed.map_err(Into::into)
         })?;
         directory.register(host);

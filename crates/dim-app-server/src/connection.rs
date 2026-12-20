@@ -1371,6 +1371,9 @@ impl Connection {
                                 || WEB_MANAGEMENT_METHODS.contains(&method.as_str())
                         }
                     }
+                    call if call.driver_management_method().is_some() => call
+                        .driver_management_method()
+                        .is_some_and(|method| WEB_MANAGEMENT_METHODS.contains(&method)),
                     call => !call.is_web_entry() && !call.is_ui_host(),
                 };
                 if allowed {
@@ -1383,6 +1386,11 @@ impl Connection {
                     ))
                 }
             }
+            Entry::Bare if call.driver_management_method().is_some() => Err(RpcError::app(
+                -32000,
+                "local_transport_required",
+                "Driver management requires a protected local connection",
+            )),
             Entry::Bare
                 if rpc.config.protected_profile()
                     && !matches!(call, Call::Hello(_) | Call::Ping) =>
@@ -5002,7 +5010,14 @@ impl RpcService {
                     Some(host) => host,
                     None => return Some(Err(agent_unknown())),
                 };
-                crate::external_agents::rpc::driver_probe(&self.ctx, &host, &self.unloading)
+                let registry = match self
+                    .ctx
+                    .get::<crate::external_agents::ExternalTurnRegistry>()
+                {
+                    Some(registry) => registry,
+                    None => return Some(Err(RpcError::reloading())),
+                };
+                crate::external_agents::rpc::driver_probe(&registry, &host, &self.unloading)
                     .await
                     .map(Reply::AgentDriverProbe)
             }
@@ -5011,8 +5026,15 @@ impl RpcService {
                     Some(host) => host,
                     None => return Some(Err(agent_unknown())),
                 };
+                let registry = match self
+                    .ctx
+                    .get::<crate::external_agents::ExternalTurnRegistry>()
+                {
+                    Some(registry) => registry,
+                    None => return Some(Err(RpcError::reloading())),
+                };
                 crate::external_agents::rpc::driver_config_list(
-                    &self.ctx,
+                    &registry,
                     &host,
                     params,
                     &self.unloading,
@@ -5025,8 +5047,15 @@ impl RpcService {
                     Some(host) => host,
                     None => return Some(Err(agent_unknown())),
                 };
+                let registry = match self
+                    .ctx
+                    .get::<crate::external_agents::ExternalTurnRegistry>()
+                {
+                    Some(registry) => registry,
+                    None => return Some(Err(RpcError::reloading())),
+                };
                 crate::external_agents::rpc::driver_config_patch(
-                    &self.ctx,
+                    &registry,
                     &host,
                     params,
                     &self.unloading,

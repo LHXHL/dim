@@ -1095,6 +1095,19 @@ impl Connection {
         if params.prompt.trim().is_empty() {
             return Err(RpcError::invalid("Branch prompt must not be empty"));
         }
+        if let Some(host) = rpc.index.host_by_session(&params.session_id)
+            && let Some(driver) = &host.driver
+            && !driver.prior_history
+        {
+            return Err(RpcError::app(
+                -32000,
+                "unsupported",
+                format!(
+                    "External agent driver `{}` does not support branching with prior history",
+                    driver.driver_id
+                ),
+            ));
+        }
         if let Some(title) = params.title.as_deref()
             && !dim_agent_types::is_valid_branch_title(title)
         {

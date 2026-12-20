@@ -195,6 +195,14 @@ impl Call {
                 | Self::UiReplace(_)
         )
     }
+    pub(crate) fn driver_management_method(&self) -> Option<&'static str> {
+        match self {
+            Self::AgentDriverProbe(_) => Some("agent.driver.probe"),
+            Self::AgentDriverConfigList(_) => Some("agent.driver.config.list"),
+            Self::AgentDriverConfigPatch(_) => Some("agent.driver.config.patch"),
+            _ => None,
+        }
+    }
 }
 
 pub const WEB_ENTRY_METHODS: [&str; 4] = ["web.open", "web.toggle", "web.disable", "web.status"];

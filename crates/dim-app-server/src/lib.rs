@@ -433,6 +433,12 @@ impl RunningServer {
             .map(|managed| managed.hold_next_unregistered_removal())
     }
     #[cfg(feature = "testing")]
+    pub fn hold_next_external_driver_unload(&self) -> Option<Arc<UnregisteredRemovalHold>> {
+        self.root
+            .get::<external_agents::ExternalTurnRegistry>()
+            .map(|registry| registry.hold_next_driver_unload())
+    }
+    #[cfg(feature = "testing")]
     pub fn hold_next_worktree_removal(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
             .get::<worktrees::ManagedWorktrees>()
@@ -1653,19 +1659,15 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         Ok(Box::new(collaboration::CollaborationDirectoryPlugin))
     })?);
     builder.exclude_part(external_agents::EXTERNAL_PROXY_BRANCH_PART);
-    {
-        let root = root.clone();
-        rows.push(register_part(
-            &mut builtins,
-            builder.catalog(),
-            move |names| {
-                Ok(Box::new(external_agents::ExternalTurnSinkPlugin::new(
-                    names,
-                    root.clone(),
-                )?))
-            },
-        )?);
-    }
+    rows.push(register_part(
+        &mut builtins,
+        builder.catalog(),
+        move |names| {
+            Ok(Box::new(external_agents::ExternalTurnSinkPlugin::new(
+                names,
+            )?))
+        },
+    )?);
     {
         let (assembly, config, root) = (builder.clone(), config.clone(), root.clone());
         rows.push(register_part(

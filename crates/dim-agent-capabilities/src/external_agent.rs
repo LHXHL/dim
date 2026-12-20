@@ -171,6 +171,8 @@ pub struct DescribeReply {
     pub config_domains: Vec<String>,
     pub multi_root_cwd: bool,
     pub subagents: bool,
+    #[serde(default)]
+    pub prior_history: bool,
 }
 
 impl DescribeReply {
@@ -286,6 +288,45 @@ pub struct EphemeralMcpEndpoint {
     pub headers: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalHistoryRole {
+    User,
+    Assistant,
+    ToolResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ExternalHistoryPart {
+    #[serde(rename_all = "camelCase")]
+    Text { text: String },
+    #[serde(rename_all = "camelCase")]
+    Image {
+        source: dim_agent_types::ImageSource,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToolUse {
+        call_id: String,
+        name: String,
+        input: dim_agent_types::JsonObject,
+    },
+    #[serde(rename_all = "camelCase")]
+    ToolResult {
+        call_id: String,
+        content: dim_agent_types::ToolContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        is_error: Option<bool>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExternalHistoryMessage {
+    pub role: ExternalHistoryRole,
+    pub parts: Vec<ExternalHistoryPart>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TurnRunRequest {
@@ -300,6 +341,8 @@ pub struct TurnRunRequest {
     pub execution: ExecutionContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_history: Vec<ExternalHistoryMessage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ephemeral_mcp_servers: Vec<EphemeralMcpEndpoint>,
 }
@@ -686,5 +729,61 @@ mod tests {
         );
         let decoded: ExternalAgentError = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, error);
+    }
+
+    #[test]
+    fn prior_history_round_trips_in_camel_case_and_rejects_unknown_fields() {
+        let describe: DescribeReply = serde_json::from_value(json!({
+            "driverId": "mock",
+            "displayName": "Mock",
+            "description": "Mock driver",
+            "protocolVersion": 1,
+            "multiRootCwd": false,
+            "subagents": false
+        }))
+        .unwrap();
+        assert!(!describe.prior_history);
+
+        let history = vec![
+            ExternalHistoryMessage {
+                role: ExternalHistoryRole::User,
+                parts: vec![ExternalHistoryPart::Text {
+                    text: "Choice A".into(),
+                }],
+            },
+            ExternalHistoryMessage {
+                role: ExternalHistoryRole::Assistant,
+                parts: vec![ExternalHistoryPart::ToolUse {
+                    call_id: "c1".into(),
+                    name: "lookup".into(),
+                    input: serde_json::Map::from_iter([("choice".into(), json!("A"))]),
+                }],
+            },
+            ExternalHistoryMessage {
+                role: ExternalHistoryRole::ToolResult,
+                parts: vec![ExternalHistoryPart::ToolResult {
+                    call_id: "c1".into(),
+                    content: dim_agent_types::ToolContent::Text("result-A".into()),
+                    is_error: None,
+                }],
+            },
+        ];
+        let encoded = serde_json::to_value(&history).unwrap();
+        assert_eq!(encoded[1]["parts"][0]["type"], "tool_use");
+        assert_eq!(encoded[1]["parts"][0]["callId"], "c1");
+        assert_eq!(encoded[2]["role"], "tool_result");
+        assert_eq!(encoded[2]["parts"][0]["callId"], "c1");
+        let decoded: Vec<ExternalHistoryMessage> = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, history);
+
+        assert!(
+            serde_json::from_value::<ExternalHistoryMessage>(json!({
+                "role": "user",
+                "branchId": "forged",
+                "parts": [{ "type": "text", "text": "hi" }]
+            }))
+            .is_err(),
+            "ExternalHistoryMessage must reject branchId and unknown fields"
+        );
     }
 }

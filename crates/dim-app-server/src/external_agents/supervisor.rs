@@ -9,7 +9,7 @@ use dim_agent_runtime::{Names, PartRegistry, PartScope};
 use rutis::Ctx;
 use rutis::host::diagnostics::{ServiceChange, ServiceChanged};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
-use rutis_bridge::session::{call_service, host_key};
+use rutis_bridge::session::{HostDispatch, host_key};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -17,12 +17,13 @@ use crate::agents::AgentIndex;
 
 use super::runner::ExternalProxyBranchPlugin;
 use super::sink::ExternalTurnRegistry;
-use super::{EXTERNAL_PROXY_BRANCH_PART, external_agent_id};
+use super::{EXTERNAL_PROXY_BRANCH_PART, ExternalDriverBinding, call_dispatch, external_agent_id};
 
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct DriverSlot {
     generation: u64,
+    dispatch: Arc<dyn HostDispatch>,
     cancel: CancellationToken,
 }
 
@@ -53,42 +54,54 @@ impl SupervisorInner {
                 if self.shutdown.is_cancelled() {
                     return;
                 }
-                let (generation, cancel) = {
+                let Some(dispatch) = self
+                    .root
+                    .get_at::<dyn HostDispatch>(&host_key(&service_name))
+                else {
+                    return;
+                };
+                let (generation, cancel, replaced) = {
                     let mut state = self.state.lock().unwrap();
+                    if state
+                        .drivers
+                        .get(&driver_id)
+                        .is_some_and(|slot| Arc::ptr_eq(&slot.dispatch, &dispatch))
+                    {
+                        return;
+                    }
                     state.next_generation += 1;
                     let generation = state.next_generation;
                     let cancel = self.shutdown.child_token();
-                    if let Some(previous) = state.drivers.insert(
+                    let previous = state.drivers.insert(
                         driver_id.clone(),
                         DriverSlot {
                             generation,
+                            dispatch: dispatch.clone(),
                             cancel: cancel.clone(),
                         },
-                    ) {
-                        previous.cancel.cancel();
+                    );
+                    if let Some(prev) = &previous {
+                        prev.cancel.cancel();
                     }
-                    (generation, cancel)
+                    (generation, cancel, previous.map(|prev| prev.generation))
                 };
-                self.spawn_register(driver_id, service_name, generation, cancel);
+                self.registry.register_driver(generation, dispatch.clone());
+                if let Some(previous_generation) = replaced {
+                    let reason = format!("External agent driver `{driver_id}` replaced");
+                    self.registry.retire_driver(previous_generation, &reason);
+                    self.spawn_unregister(external_agent_id(&driver_id), previous_generation);
+                }
+                self.spawn_register(driver_id, service_name, generation, dispatch, cancel);
             }
             ServiceChange::Removed => {
                 let removed = self.state.lock().unwrap().drivers.remove(&driver_id);
-                if let Some(slot) = removed {
-                    slot.cancel.cancel();
-                }
+                let Some(slot) = removed else {
+                    return;
+                };
+                slot.cancel.cancel();
                 let reason = format!("External agent driver `{driver_id}` disconnected");
-                self.registry.fail_driver(&driver_id, &reason);
-                let agent_id = external_agent_id(&driver_id);
-                let inner = self.clone();
-                self.tasks.spawn(async move {
-                    if let Err(error) = inner.index.unregister_external(&agent_id).await {
-                        tracing::warn!(
-                            agent_id = %agent_id,
-                            %error,
-                            "external agent unload cleanup reported an error"
-                        );
-                    }
-                });
+                self.registry.retire_driver(slot.generation, &reason);
+                self.spawn_unregister(external_agent_id(&driver_id), slot.generation);
             }
             _ => {}
         }
@@ -103,22 +116,42 @@ impl SupervisorInner {
             .is_some_and(|slot| slot.generation == generation)
     }
 
+    fn spawn_unregister(self: &Arc<Self>, agent_id: String, generation: u64) {
+        let inner = self.clone();
+        self.tasks.spawn(async move {
+            #[cfg(feature = "testing")]
+            inner.registry.wait_driver_unload_hold().await;
+            if let Err(error) = inner.index.unregister_external(&agent_id, generation).await {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    generation,
+                    %error,
+                    "external agent unload cleanup reported an error"
+                );
+            }
+        });
+    }
+
     fn spawn_register(
         self: &Arc<Self>,
         driver_id: String,
         service_name: String,
         generation: u64,
+        dispatch: Arc<dyn HostDispatch>,
         cancel: CancellationToken,
     ) {
         let inner = self.clone();
         self.tasks.spawn(async move {
             let described = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return,
+                _ = cancel.cancelled() => {
+                    inner.registry.retire_driver(generation, "External agent driver registration cancelled");
+                    return;
+                }
                 result = tokio::time::timeout(
                     DESCRIBE_TIMEOUT,
-                    call_service::<DescribeReply>(
-                        &inner.root,
+                    call_dispatch::<DescribeReply>(
+                        dispatch,
                         &service_name,
                         "describe",
                         (DescribeRequest {},),
@@ -130,59 +163,75 @@ impl SupervisorInner {
                 Ok(Err(error)) => {
                     tracing::warn!(
                         driver_id = %driver_id,
+                        generation,
                         %error,
                         "external agent describe failed"
                     );
+                    inner
+                        .registry
+                        .retire_driver(generation, "External agent describe failed");
                     return;
                 }
                 Err(_) => {
                     tracing::warn!(
                         driver_id = %driver_id,
+                        generation,
                         "external agent describe timed out"
                     );
+                    inner
+                        .registry
+                        .retire_driver(generation, "External agent describe timed out");
                     return;
                 }
             };
             if let Err(error) = reply.validate(&driver_id) {
                 tracing::warn!(
                     driver_id = %driver_id,
+                    generation,
                     %error,
                     "external agent describe reply failed validation"
                 );
+                inner
+                    .registry
+                    .retire_driver(generation, "External agent describe reply invalid");
                 return;
             }
             if cancel.is_cancelled()
                 || inner.shutdown.is_cancelled()
                 || !inner.is_current(&driver_id, generation)
             {
+                inner
+                    .registry
+                    .retire_driver(generation, "External agent driver superseded");
                 return;
             }
             let agent_id = external_agent_id(&driver_id);
-            let registered = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    let _ = inner.index.unregister_external(&agent_id).await;
-                    return;
-                }
-                result = inner.index.register_external(
-                    driver_id.clone(),
-                    service_name,
-                    reply,
-                ) => result,
+            let binding = ExternalDriverBinding {
+                driver_id: driver_id.clone(),
+                generation,
+                prior_history: reply.prior_history,
             };
+            let registered = inner.index.register_external(binding, reply).await;
             if let Err(error) = registered {
                 tracing::warn!(
                     driver_id = %driver_id,
+                    generation,
                     %error,
                     "external agent registration failed"
                 );
+                inner
+                    .registry
+                    .retire_driver(generation, "External agent registration failed");
                 return;
             }
             if cancel.is_cancelled()
                 || inner.shutdown.is_cancelled()
                 || !inner.is_current(&driver_id, generation)
             {
-                let _ = inner.index.unregister_external(&agent_id).await;
+                inner
+                    .registry
+                    .retire_driver(generation, "External agent driver superseded");
+                let _ = inner.index.unregister_external(&agent_id, generation).await;
             }
         });
     }
@@ -284,11 +333,21 @@ impl DynPlugin for ExternalAgentsSupervisorPlugin {
                 async move {
                     teardown.shutdown.cancel();
                     let _ = subscription.lock().unwrap().take();
-                    {
+                    let generations: Vec<u64> = {
                         let state = teardown.state.lock().unwrap();
-                        for slot in state.drivers.values() {
-                            slot.cancel.cancel();
-                        }
+                        state
+                            .drivers
+                            .values()
+                            .map(|slot| {
+                                slot.cancel.cancel();
+                                slot.generation
+                            })
+                            .collect()
+                    };
+                    for generation in generations {
+                        teardown
+                            .registry
+                            .retire_driver(generation, "External agent supervisor shutting down");
                     }
                     teardown.tasks.close();
                     teardown.tasks.wait().await;
