@@ -1,7 +1,7 @@
 use crate::{Client, Result};
 pub use dim_agent_types::portable::{
-    MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION, PortableArchiveError,
-    PortableExportMetadata, PortableSessionArchive,
+    MAX_PORTABLE_ARCHIVE_BYTES, MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION,
+    PortableArchiveError, PortableExportMetadata, PortableSessionArchive, encoded_archive_len,
 };
 use dim_agent_types::{ModelId, ModelPreferences, PermissionPolicy, ToolMode};
 use serde::{Deserialize, Serialize};
@@ -126,6 +126,13 @@ pub async fn import(
     client: &mut Client,
     request: &SessionImportRequest,
 ) -> Result<SessionImportResult> {
+    let archive_bytes = encoded_archive_len(&request.archive)?;
+    if archive_bytes > MAX_PORTABLE_ARCHIVE_BYTES {
+        return Err(Box::new(PortableArchiveError::ArchiveTooLarge {
+            bytes: archive_bytes,
+            limit: MAX_PORTABLE_ARCHIVE_BYTES,
+        }));
+    }
     let params = serde_json::to_value(request)?;
     client.typed(SESSION_IMPORT_METHOD, params).await
 }
@@ -319,6 +326,52 @@ mod tests {
             .unwrap();
         assert_eq!(exported.archive.format_version, PORTABLE_ARCHIVE_VERSION);
         assert_eq!(exported.archive.cut_seq, Some(4));
+
+        let oversized = PortableSessionArchive {
+            format_version: PORTABLE_ARCHIVE_VERSION,
+            title: None,
+            source_session_id: None,
+            source_branch_id: None,
+            cut_seq: None,
+            exported_at_ms: None,
+            events: vec![
+                dim_agent_types::AgentEvent {
+                    id: "big-a".into(),
+                    sequence: 1,
+                    create_at: 1_700_000_000_001,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: dim_agent_types::EventKind::InputMessage(
+                        dim_agent_types::InputMessageData::text(
+                            "a".repeat(7 * 1024 * 1024),
+                            Some(dim_agent_types::InputMode::Append),
+                        ),
+                    ),
+                },
+                dim_agent_types::AgentEvent {
+                    id: "big-b".into(),
+                    sequence: 2,
+                    create_at: 1_700_000_000_002,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: dim_agent_types::EventKind::InputMessage(
+                        dim_agent_types::InputMessageData::text(
+                            "b".repeat(7 * 1024 * 1024),
+                            Some(dim_agent_types::InputMode::Append),
+                        ),
+                    ),
+                },
+            ],
+        };
+        let oversized_err = client
+            .import_session(&SessionImportRequest::new("/tmp/work", oversized))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            oversized_err.downcast_ref::<PortableArchiveError>(),
+            Some(PortableArchiveError::ArchiveTooLarge { limit, .. })
+                if *limit == MAX_PORTABLE_ARCHIVE_BYTES
+        ));
 
         let mut import_req = SessionImportRequest::new("/tmp/work", exported.archive);
         import_req.import_key = Some("idem-42".into());

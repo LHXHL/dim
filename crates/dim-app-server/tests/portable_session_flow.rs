@@ -16,8 +16,8 @@ use dim_agent_types::*;
 use dim_app_server::{
     RunningServer, ServerConfig,
     protocol::{
-        PORTABLE_ARCHIVE_VERSION, PortableSessionArchive, SessionExport, SessionExportResult,
-        SessionImport, SessionImportResult,
+        MAX_PORTABLE_ARCHIVE_BYTES, PORTABLE_ARCHIVE_VERSION, PortableSessionArchive,
+        SessionExport, SessionExportResult, SessionImport, SessionImportResult,
     },
     serve,
     storage::{SessionStore, Title, TitleSource},
@@ -167,11 +167,12 @@ impl IsolatedHome {
     }
 }
 
-async fn start_server(
+async fn start_server_with(
     home: &IsolatedHome,
     model: Arc<CountingModel>,
     tools: Arc<CountingRiskyTools>,
     permission_policy: PermissionPolicy,
+    extra: impl FnOnce(&mut AgentBuilder),
 ) -> RunningServer {
     let mut config = ServerConfig {
         database_path: Some(home.database.clone()),
@@ -182,9 +183,18 @@ async fn start_server(
         permission_policy,
         ..SessionConfig::default()
     };
-    serve(builder_with_counters(model, tools), config)
-        .await
-        .expect("start app server")
+    let mut builder = builder_with_counters(model, tools);
+    extra(&mut builder);
+    serve(builder, config).await.expect("start app server")
+}
+
+async fn start_server(
+    home: &IsolatedHome,
+    model: Arc<CountingModel>,
+    tools: Arc<CountingRiskyTools>,
+    permission_policy: PermissionPolicy,
+) -> RunningServer {
+    start_server_with(home, model, tools, permission_policy, |_| {}).await
 }
 
 struct WsClient {
@@ -365,7 +375,7 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
             preset: PermissionPreset::WorkspaceWrite,
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
-        }, // WorkspaceWrite + interactive -> asks approval for execute_process risky_op!
+        },
     )
     .await;
 
@@ -404,7 +414,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
         .await
         .expect("set source title");
 
-    // Turn 1: user prompt triggers tool call + approval request -> allow -> tool result -> assistant reply.
     client_a
         .call(
             "session.submit",
@@ -427,6 +436,12 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
         .as_str()
         .expect("approval requestId")
         .to_owned();
+
+    let mid_approval_export_err = client_a
+        .call("session.export", json!({ "sessionId": source_sid }))
+        .await
+        .unwrap_err();
+    assert_eq!(mid_approval_export_err["code"], json!(-32602));
 
     client_a
         .call(
@@ -452,7 +467,15 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
     assert_eq!(src_tools.count(), 1);
     assert_eq!(src_model.count(), 2);
 
-    // Turn 2: plain conversational follow-up.
+    let unsafe_cut_err = client_a
+        .call(
+            "session.export",
+            json!({ "sessionId": source_sid, "throughSeq": turn1_head - 2 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unsafe_cut_err["code"], json!(-32602));
+
     client_a
         .call(
             "session.submit",
@@ -476,7 +499,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
     assert_eq!(src_tools.count(), 1);
     assert_eq!(src_model.count(), 3);
 
-    // Export full history via RPC.
     let exported_full_raw = client_a
         .call("session.export", json!({ "sessionId": source_sid }))
         .await
@@ -531,7 +553,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
         _ => true,
     }));
 
-    // Requesting a future throughSeq beyond published head is rejected cleanly.
     let future_err = client_a
         .call(
             "session.export",
@@ -541,7 +562,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
         .unwrap_err();
     assert_eq!(future_err["code"], json!(-32602));
 
-    // Library helper produces matching events (ignoring exportedAtMs clock).
     let helper_export = server_a
         .export_session(SessionExport {
             session_id: source_sid.clone(),
@@ -552,7 +572,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
         .expect("library export helper");
     assert_eq!(helper_export.archive.events, exported_full.archive.events);
 
-    // Export truncated prefix at Turn 1 boundary.
     let exported_cut_raw = client_a
         .call(
             "session.export",
@@ -571,7 +590,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
             .is_some_and(|u| u.content.iter().any(|b| b.text() == Some("second turn prompt"))))
     }));
 
-    // Spin up a completely fresh isolated home B with fresh counters.
     let home_b = IsolatedHome::new("dim-portable-dst-");
     let dst_model = CountingModel::new();
     let dst_tools = CountingRiskyTools::new();
@@ -584,7 +602,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
     .await;
     let mut client_b = WsClient::connect(&server_b).await;
 
-    // Import full archive over RPC.
     let import_raw = client_b
         .call(
             "session.import",
@@ -604,7 +621,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
     );
     assert_eq!(imported.sequence, imported.imported_events + 1);
 
-    // Zero model calls and zero tool executions during import, and session is NOT loaded yet!
     assert_eq!(dst_model.count(), 0);
     assert_eq!(dst_tools.count(), 0);
     assert!(
@@ -616,7 +632,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
         "session.import must create the Session silently without loading it"
     );
 
-    // Verify stored history matches archive events verbatim + provenance event at N + 1.
     let stored_events = read_stored_main_events(&server_b, &imported.session_id).await;
     assert_eq!(stored_events.len(), exported_full.archive.events.len() + 1);
     assert_eq!(
@@ -633,7 +648,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
         other => panic!("expected import/imported provenance, got {other:?}"),
     }
 
-    // Attach to imported session -> still zero model/tool execution (no auto-turn, no replay).
     let attached = client_b
         .call(
             "session.attach",
@@ -645,8 +659,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
     assert_eq!(dst_model.count(), 0);
     assert_eq!(dst_tools.count(), 0);
 
-    // Submit follow-up Turn 3 on the imported session -> must run cleanly with full imported context
-    // and ZERO replay of Turn 1's historical tool call!
     client_b
         .call(
             "session.submit",
@@ -675,7 +687,6 @@ async fn portable_round_trip_full_and_truncated_through_seq_across_isolated_home
     assert!(rendered.contains("second turn prompt"), "{rendered}");
     assert!(rendered.contains("third turn after import"), "{rendered}");
 
-    // Import truncated archive via library helper and verify Turn 2 is absent and follow-up works.
     let imported_cut = server_b
         .import_session(SessionImport {
             cwd: home_b.cwd(),
@@ -773,7 +784,6 @@ async fn export_is_read_only_does_not_load_idle_sessions_and_supports_child_bran
         .unwrap();
     let root_head = root_idle["sequence"].as_u64().unwrap();
 
-    // Create a child branch and run a turn on it.
     let branch_created = client_1
         .call(
             "session.branch_create",
@@ -798,12 +808,10 @@ async fn export_is_read_only_does_not_load_idle_sessions_and_supports_child_bran
         .await
         .unwrap();
 
-    // Shut down server_1 cleanly so the database holds the session on disk, completely unloaded.
     drop(client_1);
     server_1.shutdown();
     server_1.join().await.unwrap();
 
-    // Start server_2 on the SAME isolated home: session `sid` is persisted on disk and NOT loaded.
     let model_2 = CountingModel::new();
     let tools_2 = CountingRiskyTools::new();
     let server_2 = start_server(
@@ -820,7 +828,6 @@ async fn export_is_read_only_does_not_load_idle_sessions_and_supports_child_bran
 
     let mut client_2 = WsClient::connect(&server_2).await;
 
-    // Export default branch (main) while idle/unloaded.
     let exported_main: SessionExportResult = serde_json::from_value(
         client_2
             .call("session.export", json!({ "sessionId": sid }))
@@ -834,7 +841,6 @@ async fn export_is_read_only_does_not_load_idle_sessions_and_supports_child_bran
     );
     assert!(!exported_main.archive.events.is_empty());
 
-    // Export explicit child branch while idle/unloaded.
     let exported_child: SessionExportResult = serde_json::from_value(
         client_2
             .call(
@@ -859,7 +865,6 @@ async fn export_is_read_only_does_not_load_idle_sessions_and_supports_child_bran
         "child branch export must include child branch events"
     );
 
-    // Crucial invariant: neither export loaded or pinned the idle session, and zero tools/models ran.
     assert!(
         server_2.agent().unwrap().get_session(&sid).is_none(),
         "session.export must never load or pin an idle Session"
@@ -867,7 +872,6 @@ async fn export_is_read_only_does_not_load_idle_sessions_and_supports_child_bran
     assert_eq!(model_2.count(), 0);
     assert_eq!(tools_2.count(), 0);
 
-    // Import the flattened child branch archive into a fresh home and continue cleanly!
     let home_dst = IsolatedHome::new("dim-portable-child-dst-");
     let dst_model = CountingModel::new();
     let dst_tools = CountingRiskyTools::new();
@@ -952,7 +956,6 @@ async fn import_rejects_invalid_archives_and_forbids_permission_escalation() {
         kind,
     };
 
-    // 1. Bad formatVersion
     let err = client
         .call(
             "session.import",
@@ -965,7 +968,6 @@ async fn import_rejects_invalid_archives_and_forbids_permission_escalation() {
         .unwrap_err();
     assert_eq!(err["code"], json!(-32602));
 
-    // 2. Non-contiguous sequences
     let err = client
         .call(
             "session.import",
@@ -989,7 +991,6 @@ async fn import_rejects_invalid_archives_and_forbids_permission_escalation() {
         .unwrap_err();
     assert_eq!(err["code"], json!(-32602));
 
-    // 3. Oversized event (> 8 MiB, still under 16 MiB RPC frame limit)
     let huge = "x".repeat(MAX_PORTABLE_EVENT_BYTES + 2048);
     let huge_input = InputMessageData::text(huge, Some(InputMode::Append));
     let err = client
@@ -1012,7 +1013,6 @@ async fn import_rejects_invalid_archives_and_forbids_permission_escalation() {
         .unwrap_err();
     assert_eq!(err["code"], json!(-32602));
 
-    // 4. Unknown fields in PortableSessionArchive & params
     let err = client
         .call(
             "session.import",
@@ -1038,7 +1038,6 @@ async fn import_rejects_invalid_archives_and_forbids_permission_escalation() {
         .unwrap_err();
     assert_eq!(err["code"], json!(-32602));
 
-    // 5. Unpaired tool result & unfinished tool call
     let err = client
         .call(
             "session.import",
@@ -1103,7 +1102,6 @@ async fn import_rejects_invalid_archives_and_forbids_permission_escalation() {
         .unwrap_err();
     assert_eq!(err["code"], json!(-32602));
 
-    // 6. Forbidden PermissionChanged inside archive -> permission_escalation
     let err = client
         .call(
             "session.import",
@@ -1134,7 +1132,6 @@ async fn import_rejects_invalid_archives_and_forbids_permission_escalation() {
         .unwrap_err();
     assert_eq!(err["data"]["appError"], json!("permission_escalation"));
 
-    // 7. Forbidden host-config extension inside archive -> permission_escalation
     let err = client
         .call(
             "session.import",
@@ -1161,7 +1158,6 @@ async fn import_rejects_invalid_archives_and_forbids_permission_escalation() {
         .unwrap_err();
     assert_eq!(err["data"]["appError"], json!("permission_escalation"));
 
-    // 8. Widening permissionPolicy param (FullAccess or dropping host disallowed_tools) -> permission_escalation
     let err = client
         .call(
             "session.import",
@@ -1196,11 +1192,9 @@ async fn import_rejects_invalid_archives_and_forbids_permission_escalation() {
         .unwrap_err();
     assert_eq!(err["data"]["appError"], json!("permission_escalation"));
 
-    // Verify ZERO sessions were created by any rejected import.
     let summaries = client.call("session.summaries", json!({})).await.unwrap();
     assert_eq!(summaries.as_array().unwrap().len(), 0);
 
-    // 9. Narrowing permissionPolicy (keeps host bound + adds extra denial) succeeds.
     let ok = client
         .call(
             "session.import",
@@ -1250,7 +1244,6 @@ async fn import_idempotency_key_deduplicates_retries_and_rejects_conflicts() {
         }],
     };
 
-    // Specifying both importKey and launchKey is rejected.
     let err = client
         .call(
             "session.import",
@@ -1265,7 +1258,6 @@ async fn import_idempotency_key_deduplicates_retries_and_rejects_conflicts() {
         .unwrap_err();
     assert_eq!(err["code"], json!(-32602));
 
-    // Invalid request with an importKey must NOT poison the key for a later valid import.
     let err = client
         .call(
             "session.import",
@@ -1279,7 +1271,6 @@ async fn import_idempotency_key_deduplicates_retries_and_rejects_conflicts() {
         .unwrap_err();
     assert_eq!(err["code"], json!(-32602));
 
-    // First valid import with importKey.
     let first: SessionImportResult = serde_json::from_value(
         client
             .call(
@@ -1294,8 +1285,8 @@ async fn import_idempotency_key_deduplicates_retries_and_rejects_conflicts() {
             .expect("first import"),
     )
     .unwrap();
+    assert_eq!(first.sequence, 2);
 
-    // Retry with identical payload returns the exact same Session without creating a duplicate or loading it.
     let retry: SessionImportResult = serde_json::from_value(
         client
             .call(
@@ -1320,7 +1311,52 @@ async fn import_idempotency_key_deduplicates_retries_and_rejects_conflicts() {
         "idempotent retry must not load the Session"
     );
 
-    // Retry with same key but different content fails with session_launch_conflict.
+    client
+        .call("session.attach", json!({ "sessionId": first.session_id }))
+        .await
+        .expect("attach imported session");
+    client
+        .call(
+            "session.submit",
+            json!({
+                "sessionId": first.session_id,
+                "branchId": "main",
+                "text": "advance head after import"
+            }),
+        )
+        .await
+        .expect("submit follow-up turn");
+    let idle_after = client
+        .call(
+            "session.idle",
+            json!({ "sessionId": first.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("follow-up idle");
+    assert!(
+        idle_after["sequence"].as_u64().unwrap() > first.sequence,
+        "follow-up turn must advance live branch head beyond original import sequence"
+    );
+
+    let after_turn_retry: SessionImportResult = serde_json::from_value(
+        client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "key-clean",
+                    "archive": archive
+                }),
+            )
+            .await
+            .expect("idempotent retry after follow-up turn"),
+    )
+    .unwrap();
+    assert_eq!(
+        after_turn_retry, first,
+        "keyed replay must return original creation receipt after later turns"
+    );
+
     let conflict = client
         .call(
             "session.import",
@@ -1338,7 +1374,6 @@ async fn import_idempotency_key_deduplicates_retries_and_rejects_conflicts() {
         json!("session_launch_conflict")
     );
 
-    // launchKey alias works identically and returns session_closed after deletion.
     let second: SessionImportResult = serde_json::from_value(
         client
             .call(
@@ -1378,7 +1413,6 @@ async fn import_idempotency_key_deduplicates_retries_and_rejects_conflicts() {
         "retries must never create duplicate sessions"
     );
 
-    // Deleting the imported session causes retries of its key to return session_closed (no resurrection).
     client
         .call("session.delete", json!({ "sessionId": second.session_id }))
         .await
@@ -1396,6 +1430,576 @@ async fn import_idempotency_key_deduplicates_retries_and_rejects_conflicts() {
         .unwrap_err();
     assert_eq!(closed_err["data"]["appError"], json!("session_closed"));
     assert_eq!(closed_err["data"]["sessionId"], json!(second.session_id));
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let restarted = start_server(
+        &home,
+        CountingModel::new(),
+        CountingRiskyTools::new(),
+        PermissionPolicy::default(),
+    )
+    .await;
+    let mut client_restarted = WsClient::connect(&restarted).await;
+
+    let after_restart_retry: SessionImportResult = serde_json::from_value(
+        client_restarted
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "key-clean",
+                    "archive": archive
+                }),
+            )
+            .await
+            .expect("idempotent retry after server restart"),
+    )
+    .unwrap();
+    assert_eq!(
+        after_restart_retry, first,
+        "keyed replay must return original creation receipt across daemon restart"
+    );
+
+    let restart_conflict = client_restarted
+        .call(
+            "session.import",
+            json!({
+                "cwd": home.cwd(),
+                "importKey": "key-clean",
+                "title": "Post-Restart Conflict",
+                "archive": archive
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        restart_conflict["data"]["appError"],
+        json!("session_launch_conflict")
+    );
+
+    let restart_closed = client_restarted
+        .call(
+            "session.import",
+            json!({
+                "cwd": home.cwd(),
+                "launchKey": "launch-key-2",
+                "archive": archive
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(restart_closed["data"]["appError"], json!("session_closed"));
+    assert_eq!(
+        restart_closed["data"]["sessionId"],
+        json!(second.session_id)
+    );
+
+    restarted.shutdown();
+    restarted.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn export_enforces_transferable_archive_size_and_keeps_connection_usable() {
+    let home = IsolatedHome::new("dim-portable-size-");
+    let server = start_server(
+        &home,
+        CountingModel::new(),
+        CountingRiskyTools::new(),
+        PermissionPolicy::default(),
+    )
+    .await;
+    let mut client = WsClient::connect(&server).await;
+
+    let created = client
+        .call("session.create", json!({ "cwd": home.cwd() }))
+        .await
+        .expect("create session");
+    let sid = created["sessionId"].as_str().unwrap().to_owned();
+
+    let chunk = "a".repeat(4_500_000);
+    let mut first_seq = 0u64;
+    for index in 0..4 {
+        let submitted = client
+            .call(
+                "session.submit",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "mode": "append",
+                    "text": format!("{index}:{chunk}")
+                }),
+            )
+            .await
+            .expect("submit large append note");
+        if index == 0 {
+            first_seq = submitted["event"]["sequence"].as_u64().unwrap();
+        }
+    }
+
+    let too_large = client
+        .call("session.export", json!({ "sessionId": sid }))
+        .await
+        .unwrap_err();
+    assert_eq!(too_large["data"]["appError"], json!("archive_too_large"));
+    assert!(
+        too_large["message"]
+            .as_str()
+            .unwrap()
+            .contains(&MAX_PORTABLE_ARCHIVE_BYTES.to_string()),
+        "{too_large}"
+    );
+
+    let ping = client
+        .call("daemon.ping", json!({}))
+        .await
+        .expect("connection remains usable after archive_too_large");
+    assert!(ping.is_object());
+
+    let bounded: SessionExportResult = serde_json::from_value(
+        client
+            .call(
+                "session.export",
+                json!({ "sessionId": sid, "throughSeq": first_seq }),
+            )
+            .await
+            .expect("narrowed throughSeq export succeeds on same connection"),
+    )
+    .unwrap();
+    assert_eq!(bounded.archive.cut_seq, Some(first_seq));
+    assert!(!bounded.archive.events.is_empty());
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_backed_attachments_are_rejected_on_both_export_and_import() {
+    let home_a = IsolatedHome::new("dim-portable-att-src-");
+    let server_a = start_server_with(
+        &home_a,
+        CountingModel::new(),
+        CountingRiskyTools::new(),
+        PermissionPolicy::default(),
+        dim_agent_attachments::install,
+    )
+    .await;
+    let mut client_a = WsClient::connect(&server_a).await;
+
+    let created = client_a
+        .call("session.create", json!({ "cwd": home_a.cwd() }))
+        .await
+        .expect("create session");
+    let sid = created["sessionId"].as_str().unwrap().to_owned();
+    client_a
+        .call("session.attach", json!({ "sessionId": sid }))
+        .await
+        .expect("attach session");
+
+    client_a
+        .call(
+            "session.submit",
+            json!({ "sessionId": sid, "branchId": "main", "text": "plain turn one" }),
+        )
+        .await
+        .expect("submit turn 1");
+    let turn1_head = client_a
+        .call(
+            "session.idle",
+            json!({ "sessionId": sid, "branchId": "main" }),
+        )
+        .await
+        .expect("turn 1 idle")["sequence"]
+        .as_u64()
+        .unwrap();
+
+    let uploaded = client_a
+        .call(
+            "attachment.put",
+            json!({ "sessionId": sid, "text": "secret-attachment-body" }),
+        )
+        .await
+        .expect("upload attachment");
+    let file_id = uploaded["attachmentId"].as_str().unwrap().to_owned();
+    client_a
+        .call(
+            "session.submit",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "user": {
+                    "content": [{
+                        "type": "attachment",
+                        "fileId": file_id,
+                        "name": "paste.txt",
+                        "bytes": 22,
+                        "text": "[paste.txt]"
+                    }]
+                }
+            }),
+        )
+        .await
+        .expect("submit attachment turn");
+    client_a
+        .call(
+            "session.idle",
+            json!({ "sessionId": sid, "branchId": "main" }),
+        )
+        .await
+        .expect("turn 2 idle");
+
+    let before_att: SessionExportResult = serde_json::from_value(
+        client_a
+            .call(
+                "session.export",
+                json!({ "sessionId": sid, "throughSeq": turn1_head }),
+            )
+            .await
+            .expect("prefix before attachment exports cleanly"),
+    )
+    .unwrap();
+    assert_eq!(before_att.archive.cut_seq, Some(turn1_head));
+
+    let full_err = client_a
+        .call("session.export", json!({ "sessionId": sid }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        full_err["data"]["appError"],
+        json!("unsupported_file_reference")
+    );
+
+    let home_b = IsolatedHome::new("dim-portable-att-dst-");
+    let server_b = start_server(
+        &home_b,
+        CountingModel::new(),
+        CountingRiskyTools::new(),
+        PermissionPolicy::default(),
+    )
+    .await;
+    let mut client_b = WsClient::connect(&server_b).await;
+
+    let bad_archive = PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: Some(sid.clone()),
+        source_branch_id: Some("main".into()),
+        cut_seq: Some(1),
+        exported_at_ms: Some(1_700_000_000_000),
+        events: vec![AgentEvent {
+            id: "att-in-1".into(),
+            sequence: 1,
+            create_at: 1_700_000_000_001,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::InputMessage(InputMessageData {
+                submission_id: None,
+                user: Some(UserInput {
+                    content: vec![ContentBlock::Attachment {
+                        text: "[paste.txt]".into(),
+                        file_id,
+                        name: "paste.txt".into(),
+                        media_type: Some("text/plain".into()),
+                        bytes: 22,
+                    }],
+                }),
+                blocks: Vec::new(),
+                mode: Some(InputMode::Append),
+                web_search: None,
+                handover: None,
+                references: Vec::new(),
+            }),
+        }],
+    };
+    let import_err = client_b
+        .call(
+            "session.import",
+            json!({
+                "cwd": home_b.cwd(),
+                "importKey": "att-reuse-key",
+                "archive": bad_archive
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        import_err["data"]["appError"],
+        json!("unsupported_file_reference")
+    );
+    let summaries = client_b.call("session.summaries", json!({})).await.unwrap();
+    assert_eq!(summaries.as_array().unwrap().len(), 0);
+
+    let valid_import = client_b
+        .call(
+            "session.import",
+            json!({
+                "cwd": home_b.cwd(),
+                "importKey": "att-reuse-key",
+                "archive": before_att.archive
+            }),
+        )
+        .await
+        .expect("rejected attachment import must not poison importKey");
+    assert!(!valid_import["sessionId"].as_str().unwrap().is_empty());
+
+    server_b.shutdown();
+    server_b.join().await.unwrap();
+    server_a.shutdown();
+    server_a.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn compaction_rest_point_and_tool_batch_pairing_are_enforced_before_key_reservation() {
+    let home = IsolatedHome::new("dim-portable-guards-");
+    let model = CountingModel::new();
+    let tools = CountingRiskyTools::new();
+    let server = start_server(&home, model.clone(), tools, PermissionPolicy::default()).await;
+    let mut client = WsClient::connect(&server).await;
+
+    let mk_event = |id: &str, sequence: u64, kind: EventKind| AgentEvent {
+        id: id.into(),
+        sequence,
+        create_at: 1_700_000_000_000 + sequence,
+        tags: None,
+        parent_call_id: None,
+        kind,
+    };
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events,
+    };
+    let mk_call = |id: &str| ToolCall {
+        id: id.into(),
+        name: "risky_op".into(),
+        input: Map::new(),
+    };
+    let mk_result = |call_id: &str| ToolCallResult {
+        call_id: call_id.into(),
+        result: ToolResult::text("ok"),
+    };
+
+    let rejected_archives = [
+        mk_archive(vec![mk_event(
+            "cmp-only",
+            1,
+            EventKind::ContextCompact(ContextCompactData {}),
+        )]),
+        mk_archive(vec![
+            mk_event(
+                "cs-1",
+                1,
+                EventKind::ContextCompactionStart(ContextCompactionStartData {
+                    turn_id: None,
+                    request_id: None,
+                    command: None,
+                    through: 1,
+                    trigger: CompactionTrigger::Threshold,
+                    strategy: "summary".into(),
+                }),
+            ),
+            mk_event(
+                "cs-2",
+                2,
+                EventKind::ContextCompactionStart(ContextCompactionStartData {
+                    turn_id: None,
+                    request_id: None,
+                    command: None,
+                    through: 2,
+                    trigger: CompactionTrigger::Threshold,
+                    strategy: "summary".into(),
+                }),
+            ),
+            mk_event(
+                "cr-1",
+                3,
+                EventKind::ContextCompaction(ContextCompactionData {
+                    turn_id: None,
+                    request_id: None,
+                    command: None,
+                    start: Some(2),
+                    through: 2,
+                    outcome: ContextCompactionResult::Cancelled {
+                        reason: "cancelled".into(),
+                    },
+                }),
+            ),
+        ]),
+        mk_archive(vec![
+            mk_event(
+                "tc-1",
+                1,
+                EventKind::ToolCall(ToolCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    calls: vec![mk_call("call-a")],
+                }),
+            ),
+            mk_event(
+                "tc-2",
+                2,
+                EventKind::ToolCall(ToolCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    calls: vec![mk_call("call-b")],
+                }),
+            ),
+            mk_event(
+                "tr-1",
+                3,
+                EventKind::ToolResult(ToolResultData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_event_id: Some("tc-2".into()),
+                    results: vec![mk_result("call-a")],
+                }),
+            ),
+            mk_event(
+                "tr-2",
+                4,
+                EventKind::ToolResult(ToolResultData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_event_id: Some("tc-1".into()),
+                    results: vec![mk_result("call-b")],
+                }),
+            ),
+        ]),
+        mk_archive(vec![
+            mk_event(
+                "tc-1",
+                1,
+                EventKind::ToolCall(ToolCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    calls: vec![mk_call("call-a")],
+                }),
+            ),
+            mk_event(
+                "tc-2",
+                2,
+                EventKind::ToolCall(ToolCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    calls: vec![mk_call("call-a")],
+                }),
+            ),
+            mk_event(
+                "tr-1",
+                3,
+                EventKind::ToolResult(ToolResultData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_event_id: Some("tc-1".into()),
+                    results: vec![mk_result("call-a")],
+                }),
+            ),
+        ]),
+    ];
+
+    for bad_archive in rejected_archives {
+        let err = client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "guard-key",
+                    "archive": bad_archive
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err["code"], json!(-32602));
+    }
+
+    let summaries = client.call("session.summaries", json!({})).await.unwrap();
+    assert_eq!(summaries.as_array().unwrap().len(), 0);
+
+    let pre_start_cancelled = mk_archive(vec![
+        mk_event("cmp-1", 1, EventKind::ContextCompact(ContextCompactData {})),
+        mk_event(
+            "cr-1",
+            2,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: Some(1),
+                start: None,
+                through: 1,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "cancelled before start".into(),
+                },
+            }),
+        ),
+    ]);
+    let imported: SessionImportResult = serde_json::from_value(
+        client
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home.cwd(),
+                    "importKey": "guard-key",
+                    "archive": pre_start_cancelled
+                }),
+            )
+            .await
+            .expect("valid pre-start compaction cancellation succeeds with reused key"),
+    )
+    .unwrap();
+    assert_eq!(imported.sequence, 3);
+
+    client
+        .call(
+            "session.attach",
+            json!({ "sessionId": imported.session_id }),
+        )
+        .await
+        .expect("attach imported compaction session");
+    let after_attach = read_stored_main_events(&server, &imported.session_id).await;
+    let appended_on_attach: Vec<&str> = after_attach[3..]
+        .iter()
+        .map(|event| event.kind.key())
+        .collect();
+    assert!(
+        !appended_on_attach.iter().any(|kind| matches!(
+            *kind,
+            "context/compaction"
+                | "turn/end"
+                | "approval/cancelled"
+                | "step/tool-result"
+                | "step/model-output-end"
+                | "exec/ended"
+                | "input/deleted"
+        )),
+        "opening a valid imported archive must append zero historical settlement events: {appended_on_attach:?}"
+    );
+    assert_eq!(model.count(), 0);
+
+    client
+        .call(
+            "session.submit",
+            json!({
+                "sessionId": imported.session_id,
+                "branchId": "main",
+                "text": "turn after settled compaction"
+            }),
+        )
+        .await
+        .expect("submit follow-up turn");
+    client
+        .call(
+            "session.idle",
+            json!({ "sessionId": imported.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("follow-up idle");
+    assert_eq!(model.count(), 1);
 
     server.shutdown();
     server.join().await.unwrap();

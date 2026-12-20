@@ -13,10 +13,11 @@ pub mod face;
 pub use face::{FaceError, SessionImport};
 pub mod portable;
 pub use portable::{
-    MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION, PortableArchiveError,
-    PortableExportMetadata, PortableSessionArchive, build_portable_archive,
-    build_portable_archive_from_chain, portable_import_facts, portable_import_facts_at,
-    sanitize_portable_chain, sanitize_portable_events, validate_portable_archive,
+    MAX_PORTABLE_ARCHIVE_BYTES, MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION,
+    PortableArchiveError, PortableExportMetadata, PortableSessionArchive, build_portable_archive,
+    build_portable_archive_from_chain, encoded_archive_len, portable_import_facts,
+    portable_import_facts_at, sanitize_portable_chain, sanitize_portable_events,
+    validate_portable_archive,
 };
 use serde_json::json;
 use std::collections::BTreeMap;

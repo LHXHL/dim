@@ -7,8 +7,8 @@ pub mod window;
 pub mod wire;
 
 pub use portable::{
-    PORTABLE_ARCHIVE_VERSION, PortableSessionArchive, SessionExportRequest, SessionExportResult,
-    SessionImportRequest, SessionImportResult,
+    MAX_PORTABLE_ARCHIVE_BYTES, PORTABLE_ARCHIVE_VERSION, PortableSessionArchive,
+    SessionExportRequest, SessionExportResult, SessionImportRequest, SessionImportResult,
 };
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

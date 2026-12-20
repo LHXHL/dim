@@ -1,7 +1,8 @@
 use crate::{
-    AgentEvent, ContextCompactionResult, EventKind, ExtensionEvent, InputMode, JS_MAX_SAFE_INTEGER,
-    MessagePart, ModelOutputOutcome, PromptChange, PromptReference, PromptScope, ROOT_BRANCH_ID,
-    RequestMetadata,
+    AgentEvent, ContentBlock, ContextCompactionResult, EventKind, ExtensionEvent, ImageSource,
+    ImageSourceType, InputMode, JS_MAX_SAFE_INTEGER, Message, MessageContent, MessagePart,
+    ModelOutputOutcome, PromptChange, PromptReference, PromptScope, ROOT_BRANCH_ID,
+    RequestMetadata, ToolContent, ToolContentBlock, ToolResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -12,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PORTABLE_ARCHIVE_VERSION: u32 = 1;
 pub const MAX_PORTABLE_EVENT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PORTABLE_ARCHIVE_BYTES: usize = 12 * 1024 * 1024;
 
 fn unix_millis() -> u64 {
     SystemTime::now()
@@ -92,6 +94,14 @@ pub enum PortableArchiveError {
         bytes: usize,
         limit: usize,
     },
+    ArchiveTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    UnsupportedFileReference {
+        index: usize,
+        reason: String,
+    },
     BrokenToolIntegrity {
         index: Option<usize>,
         reason: String,
@@ -152,6 +162,14 @@ impl fmt::Display for PortableArchiveError {
             } => write!(
                 formatter,
                 "portable archive event at index {index} is {bytes} bytes, exceeding the {limit}-byte limit"
+            ),
+            Self::ArchiveTooLarge { bytes, limit } => write!(
+                formatter,
+                "portable archive is {bytes} bytes, exceeding the {limit}-byte transferable archive limit; narrow the export range with throughSeq"
+            ),
+            Self::UnsupportedFileReference { index, reason } => write!(
+                formatter,
+                "portable archive event at index {index} carries an unsupported source-local file reference: {reason}"
             ),
             Self::BrokenToolIntegrity {
                 index: Some(index),
@@ -463,8 +481,6 @@ fn remap_sequence(
             return mapped;
         }
     }
-    // If the branch itself had no kept events before `old_seq`, fall back to the
-    // latest kept event from any preceding ancestor branch in chain order.
     if let Some(branch_pos) = branch_order.iter().position(|b| b == branch_id) {
         for ancestor in branch_order[..branch_pos].iter().rev() {
             if let Some(entries) = seq_maps.get(ancestor)
@@ -550,6 +566,12 @@ pub fn validate_title_str(title: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn encoded_archive_len(
+    archive: &PortableSessionArchive,
+) -> Result<usize, PortableArchiveError> {
+    json_encoded_len(archive)
+}
+
 fn json_encoded_len<T: Serialize>(value: &T) -> Result<usize, PortableArchiveError> {
     struct ByteCounter(usize);
     impl std::io::Write for ByteCounter {
@@ -572,8 +594,14 @@ struct ScopeToolState {
     open_model: Option<(String, usize)>,
     request_started: BTreeMap<String, usize>,
     request_uses: BTreeMap<String, usize>,
-    open_calls: BTreeMap<String, usize>,
+    open_calls: BTreeMap<String, (usize, Option<String>)>,
     open_batches: BTreeMap<String, BTreeSet<String>>,
+}
+
+struct OpenCompaction {
+    start_seq: u64,
+    command_seq: Option<u64>,
+    index: usize,
 }
 
 pub fn validate_portable_archive(
@@ -623,8 +651,10 @@ pub fn validate_portable_archive(
     let mut open_turn: Option<(String, usize)> = None;
     let mut open_approvals: BTreeMap<String, usize> = BTreeMap::new();
     let mut open_execs: BTreeMap<String, usize> = BTreeMap::new();
-    let mut open_compaction: Option<usize> = None;
+    let mut pending_compact_commands: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut open_compaction: Option<OpenCompaction> = None;
     let mut scopes: BTreeMap<Option<String>, ScopeToolState> = BTreeMap::new();
+    let mut cumulative_event_bytes: usize = 0;
 
     for (index, event) in archive.events.iter().enumerate() {
         let expected_seq = (index as u64) + 1;
@@ -667,6 +697,15 @@ pub fn validate_portable_archive(
                 limit: MAX_PORTABLE_EVENT_BYTES,
             });
         }
+        cumulative_event_bytes = cumulative_event_bytes.saturating_add(encoded_bytes);
+        if cumulative_event_bytes > MAX_PORTABLE_ARCHIVE_BYTES {
+            let total_bytes = encoded_archive_len(archive)?;
+            return Err(PortableArchiveError::ArchiveTooLarge {
+                bytes: total_bytes,
+                limit: MAX_PORTABLE_ARCHIVE_BYTES,
+            });
+        }
+        validate_event_file_references(index, &event.kind)?;
 
         let scope_key = event.parent_call_id.clone();
 
@@ -963,6 +1002,7 @@ pub fn validate_portable_archive(
             }
             EventKind::ModelContent(data) => {
                 let scope = scopes.entry(scope_key).or_default();
+                let mut content_tool_ids = BTreeSet::new();
                 for part in &data.content {
                     if let MessagePart::ToolUse { id, name, .. } = part {
                         if id.trim().is_empty() || name.trim().is_empty() {
@@ -970,6 +1010,14 @@ pub fn validate_portable_archive(
                                 index: Some(index),
                                 reason: "step/model-content tool_use part requires non-empty id and name"
                                     .into(),
+                            });
+                        }
+                        if !content_tool_ids.insert(id.as_str()) {
+                            return Err(PortableArchiveError::BrokenToolIntegrity {
+                                index: Some(index),
+                                reason: format!(
+                                    "duplicate tool_use id `{id}` inside step/model-content"
+                                ),
                             });
                         }
                         if scope.open_calls.contains_key(id) {
@@ -1012,7 +1060,7 @@ pub fn validate_portable_archive(
                         for (call_id, use_index) in uses {
                             if scope
                                 .open_calls
-                                .insert(call_id.clone(), use_index)
+                                .insert(call_id.clone(), (use_index, None))
                                 .is_some()
                             {
                                 return Err(PortableArchiveError::BrokenToolIntegrity {
@@ -1053,71 +1101,58 @@ pub fn validate_portable_archive(
                             ),
                         });
                     }
-                    scope.open_calls.entry(call.id.clone()).or_insert(index);
+                    if scope.request_uses.contains_key(&call.id)
+                        || scope.request_started.contains_key(&call.id)
+                    {
+                        return Err(PortableArchiveError::BrokenToolIntegrity {
+                            index: Some(index),
+                            reason: format!(
+                                "step/tool-call references call_id `{}` before model output ended",
+                                call.id
+                            ),
+                        });
+                    }
+                    match scope.open_calls.get_mut(&call.id) {
+                        Some((_, Some(existing_batch))) => {
+                            return Err(PortableArchiveError::BrokenToolIntegrity {
+                                index: Some(index),
+                                reason: format!(
+                                    "duplicate open tool call id `{}` across batches `{existing_batch}` and `{}`",
+                                    call.id, event.id
+                                ),
+                            });
+                        }
+                        Some((_, owner @ None)) => {
+                            *owner = Some(event.id.clone());
+                        }
+                        None => {
+                            scope
+                                .open_calls
+                                .insert(call.id.clone(), (index, Some(event.id.clone())));
+                        }
+                    }
                 }
                 scope.open_batches.insert(event.id.clone(), batch_ids);
             }
             EventKind::ToolStart(data) => {
                 let scope = scopes.entry(scope_key).or_default();
-                if !scope.open_calls.contains_key(&data.call_id) {
-                    return Err(PortableArchiveError::BrokenToolIntegrity {
-                        index: Some(index),
-                        reason: format!(
-                            "step/tool-start references unknown or already-closed call_id `{}`",
-                            data.call_id
-                        ),
-                    });
-                }
-                if let Some(batch) = scope.open_batches.get(&data.call_event_id) {
-                    if !batch.contains(&data.call_id) {
-                        return Err(PortableArchiveError::BrokenToolIntegrity {
-                            index: Some(index),
-                            reason: format!(
-                                "step/tool-start call_id `{}` does not belong to call_event_id `{}`",
-                                data.call_id, data.call_event_id
-                            ),
-                        });
-                    }
-                } else {
-                    return Err(PortableArchiveError::BrokenToolIntegrity {
-                        index: Some(index),
-                        reason: format!(
-                            "step/tool-start references unknown call_event_id `{}`",
-                            data.call_event_id
-                        ),
-                    });
-                }
+                validate_tool_batch_member(
+                    scope,
+                    index,
+                    "step/tool-start",
+                    &data.call_event_id,
+                    &data.call_id,
+                )?;
             }
             EventKind::ToolCompleted(data) => {
                 let scope = scopes.entry(scope_key).or_default();
-                if !scope.open_calls.contains_key(&data.call_id) {
-                    return Err(PortableArchiveError::BrokenToolIntegrity {
-                        index: Some(index),
-                        reason: format!(
-                            "step/tool-completed references unknown or already-closed call_id `{}`",
-                            data.call_id
-                        ),
-                    });
-                }
-                if let Some(batch) = scope.open_batches.get(&data.call_event_id) {
-                    if !batch.contains(&data.call_id) {
-                        return Err(PortableArchiveError::BrokenToolIntegrity {
-                            index: Some(index),
-                            reason: format!(
-                                "step/tool-completed call_id `{}` does not belong to call_event_id `{}`",
-                                data.call_id, data.call_event_id
-                            ),
-                        });
-                    }
-                } else {
-                    return Err(PortableArchiveError::BrokenToolIntegrity {
-                        index: Some(index),
-                        reason: format!(
-                            "step/tool-completed references unknown call_event_id `{}`",
-                            data.call_event_id
-                        ),
-                    });
-                }
+                validate_tool_batch_member(
+                    scope,
+                    index,
+                    "step/tool-completed",
+                    &data.call_event_id,
+                    &data.call_id,
+                )?;
             }
             EventKind::ToolResult(data) => {
                 if data.results.is_empty() {
@@ -1127,25 +1162,60 @@ pub fn validate_portable_archive(
                     });
                 }
                 let scope = scopes.entry(scope_key).or_default();
-                if let Some(call_event_id) = &data.call_event_id
-                    && !scope.open_batches.contains_key(call_event_id)
-                {
-                    return Err(PortableArchiveError::BrokenToolIntegrity {
-                        index: Some(index),
-                        reason: format!(
-                            "step/tool-result references unknown call_event_id `{call_event_id}`"
-                        ),
-                    });
-                }
-                for item in &data.results {
-                    if scope.open_calls.remove(&item.call_id).is_none() {
+                if let Some(call_event_id) = &data.call_event_id {
+                    let Some(batch) = scope.open_batches.get_mut(call_event_id) else {
                         return Err(PortableArchiveError::BrokenToolIntegrity {
                             index: Some(index),
                             reason: format!(
-                                "unpaired step/tool-result for call_id `{}`",
-                                item.call_id
+                                "step/tool-result references unknown or settled call_event_id `{call_event_id}`"
                             ),
                         });
+                    };
+                    for item in &data.results {
+                        if !batch.remove(&item.call_id) {
+                            return Err(PortableArchiveError::BrokenToolIntegrity {
+                                index: Some(index),
+                                reason: format!(
+                                    "step/tool-result call_id `{}` does not belong to open call_event_id `{call_event_id}`",
+                                    item.call_id
+                                ),
+                            });
+                        }
+                        match scope.open_calls.remove(&item.call_id) {
+                            Some((_, Some(owner))) if owner == *call_event_id => {}
+                            _ => {
+                                return Err(PortableArchiveError::BrokenToolIntegrity {
+                                    index: Some(index),
+                                    reason: format!(
+                                        "unpaired step/tool-result for call_id `{}`",
+                                        item.call_id
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    if batch.is_empty() {
+                        scope.open_batches.remove(call_event_id);
+                    }
+                } else {
+                    for item in &data.results {
+                        let Some((_, owner_batch)) = scope.open_calls.remove(&item.call_id) else {
+                            return Err(PortableArchiveError::BrokenToolIntegrity {
+                                index: Some(index),
+                                reason: format!(
+                                    "unpaired step/tool-result for call_id `{}`",
+                                    item.call_id
+                                ),
+                            });
+                        };
+                        if let Some(batch_id) = owner_batch
+                            && let Some(batch) = scope.open_batches.get_mut(&batch_id)
+                        {
+                            batch.remove(&item.call_id);
+                            if batch.is_empty() {
+                                scope.open_batches.remove(&batch_id);
+                            }
+                        }
                     }
                 }
             }
@@ -1213,6 +1283,9 @@ pub fn validate_portable_archive(
                     });
                 }
             }
+            EventKind::ContextCompact(_) => {
+                pending_compact_commands.insert(event.sequence, index);
+            }
             EventKind::ContextCompactionStart(data) => {
                 if data.through > event.sequence {
                     return Err(PortableArchiveError::InvalidEvent {
@@ -1223,7 +1296,31 @@ pub fn validate_portable_archive(
                         ),
                     });
                 }
-                open_compaction = Some(index);
+                if let Some(existing) = &open_compaction {
+                    return Err(PortableArchiveError::IncompleteExecution {
+                        index: Some(index),
+                        reason: format!(
+                            "context/compaction-start overlapped open compaction started at sequence {}",
+                            existing.start_seq
+                        ),
+                    });
+                }
+                if let Some(command_seq) = data.command
+                    && (command_seq >= event.sequence
+                        || pending_compact_commands.remove(&command_seq).is_none())
+                {
+                    return Err(PortableArchiveError::InvalidEvent {
+                        index,
+                        reason: format!(
+                            "context/compaction-start references unknown or already-settled context/compact command {command_seq}"
+                        ),
+                    });
+                }
+                open_compaction = Some(OpenCompaction {
+                    start_seq: event.sequence,
+                    command_seq: data.command,
+                    index,
+                });
             }
             EventKind::ContextCompaction(data) => {
                 if data.through > event.sequence {
@@ -1235,7 +1332,59 @@ pub fn validate_portable_archive(
                         ),
                     });
                 }
-                open_compaction = None;
+                if let Some(open) = open_compaction.take() {
+                    if data.start != Some(open.start_seq) {
+                        return Err(PortableArchiveError::InvalidEvent {
+                            index,
+                            reason: format!(
+                                "context/compaction start {:?} does not match open context/compaction-start at sequence {}",
+                                data.start, open.start_seq
+                            ),
+                        });
+                    }
+                    if data.command != open.command_seq {
+                        return Err(PortableArchiveError::InvalidEvent {
+                            index,
+                            reason: format!(
+                                "context/compaction command {:?} does not match open context/compaction-start command {:?}",
+                                data.command, open.command_seq
+                            ),
+                        });
+                    }
+                } else {
+                    if let Some(start_seq) = data.start {
+                        return Err(PortableArchiveError::InvalidEvent {
+                            index,
+                            reason: format!(
+                                "context/compaction references start sequence {start_seq} with no open context/compaction-start"
+                            ),
+                        });
+                    }
+                    let Some(command_seq) = data.command else {
+                        return Err(PortableArchiveError::InvalidEvent {
+                            index,
+                            reason: "context/compaction without open start must settle a pending context/compact command"
+                                .into(),
+                        });
+                    };
+                    if command_seq >= event.sequence
+                        || pending_compact_commands.remove(&command_seq).is_none()
+                    {
+                        return Err(PortableArchiveError::InvalidEvent {
+                            index,
+                            reason: format!(
+                                "context/compaction references unknown or already-settled context/compact command {command_seq}"
+                            ),
+                        });
+                    }
+                    if matches!(data.outcome, ContextCompactionResult::Completed { .. }) {
+                        return Err(PortableArchiveError::InvalidEvent {
+                            index,
+                            reason: "completed context/compaction requires a matching context/compaction-start"
+                                .into(),
+                        });
+                    }
+                }
                 if let ContextCompactionResult::Completed { retain_from, .. } = &data.outcome
                     && !seen_ids.contains(retain_from)
                 {
@@ -1251,11 +1400,25 @@ pub fn validate_portable_archive(
         }
     }
 
+    let total_bytes = encoded_archive_len(archive)?;
+    if total_bytes > MAX_PORTABLE_ARCHIVE_BYTES {
+        return Err(PortableArchiveError::ArchiveTooLarge {
+            bytes: total_bytes,
+            limit: MAX_PORTABLE_ARCHIVE_BYTES,
+        });
+    }
+
     for scope in scopes.values() {
-        if let Some((call_id, &call_index)) = scope.open_calls.iter().next() {
+        if let Some((call_id, &(call_index, _))) = scope.open_calls.iter().next() {
             return Err(PortableArchiveError::BrokenToolIntegrity {
                 index: Some(call_index),
                 reason: format!("unfinished tool call `{call_id}` has no matching tool result"),
+            });
+        }
+        if let Some((batch_id, _)) = scope.open_batches.iter().next() {
+            return Err(PortableArchiveError::BrokenToolIntegrity {
+                index: None,
+                reason: format!("unfinished tool call batch `{batch_id}` has unsettled calls"),
             });
         }
         if let Some((call_id, &use_index)) = scope
@@ -1294,11 +1457,19 @@ pub fn validate_portable_archive(
             reason: format!("background execution task `{task_id}` has no matching exec/ended"),
         });
     }
-    if let Some(compaction_index) = open_compaction {
+    if let Some(open) = open_compaction {
         return Err(PortableArchiveError::IncompleteExecution {
-            index: Some(compaction_index),
+            index: Some(open.index),
             reason: "context compaction started without a matching context/compaction result"
                 .into(),
+        });
+    }
+    if let Some((command_seq, command_index)) = pending_compact_commands.into_iter().next() {
+        return Err(PortableArchiveError::IncompleteExecution {
+            index: Some(command_index),
+            reason: format!(
+                "context/compact command at sequence {command_seq} has no matching compaction settlement"
+            ),
         });
     }
     if let Some((input_id, input_index)) = pending_driving_inputs.into_iter().next() {
@@ -1307,6 +1478,163 @@ pub fn validate_portable_archive(
             reason: format!(
                 "driving input `{input_id}` was not consumed or deleted and would trigger automatic execution"
             ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_tool_batch_member(
+    scope: &ScopeToolState,
+    index: usize,
+    kind: &str,
+    call_event_id: &str,
+    call_id: &str,
+) -> Result<(), PortableArchiveError> {
+    let Some((_, owner)) = scope.open_calls.get(call_id) else {
+        return Err(PortableArchiveError::BrokenToolIntegrity {
+            index: Some(index),
+            reason: format!("{kind} references unknown or already-closed call_id `{call_id}`"),
+        });
+    };
+    let Some(batch) = scope.open_batches.get(call_event_id) else {
+        return Err(PortableArchiveError::BrokenToolIntegrity {
+            index: Some(index),
+            reason: format!("{kind} references unknown call_event_id `{call_event_id}`"),
+        });
+    };
+    if owner.as_deref() != Some(call_event_id) || !batch.contains(call_id) {
+        return Err(PortableArchiveError::BrokenToolIntegrity {
+            index: Some(index),
+            reason: format!(
+                "{kind} call_id `{call_id}` does not belong to call_event_id `{call_event_id}`"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_event_file_references(
+    index: usize,
+    kind: &EventKind,
+) -> Result<(), PortableArchiveError> {
+    match kind {
+        EventKind::InputMessage(data) => {
+            if let Some(user) = &data.user {
+                for block in &user.content {
+                    match block {
+                        ContentBlock::Attachment { file_id, name, .. } => {
+                            return Err(PortableArchiveError::UnsupportedFileReference {
+                                index,
+                                reason: format!(
+                                    "attachment `{name}` references source-local fileId `{file_id}`"
+                                ),
+                            });
+                        }
+                        ContentBlock::Image { source } => {
+                            validate_image_source(index, source)?;
+                        }
+                        ContentBlock::Text { .. } => {}
+                    }
+                }
+            }
+        }
+        EventKind::ModelContent(data) => {
+            for part in &data.content {
+                validate_message_part(index, part)?;
+            }
+        }
+        EventKind::ContextPrepare(data) => {
+            for message in &data.request.messages {
+                validate_message(index, message)?;
+            }
+        }
+        EventKind::ModelCall(data) => {
+            for message in &data.request.messages {
+                validate_message(index, message)?;
+            }
+        }
+        EventKind::ToolCompleted(data) => {
+            validate_tool_result(index, &data.result)?;
+        }
+        EventKind::ToolResult(data) => {
+            for item in &data.results {
+                validate_tool_result(index, &item.result)?;
+            }
+        }
+        EventKind::ContextCompaction(data) => {
+            if let ContextCompactionResult::Completed { replacement, .. } = &data.outcome {
+                for message in replacement {
+                    validate_message(index, message)?;
+                }
+            }
+        }
+        EventKind::Extension(ext) if ext.key() == "attachments/referenced" => {
+            return Err(PortableArchiveError::UnsupportedFileReference {
+                index,
+                reason: "attachments/referenced carries source-local session file references"
+                    .into(),
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_message(index: usize, message: &Message) -> Result<(), PortableArchiveError> {
+    if let MessageContent::Parts(parts) = &message.content {
+        for part in parts {
+            validate_message_part(index, part)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_message_part(index: usize, part: &MessagePart) -> Result<(), PortableArchiveError> {
+    match part {
+        MessagePart::Image { source } => validate_image_source(index, source)?,
+        MessagePart::ToolResult { content, .. } => validate_tool_content(index, content)?,
+        MessagePart::Text { .. } | MessagePart::ToolUse { .. } | MessagePart::Thinking { .. } => {}
+    }
+    Ok(())
+}
+
+fn validate_tool_result(index: usize, result: &ToolResult) -> Result<(), PortableArchiveError> {
+    validate_tool_content(index, &result.content)?;
+    if let Some(blob_refs) = &result.blob_refs
+        && !blob_refs.is_empty()
+    {
+        return Err(PortableArchiveError::UnsupportedFileReference {
+            index,
+            reason: format!(
+                "tool result carries {} source-local blob_refs",
+                blob_refs.len()
+            ),
+        });
+    }
+    if let Some(messages) = &result.context_messages {
+        for message in messages {
+            validate_message(index, message)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_tool_content(index: usize, content: &ToolContent) -> Result<(), PortableArchiveError> {
+    if let ToolContent::Blocks(blocks) = content {
+        for block in blocks {
+            if let ToolContentBlock::Image { source } = block {
+                validate_image_source(index, source)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_image_source(index: usize, source: &ImageSource) -> Result<(), PortableArchiveError> {
+    if source.source_type == ImageSourceType::File || source.file_id.is_some() {
+        return Err(PortableArchiveError::UnsupportedFileReference {
+            index,
+            reason: "file-backed image references are source-local and not portable".into(),
         });
     }
     Ok(())

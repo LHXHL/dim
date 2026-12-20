@@ -1,7 +1,7 @@
 use dim_agent_types::*;
 use dim_import::{
-    MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION, PortableArchiveError,
-    PortableExportMetadata, PortableSessionArchive, build_portable_archive,
+    MAX_PORTABLE_ARCHIVE_BYTES, MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION,
+    PortableArchiveError, PortableExportMetadata, PortableSessionArchive, build_portable_archive,
     build_portable_archive_from_chain, portable_import_facts_at, sanitize_portable_events,
     validate_portable_archive,
 };
@@ -428,7 +428,6 @@ fn authority_overrides_and_runtime_handles_are_stripped_on_export_and_rejected_o
         }),
     );
 
-    // Direct import of forbidden authority override must fail with ForbiddenAuthorityOverride.
     let raw_perm_archive = PortableSessionArchive {
         format_version: 1,
         title: None,
@@ -456,7 +455,6 @@ fn authority_overrides_and_runtime_handles_are_stripped_on_export_and_rejected_o
             .is_authority_override()
     );
 
-    // Direct import of dirty RequestMetadata must fail with ForbiddenRuntimeState.
     let mut dirty_cfg = configured_event.clone();
     dirty_cfg.sequence = 1;
     let raw_dirty = PortableSessionArchive {
@@ -473,8 +471,6 @@ fn authority_overrides_and_runtime_handles_are_stripped_on_export_and_rejected_o
         Err(PortableArchiveError::ForbiddenRuntimeState { .. })
     ));
 
-    // Export sanitization removes forbidden events, strips runtime handles & credentials,
-    // and normalizes child timeline to "main" so the exported archive passes validation!
     let sanitized = build_portable_archive_from_chain(
         &[
             ("main".into(), permission_event),
@@ -509,7 +505,6 @@ fn authority_overrides_and_runtime_handles_are_stripped_on_export_and_rejected_o
 
 #[test]
 fn broken_tool_integrity_and_open_execution_are_rejected() {
-    // 1. Unpaired tool result.
     let unpaired = PortableSessionArchive {
         format_version: 1,
         title: None,
@@ -544,7 +539,6 @@ fn broken_tool_integrity_and_open_execution_are_rejected() {
         Err(PortableArchiveError::BrokenToolIntegrity { .. })
     ));
 
-    // 2. Unfinished tool call (truncated mid-turn before ToolResult).
     let truncated = PortableSessionArchive {
         format_version: 1,
         title: None,
@@ -559,7 +553,6 @@ fn broken_tool_integrity_and_open_execution_are_rejected() {
         Err(PortableArchiveError::BrokenToolIntegrity { .. })
     ));
 
-    // 3. Pending driving input (unconsumed Queue input would auto-start a turn).
     let pending = PortableSessionArchive {
         format_version: 1,
         title: None,
@@ -578,7 +571,6 @@ fn broken_tool_integrity_and_open_execution_are_rejected() {
         Err(PortableArchiveError::IncompleteExecution { .. })
     ));
 
-    // 4. Unresolved approval request.
     let unresolved_approval = PortableSessionArchive {
         format_version: 1,
         title: None,
@@ -723,4 +715,564 @@ fn runtime_recovery_extensions_are_stripped_on_export_and_rejected_on_import() {
     assert_eq!(exported.events[0].id, note.id);
     assert_eq!(exported.events[0].sequence, 1);
     validate_portable_archive(&exported).unwrap();
+}
+
+#[test]
+fn combined_valid_events_exceeding_archive_limit_are_rejected() {
+    let chunk = "x".repeat(7 * 1024 * 1024);
+    let archive = PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events: vec![
+            event(
+                "ev-a",
+                1,
+                EventKind::InputMessage(InputMessageData::text(
+                    chunk.clone(),
+                    Some(InputMode::Append),
+                )),
+            ),
+            event(
+                "ev-b",
+                2,
+                EventKind::InputMessage(InputMessageData::text(chunk, Some(InputMode::Append))),
+            ),
+        ],
+    };
+    let err = validate_portable_archive(&archive).unwrap_err();
+    assert!(matches!(
+        err,
+        PortableArchiveError::ArchiveTooLarge { limit, .. } if limit == MAX_PORTABLE_ARCHIVE_BYTES
+    ));
+}
+
+#[test]
+fn source_local_file_references_are_rejected_while_inline_base64_images_pass() {
+    let attachment_input = event(
+        "att-1",
+        1,
+        EventKind::InputMessage(InputMessageData {
+            submission_id: None,
+            user: Some(UserInput {
+                content: vec![ContentBlock::Attachment {
+                    text: "[notes.txt]".into(),
+                    file_id: "01950000-0000-7000-8000-000000000001".into(),
+                    name: "notes.txt".into(),
+                    media_type: Some("text/plain".into()),
+                    bytes: 12,
+                }],
+            }),
+            blocks: Vec::new(),
+            mode: Some(InputMode::Append),
+            web_search: None,
+            handover: None,
+            references: Vec::new(),
+        }),
+    );
+    let referenced_ext = event(
+        "att-ref-1",
+        1,
+        EventKind::Extension(
+            ExtensionEvent::new(
+                "attachments",
+                "referenced",
+                json!({
+                    "inputId": "att-1",
+                    "attachments": [{
+                        "blockIndex": 0,
+                        "fileId": "01950000-0000-7000-8000-000000000001",
+                        "name": "notes.txt",
+                        "bytes": 12
+                    }]
+                }),
+            )
+            .unwrap(),
+        ),
+    );
+    let file_image_input = event(
+        "img-file-1",
+        1,
+        EventKind::InputMessage(InputMessageData {
+            submission_id: None,
+            user: Some(UserInput {
+                content: vec![ContentBlock::Image {
+                    source: ImageSource {
+                        file_id: Some("01950000-0000-7000-8000-000000000002".into()),
+                        source_type: ImageSourceType::File,
+                        media_type: "image/png".into(),
+                        data: None,
+                        url: None,
+                    },
+                }],
+            }),
+            blocks: Vec::new(),
+            mode: Some(InputMode::Append),
+            web_search: None,
+            handover: None,
+            references: Vec::new(),
+        }),
+    );
+    let blob_ref_events = vec![
+        event(
+            "tc-1",
+            1,
+            EventKind::ToolCall(ToolCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "shell".into(),
+                    input: Map::new(),
+                }],
+            }),
+        ),
+        event(
+            "tr-1",
+            2,
+            EventKind::ToolResult(ToolResultData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_event_id: Some("tc-1".into()),
+                results: vec![ToolCallResult {
+                    call_id: "c1".into(),
+                    result: ToolResult {
+                        content: ToolContent::Text("out".into()),
+                        structured_content: None,
+                        is_error: Some(false),
+                        blob_refs: Some(vec![BlobRef {
+                            blob_id: "b1".into(),
+                            session_id: "src-sess".into(),
+                            kind: BlobKind::File,
+                            path: "/tmp/out.txt".into(),
+                            r#ref: None,
+                            mime_type: None,
+                            size_bytes: Some(3.0),
+                        }]),
+                        background_task: None,
+                        context_messages: None,
+                        effects: None,
+                    },
+                }],
+            }),
+        ),
+    ];
+
+    for bad_events in [
+        vec![attachment_input],
+        vec![referenced_ext],
+        vec![file_image_input],
+        blob_ref_events,
+    ] {
+        let archive = PortableSessionArchive {
+            format_version: 1,
+            title: None,
+            source_session_id: None,
+            source_branch_id: None,
+            cut_seq: None,
+            exported_at_ms: None,
+            events: bad_events,
+        };
+        assert!(matches!(
+            validate_portable_archive(&archive),
+            Err(PortableArchiveError::UnsupportedFileReference { .. })
+        ));
+    }
+
+    let inline_image = PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events: vec![event(
+            "img-inline-1",
+            1,
+            EventKind::InputMessage(InputMessageData {
+                submission_id: None,
+                user: Some(UserInput {
+                    content: vec![ContentBlock::Image {
+                        source: ImageSource {
+                            file_id: None,
+                            source_type: ImageSourceType::Base64,
+                            media_type: "image/png".into(),
+                            data: Some("AA==".into()),
+                            url: None,
+                        },
+                    }],
+                }),
+                blocks: Vec::new(),
+                mode: Some(InputMode::Append),
+                web_search: None,
+                handover: None,
+                references: Vec::new(),
+            }),
+        )],
+    };
+    validate_portable_archive(&inline_image).unwrap();
+}
+
+#[test]
+fn tool_batch_pairing_rejects_swapped_results_and_duplicate_cross_batch_calls() {
+    let mk_call = |id: &str| ToolCall {
+        id: id.into(),
+        name: "shell".into(),
+        input: Map::new(),
+    };
+    let mk_result = |call_id: &str| ToolCallResult {
+        call_id: call_id.into(),
+        result: ToolResult::text("ok"),
+    };
+
+    let swapped = PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events: vec![
+            event(
+                "tc-1",
+                1,
+                EventKind::ToolCall(ToolCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    calls: vec![mk_call("call-a")],
+                }),
+            ),
+            event(
+                "tc-2",
+                2,
+                EventKind::ToolCall(ToolCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    calls: vec![mk_call("call-b")],
+                }),
+            ),
+            event(
+                "tr-1",
+                3,
+                EventKind::ToolResult(ToolResultData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_event_id: Some("tc-2".into()),
+                    results: vec![mk_result("call-a")],
+                }),
+            ),
+            event(
+                "tr-2",
+                4,
+                EventKind::ToolResult(ToolResultData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_event_id: Some("tc-1".into()),
+                    results: vec![mk_result("call-b")],
+                }),
+            ),
+        ],
+    };
+    assert!(matches!(
+        validate_portable_archive(&swapped),
+        Err(PortableArchiveError::BrokenToolIntegrity { index: Some(2), .. })
+    ));
+
+    let duplicate_across_batches = PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events: vec![
+            event(
+                "tc-1",
+                1,
+                EventKind::ToolCall(ToolCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    calls: vec![mk_call("call-a")],
+                }),
+            ),
+            event(
+                "tc-2",
+                2,
+                EventKind::ToolCall(ToolCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    calls: vec![mk_call("call-a")],
+                }),
+            ),
+            event(
+                "tr-1",
+                3,
+                EventKind::ToolResult(ToolResultData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_event_id: Some("tc-1".into()),
+                    results: vec![mk_result("call-a")],
+                }),
+            ),
+        ],
+    };
+    assert!(matches!(
+        validate_portable_archive(&duplicate_across_batches),
+        Err(PortableArchiveError::BrokenToolIntegrity { index: Some(1), .. })
+    ));
+
+    let valid_two_batches = PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events: vec![
+            event(
+                "tc-1",
+                1,
+                EventKind::ToolCall(ToolCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    calls: vec![mk_call("call-a")],
+                }),
+            ),
+            event(
+                "tc-2",
+                2,
+                EventKind::ToolCall(ToolCallData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    calls: vec![mk_call("call-b")],
+                }),
+            ),
+            event(
+                "tr-1",
+                3,
+                EventKind::ToolResult(ToolResultData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_event_id: Some("tc-1".into()),
+                    results: vec![mk_result("call-a")],
+                }),
+            ),
+            event(
+                "tr-2",
+                4,
+                EventKind::ToolResult(ToolResultData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_event_id: Some("tc-2".into()),
+                    results: vec![mk_result("call-b")],
+                }),
+            ),
+        ],
+    };
+    validate_portable_archive(&valid_two_batches).unwrap();
+}
+
+#[test]
+fn compaction_lifecycle_and_withdrawal_rest_point_invariants_are_enforced() {
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events,
+    };
+
+    let dangling_compact = mk_archive(vec![event(
+        "cmp-1",
+        1,
+        EventKind::ContextCompact(ContextCompactData {}),
+    )]);
+    assert!(matches!(
+        validate_portable_archive(&dangling_compact),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(0), .. })
+    ));
+
+    let overlapping_starts = mk_archive(vec![
+        event(
+            "cs-1",
+            1,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                through: 1,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cs-2",
+            2,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                through: 2,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cr-1",
+            3,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                start: Some(2),
+                through: 2,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "cancelled".into(),
+                },
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&overlapping_starts),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(1), .. })
+    ));
+
+    let wrong_start = mk_archive(vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        event(
+            "cs-1",
+            2,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                through: 1,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cr-1",
+            3,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                start: Some(1),
+                through: 1,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "cancelled".into(),
+                },
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&wrong_start),
+        Err(PortableArchiveError::InvalidEvent { index: 2, .. })
+    ));
+
+    let pre_start_cancel = mk_archive(vec![
+        event("cmp-1", 1, EventKind::ContextCompact(ContextCompactData {})),
+        event(
+            "cr-1",
+            2,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: Some(1),
+                start: None,
+                through: 1,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "cancelled before start".into(),
+                },
+            }),
+        ),
+    ]);
+    validate_portable_archive(&pre_start_cancel).unwrap();
+
+    let manual_started_and_settled = mk_archive(vec![
+        event("cmp-1", 1, EventKind::ContextCompact(ContextCompactData {})),
+        event(
+            "cs-1",
+            2,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: Some(1),
+                through: 1,
+                trigger: CompactionTrigger::Manual,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cr-1",
+            3,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: Some(1),
+                start: Some(2),
+                through: 1,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "stopped".into(),
+                },
+            }),
+        ),
+    ]);
+    validate_portable_archive(&manual_started_and_settled).unwrap();
+
+    let withdraw_without_delete = mk_archive(vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("queued", Some(InputMode::Queue))),
+        ),
+        event(
+            "wd-1",
+            2,
+            EventKind::InputWithdraw(InputWithdrawData {
+                input_id: "in-1".into(),
+                reason: Some("user cancelled".into()),
+                steer: None,
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&withdraw_without_delete),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(0), .. })
+    ));
+
+    let withdraw_with_delete = mk_archive(vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("queued", Some(InputMode::Queue))),
+        ),
+        event(
+            "wd-1",
+            2,
+            EventKind::InputWithdraw(InputWithdrawData {
+                input_id: "in-1".into(),
+                reason: Some("user cancelled".into()),
+                steer: None,
+            }),
+        ),
+        event(
+            "del-1",
+            3,
+            EventKind::InputDeleted(InputDeletedData {
+                input_id: "in-1".into(),
+            }),
+        ),
+    ]);
+    validate_portable_archive(&withdraw_with_delete).unwrap();
 }

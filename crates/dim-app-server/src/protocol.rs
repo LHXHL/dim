@@ -1,6 +1,8 @@
 use dim_agent_capabilities::methods::{RpcError, params};
 use dim_agent_runtime::{ModelId, PermissionPolicy};
-pub use dim_agent_types::portable::{PORTABLE_ARCHIVE_VERSION, PortableSessionArchive};
+pub use dim_agent_types::portable::{
+    MAX_PORTABLE_ARCHIVE_BYTES, PORTABLE_ARCHIVE_VERSION, PortableSessionArchive,
+};
 pub use dim_agent_types::{ClearPreference, ModelPreferenceUpdate, PreferenceUpdate};
 use dim_agent_types::{InputMode, JS_MAX_SAFE_INTEGER, JsonObject, UserInput, v1};
 use serde::{Deserialize, Serialize};

@@ -1,9 +1,10 @@
 use crate::{Fact, unix_millis};
 pub use dim_agent_types::portable::{
-    MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION, PortableArchiveError,
-    PortableExportMetadata, PortableSessionArchive, build_portable_archive,
-    build_portable_archive_from_chain, portable_provenance_event, sanitize_portable_chain,
-    sanitize_portable_events, validate_portable_archive, validate_title_str,
+    MAX_PORTABLE_ARCHIVE_BYTES, MAX_PORTABLE_EVENT_BYTES, PORTABLE_ARCHIVE_VERSION,
+    PortableArchiveError, PortableExportMetadata, PortableSessionArchive, build_portable_archive,
+    build_portable_archive_from_chain, encoded_archive_len, portable_provenance_event,
+    sanitize_portable_chain, sanitize_portable_events, validate_portable_archive,
+    validate_title_str,
 };
 
 pub fn portable_import_facts(

@@ -34,7 +34,6 @@ use std::{
 
 const EXPORT_PAGE_LIMIT: u64 = 512;
 
-/// Read-only portable session export helper for in-process callers.
 pub async fn export_session(
     server: &RunningServer,
     params: SessionExport,
@@ -43,7 +42,6 @@ pub async fn export_session(
     rpc_export(&rpc, params).await
 }
 
-/// Validated online portable session import helper for in-process callers.
 pub async fn import_session(
     server: &RunningServer,
     params: SessionImport,
@@ -112,6 +110,7 @@ pub(crate) async fn rpc_export(
             exported_at_ms: None,
         },
     );
+    validate_portable_archive(&archive).map_err(map_portable_archive_error)?;
     Ok(SessionExportResult { archive })
 }
 
@@ -458,10 +457,17 @@ fn import_launch_fingerprint(
 }
 
 fn map_portable_archive_error(error: PortableArchiveError) -> RpcError {
-    if error.is_authority_override() {
-        RpcError::app(-32000, "permission_escalation", error.to_string())
-    } else {
-        RpcError::invalid(error.to_string())
+    match &error {
+        PortableArchiveError::ForbiddenAuthorityOverride { .. } => {
+            RpcError::app(-32000, "permission_escalation", error.to_string())
+        }
+        PortableArchiveError::ArchiveTooLarge { .. } => {
+            RpcError::app(-32000, "archive_too_large", error.to_string())
+        }
+        PortableArchiveError::UnsupportedFileReference { .. } => {
+            RpcError::app(-32000, "unsupported_file_reference", error.to_string())
+        }
+        _ => RpcError::invalid(error.to_string()),
     }
 }
 
@@ -489,10 +495,8 @@ fn session_closed_with_id(session_id: &str) -> RpcError {
 
 async fn import_result_from_key(
     rpc: &RpcService,
-    store: &SessionStore,
     record: LaunchKeyRecord,
     fingerprint: &str,
-    imported_events: u64,
 ) -> Result<SessionImportResult, RpcError> {
     if record.fingerprint != fingerprint {
         return Err(import_launch_conflict());
@@ -527,32 +531,22 @@ async fn import_result_from_key(
     } else if !exists {
         return Err(session_closed_with_id(&session_id));
     }
-    let config = store
-        .session_config(&session_id)
-        .await
-        .map_err(RpcError::from)?
-        .ok_or_else(|| session_closed_with_id(&session_id))?;
-    let sequence = store
-        .timeline_store()
-        .head(&TimelineKey {
-            session_id: session_id.clone(),
-            branch_id: ROOT_BRANCH_ID.to_owned(),
-        })
-        .await
-        .map_err(RpcError::from)?;
-    Ok(SessionImportResult {
-        session_id,
-        model: ModelId {
-            provider_id: config.model.provider_id.clone(),
-            model_id: config.model.model_id.clone(),
-        },
-        model_preferences: crate::provider::adopted_selection_preferences(
-            config.model.config.as_ref(),
-            config.model.metadata.as_ref(),
-        ),
-        imported_events,
-        sequence,
-    })
+    let receipt_text = record.policy.as_deref().ok_or_else(|| {
+        RpcError::from(AgentError::Storage(
+            "the stored import receipt is missing".into(),
+        ))
+    })?;
+    let receipt: SessionImportResult = serde_json::from_str(receipt_text).map_err(|error| {
+        RpcError::from(AgentError::Storage(format!(
+            "the stored import receipt is invalid: {error}"
+        )))
+    })?;
+    if receipt.session_id != session_id {
+        return Err(RpcError::from(AgentError::Storage(
+            "the stored import receipt does not match its Session".into(),
+        )));
+    }
+    Ok(receipt)
 }
 
 fn last_archive_configuration(events: &[AgentEvent]) -> Option<&ContextConfiguredData> {
@@ -676,7 +670,6 @@ pub(crate) async fn rpc_import(
         validate_launch_id(key).map_err(RpcError::invalid)?;
     }
 
-    // Validate the archive completely BEFORE touching any launch key or store state.
     validate_portable_archive(&params.archive).map_err(map_portable_archive_error)?;
     let now = dim_agent_runtime::core::unix_millis().min(JS_MAX_SAFE_INTEGER);
     let provenance_event =
@@ -771,8 +764,7 @@ pub(crate) async fn rpc_import(
         {
             LaunchStart::Conflict => return Err(import_launch_conflict()),
             LaunchStart::Existing { record, flight } => {
-                let result =
-                    import_result_from_key(rpc, store, record, &fingerprint, imported_events).await;
+                let result = import_result_from_key(rpc, record, &fingerprint).await;
                 drop(flight);
                 return result;
             }
@@ -789,27 +781,6 @@ pub(crate) async fn rpc_import(
         scope,
     )
     .await?;
-
-    let launch_input = if let Some(claimed) = claim.as_mut() {
-        if let Some(record) = rpc
-            .index
-            .reserve_launch(claimed)
-            .await
-            .map_err(RpcError::from)?
-        {
-            return import_result_from_key(
-                rpc,
-                store,
-                record,
-                claimed.fingerprint(),
-                imported_events,
-            )
-            .await;
-        }
-        Some(claimed.input("{}".into(), None))
-    } else {
-        None
-    };
 
     let mut records: Vec<StoredEvent> = Vec::with_capacity(params.archive.events.len() + 3);
     for event in &params.archive.events {
@@ -886,6 +857,36 @@ pub(crate) async fn rpc_import(
 
     let sequence = records.last().map_or(0, |record| record.event.sequence);
     let session_id = uuid::Uuid::new_v4().to_string();
+    let result = SessionImportResult {
+        session_id: session_id.clone(),
+        model: ModelId {
+            provider_id: config.model.provider_id.clone(),
+            model_id: config.model.model_id.clone(),
+        },
+        model_preferences: crate::provider::adopted_selection_preferences(
+            config.model.config.as_ref(),
+            config.model.metadata.as_ref(),
+        ),
+        imported_events,
+        sequence,
+    };
+
+    let launch_input = if let Some(claimed) = claim.as_mut() {
+        let receipt_json = serde_json::to_string(&result)
+            .map_err(|error| RpcError::invalid(format!("import receipt: {error}")))?;
+        if let Some(record) = rpc
+            .index
+            .reserve_launch(claimed)
+            .await
+            .map_err(RpcError::from)?
+        {
+            return import_result_from_key(rpc, record, claimed.fingerprint()).await;
+        }
+        Some(claimed.input(receipt_json, None))
+    } else {
+        None
+    };
+
     let release_key = launch_input.clone();
 
     if let Err(error) = store
@@ -916,17 +917,5 @@ pub(crate) async fn rpc_import(
         .insert_version(&session_id, &host.agent_id, protocol_version);
     rpc.index.retain_versions();
 
-    Ok(SessionImportResult {
-        session_id,
-        model: ModelId {
-            provider_id: config.model.provider_id.clone(),
-            model_id: config.model.model_id.clone(),
-        },
-        model_preferences: crate::provider::adopted_selection_preferences(
-            config.model.config.as_ref(),
-            config.model.metadata.as_ref(),
-        ),
-        imported_events,
-        sequence,
-    })
+    Ok(result)
 }
