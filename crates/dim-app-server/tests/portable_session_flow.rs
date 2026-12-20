@@ -3793,6 +3793,7 @@ async fn scope_aligned_admission_and_nested_tool_history_flow() {
             EventKind::ApprovalRespond(ApprovalRespondData {
                 approval_id: "ap-inner-1".into(),
                 decision: ApprovalDecision::Allow,
+                reason: None,
             }),
         ),
         scoped(

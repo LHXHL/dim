@@ -159,6 +159,7 @@ fn minimal_turn_with_tool_and_approval() -> Vec<AgentEvent> {
             EventKind::ApprovalRespond(ApprovalRespondData {
                 approval_id: "apr-1".into(),
                 decision: ApprovalDecision::Allow,
+                reason: None,
             }),
         ),
         event(
@@ -2848,6 +2849,7 @@ fn scope_rule_matches_native_recovery_and_retains_nested_tool_histories() {
             EventKind::ApprovalRespond(ApprovalRespondData {
                 approval_id: "ap-inner-1".into(),
                 decision: ApprovalDecision::Allow,
+                reason: None,
             }),
         ),
         scoped(

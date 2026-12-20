@@ -1357,6 +1357,26 @@ pub fn validate_portable_archive(
                 }
             }
             EventKind::ApprovalRespond(data) => {
+                if let Some(reason) = &data.reason {
+                    match crate::ApprovalRespondData::normalize_reason(
+                        data.decision,
+                        Some(reason.clone()),
+                    ) {
+                        Ok(Some(normalized)) if normalized == *reason => {}
+                        Ok(_) => {
+                            return Err(PortableArchiveError::InvalidEvent {
+                                index,
+                                reason: "approval/respond reason must be trimmed, non-empty, and only present on deny decisions".into(),
+                            });
+                        }
+                        Err(err) => {
+                            return Err(PortableArchiveError::InvalidEvent {
+                                index,
+                                reason: format!("approval/respond {err}"),
+                            });
+                        }
+                    }
+                }
                 if open_approvals.remove(&data.approval_id).is_none() {
                     return Err(PortableArchiveError::InvalidEvent {
                         index,
@@ -2129,6 +2149,81 @@ mod tests {
         assert!(matches!(
             validate_portable_archive(&poisoned_archive),
             Err(PortableArchiveError::ForbiddenRuntimeState { index: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn approval_respond_reason_validation_matches_event_contract() {
+        let make_archive =
+            |decision: crate::ApprovalDecision, reason: Option<String>| PortableSessionArchive {
+                format_version: PORTABLE_ARCHIVE_VERSION,
+                title: None,
+                source_session_id: None,
+                source_branch_id: None,
+                cut_seq: None,
+                exported_at_ms: None,
+                events: vec![
+                    AgentEvent {
+                        id: "req-1".into(),
+                        sequence: 1,
+                        create_at: 1_700_000_000_001,
+                        tags: None,
+                        parent_call_id: None,
+                        kind: EventKind::ApprovalRequest(crate::ApprovalRequestData {
+                            approval_id: "ap-1".into(),
+                            source: crate::BranchSource::User {
+                                operation_id: "op-1".into(),
+                            },
+                            call: crate::ApprovalCallData {
+                                name: "shell".into(),
+                                input: crate::JsonObject::new(),
+                            },
+                            reason: "confirm".into(),
+                            env: None,
+                        }),
+                    },
+                    AgentEvent {
+                        id: "res-1".into(),
+                        sequence: 2,
+                        create_at: 1_700_000_000_002,
+                        tags: None,
+                        parent_call_id: None,
+                        kind: EventKind::ApprovalRespond(crate::ApprovalRespondData {
+                            approval_id: "ap-1".into(),
+                            decision,
+                            reason,
+                        }),
+                    },
+                ],
+            };
+
+        validate_portable_archive(&make_archive(
+            crate::ApprovalDecision::Deny,
+            Some("use staging instead".into()),
+        ))
+        .unwrap();
+        validate_portable_archive(&make_archive(crate::ApprovalDecision::Allow, None)).unwrap();
+
+        assert!(matches!(
+            validate_portable_archive(&make_archive(
+                crate::ApprovalDecision::Allow,
+                Some("unexpected".into()),
+            )),
+            Err(PortableArchiveError::InvalidEvent { index: 1, .. })
+        ));
+        assert!(matches!(
+            validate_portable_archive(&make_archive(
+                crate::ApprovalDecision::Deny,
+                Some("  padded  ".into()),
+            )),
+            Err(PortableArchiveError::InvalidEvent { index: 1, .. })
+        ));
+        assert!(matches!(
+            validate_portable_archive(&make_archive(
+                crate::ApprovalDecision::Deny,
+                Some("x".repeat(crate::ApprovalRespondData::MAX_REASON_BYTES + 1)),
+            )),
+            Err(PortableArchiveError::InvalidEvent { index: 1, .. })
         ));
     }
 }
