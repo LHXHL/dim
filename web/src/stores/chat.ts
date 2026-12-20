@@ -1329,31 +1329,31 @@ function uploadReason(body: string): string {
     await respond(sessionId, approval, "allow")
   }
 
-  /** Saves a session grant for the approval's file, then allows it. */
-  async function allowForSession(sessionId: string, approval: ApprovalRequest): Promise<void> {
-    if (isResourceAccessRequest(approval)) {
-      await respond(sessionId, approval, "allow", { grantScope: "session" })
-      return
-    }
-    const view = views[sessionId]
-    const environmentsSupported = useConnectionStore().supports("session.create.envs")
-      || (view !== undefined && (view.methods.includes("session.env.get") || view.environments !== undefined))
-    const grant = fileGrant(approval, { environmentsSupported })
-    if (grant === undefined) throw new Error("Session file grants apply only to verified local file approvals")
-    await client().call("session.grants.add", { sessionId, ...grant }, readAck)
-    await respond(sessionId, approval, "allow")
-  }
-
-  async function allowForWorkspace(sessionId: string, approval: ApprovalRequest): Promise<void> {
+  async function allowWithGrantScope(
+    sessionId: string,
+    approval: ApprovalRequest,
+    grantScope: "session" | "workspace",
+  ): Promise<void> {
     if (!isResourceAccessRequest(approval)) {
       const view = views[sessionId]
       const environmentsSupported = useConnectionStore().supports("session.create.envs")
         || (view !== undefined && (view.methods.includes("session.env.get") || view.environments !== undefined))
       if (fileGrant(approval, { environmentsSupported }) === undefined) {
-        throw new Error("Workspace file grants apply only to verified local file approvals")
+        const label = grantScope === "session" ? "Session" : "Workspace"
+        throw new Error(`${label} file grants apply only to verified local file approvals`)
       }
     }
-    await respond(sessionId, approval, "allow", { grantScope: "workspace" })
+    await respond(sessionId, approval, "allow", { grantScope })
+  }
+
+  /** Allows the approval with a bound session grant. */
+  async function allowForSession(sessionId: string, approval: ApprovalRequest): Promise<void> {
+    await allowWithGrantScope(sessionId, approval, "session")
+  }
+
+  /** Allows the approval with a bound workspace grant. */
+  async function allowForWorkspace(sessionId: string, approval: ApprovalRequest): Promise<void> {
+    await allowWithGrantScope(sessionId, approval, "workspace")
   }
 
   /** Answers a waiting question; `undefined` declines it. The prompt closes when the batch's result arrives. */

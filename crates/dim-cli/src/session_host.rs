@@ -3220,55 +3220,30 @@ impl Worker {
                 });
                 let mut grant_scope: Option<&'static str> = None;
                 if allow && let Some(grant) = grant {
-                    if is_resource_request {
-                        grant_scope = Some(match grant.scope {
-                            crate::model::session::GrantScope::Session => "session",
-                            crate::model::session::GrantScope::Workspace => "workspace",
-                        });
+                    let allowed = if is_resource_request {
+                        true
                     } else {
                         let envs_supported = self.client.offers("session.create.envs")
                             || self
                                 .methods
                                 .iter()
                                 .any(|method| method == "session.env.get");
-                        let local_grant_allowed =
-                            matching_approval.as_ref().is_some_and(|approval| {
-                                crate::is_verified_local_approval(
-                                    approval.env.as_deref(),
-                                    envs_supported,
-                                )
-                            });
-                        if local_grant_allowed {
-                            match grant.scope {
-                                crate::model::session::GrantScope::Workspace => {
-                                    grant_scope = Some("workspace");
-                                }
-                                crate::model::session::GrantScope::Session => {
-                                    let result = self
-                                        .client
-                                        .rpc(
-                                            "session.grants.add",
-                                            json!({
-                                                "sessionId": self.session_id,
-                                                "path": grant.path,
-                                                "kind": grant.kind,
-                                                "mode": grant.mode,
-                                            }),
-                                        )
-                                        .await;
-                                    if let Err(error) = result {
-                                        self.send(Update::Toast(format!(
-                                            "Grant not saved: {error}"
-                                        )));
-                                    }
-                                }
-                            }
-                        } else {
-                            self.send(Update::Toast(
-                                "Session file grants apply only to local environment approvals."
-                                    .into(),
-                            ));
-                        }
+                        matching_approval.as_ref().is_some_and(|approval| {
+                            crate::is_verified_local_approval(
+                                approval.env.as_deref(),
+                                envs_supported,
+                            )
+                        })
+                    };
+                    if allowed {
+                        grant_scope = Some(match grant.scope {
+                            crate::model::session::GrantScope::Session => "session",
+                            crate::model::session::GrantScope::Workspace => "workspace",
+                        });
+                    } else {
+                        self.send(Update::Toast(
+                            "Session file grants apply only to local environment approvals.".into(),
+                        ));
                     }
                 }
                 if allow && remember {
@@ -10375,6 +10350,14 @@ mod tests {
                 .any(|r| r["method"] == "session.grants.add"),
             "remote approval must never call session.grants.add"
         );
+        assert!(
+            sent.lock().unwrap().iter().any(|r| {
+                r["method"] == "approval.respond"
+                    && r["params"]["requestId"] == "req-remote"
+                    && r["params"].get("grantScope").is_none()
+            }),
+            "remote approval must omit grantScope on approval.respond"
+        );
 
         sent.lock().unwrap().clear();
         push_approval(&mut worker, "req-unverified", None);
@@ -10401,6 +10384,14 @@ mod tests {
                 .any(|r| r["method"] == "session.grants.add"),
             "unverified approval when envs supported must never call session.grants.add"
         );
+        assert!(
+            sent.lock().unwrap().iter().any(|r| {
+                r["method"] == "approval.respond"
+                    && r["params"]["requestId"] == "req-unverified"
+                    && r["params"].get("grantScope").is_none()
+            }),
+            "unverified approval when envs supported must omit grantScope on approval.respond"
+        );
 
         sent.lock().unwrap().clear();
         push_approval(&mut worker, "req-local", Some("local"));
@@ -10420,11 +10411,20 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            sent.lock()
+            !sent
+                .lock()
                 .unwrap()
                 .iter()
                 .any(|r| r["method"] == "session.grants.add"),
-            "verified local approval must call session.grants.add"
+            "verified local file approval must bind grant through approval.respond instead of pre-writing session.grants.add"
+        );
+        assert!(
+            sent.lock().unwrap().iter().any(|r| {
+                r["method"] == "approval.respond"
+                    && r["params"]["requestId"] == "req-local"
+                    && r["params"]["grantScope"] == "session"
+            }),
+            "verified local file approval must send grantScope=session on approval.respond"
         );
 
         drop(worker);

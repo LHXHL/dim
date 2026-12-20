@@ -782,7 +782,7 @@ fn prepare_model_a(
         if !meta.is_dir() {
             continue;
         }
-        if exempted.iter().any(|path| *path == dir.as_path()) {
+        if exempted.contains(&dir.as_path()) {
             continue;
         }
         let has_descendant = exempted
@@ -806,7 +806,7 @@ fn prepare_model_a(
         if !meta.is_file() {
             continue;
         }
-        if exempted.iter().any(|path| *path == file.as_path()) {
+        if exempted.contains(&file.as_path()) {
             continue;
         }
         args.extend([
