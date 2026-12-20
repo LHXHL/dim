@@ -1303,9 +1303,8 @@ async fn stop_and_close_reject_queued_responses_on_both_transports() {
                 );
                 probe.release.notify_one();
             } else {
-                wait_events(&session, "approval/respond", 1).await;
-                probe.release.notify_one();
                 assert_eq!(client.response(response).await["error"]["code"], -32602);
+                probe.release.notify_one();
             }
             assert_ok(&client.response(stopped).await);
             assert_eq!(
@@ -1314,10 +1313,126 @@ async fn stop_and_close_reject_queued_responses_on_both_transports() {
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert_eq!(result_count(&session).await, 1);
+            assert!(
+                chain_events(&session, "main", ..)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|event| !matches!(event.kind, EventKind::ApprovalRespond(_)))
+            );
             session.close().await.unwrap();
             server.shutdown();
             server.join().await.unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn stopped_denial_never_publishes_rejected_reason_on_both_transports() {
+    for ws in [false, true] {
+        let probe = Arc::new(Probe::default());
+        let (server, session, mut client, calls) = setup_version(ws, probe.clone(), 4).await;
+        let request_id = request_v2(&mut client, &session).await;
+        gate(&session, &probe).await;
+        let stopped = client
+            .send("session.stop", json!({"sessionId": session.id()}))
+            .await;
+        wait_events(&session, "stop/interrupt", 1).await;
+        let rejected = client
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId": session.id(),
+                    "branchId": "main",
+                    "requestId": request_id,
+                    "decision": "deny",
+                    "reason": "rejected after stop"
+                }),
+            )
+            .await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        probe.release.notify_one();
+        assert_ok(&client.response(stopped).await);
+        assert_eq!(
+            client.notice("approval.cancelled").await["params"]["requestId"],
+            request_id
+        );
+        session.idle("main").await.unwrap();
+        settle_notices(&mut client).await;
+        assert!(
+            client
+                .notices
+                .iter()
+                .all(|notice| notice["method"] != "approval.resolved"),
+            "stopped denial must not publish approval.resolved: {:?}",
+            client.notices
+        );
+        let history = chain_events(&session, "main", ..).await.unwrap();
+        assert!(
+            history
+                .iter()
+                .all(|event| !matches!(event.kind, EventKind::ApprovalRespond(_)))
+        );
+        let first_turn = history
+            .iter()
+            .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+            .expect("stopped turn")
+            .id
+            .clone();
+        let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
+        let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
+            .answer("later-turn", &recall_args);
+        let dim_agent_types::ToolContent::Text(recall_text) = recall.content else {
+            panic!("expected text recall content");
+        };
+        assert!(
+            !recall_text.contains("rejected after stop"),
+            "recall must not include rejected reason: {recall_text}"
+        );
+
+        client.notices.clear();
+        let accepted_id = request_v2(&mut client, &session).await;
+        assert_ok(
+            &client
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": session.id(),
+                        "branchId": "main",
+                        "requestId": accepted_id,
+                        "decision": "deny",
+                        "reason": "accepted reason"
+                    }),
+                )
+                .await,
+        );
+        let resolved = client.notice("approval.resolved").await;
+        assert_eq!(resolved["params"]["requestId"], accepted_id);
+        assert_eq!(resolved["params"]["decision"], "deny");
+        assert_eq!(resolved["params"]["reason"], "accepted reason");
+        session.idle("main").await.unwrap();
+        let history = chain_events(&session, "main", ..).await.unwrap();
+        let accepted_turn = history
+            .iter()
+            .rev()
+            .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+            .expect("accepted denial turn")
+            .id
+            .clone();
+        let recall_args = serde_json::from_value(json!({"open": accepted_turn})).unwrap();
+        let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
+            .answer("later-turn", &recall_args);
+        let dim_agent_types::ToolContent::Text(recall_text) = recall.content else {
+            panic!("expected text recall content");
+        };
+        assert!(
+            recall_text.contains("denied by the user: \"accepted reason\""),
+            "{recall_text}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        session.close().await.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
     }
 }
 #[tokio::test]

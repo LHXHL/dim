@@ -2694,11 +2694,32 @@ pub struct StorageReport {
     pub reclaimable_bytes: u64,
 }
 
+const MIN_BACKUP_FORMAT: u32 = 15;
+
+pub(super) fn is_restorable_backup_format(format: u32) -> bool {
+    (MIN_BACKUP_FORMAT..=FORMAT).contains(&format)
+}
+
 pub(super) fn validate_backup_schema(connection: &Connection) -> Result<()> {
     if known_format(&schema(connection)?, Some(i64::from(FORMAT))) != Some(FORMAT)
         || markers(connection)? != [i64::from(FORMAT)]
     {
         return Err(storage("Backup requires the current native storage schema"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_restore_schema(connection: &Connection, expected_format: u32) -> Result<()> {
+    if !is_restorable_backup_format(expected_format) {
+        return Err(storage("Unsupported file backup format"));
+    }
+    if markers(connection)? != [i64::from(expected_format)]
+        || known_format(&schema(connection)?, Some(i64::from(expected_format)))
+            != Some(expected_format)
+    {
+        return Err(storage(
+            "Backup database format does not match archive manifest",
+        ));
     }
     Ok(())
 }

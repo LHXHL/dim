@@ -1526,9 +1526,14 @@ impl rutis::host::DynPlugin for RespondOnStop {
                         pending.push(request.approval_id.clone());
                     }
                     for id in pending {
-                        let _ = approval
-                            .decide(DecideRequest::new(&id, ApprovalDecision::Allow))
-                            .now_or_never();
+                        assert_eq!(
+                            approval
+                                .decide(DecideRequest::new(&id, ApprovalDecision::Allow))
+                                .now_or_never(),
+                            Some(Err(
+                                dim_agent_capabilities::approval::DecideError::Cancelled
+                            ))
+                        );
                     }
                     Box::pin(async { Ok(()) })
                 }),
@@ -1600,7 +1605,12 @@ async fn a_response_that_finds_its_batch_stopped_ends_as_an_interrupt() {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event.kind, EventKind::ApprovalRespond(_)))
+                .any(|event| matches!(event.kind, EventKind::ApprovalCancelled(_)))
+        );
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event.kind, EventKind::ApprovalRespond(_)))
         );
         assert_eq!(tools.calls.load(Ordering::SeqCst), 0);
         session.close().await.unwrap();

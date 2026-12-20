@@ -43,3 +43,15 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
   - **Reads follow the state owner:** Facades forward bounded queries within the published range rather than inventing parallel store bypasses; readers ask the object that owns the state (live branch/Session for active state, owner read surface for ended lines or persisted Sessions) while storage owns index selection and business consumers own body interpretation (text candidates may over-match but never miss contract hits).
 - **Rejected alternatives:**
   - Maintaining per-consumer read methods on the Timeline service, whole-branch Dispatcher startup replays, or returning partially populated event objects in place of property projections.
+
+## 5. Additive Approval-Denial Reason and Store Format Markers (Proposed — #2995)
+
+- **Status:** Proposed (`#2995` / PR `#3000`, awaiting maintainer acceptance).
+- **Question:** Persisted approval response records reject unknown fields on decode, so adding an optional denial reason produces records that older builds cannot read. How should store format markers and backup recovery guard this change?
+- **Decision:**
+  - **Additive denial reason:** Approval response records gain an optional additive denial reason (bounded to 2 KiB, persisted only for non-empty denials, omitted when absent so legacy records without a reason remain valid and unchanged).
+  - **Store format markers (`SQLite v66`, `PostgreSQL v6`):** Adding the optional denial reason advances the native SQLite store format marker from `v65` to `v66` and the PostgreSQL Session store format marker from `v5` to `v6` as pure marker upgrades with no table-layout changes. New builds admit and upgrade older stores in place (preserving legacy records and retaining denial reasons across reopen), while older builds reject newer format markers up front rather than opening the store and failing later on history reads.
+  - **Backup recovery path:** File backup restoration admits archives from earlier supported native store formats (including pre-upgrade `v65` backups) whenever the archive manifest, database format marker, schema, checksums, and owned Session files all match, restoring them without modifying the archive so the next store open upgrades the restored database in place. Future or mismatched backup formats are rejected up front.
+- **Rejected alternatives:**
+  - Leaving store format markers at `v65`/`v5` (lets older builds open stores containing denial reasons and fail mid-history on unknown-field decode errors).
+  - Requiring exact current-format equality during backup restoration (blocks restoring intact pre-upgrade backups after updating).

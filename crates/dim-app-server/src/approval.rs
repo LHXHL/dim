@@ -698,4 +698,313 @@ mod tests {
         .await
         .expect("competing approval response flow completed");
     }
+
+    #[tokio::test]
+    async fn stopped_approval_response_does_not_publish_rejected_reason() {
+        const GATE_INPUT: &str = "approval stop gate";
+
+        #[derive(Default)]
+        struct Gate {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        struct GatePlugin(Arc<Gate>, rutis::host::Key<dim_agent_runtime::Dispatcher>);
+        impl rutis::host::DynPlugin for GatePlugin {
+            fn name(&self) -> &str {
+                "approval-stop-gate"
+            }
+            fn injects(&self) -> Vec<rutis::host::TypeKey> {
+                vec![self.1.erase()]
+            }
+            fn apply<'a>(
+                &'a self,
+                ctx: &'a rutis::Ctx,
+            ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+                Box::pin(async move {
+                    let dispatcher = ctx.require_at(&self.1)?;
+                    let gate = self.0.clone();
+                    dispatcher.listen(
+                        ctx,
+                        "approval-stop-gate".to_owned(),
+                        vec!["input/message".to_owned()],
+                        Arc::new(move |event| {
+                            let hold = matches!(
+                                &event.kind,
+                                EventKind::InputMessage(data)
+                                    if matches!(
+                                        data.user.as_ref().map(|user| user.content.as_slice()),
+                                        Some([dim_agent_types::ContentBlock::Text { text }])
+                                            if text == GATE_INPUT
+                                    )
+                            );
+                            let gate = gate.clone();
+                            Box::pin(async move {
+                                if hold {
+                                    gate.entered.notify_one();
+                                    gate.release.notified().await;
+                                }
+                                Ok(())
+                            })
+                        }),
+                    )?;
+                    Ok(rutis::host::Effect::Done)
+                })
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let gate = Arc::new(Gate::default());
+            let mut builder = AgentBuilder::new(AgentConfig::default());
+            builder.timeline_store(TimelineStoreBinding::new(Arc::new(
+                MemoryTimelineStore::default(),
+            )));
+            defaults::install(&mut builder);
+            defaults::mock_model_hosts(&mut builder);
+            defaults::tool_host(
+                &mut builder,
+                Arc::new(ConfirmTool {
+                    calls: calls.clone(),
+                }),
+            );
+            let gate_for_plugin = gate.clone();
+            builder.require_feature(
+                dim_agent_runtime::Feature::new("approval-stop-gate")
+                    .branch("approval-stop-gate", move |names| {
+                        Ok(Box::new(GatePlugin(gate_for_plugin.clone(), names.key()?)))
+                    }),
+            );
+            let server = serve(builder, ServerConfig::default()).await.unwrap();
+            let address = server.websocket_address.unwrap();
+            let agent = server.agent().unwrap();
+            let mut a = WsClient::connect(address).await;
+            let mut b = WsClient::connect(address).await;
+
+            let created = a
+                .rpc(
+                    "session.create",
+                    json!({
+                        "cwd": std::env::temp_dir(),
+                        "tools": ["confirm"],
+                        "permissionPolicy": {"preset": "workspace-write"}
+                    }),
+                )
+                .await;
+            let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+            let session = agent.get_session(&sid).unwrap();
+            assert!(
+                a.rpc("session.attach", json!({"sessionId": sid}))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+            assert!(
+                b.rpc("session.attach", json!({"sessionId": sid}))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+
+            session
+                .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            let stopped_request_id = a.notice("approval.request").await["params"]["requestId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                b.notice("approval.request").await["params"]["requestId"],
+                stopped_request_id
+            );
+
+            session
+                .submit(GATE_INPUT.into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            gate.entered.notified().await;
+
+            let stop_call = a.send_only("session.stop", json!({"sessionId": sid})).await;
+            loop {
+                let stops = chain_events(&session, "main", ..)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
+                    .count();
+                if stops >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+
+            let rejected = b
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "requestId": stopped_request_id,
+                        "decision": "deny",
+                        "reason": "rejected feedback after stop"
+                    }),
+                )
+                .await;
+            assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+
+            gate.release.notify_one();
+            let stopped = a.wait_reply(stop_call).await;
+            assert!(stopped.get("result").is_some(), "{stopped}");
+
+            assert_eq!(
+                a.notice("approval.cancelled").await["params"]["requestId"],
+                stopped_request_id
+            );
+            assert_eq!(
+                b.notice("approval.cancelled").await["params"]["requestId"],
+                stopped_request_id
+            );
+            session.idle("main").await.unwrap();
+            assert!(
+                a.rpc("daemon.ping", json!({}))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+            assert!(
+                b.rpc("daemon.ping", json!({}))
+                    .await
+                    .get("result")
+                    .is_some()
+            );
+            for notices in [&a.notices, &b.notices] {
+                assert!(
+                    notices
+                        .iter()
+                        .all(|notice| notice["method"] != "approval.resolved"),
+                    "a response rejected after stop must not emit approval.resolved: {notices:?}"
+                );
+            }
+
+            let history = chain_events(&session, "main", ..).await.unwrap();
+            assert!(
+                history
+                    .iter()
+                    .all(|event| !matches!(event.kind, EventKind::ApprovalRespond(_))),
+                "a response rejected after stop must not append ApprovalRespond: {history:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            let first_turn = history
+                .iter()
+                .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+                .expect("stopped turn")
+                .id
+                .clone();
+            let recall_args = serde_json::from_value(json!({"open": first_turn})).unwrap();
+            let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
+                .answer("later-turn", &recall_args);
+            let ToolContent::Text(recall_text) = recall.content else {
+                panic!("expected text recall content");
+            };
+            assert!(
+                !recall_text.contains("rejected feedback after stop"),
+                "recall must not contain rejected feedback after stop: {recall_text}"
+            );
+
+            a.notices.clear();
+            b.notices.clear();
+            session
+                .submit("tool:confirm {}".into(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            let accepted_request_id = a.notice("approval.request").await["params"]["requestId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                b.notice("approval.request").await["params"]["requestId"],
+                accepted_request_id
+            );
+            let accepted = a
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "requestId": accepted_request_id,
+                        "decision": "deny",
+                        "reason": "accepted denial feedback"
+                    }),
+                )
+                .await;
+            assert!(accepted.get("result").is_some(), "{accepted}");
+            let expected_resolved = json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "requestId": accepted_request_id,
+                "decision": "deny",
+                "reason": "accepted denial feedback"
+            });
+            assert_eq!(
+                a.notice("approval.resolved").await["params"],
+                expected_resolved
+            );
+            assert_eq!(
+                b.notice("approval.resolved").await["params"],
+                expected_resolved
+            );
+            session.idle("main").await.unwrap();
+
+            let history = chain_events(&session, "main", ..).await.unwrap();
+            let responds: Vec<_> = history
+                .iter()
+                .filter_map(|event| match &event.kind {
+                    EventKind::ApprovalRespond(data) => Some(data.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(responds.len(), 1, "{responds:?}");
+            assert_eq!(responds[0].approval_id, accepted_request_id);
+            assert_eq!(
+                responds[0].reason.as_deref(),
+                Some("accepted denial feedback")
+            );
+            assert_eq!(
+                last_tool_result(&history),
+                (
+                    "Tool execution denied by user: accepted denial feedback".into(),
+                    Some(true)
+                )
+            );
+            let accepted_turn = history
+                .iter()
+                .rev()
+                .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+                .expect("accepted denial turn")
+                .id
+                .clone();
+            let recall_args = serde_json::from_value(json!({"open": accepted_turn})).unwrap();
+            let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
+                .answer("later-turn", &recall_args);
+            let ToolContent::Text(recall_text) = recall.content else {
+                panic!("expected text recall content");
+            };
+            assert!(
+                recall_text.contains("denied by the user: \"accepted denial feedback\""),
+                "{recall_text}"
+            );
+            assert!(
+                !recall_text.contains("rejected feedback after stop"),
+                "{recall_text}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            session.close().await.unwrap();
+            server.shutdown();
+            server.join().await.unwrap();
+        })
+        .await
+        .expect("stopped approval response flow completed");
+    }
 }
