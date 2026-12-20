@@ -354,6 +354,20 @@ enum MockTurnBehavior {
     },
 }
 
+#[derive(Clone, Default)]
+enum MockCloseBehavior {
+    #[default]
+    Ack,
+    Fail {
+        message: String,
+    },
+    HoldUntilReleased {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        acknowledged: Arc<AtomicBool>,
+    },
+}
+
 struct DescribeHold {
     started: Arc<Notify>,
     release: Arc<Notify>,
@@ -363,6 +377,7 @@ struct MockDriverState {
     describe: DescribeReply,
     describe_hold: Mutex<Option<DescribeHold>>,
     behavior: Mutex<MockTurnBehavior>,
+    close_behavior: Mutex<MockCloseBehavior>,
     recorded_turns: Mutex<Vec<TurnRunRequest>>,
     recorded_raw_turns: Mutex<Vec<Value>>,
     recorded_closes: Mutex<Vec<String>>,
@@ -413,6 +428,7 @@ impl MockDriverState {
             },
             describe_hold: Mutex::new(None),
             behavior: Mutex::new(behavior),
+            close_behavior: Mutex::new(MockCloseBehavior::Ack),
             recorded_turns: Mutex::new(Vec::new()),
             recorded_raw_turns: Mutex::new(Vec::new()),
             recorded_closes: Mutex::new(Vec::new()),
@@ -429,6 +445,10 @@ impl MockDriverState {
 
     fn set_behavior(&self, behavior: MockTurnBehavior) {
         *self.behavior.lock().unwrap() = behavior;
+    }
+
+    fn set_close_behavior(&self, close_behavior: MockCloseBehavior) {
+        *self.close_behavior.lock().unwrap() = close_behavior;
     }
 
     fn hold_describe(&self, started: Arc<Notify>, release: Arc<Notify>) {
@@ -578,8 +598,32 @@ impl HostDispatch for MockExternalAgentService {
             "sessionClose" => {
                 let req: SessionCloseRequest = decode_single_arg(args)?;
                 state.recorded_closes.lock().unwrap().push(req.session_id);
-                let value = serde_json::to_value(SessionCloseReply {}).unwrap();
-                Ok(BridgeValue::future(async move { Ok(value.into()) }))
+                let close_behavior = state.close_behavior.lock().unwrap().clone();
+                Ok(BridgeValue::future(async move {
+                    match close_behavior {
+                        MockCloseBehavior::Ack => {
+                            let value = serde_json::to_value(SessionCloseReply {}).unwrap();
+                            Ok(value.into())
+                        }
+                        MockCloseBehavior::Fail { message } => {
+                            Err(bridge_err(ExternalAgentError::ProcessFailed { message }))
+                        }
+                        MockCloseBehavior::HoldUntilReleased {
+                            started,
+                            release,
+                            acknowledged,
+                        } => {
+                            let released = release.notified();
+                            tokio::pin!(released);
+                            released.as_mut().enable();
+                            started.notify_waiters();
+                            released.await;
+                            acknowledged.store(true, Ordering::SeqCst);
+                            let value = serde_json::to_value(SessionCloseReply {}).unwrap();
+                            Ok(value.into())
+                        }
+                    }
+                }))
             }
             "turnRun" => {
                 let (raw, req, cancel_ref) = decode_turn_run_args(args)?;
@@ -1621,6 +1665,207 @@ async fn turn_run_streams_progress_commits_facts_persists_and_clears_resume_and_
         "expected sessionClose for {closed_ext_session}; got {closes:?}"
     );
 
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_session_close_awaits_acknowledgement_and_surfaces_failures() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::SimpleText {
+            text: "ready to close".into(),
+            resume_token: None,
+        },
+    );
+    let plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let slow_session =
+        create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": slow_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "turn before slow close"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": slow_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let slow_ext_id = state.recorded_turns.lock().unwrap()[0].session_id.clone();
+
+    let slow_started = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    let slow_acked = Arc::new(AtomicBool::new(false));
+    state.set_close_behavior(MockCloseBehavior::HoldUntilReleased {
+        started: slow_started.clone(),
+        release: slow_release.clone(),
+        acknowledged: slow_acked.clone(),
+    });
+    let slow_started_wait = slow_started.notified();
+    tokio::pin!(slow_started_wait);
+    slow_started_wait.as_mut().enable();
+
+    let mut slow_closer = RpcClient::connect_local(&server).await;
+    let slow_session_arg = slow_session.clone();
+    let slow_close_task = tokio::spawn(async move {
+        slow_closer
+            .rpc("session.close", json!({ "sessionId": slow_session_arg }))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), slow_started_wait)
+        .await
+        .expect("driver received sessionClose for slow session");
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(
+        !slow_close_task.is_finished(),
+        "session.close must not report completion while driver sessionClose is still pending beyond 2s"
+    );
+    assert!(!slow_acked.load(Ordering::SeqCst));
+
+    slow_release.notify_waiters();
+    let slow_reply = tokio::time::timeout(Duration::from_secs(5), slow_close_task)
+        .await
+        .expect("session.close finished after driver acknowledged")
+        .expect("slow close task join");
+    assert_ok(&slow_reply);
+    assert!(slow_acked.load(Ordering::SeqCst));
+    assert_eq!(
+        state
+            .recorded_closes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| *id == &slow_ext_id)
+            .count(),
+        1
+    );
+
+    let fail_session =
+        create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": fail_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "turn before failing close"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": fail_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let fail_ext_id = state.recorded_turns.lock().unwrap()[1].session_id.clone();
+
+    state.set_close_behavior(MockCloseBehavior::Fail {
+        message: "driver failed to clean up session".into(),
+    });
+    let fail_reply = client
+        .rpc("session.close", json!({ "sessionId": fail_session }))
+        .await;
+    assert!(
+        fail_reply.get("error").is_some() && fail_reply.get("result").is_none(),
+        "session.close must return an error when driver sessionClose fails: {fail_reply}"
+    );
+    assert_eq!(
+        state
+            .recorded_closes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| *id == &fail_ext_id)
+            .count(),
+        1
+    );
+
+    let disconnect_session =
+        create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": disconnect_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "turn before disconnect during close"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": disconnect_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    let dc_started = Arc::new(Notify::new());
+    let dc_release = Arc::new(Notify::new());
+    let dc_acked = Arc::new(AtomicBool::new(false));
+    state.set_close_behavior(MockCloseBehavior::HoldUntilReleased {
+        started: dc_started.clone(),
+        release: dc_release.clone(),
+        acknowledged: dc_acked.clone(),
+    });
+    let dc_started_wait = dc_started.notified();
+    tokio::pin!(dc_started_wait);
+    dc_started_wait.as_mut().enable();
+
+    let mut dc_closer = RpcClient::connect_local(&server).await;
+    let dc_session_arg = disconnect_session.clone();
+    let dc_close_task = tokio::spawn(async move {
+        dc_closer
+            .rpc("session.close", json!({ "sessionId": dc_session_arg }))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), dc_started_wait)
+        .await
+        .expect("driver received sessionClose before disconnect");
+    plugin
+        .dispose()
+        .await
+        .expect("simulate driver disconnect during sessionClose");
+
+    let dc_reply = tokio::time::timeout(Duration::from_secs(5), dc_close_task)
+        .await
+        .expect("session.close settled on driver disconnect")
+        .expect("disconnect close task join");
+    assert!(
+        dc_reply.get("error").is_some() && dc_reply.get("result").is_none(),
+        "session.close must return an error if driver disconnects before ack: {dc_reply}"
+    );
+    assert!(!dc_acked.load(Ordering::SeqCst));
+
+    dc_release.notify_waiters();
     server.shutdown();
     server.join().await.expect("server shutdown");
 }

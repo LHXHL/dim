@@ -48,7 +48,6 @@ use super::{
     EXTERNAL_PROXY_BRANCH_PART, ExternalDriverBinding, call_dispatch,
 };
 
-const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const TURN_RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1083,7 +1082,7 @@ impl RunnerState {
         Ok(())
     }
 
-    async fn close_external_session(&self) {
+    async fn close_external_session(&self) -> rutis::Result<()> {
         let session_id = {
             let cursor = self.cursor.lock().unwrap();
             cursor
@@ -1092,22 +1091,38 @@ impl RunnerState {
                 .flatten()
         };
         let Some(session_id) = session_id else {
-            return;
+            return Ok(());
         };
-        let Some(dispatch) = self.registry.dispatch_for_generation(self.generation) else {
-            return;
+        let Some((dispatch, retired)) = self.registry.driver_handle_for_generation(self.generation)
+        else {
+            return Ok(());
         };
         let service_name = format!("externalAgent@{}", self.driver_id);
-        let _ = tokio::time::timeout(
-            SESSION_CLOSE_TIMEOUT,
-            call_dispatch::<SessionCloseReply>(
-                dispatch,
-                &service_name,
-                "sessionClose",
-                (SessionCloseRequest { session_id },),
-            ),
-        )
-        .await;
+        let close_call = call_dispatch::<SessionCloseReply>(
+            dispatch,
+            &service_name,
+            "sessionClose",
+            (SessionCloseRequest { session_id },),
+        );
+        tokio::select! {
+            biased;
+            result = close_call => result.map(|_| ()).map_err(|error| {
+                rutis::Error::from(ErrorKind::PluginFailed(
+                    format!(
+                        "external agent `{}` sessionClose failed: {error}",
+                        self.driver_id
+                    )
+                    .into(),
+                ))
+            }),
+            _ = retired.cancelled() => Err(rutis::Error::from(ErrorKind::PluginFailed(
+                format!(
+                    "external agent `{}` disconnected before acknowledging sessionClose",
+                    self.driver_id
+                )
+                .into(),
+            ))),
+        }
     }
 }
 
@@ -1312,8 +1327,7 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 teardown.lifecycle.cancel();
                 teardown.tasks.close();
                 teardown.tasks.wait().await;
-                teardown.close_external_session().await;
-                Ok(())
+                teardown.close_external_session().await
             })?;
 
             let reader = state.clone();

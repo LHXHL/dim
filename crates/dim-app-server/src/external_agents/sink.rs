@@ -249,9 +249,14 @@ impl Drop for AdmittedTurn {
     }
 }
 
+struct DriverEntry {
+    dispatch: Arc<dyn HostDispatch>,
+    retired: CancellationToken,
+}
+
 pub(crate) struct ExternalTurnRegistry {
     turns: Mutex<HashMap<String, Arc<ActiveTurn>>>,
-    drivers: Mutex<HashMap<u64, Arc<dyn HostDispatch>>>,
+    drivers: Mutex<HashMap<u64, DriverEntry>>,
     #[cfg(feature = "testing")]
     driver_unload_hold: Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>,
 }
@@ -267,11 +272,32 @@ impl ExternalTurnRegistry {
     }
 
     pub(crate) fn register_driver(&self, generation: u64, dispatch: Arc<dyn HostDispatch>) {
-        self.drivers.lock().unwrap().insert(generation, dispatch);
+        self.drivers.lock().unwrap().insert(
+            generation,
+            DriverEntry {
+                dispatch,
+                retired: CancellationToken::new(),
+            },
+        );
     }
 
     pub(crate) fn dispatch_for_generation(&self, generation: u64) -> Option<Arc<dyn HostDispatch>> {
-        self.drivers.lock().unwrap().get(&generation).cloned()
+        self.drivers
+            .lock()
+            .unwrap()
+            .get(&generation)
+            .map(|entry| entry.dispatch.clone())
+    }
+
+    pub(crate) fn driver_handle_for_generation(
+        &self,
+        generation: u64,
+    ) -> Option<(Arc<dyn HostDispatch>, CancellationToken)> {
+        self.drivers
+            .lock()
+            .unwrap()
+            .get(&generation)
+            .map(|entry| (entry.dispatch.clone(), entry.retired.clone()))
     }
 
     pub(crate) fn register(&self, turn: Arc<ActiveTurn>) {
@@ -304,7 +330,9 @@ impl ExternalTurnRegistry {
     }
 
     pub(crate) fn retire_driver(&self, generation: u64, reason: &str) {
-        self.drivers.lock().unwrap().remove(&generation);
+        if let Some(entry) = self.drivers.lock().unwrap().remove(&generation) {
+            entry.retired.cancel();
+        }
         let affected: Vec<Arc<ActiveTurn>> = {
             let mut turns = self.turns.lock().unwrap();
             let matching: Vec<String> = turns
