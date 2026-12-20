@@ -50,6 +50,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow once" => "今回のみ許可",
         "Allow always" => "常に許可",
         "Allow for this session" => "このセッションで許可",
+        "Allow for workspace" => "このワークスペースで許可",
+        "y session · n reject · ←→/Tab move · Enter confirm" => {
+            "y セッション許可 · n 拒否 · ←→/Tab 移動 · Enter 確定"
+        }
         "Reject" => "拒否",
         "Approve for me" => "自動承認",
         "Full access" => "フルアクセス",

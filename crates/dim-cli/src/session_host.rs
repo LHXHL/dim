@@ -348,7 +348,13 @@ struct Worker {
     compact_requests: Vec<u64>,
     suggestion_methods: Option<bool>,
     suggestion_throttle_noted: bool,
-    isolation_env: Option<Vec<String>>,
+    isolation_preserved: Option<PreservedExecution>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PreservedExecution {
+    strict: bool,
+    env: Vec<String>,
 }
 
 struct MemberDetailRead {
@@ -1196,6 +1202,17 @@ impl Worker {
         Some(reply.into())
     }
 
+    async fn report_sandbox_backend(&mut self) {
+        if self.client.supports(&["host.execution.backend"]) {
+            let backend = self
+                .client
+                .typed::<SandboxBackend>("host.execution.backend", json!({}))
+                .await
+                .map_err(|error| error.to_string());
+            self.send(Update::IsolationBackend(backend));
+        }
+    }
+
     async fn read_session_envs(&mut self) {
         let envs = self.fetch_session_envs().await;
         self.send(Update::SessionEnvironments(envs));
@@ -1409,7 +1426,7 @@ impl Worker {
             compact_requests: Vec::new(),
             suggestion_methods: None,
             suggestion_throttle_noted: false,
-            isolation_env: None,
+            isolation_preserved: None,
         }
     }
 
@@ -1713,6 +1730,7 @@ impl Worker {
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
         self.send(Update::SuggestionMethods(offered));
+        self.report_sandbox_backend().await;
         self.suggestion_throttle_noted = false;
         self.session_cwd = attached.cwd;
         if register {
@@ -2321,6 +2339,7 @@ impl Worker {
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
         self.send(Update::SuggestionMethods(offered));
+        self.report_sandbox_backend().await;
         self.read_session_envs().await;
         if self.client.supports(&["session.branches"]) {
             let directory: dim_client::wire::BranchDirectory = self
@@ -2628,7 +2647,7 @@ impl Worker {
         sandbox: bool,
         network: bool,
     ) {
-        if self.isolation_env.is_none() {
+        if self.isolation_preserved.is_none() {
             match self
                 .client
                 .typed::<serde_json::Value>(
@@ -2637,14 +2656,15 @@ impl Worker {
                 )
                 .await
             {
-                Ok(value) => self.isolation_env = Some(execution_env(&value)),
+                Ok(value) => self.isolation_preserved = Some(execution_preserved(&value)),
                 Err(error) => {
                     self.send(Update::Isolation(Err(error.to_string())));
                     return;
                 }
             }
         }
-        let document = isolation_update_document(sandbox, network, self.isolation_env.as_deref());
+        let document =
+            isolation_update_document(sandbox, network, self.isolation_preserved.as_ref());
         let response = self
             .client
             .typed::<serde_json::Value>(
@@ -2659,7 +2679,7 @@ impl Worker {
             .await
             .map_err(|error| error.to_string());
         if let Ok(value) = &response {
-            self.isolation_env = Some(execution_env(value));
+            self.isolation_preserved = Some(execution_preserved(value));
         }
         self.send(Update::Isolation(response.and_then(execution_snapshot)));
     }
@@ -3194,31 +3214,32 @@ impl Worker {
                         .await?;
                     return Ok(());
                 }
+                let is_resource_request = matching_approval.as_ref().is_some_and(|approval| {
+                    approval.tool_name
+                        == dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL
+                });
+                let mut grant_scope: Option<&'static str> = None;
                 if allow && let Some(grant) = grant {
-                    let envs_supported = self.client.offers("session.create.envs")
-                        || self
-                            .methods
-                            .iter()
-                            .any(|method| method == "session.env.get");
-                    let local_grant_allowed = matching_approval.as_ref().is_some_and(|approval| {
-                        crate::is_verified_local_approval(approval.env.as_deref(), envs_supported)
-                    });
-                    if local_grant_allowed {
-                        let result = self
-                            .client
-                            .rpc(
-                                "session.grants.add",
-                                json!({
-                                    "sessionId": self.session_id,
-                                    "path": grant.path,
-                                    "kind": grant.kind,
-                                    "mode": grant.mode,
-                                }),
+                    let allowed = if is_resource_request {
+                        true
+                    } else {
+                        let envs_supported = self.client.offers("session.create.envs")
+                            || self
+                                .methods
+                                .iter()
+                                .any(|method| method == "session.env.get");
+                        matching_approval.as_ref().is_some_and(|approval| {
+                            crate::is_verified_local_approval(
+                                approval.env.as_deref(),
+                                envs_supported,
                             )
-                            .await;
-                        if let Err(error) = result {
-                            self.send(Update::Toast(format!("Grant not saved: {error}")));
-                        }
+                        })
+                    };
+                    if allowed {
+                        grant_scope = Some(match grant.scope {
+                            crate::model::session::GrantScope::Session => "session",
+                            crate::model::session::GrantScope::Workspace => "workspace",
+                        });
                     } else {
                         self.send(Update::Toast(
                             "Session file grants apply only to local environment approvals.".into(),
@@ -3251,12 +3272,15 @@ impl Worker {
                 } else {
                     ApprovalDecision::Deny
                 };
-                let params = json!({
+                let mut params = json!({
                     "sessionId": self.session_id,
                     "branchId": branch_id,
                     "requestId": request_id,
                     "decision": decision,
                 });
+                if let Some(scope) = grant_scope {
+                    params["grantScope"] = json!(scope);
+                }
                 let result = self.client.rpc("approval.respond", params).await;
                 if self.report_failure(result) {
                     self.projection.remove_approval(&branch_id, &request_id);
@@ -3708,7 +3732,7 @@ impl Worker {
                         .await
                         .map_err(|error| error.to_string());
                     if let Ok(value) = &response {
-                        self.isolation_env = Some(execution_env(value));
+                        self.isolation_preserved = Some(execution_preserved(value));
                     }
                     self.send(Update::Isolation(response.and_then(execution_snapshot)));
                     if self.client.supports(&["host.execution.backend"]) {
@@ -3730,7 +3754,7 @@ impl Worker {
                     .await;
             }
             Command::ResetIsolation(expected_revision) => {
-                self.save_or_reset_isolation(expected_revision, false, false)
+                self.save_or_reset_isolation(expected_revision, true, true)
                     .await;
             }
             Command::Suggest { turn_id } => {
@@ -7962,9 +7986,13 @@ struct SessionSummary {
     closed: bool,
 }
 
-fn execution_env(value: &serde_json::Value) -> Vec<String> {
-    value
-        .get("document")
+fn execution_preserved(value: &serde_json::Value) -> PreservedExecution {
+    let document = value.get("document");
+    let strict = document
+        .and_then(|document| document.get("strict"))
+        .and_then(|strict| strict.as_bool())
+        .unwrap_or(false);
+    let env = document
         .and_then(|document| document.get("env"))
         .and_then(|env| env.as_array())
         .map(|items| {
@@ -7973,17 +8001,23 @@ fn execution_env(value: &serde_json::Value) -> Vec<String> {
                 .filter_map(|item| item.as_str().map(str::to_owned))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    PreservedExecution { strict, env }
 }
 
 fn isolation_update_document(
     sandbox: bool,
     network: bool,
-    env: Option<&[String]>,
+    preserved: Option<&PreservedExecution>,
 ) -> serde_json::Value {
     let mut document = json!({"sandbox": sandbox, "network": network});
-    if let Some(env) = env.filter(|env| !env.is_empty()) {
-        document["env"] = json!(env);
+    if let Some(preserved) = preserved {
+        if preserved.strict {
+            document["strict"] = json!(true);
+        }
+        if !preserved.env.is_empty() {
+            document["env"] = json!(preserved.env);
+        }
     }
     document
 }
@@ -8000,11 +8034,11 @@ fn execution_snapshot(value: serde_json::Value) -> Result<ExecutionSnapshot, Str
         sandbox: document
             .get("sandbox")
             .and_then(|value| value.as_bool())
-            .unwrap_or(false),
+            .unwrap_or(true),
         network: document
             .get("network")
             .and_then(|value| value.as_bool())
-            .unwrap_or(false),
+            .unwrap_or(true),
     })
 }
 
@@ -9797,23 +9831,39 @@ mod tests {
     }
 
     #[test]
-    fn isolation_update_document_preserves_configured_env_across_save_and_reset() {
+    fn isolation_update_document_preserves_configured_strict_and_env_across_save_and_reset() {
         let read = json!({
             "revision": "r1",
-            "document": {"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]}
+            "document": {
+                "sandbox": true,
+                "network": true,
+                "strict": true,
+                "env": ["DIM_OPTIN_VAR"]
+            }
         });
-        let env = execution_env(&read);
-        assert_eq!(env, vec!["DIM_OPTIN_VAR".to_string()]);
+        let preserved = execution_preserved(&read);
+        assert!(preserved.strict);
+        assert_eq!(preserved.env, vec!["DIM_OPTIN_VAR".to_string()]);
         assert_eq!(
-            isolation_update_document(true, false, Some(&env)),
-            json!({"sandbox": true, "network": false, "env": ["DIM_OPTIN_VAR"]})
+            isolation_update_document(true, false, Some(&preserved)),
+            json!({
+                "sandbox": true,
+                "network": false,
+                "strict": true,
+                "env": ["DIM_OPTIN_VAR"]
+            })
         );
         assert_eq!(
-            isolation_update_document(false, false, Some(&env)),
-            json!({"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]})
+            isolation_update_document(false, false, Some(&preserved)),
+            json!({
+                "sandbox": false,
+                "network": false,
+                "strict": true,
+                "env": ["DIM_OPTIN_VAR"]
+            })
         );
         assert_eq!(
-            isolation_update_document(true, false, Some(&[])),
+            isolation_update_document(true, false, Some(&PreservedExecution::default())),
             json!({"sandbox": true, "network": false})
         );
     }
@@ -10287,6 +10337,7 @@ mod tests {
                     path: "/tmp/target.txt".into(),
                     kind: "file".into(),
                     mode: "write".into(),
+                    scope: crate::model::session::GrantScope::Session,
                 }),
             })
             .await
@@ -10298,6 +10349,14 @@ mod tests {
                 .iter()
                 .any(|r| r["method"] == "session.grants.add"),
             "remote approval must never call session.grants.add"
+        );
+        assert!(
+            sent.lock().unwrap().iter().any(|r| {
+                r["method"] == "approval.respond"
+                    && r["params"]["requestId"] == "req-remote"
+                    && r["params"].get("grantScope").is_none()
+            }),
+            "remote approval must omit grantScope on approval.respond"
         );
 
         sent.lock().unwrap().clear();
@@ -10312,6 +10371,7 @@ mod tests {
                     path: "/tmp/target.txt".into(),
                     kind: "file".into(),
                     mode: "write".into(),
+                    scope: crate::model::session::GrantScope::Session,
                 }),
             })
             .await
@@ -10323,6 +10383,14 @@ mod tests {
                 .iter()
                 .any(|r| r["method"] == "session.grants.add"),
             "unverified approval when envs supported must never call session.grants.add"
+        );
+        assert!(
+            sent.lock().unwrap().iter().any(|r| {
+                r["method"] == "approval.respond"
+                    && r["params"]["requestId"] == "req-unverified"
+                    && r["params"].get("grantScope").is_none()
+            }),
+            "unverified approval when envs supported must omit grantScope on approval.respond"
         );
 
         sent.lock().unwrap().clear();
@@ -10337,16 +10405,26 @@ mod tests {
                     path: "/tmp/target.txt".into(),
                     kind: "file".into(),
                     mode: "write".into(),
+                    scope: crate::model::session::GrantScope::Session,
                 }),
             })
             .await
             .unwrap();
         assert!(
-            sent.lock()
+            !sent
+                .lock()
                 .unwrap()
                 .iter()
                 .any(|r| r["method"] == "session.grants.add"),
-            "verified local approval must call session.grants.add"
+            "verified local file approval must bind grant through approval.respond instead of pre-writing session.grants.add"
+        );
+        assert!(
+            sent.lock().unwrap().iter().any(|r| {
+                r["method"] == "approval.respond"
+                    && r["params"]["requestId"] == "req-local"
+                    && r["params"]["grantScope"] == "session"
+            }),
+            "verified local file approval must send grantScope=session on approval.respond"
         );
 
         drop(worker);

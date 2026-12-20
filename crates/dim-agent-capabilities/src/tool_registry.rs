@@ -1693,7 +1693,12 @@ fn visible_under(mode: ToolMode, name: &str) -> bool {
         ToolMode::Codemode => matches!(name, "codemode" | "skill"),
         ToolMode::Shell => matches!(
             name,
-            "execute" | "ask_user" | "goal_update" | "recall" | "read_thread"
+            "execute"
+                | "ask_user"
+                | "request_resource_access"
+                | "goal_update"
+                | "recall"
+                | "read_thread"
         ),
     }
 }

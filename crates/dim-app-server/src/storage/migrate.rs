@@ -4,10 +4,10 @@ use super::{
     identities, members, reclaim,
     sqlite::{
         DERIVED_INDEXES, FORMAT, FORMAT_BEFORE_CONTENT_COMPRESSION, LEGACY_V61_FORMAT, SCHEMA,
-        UpgradeStage, WAL_LIMIT_BYTES, error, functions, grew, known_format, markers,
-        owned_database_error, schema, single_marker, startup_note_path, store_bytes,
-        try_lock_database, upgrade_additive_format_in_place, upgrade_legacy_to_v61, upgrade_note,
-        violations, wal_path, write_startup_progress,
+        UpgradeStage, WAL_LIMIT_BYTES, WORKSPACE_GRANTS_SCHEMA, error, functions, grew,
+        known_format, markers, owned_database_error, schema, single_marker, startup_note_path,
+        store_bytes, try_lock_database, upgrade_additive_format_in_place, upgrade_legacy_to_v61,
+        upgrade_note, violations, wal_path, write_startup_progress,
     },
     text,
     timeline::{Row, insert_timeline_event_row, output_row, read_sequence, sql_sequence},
@@ -341,6 +341,7 @@ const TRANSFORMED_TABLES: &[&str] = &[
     "timeline_text_fts",
     "timeline_text_tails",
     "timeline_text_watermarks",
+    "workspace_grants",
 ];
 
 fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1790,6 +1791,7 @@ fn migrate_store_run(
         .chain(text::SCHEMA)
         .chain(members::SCHEMA)
         .chain(members::INDEXES)
+        .chain(WORKSPACE_GRANTS_SCHEMA)
         .chain(arrays::SCHEMA)
         .chain(identities::SCHEMA)
         .copied()

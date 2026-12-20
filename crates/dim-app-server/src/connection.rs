@@ -4959,6 +4959,7 @@ impl RpcService {
                     &branch,
                     &params.request_id,
                     params.decision,
+                    params.grant_scope,
                     params.reason,
                 )
                 .await

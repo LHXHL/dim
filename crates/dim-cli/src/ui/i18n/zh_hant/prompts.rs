@@ -42,6 +42,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow once" => "允許一次",
         "Allow always" => "一律允許",
         "Allow for this session" => "本次工作階段內允許",
+        "Allow for workspace" => "此工作區內允許",
+        "y session · n reject · ←→/Tab move · Enter confirm" => {
+            "y 此工作階段允許 · n 拒絕 · ←→/Tab 移動 · Enter 確認"
+        }
         "Reject" => "拒絕",
         "Approve for me" => "智慧權限",
         "Full access" => "完整存取權限",

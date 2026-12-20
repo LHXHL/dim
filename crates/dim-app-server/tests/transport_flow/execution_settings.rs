@@ -10,7 +10,29 @@ async fn execution_settings_decide_the_next_process_boundary() {
     use dim_agent_types::{PermissionPolicy, PermissionPreset};
     use std::os::unix::fs::DirBuilderExt;
 
-    let home = std::path::PathBuf::from("/tmp").join(format!("ex-{}", uuid::Uuid::new_v4()));
+    let temp_root = {
+        #[cfg(target_os = "linux")]
+        {
+            let var_tmp = std::path::Path::new("/var/tmp");
+            let sys_tmp = std::env::temp_dir();
+            if var_tmp.is_dir()
+                && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize(&sys_tmp).ok()
+            {
+                var_tmp.to_path_buf()
+            } else {
+                sys_tmp
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::path::PathBuf::from("/tmp")
+        }
+    };
+    let root = temp_root.join(format!(
+        "ex-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let home = root.join("dimcode");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -19,7 +41,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     let unreadable = home.join("execution.json");
     std::fs::create_dir(&unreadable).unwrap();
     let native = home.join("rust");
-    let work = home.join("work");
+    let work = root.join("work");
     std::fs::create_dir_all(work.join(".dimcode")).unwrap();
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_local_execution(
@@ -43,7 +65,8 @@ async fn execution_settings_decide_the_next_process_boundary() {
             session_defaults: SessionConfig {
                 tools: Some(vec!["exec".into()]),
                 permission_policy: PermissionPolicy {
-                    preset: PermissionPreset::FullAccess,
+                    preset: PermissionPreset::WorkspaceWrite,
+                    allowed_tools: vec!["exec".into()],
                     ..Default::default()
                 },
                 ..Default::default()
@@ -91,7 +114,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
 
     let branch = json!({"sessionId":sid,"branchId":"main"});
-    let outside = home.join("outside.txt");
+    let outside = root.join("outside.txt");
     macro_rules! run {
         ($input:expr) => {{
             assert_ok(
@@ -165,7 +188,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&initial);
     assert_eq!(
         initial["result"]["document"],
-        json!({"sandbox": false, "network": false})
+        json!({"sandbox": true, "network": true, "strict": false})
     );
     let first = initial["result"]["revision"].clone();
     let sandboxed = client
@@ -177,7 +200,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&sandboxed);
     assert_eq!(
         sandboxed["result"]["document"],
-        json!({"sandbox": true, "network": false})
+        json!({"sandbox": true, "network": false, "strict": false})
     );
     assert_ne!(sandboxed["result"]["revision"], first);
     assert_eq!(
@@ -227,7 +250,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
         assert_ok(&networked);
         assert_eq!(
             networked["result"]["document"],
-            json!({"sandbox": true, "network": true})
+            json!({"sandbox": true, "network": true, "strict": false})
         );
         revision = networked["result"]["revision"].clone();
         let denied = run!(json!({"command": format!(
@@ -239,7 +262,55 @@ async fn execution_settings_decide_the_next_process_boundary() {
         assert!(!work.join("networked.txt").exists());
         let allowed = run!(json!({"command":"printf inside > networked.txt"}));
         assert_eq!(allowed.is_error, None);
+
+        let current_perm = client.rpc("session.permission.get", branch.clone()).await;
+        assert_ok(&current_perm);
+        let perm_v = current_perm["result"]["version"].as_u64().unwrap();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.permission.update",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "expectedVersion": perm_v,
+                        "policy": {"preset": "full-access"}
+                    }),
+                )
+                .await,
+        );
+        let full_outside = root.join("full-access-outside.txt");
+        let full_written =
+            run!(json!({"command": format!("printf full > {}", full_outside.display())}));
+        assert_eq!(full_written.is_error, None, "{full_written:?}");
+        assert_eq!(std::fs::read_to_string(&full_outside).unwrap(), "full");
+        let current_perm = client.rpc("session.permission.get", branch.clone()).await;
+        assert_ok(&current_perm);
+        let perm_v = current_perm["result"]["version"].as_u64().unwrap();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.permission.update",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "expectedVersion": perm_v,
+                        "policy": {"preset": "workspace-write", "allowedTools": ["exec"]}
+                    }),
+                )
+                .await,
+        );
     } else {
+        let degraded = run!(json!({"command":"printf x"}));
+        assert_eq!(degraded.is_error, None, "{degraded:?}");
+        let strict_doc = client
+            .rpc(
+                "settings.update",
+                json!({"source":"execution","scope":"user","expectedRevision":revision,"document":{"sandbox":true,"network":false,"strict":true}}),
+            )
+            .await;
+        assert_ok(&strict_doc);
+        revision = strict_doc["result"]["revision"].clone();
         let unavailable = run!(json!({"command":"printf x"}));
         assert_eq!(
             unavailable
@@ -277,7 +348,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&opted_in);
     assert_eq!(
         opted_in["result"]["document"],
-        json!({"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]})
+        json!({"sandbox": false, "network": false, "strict": false, "env": ["DIM_OPTIN_VAR"]})
     );
     let invalid_env = client
         .rpc(
@@ -294,5 +365,5 @@ async fn execution_settings_decide_the_next_process_boundary() {
 
     server.shutdown();
     server.join().await.unwrap();
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&root);
 }

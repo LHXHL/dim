@@ -983,8 +983,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "User-wide command rules. Allow skips asks, never denials." => {
             "用户级命令规则。允许只会跳过询问，不会越过拒绝。"
         }
-        "Opens Settings; user-wide, for new processes; independent of permission mode." => {
-            "打开设置；用户级，作用于新进程；与权限模式无关。"
+        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
+            "打开设置；用于受限模式的主机沙箱选项；不限制完全访问。"
         }
         "keep mode" => "保持模式",
         "use mode" => "使用模式",
@@ -997,16 +997,18 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "写入和命令一律拒绝；外部读取可能会询问。"
         }
-        "Workspace writes allowed; commands, network and ungranted outside access usually ask." => {
-            "允许工作区写入；命令、网络和未获授权的外部访问通常会询问。"
+        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
+            "工作区与已授权路径可写（文件和命令共同受限）；其他风险通常会询问。"
         }
-        "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain." => {
-            "跳过预设审批；此分支上待处理的调用会重新评估。明确的拒绝和隔离仍然有效。"
+        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
+            "不限路径、跳过审批，且本地命令无沙箱运行；明确的拒绝仍然有效。"
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ 移动 · Enter 选择 · Esc 关闭",
         "Loading process isolation…" => "正在读取进程隔离…",
         "Sandbox is unavailable on this host: {reason}" => "此主机上沙箱不可用：{reason}",
-        "Applies to new processes and shells." => "作用于新进程和 shell。",
+        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
+            "作用于受限权限模式下的新进程和 shell；完全访问无沙箱运行。"
+        }
         "Off: commands use your OS permissions, not file-tool limits." => {
             "关闭：命令使用操作系统的权限，不受文件工具限制。"
         }
@@ -1023,6 +1025,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Yes (y)" => "是 (y)",
         "Cancel (n)" => "取消 (n)",
         "y confirm · Enter/Esc cancel" => "y 确认 · Enter/Esc 取消",
+        "No sandbox" => "无沙箱",
         "Read only" => "只读",
         "Workspace write" => "工作区写入",
         "Agent" => "智能体",

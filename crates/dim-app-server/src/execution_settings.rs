@@ -50,8 +50,9 @@ impl DynPlugin for ExecutionSettingsPlugin {
                     schema: json!({
                         "type": "object",
                         "properties": {
-                            "sandbox": {"type": "boolean", "default": false},
-                            "network": {"type": "boolean", "default": false},
+                            "sandbox": {"type": "boolean", "default": true},
+                            "network": {"type": "boolean", "default": true},
+                            "strict": {"type": "boolean", "default": false},
                             "env": {
                                 "type": "array",
                                 "items": {

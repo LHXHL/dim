@@ -34,11 +34,18 @@ impl DraftPart {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantScope {
+    Session,
+    Workspace,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrantRequest {
     pub path: String,
     pub kind: String,
     pub mode: String,
+    pub scope: GrantScope,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -476,6 +483,7 @@ pub enum Area {
     Models { provider_id: String },
     Workflow,
     Permissions,
+    WorkspaceGrants,
 }
 
 impl Area {
@@ -488,6 +496,7 @@ impl Area {
             Self::Models { .. } => "models",
             Self::Workflow => "workflow",
             Self::Permissions => "permissions",
+            Self::WorkspaceGrants => "workspace-grants",
         }
     }
 
@@ -501,7 +510,7 @@ impl Area {
     pub fn names_workspace(&self) -> bool {
         matches!(
             self,
-            Self::Skills | Self::Hooks | Self::Mcp | Self::Workflow
+            Self::Skills | Self::Hooks | Self::Mcp | Self::Workflow | Self::WorkspaceGrants
         )
     }
 }

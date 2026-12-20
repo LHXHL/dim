@@ -284,6 +284,9 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "skills.installations",
     "permission.rules",
     "permission.set_rules",
+    "workspace.grants.list",
+    "workspace.grants.add",
+    "workspace.grants.remove",
     "collaboration.model_policy",
     "collaboration.set_model_policy",
     "modality.capabilities",
@@ -1141,6 +1144,7 @@ pub struct Idle {
     pub branch_id: Option<String>,
 }
 pub use dim_agent_types::ApprovalDecision;
+pub use dim_agent_types::grant::GrantScope as ApprovalGrantScope;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalRespond {
@@ -1153,6 +1157,12 @@ pub struct ApprovalRespond {
     pub branch_id: Option<String>,
     pub request_id: String,
     pub decision: ApprovalDecision,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub grant_scope: Option<ApprovalGrantScope>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

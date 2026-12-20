@@ -1,7 +1,7 @@
 import { Button, Checkbox, CheckboxGroup, Disclosure, Dropdown, Input, Label, ProgressBar, Radio, RadioGroup } from "@heroui/react"
 import { ArrowUp, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
 import { useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
-import { alwaysCommand, fileGrant } from "../approvals"
+import { alwaysCommand, fileGrant, isResourceAccessRequest } from "../approvals"
 import { RpcError } from "../rpc/client"
 import { moveImageOffsets, restoreQueuedContent, type RecalledImage } from "../features/chat/recall"
 import { translate } from "./i18n"
@@ -654,9 +654,12 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
   const [member, setMember] = useState<MemberApprovalDescriptor>()
   const [reading, setReading] = useState(false)
   const memberRequest = request.call.name === "member_approval_allow"
-  const permanent = !memberRequest && alwaysCommand(request) !== undefined
+  const resourceAccess = isResourceAccessRequest(request)
+  const permanent = !memberRequest && !resourceAccess && alwaysCommand(request) !== undefined
     && connection.supports("permission.rules") && connection.supports("permission.set_rules")
-  const sessionGrant = !memberRequest && fileGrant(request, { environmentsSupported }) !== undefined && methods.includes("session.grants.add")
+  const localFileGrant = !memberRequest && !resourceAccess && fileGrant(request, { environmentsSupported }) !== undefined
+  const sessionGrant = resourceAccess || (localFileGrant && methods.includes("session.grants.add"))
+  const workspaceGrant = resourceAccess || (localFileGrant && connection.supports("workspace.grants.add"))
 
   const [unsupported, setUnsupported] = useState(false)
   /** Each read is asked for once: an earlier reply cannot describe the newest one. */
@@ -690,13 +693,13 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
     if (memberRequest && enabled) void loadMember()
   }, [memberRequest, enabled, loadMember])
 
-  async function decide(decision: "allow" | "deny" | "always" | "session" | "full-access") {
+  async function decide(decision: "allow" | "deny" | "always" | "session" | "workspace" | "full-access") {
     if (!enabled || busy || (decision === "allow" && memberRequest && (reading || member === undefined))) return
     setBusy(true)
     setError("")
     try {
       if (decision === "full-access") {
-        if (!canEnableFullAccess || memberRequest) return
+        if (!canEnableFullAccess || memberRequest || resourceAccess) return
         if (await chat.setPermission(sessionId, "full-access") === "conflict") throw new Error(translate("permission.conflict"))
         setConfirmFullAccess(false)
         await chat.respond(sessionId, request, "allow")
@@ -705,6 +708,7 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
       if (decision === "allow" && memberRequest && !await loadMember()) return
       if (decision === "always") await chat.allowAlways(sessionId, request)
       else if (decision === "session") await chat.allowForSession(sessionId, request)
+      else if (decision === "workspace") await chat.allowForWorkspace(sessionId, request)
       else await chat.respond(sessionId, request, decision)
     }
     catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
@@ -739,14 +743,16 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
       {memberRequest && !member && !reading && !unsupported && <Button size="sm" variant="tertiary" isDisabled={!enabled || busy}
         onPress={() => { void loadMember() }}>Retry reading member action</Button>}
       <Button size="sm" variant="tertiary" isDisabled={!enabled || busy} onPress={() => { void decide("deny") }}>Deny</Button>
-      {sessionGrant && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
+      {sessionGrant && <Button size="sm" variant={resourceAccess ? "primary" : "secondary"} isDisabled={!enabled || busy}
         onPress={() => { void decide("session") }}>{translate("prompt.allowSession")}</Button>}
+      {workspaceGrant && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
+        onPress={() => { void decide("workspace") }}>{translate("prompt.allowWorkspace")}</Button>}
       {permanent && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
         onPress={() => { void decide("always") }}>{translate("prompt.allowAlways")}</Button>}
-      {!memberRequest && canEnableFullAccess && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
+      {!memberRequest && !resourceAccess && canEnableFullAccess && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
         onPress={() => { setConfirmFullAccess(true); setError("") }}>{translate("prompt.fullAccess")}</Button>}
-      <Button size="sm" isDisabled={!enabled || busy || (memberRequest && (reading || !member))}
-        onPress={() => { void decide("allow") }}>{translate("prompt.allowOnce")}</Button>
+      {!resourceAccess && <Button size="sm" isDisabled={!enabled || busy || (memberRequest && (reading || !member))}
+        onPress={() => { void decide("allow") }}>{translate("prompt.allowOnce")}</Button>}
     </div>}
   </section>
 }

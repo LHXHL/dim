@@ -251,7 +251,6 @@ export function PermissionPicker({ policy, disabled, choose, openSettings, ref }
         {policy.allowedTools.length > 0 && <p className="rw-muted">{translate("composer.permission.allowedTools")} · {policy.allowedTools.join(", ")}</p>}
         {policy.disallowedTools.length > 0 && <p className="rw-muted">{translate("composer.permission.disallowedTools")} · {policy.disallowedTools.join(", ")}</p>}
         {error && <p className="rw-error" role="alert">{error}</p>}
-        <p className="rw-muted">{translate("composer.permission.isolation")}</p>
         {openSettings !== undefined && <Button size="sm" variant="tertiary"
           onPress={() => { openSettings("/settings/permissions"); changeOpen(false) }}>{translate("composer.permission.processIsolation")}</Button>}
       </Popover.Dialog>

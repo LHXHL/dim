@@ -1093,8 +1093,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "User-wide command rules. Allow skips asks, never denials." => {
             "Aturan perintah untuk seluruh pengguna. Izinkan melewati pertanyaan, tidak pernah melewati penolakan."
         }
-        "Opens Settings; user-wide, for new processes; independent of permission mode." => {
-            "Membuka Pengaturan; lingkup pengguna, untuk proses baru; tidak bergantung pada mode izin."
+        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
+            "Membuka Pengaturan; opsi sandbox host untuk mode terbatas; tidak membatasi Akses penuh."
         }
         "keep mode" => "pertahankan mode",
         "use mode" => "pakai mode",
@@ -1107,18 +1107,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "Penulisan dan perintah ditolak; pembacaan eksternal bisa meminta izin."
         }
-        "Workspace writes allowed; commands, network and ungranted outside access usually ask." => {
-            "Penulisan ruang kerja diizinkan; perintah, jaringan, dan akses luar tanpa izin biasanya bertanya."
+        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
+            "Ruang kerja dan jalur yang diizinkan dapat ditulis (diterapkan untuk berkas dan perintah); risiko lain biasanya meminta konfirmasi."
         }
-        "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain." => {
-            "Melewati persetujuan preset; panggilan tertunda di cabang ini dinilai ulang. Penolakan eksplisit dan isolasi tetap berlaku."
+        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
+            "Berkas dan perintah tanpa batas dan tanpa konfirmasi (tanpa sandbox lokal). Penolakan eksplisit tetap berlaku."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ pindah · Enter pilih · Esc tutup",
         "Loading process isolation…" => "Memuat isolasi proses…",
         "Sandbox is unavailable on this host: {reason}" => {
             "Sandbox tidak tersedia di host ini: {reason}"
         }
-        "Applies to new processes and shells." => "Berlaku untuk proses dan shell baru.",
+        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
+            "Berlaku untuk proses dan shell baru pada mode izin terbatas; Akses penuh berjalan tanpa sandbox."
+        }
         "Off: commands use your OS permissions, not file-tool limits." => {
             "Mati: perintah memakai izin OS Anda, bukan batas tool file."
         }
@@ -1137,6 +1139,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Yes (y)" => "Ya (y)",
         "Cancel (n)" => "Batal (n)",
         "y confirm · Enter/Esc cancel" => "y konfirmasi · Enter/Esc batal",
+        "No sandbox" => "Tanpa sandbox",
         "Read only" => "Hanya baca",
         "Workspace write" => "Tulis ruang kerja",
         "Agent" => "Agen",

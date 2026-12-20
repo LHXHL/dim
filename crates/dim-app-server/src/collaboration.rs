@@ -478,8 +478,9 @@ impl Collaboration {
         &self,
         session_id: &str,
         branch_id: &str,
-        request: dim_agent_capabilities::approval::DecideRequest,
+        mut request: dim_agent_capabilities::approval::DecideRequest,
     ) -> std::result::Result<(), RouteError> {
+        request.delegated = true;
         self.index
             .call(
                 CallRequest::line(

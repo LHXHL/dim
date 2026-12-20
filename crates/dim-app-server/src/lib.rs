@@ -1493,6 +1493,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(prompt_settings::PromptSettingsPlugin::new(names)?))
         })?);
+        let strict_boundary = config.workspace_boundary.is_some();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1507,7 +1508,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                             home: platform_home.clone(),
                         },
                     )?
-                    .with_product_home(product_home.clone()),
+                    .with_product_home(product_home.clone())
+                    .with_strict_boundary(strict_boundary),
                 ))
             },
         )?);
@@ -1541,11 +1543,18 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(permission_rules::PermissionRulesPlugin::new(
-                names,
-            )?))
-        })?);
+        let has_store = config.database_path.is_some();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(
+                    permission_rules::PermissionRulesPlugin::with_workspace_grants(
+                        names, has_store,
+                    )?,
+                ))
+            },
+        )?);
         let product_home = config.product_home.clone();
         rows.push(register_part(
             &mut builtins,

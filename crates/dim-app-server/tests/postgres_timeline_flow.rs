@@ -2499,15 +2499,26 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
     )
     .await
     .unwrap();
+    observer
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.session_grants (session_id, path, kind, mode) VALUES ('s1', '/tmp/existing-v6-grant', 'file', 'read')"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
     pg.shutdown().await.unwrap();
     drop(pg);
     drop(first);
 
     observer
-        .execute(
-            &format!("UPDATE {schema}.dim_store_format SET version = 5 WHERE singleton"),
-            &[],
-        )
+        .batch_execute(&format!(
+            "DROP TABLE {schema}.workspace_grants;
+             ALTER TABLE {schema}.session_grants DROP CONSTRAINT IF EXISTS session_grants_pkey;
+             ALTER TABLE {schema}.session_grants ADD PRIMARY KEY (session_id, path);
+             UPDATE {schema}.dim_store_format SET version = 6 WHERE singleton;"
+        ))
         .await
         .unwrap();
 
@@ -2522,6 +2533,17 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
         .get(0);
     assert_eq!(after, dim_app_server::storage::postgres::FORMAT);
     let pg = PostgresTimelineStore::new(upgraded.clone());
+    observer
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.session_grants (session_id, path, kind, mode) VALUES
+                ('s1', '/tmp/shared-v7', 'file', 'write'),
+                ('s1', '/tmp/shared-v7', 'dir', 'read');
+             INSERT INTO {schema}.workspace_grants (workspace_root, path, kind, mode, created_at_ms) VALUES
+                ('/tmp/ws-v7', '/tmp/shared-v7', 'file', 'read', 1),
+                ('/tmp/ws-v7', '/tmp/shared-v7', 'dir', 'write', 2);"
+        ))
+        .await
+        .unwrap();
     let with_reason = ApprovalRespondData {
         approval_id: "ap-reason".into(),
         decision: ApprovalDecision::Deny,
@@ -2584,6 +2606,26 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
         events[1].event.kind,
         EventKind::ApprovalRespond(with_reason)
     );
+    let reopened_grant_count: i64 = observer
+        .query_one(
+            &format!("SELECT COUNT(*) FROM {schema}.session_grants WHERE session_id = 's1'"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(reopened_grant_count, 3);
+    let reopened_ws_count: i64 = observer
+        .query_one(
+            &format!(
+                "SELECT COUNT(*) FROM {schema}.workspace_grants WHERE workspace_root = '/tmp/ws-v7'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(reopened_ws_count, 2);
     pg.shutdown().await.unwrap();
 
     let future = dim_app_server::storage::postgres::FORMAT + 1;

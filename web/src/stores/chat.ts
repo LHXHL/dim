@@ -1,6 +1,6 @@
 import { shallowReactive } from "@vue/reactivity"
 import { defineStore } from "#workspace-store"
-import { alwaysCommand, alwaysRule, fileGrant, sameRule } from "../approvals"
+import { alwaysCommand, alwaysRule, fileGrant, isResourceAccessRequest, sameRule } from "../approvals"
 import { Projection, ThinkingDeltaDecoder, type TimelineRow } from "../projection"
 import { HistoryWindow } from "../history-window"
 import { BRANCH_TITLE_LIMIT, Lines, prepareBranchTitle, type LineView } from "../lines"
@@ -1292,12 +1292,18 @@ function uploadReason(body: string): string {
     return client().call("session.collaboration.approval.get", { sessionId, branchId: approval.branchId, requestId: approval.requestId }, readMemberApproval)
   }
 
-  async function respond(sessionId: string, approval: ApprovalRequest, decision: ApprovalDecision): Promise<void> {
+  async function respond(
+    sessionId: string,
+    approval: ApprovalRequest,
+    decision: ApprovalDecision,
+    options?: { grantScope?: "session" | "workspace" },
+  ): Promise<void> {
     await client().call("approval.respond", {
       sessionId,
       branchId: approval.branchId,
       requestId: approval.requestId,
       decision,
+      ...(options?.grantScope !== undefined ? { grantScope: options.grantScope } : {}),
     }, readAck)
     const view = views[sessionId]
     if (view !== undefined) removeApproval(view, approval.branchId, approval.requestId)
@@ -1323,15 +1329,31 @@ function uploadReason(body: string): string {
     await respond(sessionId, approval, "allow")
   }
 
-  /** Saves a session grant for the approval's file, then allows it. */
+  async function allowWithGrantScope(
+    sessionId: string,
+    approval: ApprovalRequest,
+    grantScope: "session" | "workspace",
+  ): Promise<void> {
+    if (!isResourceAccessRequest(approval)) {
+      const view = views[sessionId]
+      const environmentsSupported = useConnectionStore().supports("session.create.envs")
+        || (view !== undefined && (view.methods.includes("session.env.get") || view.environments !== undefined))
+      if (fileGrant(approval, { environmentsSupported }) === undefined) {
+        const label = grantScope === "session" ? "Session" : "Workspace"
+        throw new Error(`${label} file grants apply only to verified local file approvals`)
+      }
+    }
+    await respond(sessionId, approval, "allow", { grantScope })
+  }
+
+  /** Allows the approval with a bound session grant. */
   async function allowForSession(sessionId: string, approval: ApprovalRequest): Promise<void> {
-    const view = views[sessionId]
-    const environmentsSupported = useConnectionStore().supports("session.create.envs")
-      || (view !== undefined && (view.methods.includes("session.env.get") || view.environments !== undefined))
-    const grant = fileGrant(approval, { environmentsSupported })
-    if (grant === undefined) throw new Error("Session file grants apply only to verified local file approvals")
-    await client().call("session.grants.add", { sessionId, ...grant }, readAck)
-    await respond(sessionId, approval, "allow")
+    await allowWithGrantScope(sessionId, approval, "session")
+  }
+
+  /** Allows the approval with a bound workspace grant. */
+  async function allowForWorkspace(sessionId: string, approval: ApprovalRequest): Promise<void> {
+    await allowWithGrantScope(sessionId, approval, "workspace")
   }
 
   /** Answers a waiting question; `undefined` declines it. The prompt closes when the batch's result arrives. */
@@ -1673,5 +1695,5 @@ function uploadReason(body: string): string {
     return state
   }
 
-  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel, refreshEnvironments, setDefaultEnvironment, attachEnvironment, connectAndAttachE2b, detachEnvironment }
+  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, allowForWorkspace, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel, refreshEnvironments, setDefaultEnvironment, attachEnvironment, connectAndAttachE2b, detachEnvironment }
 })

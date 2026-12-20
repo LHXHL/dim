@@ -4,8 +4,8 @@ use super::output::{
 };
 use super::{
     HostPlatform, HostPlatformError, Isolation, OutputRecord, ProcessSpec, ProcessSpecError,
-    ProcessTree, SpawnConfine, SpawnStdin, StderrSink, StdoutSink, TaskFailure, TaskKind,
-    TaskRecord, TaskStatus, Terminal, signal_name,
+    ProcessTree, SandboxGrant, SpawnConfine, SpawnStdin, StderrSink, StdoutSink, TaskFailure,
+    TaskKind, TaskRecord, TaskStatus, Terminal, signal_name,
 };
 use std::{
     collections::VecDeque,
@@ -145,6 +145,7 @@ pub(super) struct StartCommand<'a> {
     pub task_id: &'a str,
     pub spec: ProcessSpec,
     pub roots: &'a [PathBuf],
+    pub grants: &'a [SandboxGrant],
     pub output_dir: &'a Path,
     pub timeout: Option<u64>,
     pub confine: SpawnConfine,
@@ -163,6 +164,7 @@ impl HostPlatform {
             task_id,
             spec,
             roots,
+            grants,
             output_dir,
             timeout,
             confine,
@@ -200,8 +202,11 @@ impl HostPlatform {
             }
         }
         let (spec, temporary, isolation) = match confine {
-            SpawnConfine::Settings => self.prepare_isolated_process(spec, roots, None).await?,
-            SpawnConfine::None => (spec, None, None),
+            SpawnConfine::Settings => {
+                self.prepare_isolated_process(spec, roots, None, grants)
+                    .await?
+            }
+            SpawnConfine::Unsandboxed | SpawnConfine::None => (spec, None, None),
         };
         tokio::select! {
             biased;

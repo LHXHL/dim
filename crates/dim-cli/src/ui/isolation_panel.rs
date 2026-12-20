@@ -88,7 +88,10 @@ impl IsolationPanel {
             )));
         }
         if let (Some(_snapshot), Some(draft)) = (&self.snapshot, &self.draft) {
-            notes.push(t("Applies to new processes and shells.").into());
+            notes.push(
+                t("Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed.")
+                    .into(),
+            );
             if !draft.sandbox {
                 notes
                     .push(t("Off: commands use your OS permissions, not file-tool limits.").into());
@@ -241,7 +244,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         crate::ui::i18n::set(previous);
-        for english in ["Process isolation", "Applies to new processes and shells."] {
+        for english in [
+            "Process isolation",
+            "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed.",
+        ] {
             let translated = crate::ui::i18n::t_in(crate::ui::i18n::Locale::ZhCn, english);
             assert_ne!(translated, english, "{english} has no translation");
             assert!(drawn.contains(translated), "{english} drew as {drawn}");

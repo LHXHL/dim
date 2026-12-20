@@ -292,6 +292,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The probe ended: {status}." => "探測結束：{status}。",
 
         "Command rules" => "命令規則",
+        "Workspace grants" => "工作區路徑授權",
+        "workspace grants" => "工作區路徑授權",
+        "workspace" => "工作區",
+        "Saved path grants for this workspace. Remove entries to revoke access." => {
+            "此工作區已儲存的路徑授權。移除項目即可撤銷存取。"
+        }
+        "Grant removed: {path}." => "已移除路徑授權：{path}。",
+        "Path: {path}" => "路徑：{path}",
+        "Access: {mode} ({kind})" => "權限：{mode}（{kind}）",
+        "Applies to all sessions in this workspace." => "適用於此工作區中的所有工作階段。",
+        "No workspace grants." => "尚無工作區路徑授權。",
         "user" => "使用者",
         "Matches only this command." => "僅符合此命令。",
         "Matches commands whose first words are these." => "符合以此開頭的命令。",

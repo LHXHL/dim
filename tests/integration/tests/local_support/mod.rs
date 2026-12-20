@@ -650,6 +650,7 @@ pub struct Options {
     pub require_without_install: bool,
     pub clients: Option<SessionPresences>,
     pub execution: Option<Arc<ExecutionSettings>>,
+    pub platform_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     pub prompt_settings: Option<Arc<PromptSettings>>,
     pub prompt_sources: Option<prompt_sources::PromptSourcesConfig>,
     pub missing_settings_hosts: bool,
@@ -671,6 +672,7 @@ impl Default for Options {
             require_without_install: false,
             clients: None,
             execution: None,
+            platform_env: Vec::new(),
             prompt_settings: None,
             prompt_sources: None,
             missing_settings_hosts: false,
@@ -715,6 +717,7 @@ impl DynPlugin for EnvironmentPartsPlugin {
 
 pub async fn env(dirs: &Dirs, options: Options) -> Env {
     let mut facts = platform(&dirs.home);
+    facts.env.extend(options.platform_env.clone());
     facts.timezone = Some(options.timezone.into());
     if let Some(execution) = options.execution.clone() {
         facts.execution = Some(execution.clone());

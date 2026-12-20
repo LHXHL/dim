@@ -55,6 +55,13 @@ fn as_previous_format(connection: &Connection) {
     connection
         .execute_batch(
             "DROP INDEX timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 63));
              INSERT INTO agent_store_format VALUES (63);",
@@ -63,11 +70,26 @@ fn as_previous_format(connection: &Connection) {
 }
 
 fn marker_text(sql: &str, version: u32) -> String {
-    sql.replace(
-        &format!("(version = {STORE_FORMAT})"),
-        &format!("(version = {version})"),
-    )
-    .replace("(version = 63)", &format!("(version = {version})"))
+    let text = sql
+        .replace(
+            &format!("(version = {STORE_FORMAT})"),
+            &format!("(version = {version})"),
+        )
+        .replace("(version = 63)", &format!("(version = {version})"));
+    if !text.starts_with("CREATE TABLE session_grants ") {
+        return text;
+    }
+    if version < STORE_FORMAT {
+        text.replace(
+            "PRIMARY KEY (session_id, path, kind)",
+            "PRIMARY KEY (session_id, path)",
+        )
+    } else {
+        text.replace(
+            "PRIMARY KEY (session_id, path)",
+            "PRIMARY KEY (session_id, path, kind)",
+        )
+    }
 }
 
 async fn member_session(store: &SqliteTimelineStore, session: &str, inputs: u64) {
@@ -143,7 +165,9 @@ async fn a_store_one_format_behind_gains_the_member_node_session_index_in_place(
     let previous = schema(&connection);
     let mut expected: Vec<String> = current
         .iter()
-        .filter(|sql| sql.as_str() != MEMBER_NODE_SESSION_INDEX)
+        .filter(|sql| {
+            sql.as_str() != MEMBER_NODE_SESSION_INDEX && !sql.contains("workspace_grants")
+        })
         .map(|sql| marker_text(sql, 63))
         .collect();
     expected.sort();
@@ -240,10 +264,11 @@ async fn a_daemon_one_format_behind_reads_the_member_index_store_as_newer() {
         .collect();
     let mut indexed = expected.clone();
     indexed.push(MEMBER_NODE_SESSION_INDEX.to_owned());
+    indexed.extend(super::V66_ADDITIONS.iter().map(|sql| (*sql).to_owned()));
     indexed.sort();
     assert_eq!(
         current, indexed,
-        "the index is the only object a daemon at the previous format does not know"
+        "only the v64 index and v67 workspace_grants schema are absent from v63"
     );
     drop(connection);
 

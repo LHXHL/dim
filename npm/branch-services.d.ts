@@ -53,13 +53,24 @@ export type PendingRequestSummary = {
 
 export type ApprovalDecision = "allow" | "deny"
 
+export type GrantScope = "session" | "workspace"
+
 export type DecideRequest = {
   approvalId: string
   decision: ApprovalDecision
+  delegated?: boolean
+  grantScope?: GrantScope | null
   reason?: string | null
 }
 
-export type DecideError = "unknown" | "cancelled" | "closed" | { invalid: { reason: string } }
+export type DecideError =
+  | "unknown"
+  | "cancelled"
+  | "humanRequired"
+  | { invalidGrant: { reason: string } }
+  | { grantFailed: { reason: string } }
+  | "closed"
+  | { invalid: { reason: string } }
 
 export type AdmitRequest = {
   call: ApprovalCallData
@@ -176,8 +187,9 @@ export interface Connection {
 }
 
 export type Switches = {
-  sandbox: boolean
-  network: boolean
+  sandbox?: boolean
+  network?: boolean
+  strict?: boolean
   env?: string[]
 }
 
@@ -626,11 +638,22 @@ export type HostInfo = {
   timezone?: string | null
   execRoot: string
   platformRoots: string[]
+  protectedProductHomes?: string[]
   backend: SandboxBackend
   execShell: ShellStatus
 }
 
-export type SpawnConfine = "settings" | "none"
+export type GrantKind = "file" | "dir"
+
+export type GrantMode = "read" | "write"
+
+export type SandboxGrant = {
+  path: string
+  kind: GrantKind
+  mode: GrantMode
+}
+
+export type SpawnConfine = "settings" | "unsandboxed" | "none"
 
 export type SpawnStdin = "null" | "pipe"
 
@@ -646,6 +669,7 @@ export type SpawnRequest = {
   cwd: string
   workspace: string
   roots: string[]
+  grants?: SandboxGrant[]
   outputDir: string
   timeoutMs?: number | bigint | null
   confine?: SpawnConfine
@@ -702,9 +726,11 @@ export type ShellRequest = {
   cwd: string
   workspace: string
   roots: string[]
+  grants?: SandboxGrant[]
   outputDir: string
   cols: number
   rows: number
+  confine?: SpawnConfine
 }
 
 export type ShellCommandStart = {
@@ -1136,6 +1162,11 @@ export interface PermissionRules {
   rules(cancelled: () => void | Promise<void>): Promise<PermissionRulesReply>
 }
 
+export type PermissionState = {
+  version: number | bigint
+  policy: import('./plugin.js').PermissionPolicy
+}
+
 export type DecisionRequest = {
   call: ApprovalCallData
   risk?: string | null
@@ -1175,6 +1206,7 @@ export type AdviceReply =
 export type PermissionUpdateError = { conflict: { current: number | bigint } } | "closed" | { failed: string }
 
 export interface Permission {
+  state(): Promise<PermissionState>
   /** @throws {DecisionErrorThrown} */
   decide(request: DecisionRequest, cancelled: () => void | Promise<void>): Promise<Decision>
   /** @throws {DecisionErrorThrown} */
@@ -3048,11 +3080,6 @@ export type SessionRef = {
   branchId: string
 }
 
-export type PermissionState = {
-  version: number | bigint
-  policy: import('./plugin.js').PermissionPolicy
-}
-
 export type SessionsError =
   | { code: "rejected"; message: string }
   | { code: "no_session"; message: string }
@@ -3759,9 +3786,12 @@ export type SessionMetadata = {
 
 export type MetadataError = "conflict" | "not_found" | { storage: string }
 
-export type GrantKind = "file" | "dir"
-
-export type GrantMode = "read" | "write"
+export type WorkspaceGrant = {
+  workspaceRoot: string
+  path: string
+  kind: GrantKind
+  mode: GrantMode
+}
 
 export type SessionGrant = {
   path: string
@@ -3810,10 +3840,19 @@ export interface SessionStore {
   metadata(sessionId: string): Promise<SessionMetadata>
   /** @throws {MetadataErrorThrown} */
   setTitle(sessionId: string, expectedRevision: number | bigint, title?: Title | null): Promise<number | bigint>
+  grantsRevision(): Promise<number | bigint>
   /** @throws {AgentErrorThrown} */
   addGrant(sessionId: string, path: string, kind: GrantKind, mode: GrantMode): Promise<void>
   /** @throws {AgentErrorThrown} */
   removeGrant(sessionId: string, path: string): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  addWorkspaceGrant(workspaceRoot: string, path: string, kind: GrantKind, mode: GrantMode): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  removeWorkspaceGrant(workspaceRoot: string, path: string): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  workspaceGrants(workspaceRoot?: string | null): Promise<WorkspaceGrant[]>
+  /** @throws {AgentErrorThrown} */
+  effectiveGrants(sessionId: string, workspaceRoot: string): Promise<SessionGrant[]>
   /** @throws {AgentErrorThrown} */
   setSessionLanguage(sessionId: string, language?: ReplyLanguage | null): Promise<void>
   /** @throws {AgentErrorThrown} */
@@ -4505,7 +4544,7 @@ export type CodeModeSlotsErrorThrown = RustError<"CodeModeSlotsError", "closed" 
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
 
 /** What a method returning `Err(DecideError)` throws. */
-export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "closed" | "invalid", DecideError>
+export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "humanRequired" | "invalidGrant" | "grantFailed" | "closed" | "invalid", DecideError>
 
 /** What a method returning `Err(DecisionError)` throws. */
 export type DecisionErrorThrown = RustError<"DecisionError", "cancelled" | "closed", DecisionError>
