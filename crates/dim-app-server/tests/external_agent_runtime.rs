@@ -4220,45 +4220,45 @@ async fn portable_export_excludes_driver_cursor_and_import_checks_driver_prior_h
     );
     assert_eq!(no_history_state.recorded_turns.lock().unwrap().len(), 0);
 
-    let turns = state.recorded_turns.lock().unwrap();
-    assert_eq!(turns.len(), 2);
-    let followup = &turns[1];
-    assert_ne!(
-        followup.session_id, source_turn_session_id,
-        "imported session must start a fresh external driver session"
-    );
-    assert!(
-        followup.resume_token.is_none(),
-        "imported session must not carry source driver resumeToken"
-    );
-    assert!(
-        followup.prior_history.iter().any(|msg| {
-            msg.role == ExternalHistoryRole::User
-                && msg.parts.iter().any(|part| {
-                    matches!(part, ExternalHistoryPart::Text { text } if text.contains("Select Portable Choice A"))
-                })
-        }),
-        "first follow-up must receive imported user history: {:?}",
-        followup.prior_history
-    );
-    assert!(
-        followup.prior_history.iter().any(|msg| {
-            msg.role == ExternalHistoryRole::Assistant
-                && msg.parts.iter().any(|part| {
-                    matches!(
-                        part,
-                        ExternalHistoryPart::ToolUse { call_id, name, .. }
-                            if call_id == "lookup-portable" && name == "lookup"
-                    )
-                })
-        }),
-        "first follow-up must receive imported tool_use history: {:?}",
-        followup.prior_history
-    );
-    assert!(
-        followup.prior_history.iter().any(|msg| {
-            msg.role == ExternalHistoryRole::ToolResult
-                && msg.parts.iter().any(|part| {
+    {
+        let turns = state.recorded_turns.lock().unwrap();
+        assert_eq!(turns.len(), 2);
+        let followup = &turns[1];
+        assert_ne!(
+            followup.session_id, source_turn_session_id,
+            "imported session must start a fresh external driver session"
+        );
+        assert!(
+            followup.resume_token.is_none(),
+            "imported session must not carry source driver resumeToken"
+        );
+        assert!(
+            followup.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::User
+                    && msg.parts.iter().any(|part| {
+                        matches!(part, ExternalHistoryPart::Text { text } if text.contains("Select Portable Choice A"))
+                    })
+            }),
+            "first follow-up must receive imported user history: {:?}",
+            followup.prior_history
+        );
+        assert!(
+            followup.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::Assistant
+                    && msg.parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            ExternalHistoryPart::ToolUse { call_id, name, .. }
+                                if call_id == "lookup-portable" && name == "lookup"
+                        )
+                    })
+            }),
+            "first follow-up must receive imported tool_use history: {:?}",
+            followup.prior_history
+        );
+        assert!(
+            followup.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::ToolResult && msg.parts.iter().any(|part| {
                     matches!(
                         part,
                         ExternalHistoryPart::ToolResult {
@@ -4268,21 +4268,21 @@ async fn portable_export_excludes_driver_cursor_and_import_checks_driver_prior_h
                         } if call_id == "lookup-portable" && text.contains("portable-tool-output")
                     )
                 })
-        }),
-        "first follow-up must receive imported tool_result history: {:?}",
-        followup.prior_history
-    );
-    assert!(
-        followup.prior_history.iter().any(|msg| {
-            msg.role == ExternalHistoryRole::Assistant
-                && msg.parts.iter().any(|part| {
-                    matches!(part, ExternalHistoryPart::Text { text } if text.contains("Portable summary A"))
-                })
-        }),
-        "first follow-up must receive imported assistant summary: {:?}",
-        followup.prior_history
-    );
-    drop(turns);
+            }),
+            "first follow-up must receive imported tool_result history: {:?}",
+            followup.prior_history
+        );
+        assert!(
+            followup.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::Assistant
+                    && msg.parts.iter().any(|part| {
+                        matches!(part, ExternalHistoryPart::Text { text } if text.contains("Portable summary A"))
+                    })
+            }),
+            "first follow-up must receive imported assistant summary: {:?}",
+            followup.prior_history
+        );
+    }
 
     server.shutdown();
     server.join().await.expect("server shutdown");
