@@ -1276,3 +1276,799 @@ fn compaction_lifecycle_and_withdrawal_rest_point_invariants_are_enforced() {
     ]);
     validate_portable_archive(&withdraw_with_delete).unwrap();
 }
+
+#[test]
+fn file_reference_boundary_covers_candidates_exec_results_and_compaction_baselines() {
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events,
+    };
+    let file_image_source = || ImageSource {
+        file_id: Some("01950000-0000-7000-8000-000000000099".into()),
+        source_type: ImageSourceType::File,
+        media_type: "image/png".into(),
+        data: None,
+        url: None,
+    };
+    let diagnostics = || {
+        Box::new(CompactionDiagnosticsRecord {
+            reason: CompactionReason::Auto,
+            trigger: CompactionTrigger::Threshold,
+            retain_from: Some("in-1".into()),
+            retain_limit: None,
+            estimated_input_tokens: 100.0,
+            estimated_output_tokens: Some(20.0),
+            entries_replaced: 1,
+            model_call_count: 1,
+            duration_ms: 10,
+            model_usage: None,
+            insufficient_space: None,
+            strategy: CompactionStrategyRecord {
+                kind: "summary".into(),
+                details: Map::new(),
+            },
+        })
+    };
+
+    let steer_candidate_ext = mk_archive(vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("consumed", Some(InputMode::Queue))),
+        ),
+        event(
+            "ic-1",
+            2,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "in-1".into(),
+            }),
+        ),
+        event(
+            "att-sc-1",
+            3,
+            EventKind::Extension(
+                ExtensionEvent::new(
+                    "attachments",
+                    "steer-candidate",
+                    json!({
+                        "withdrawId": "wd-1",
+                        "attachments": [{
+                            "blockIndex": 0,
+                            "fileId": "01950000-0000-7000-8000-000000000010",
+                            "name": "candidate.txt",
+                            "bytes": 16
+                        }]
+                    }),
+                )
+                .unwrap(),
+            ),
+        ),
+        event(
+            "wd-1",
+            4,
+            EventKind::InputWithdraw(InputWithdrawData {
+                input_id: "in-1".into(),
+                reason: None,
+                steer: Some(InputMessageData::text(
+                    "[candidate.txt]",
+                    Some(InputMode::Steer),
+                )),
+            }),
+        ),
+    ]);
+
+    let withdraw_steer_attachment = mk_archive(vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("consumed", Some(InputMode::Queue))),
+        ),
+        event(
+            "ic-1",
+            2,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "in-1".into(),
+            }),
+        ),
+        event(
+            "wd-1",
+            3,
+            EventKind::InputWithdraw(InputWithdrawData {
+                input_id: "in-1".into(),
+                reason: None,
+                steer: Some(InputMessageData {
+                    submission_id: None,
+                    user: Some(UserInput {
+                        content: vec![ContentBlock::Attachment {
+                            text: "[candidate.txt]".into(),
+                            file_id: "01950000-0000-7000-8000-000000000011".into(),
+                            name: "candidate.txt".into(),
+                            media_type: Some("text/plain".into()),
+                            bytes: 16,
+                        }],
+                    }),
+                    blocks: Vec::new(),
+                    mode: Some(InputMode::Steer),
+                    web_search: None,
+                    handover: None,
+                    references: Vec::new(),
+                }),
+            }),
+        ),
+    ]);
+
+    let withdraw_steer_file_image = mk_archive(vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("consumed", Some(InputMode::Queue))),
+        ),
+        event(
+            "ic-1",
+            2,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "in-1".into(),
+            }),
+        ),
+        event(
+            "wd-1",
+            3,
+            EventKind::InputWithdraw(InputWithdrawData {
+                input_id: "in-1".into(),
+                reason: None,
+                steer: Some(InputMessageData {
+                    submission_id: None,
+                    user: Some(UserInput {
+                        content: vec![ContentBlock::Image {
+                            source: file_image_source(),
+                        }],
+                    }),
+                    blocks: Vec::new(),
+                    mode: Some(InputMode::Steer),
+                    web_search: None,
+                    handover: None,
+                    references: Vec::new(),
+                }),
+            }),
+        ),
+    ]);
+
+    let exec_started = || {
+        event(
+            "ex-s-1",
+            1,
+            EventKind::ExecStarted(ExecStartedData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                call_id: "c1".into(),
+                task_id: "task-1".into(),
+                description: "bg".into(),
+                title: None,
+                output_path: "/tmp/task-1.log".into(),
+                env: None,
+            }),
+        )
+    };
+
+    let exec_ended_blob_ref = mk_archive(vec![
+        exec_started(),
+        event(
+            "ex-e-1",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-1".into(),
+                status: ExecStatus::Completed,
+                result: ToolResult {
+                    content: ToolContent::Text("done".into()),
+                    structured_content: None,
+                    is_error: Some(false),
+                    blob_refs: Some(vec![BlobRef {
+                        blob_id: "b1".into(),
+                        session_id: "src-sess".into(),
+                        kind: BlobKind::File,
+                        path: "/tmp/out.bin".into(),
+                        r#ref: None,
+                        mime_type: None,
+                        size_bytes: Some(8.0),
+                    }]),
+                    background_task: None,
+                    context_messages: None,
+                    effects: None,
+                },
+            }),
+        ),
+    ]);
+
+    let exec_ended_file_image = mk_archive(vec![
+        exec_started(),
+        event(
+            "ex-e-1",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-1".into(),
+                status: ExecStatus::Completed,
+                result: ToolResult {
+                    content: ToolContent::Blocks(vec![ToolContentBlock::Image {
+                        source: file_image_source(),
+                    }]),
+                    structured_content: None,
+                    is_error: Some(false),
+                    blob_refs: None,
+                    background_task: None,
+                    context_messages: None,
+                    effects: None,
+                },
+            }),
+        ),
+    ]);
+
+    let exec_ended_context_message_file_image = mk_archive(vec![
+        exec_started(),
+        event(
+            "ex-e-1",
+            2,
+            EventKind::ExecEnded(ExecEndedData {
+                task_id: "task-1".into(),
+                status: ExecStatus::Completed,
+                result: ToolResult {
+                    content: ToolContent::Text("done".into()),
+                    structured_content: None,
+                    is_error: Some(false),
+                    blob_refs: None,
+                    background_task: None,
+                    context_messages: Some(vec![Message {
+                        role: Role::User,
+                        content: MessageContent::Parts(vec![MessagePart::Image {
+                            source: file_image_source(),
+                        }]),
+                        response_output: None,
+                    }]),
+                    effects: None,
+                },
+            }),
+        ),
+    ]);
+
+    let compaction_baseline_file_image = mk_archive(vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        event(
+            "cs-1",
+            2,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                through: 1,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cr-1",
+            3,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                start: Some(2),
+                through: 1,
+                outcome: ContextCompactionResult::Completed {
+                    retain_from: "in-1".into(),
+                    replacement: Vec::new(),
+                    strategy: "summary".into(),
+                    diagnostics: diagnostics(),
+                    context_baseline: vec![ContextBaselineEntry {
+                        key: "base-1".into(),
+                        source_event: "in-1".into(),
+                        message: Arc::new(Message {
+                            role: Role::User,
+                            content: MessageContent::Parts(vec![MessagePart::Image {
+                                source: file_image_source(),
+                            }]),
+                            response_output: None,
+                        }),
+                    }],
+                    replacement_parts: None,
+                    pinned_inputs: None,
+                    digest_entries: None,
+                },
+            }),
+        ),
+    ]);
+
+    let compaction_baseline_tool_result_file_image = mk_archive(vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        event(
+            "cs-1",
+            2,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                through: 1,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cr-1",
+            3,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                start: Some(2),
+                through: 1,
+                outcome: ContextCompactionResult::Completed {
+                    retain_from: "in-1".into(),
+                    replacement: Vec::new(),
+                    strategy: "summary".into(),
+                    diagnostics: diagnostics(),
+                    context_baseline: vec![ContextBaselineEntry {
+                        key: "base-1".into(),
+                        source_event: "in-1".into(),
+                        message: Arc::new(Message {
+                            role: Role::ToolResult,
+                            content: MessageContent::Parts(vec![MessagePart::ToolResult {
+                                tool_use_id: "call-1".into(),
+                                content: ToolContent::Blocks(vec![ToolContentBlock::Image {
+                                    source: file_image_source(),
+                                }]),
+                                structured_content: None,
+                                is_error: Some(false),
+                            }]),
+                            response_output: None,
+                        }),
+                    }],
+                    replacement_parts: None,
+                    pinned_inputs: None,
+                    digest_entries: None,
+                },
+            }),
+        ),
+    ]);
+
+    for rejected in [
+        steer_candidate_ext,
+        withdraw_steer_attachment,
+        withdraw_steer_file_image,
+        exec_ended_blob_ref,
+        exec_ended_file_image,
+        exec_ended_context_message_file_image,
+        compaction_baseline_file_image,
+        compaction_baseline_tool_result_file_image,
+    ] {
+        assert!(matches!(
+            validate_portable_archive(&rejected),
+            Err(PortableArchiveError::UnsupportedFileReference { .. })
+        ));
+    }
+
+    let valid_controls = [
+        mk_archive(vec![
+            event(
+                "in-1",
+                1,
+                EventKind::InputMessage(InputMessageData::text("consumed", Some(InputMode::Queue))),
+            ),
+            event(
+                "ic-1",
+                2,
+                EventKind::InputConsumed(InputConsumedData {
+                    input_id: "in-1".into(),
+                }),
+            ),
+            event(
+                "wd-1",
+                3,
+                EventKind::InputWithdraw(InputWithdrawData {
+                    input_id: "in-1".into(),
+                    reason: None,
+                    steer: Some(InputMessageData::text(
+                        "plain steer",
+                        Some(InputMode::Steer),
+                    )),
+                }),
+            ),
+        ]),
+        mk_archive(vec![
+            exec_started(),
+            event(
+                "ex-e-1",
+                2,
+                EventKind::ExecEnded(ExecEndedData {
+                    task_id: "task-1".into(),
+                    status: ExecStatus::Completed,
+                    result: ToolResult::text("done"),
+                }),
+            ),
+        ]),
+        mk_archive(vec![
+            event(
+                "in-1",
+                1,
+                EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+            ),
+            event(
+                "cs-1",
+                2,
+                EventKind::ContextCompactionStart(ContextCompactionStartData {
+                    turn_id: None,
+                    request_id: None,
+                    command: None,
+                    through: 1,
+                    trigger: CompactionTrigger::Threshold,
+                    strategy: "summary".into(),
+                }),
+            ),
+            event(
+                "cr-1",
+                3,
+                EventKind::ContextCompaction(ContextCompactionData {
+                    turn_id: None,
+                    request_id: None,
+                    command: None,
+                    start: Some(2),
+                    through: 1,
+                    outcome: ContextCompactionResult::Completed {
+                        retain_from: "in-1".into(),
+                        replacement: Vec::new(),
+                        strategy: "summary".into(),
+                        diagnostics: diagnostics(),
+                        context_baseline: vec![ContextBaselineEntry {
+                            key: "base-1".into(),
+                            source_event: "in-1".into(),
+                            message: Arc::new(Message::text(Role::User, "portable baseline")),
+                        }],
+                        replacement_parts: None,
+                        pinned_inputs: None,
+                        digest_entries: None,
+                    },
+                }),
+            ),
+        ]),
+    ];
+
+    for control in valid_controls {
+        validate_portable_archive(&control).unwrap();
+    }
+}
+
+#[test]
+fn concurrent_compaction_matches_results_to_the_operation_they_settle() {
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: None,
+        source_branch_id: None,
+        cut_seq: None,
+        exported_at_ms: None,
+        events,
+    };
+
+    let auto_with_queued_manual_cancelled = vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("hello", Some(InputMode::Queue))),
+        ),
+        event(
+            "ic-1",
+            2,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "in-1".into(),
+            }),
+        ),
+        event(
+            "ts-1",
+            3,
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "turn-1".into(),
+            }),
+        ),
+        event(
+            "cs-auto",
+            4,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: Some("turn-1".into()),
+                request_id: Some("req-1".into()),
+                command: None,
+                through: 3,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cmp-manual",
+            5,
+            EventKind::ContextCompact(ContextCompactData {}),
+        ),
+        event(
+            "stop-1",
+            6,
+            EventKind::StopInterrupt(StopInterruptData {
+                reason: "user stopped".into(),
+                scope: InterruptScope::Turn,
+            }),
+        ),
+        event(
+            "cr-manual",
+            7,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: Some("turn-1".into()),
+                request_id: None,
+                command: Some(5),
+                start: None,
+                through: 6,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "user stopped".into(),
+                },
+            }),
+        ),
+        event(
+            "cr-auto",
+            8,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: Some("turn-1".into()),
+                request_id: Some("req-1".into()),
+                command: None,
+                start: Some(4),
+                through: 3,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "user stopped".into(),
+                },
+            }),
+        ),
+        event(
+            "te-1",
+            9,
+            EventKind::TurnEnd(TurnEndData {
+                turn_id: "turn-1".into(),
+                outcome: TurnOutcome::Cancelled {
+                    reason: "user stopped".into(),
+                },
+            }),
+        ),
+    ];
+    validate_portable_archive(&mk_archive(auto_with_queued_manual_cancelled.clone())).unwrap();
+
+    let standalone_concurrent = vec![
+        event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+        ),
+        event(
+            "cs-auto",
+            2,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                through: 1,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cmp-manual",
+            3,
+            EventKind::ContextCompact(ContextCompactData {}),
+        ),
+        event(
+            "cr-manual",
+            4,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: Some(3),
+                start: None,
+                through: 3,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "user stopped".into(),
+                },
+            }),
+        ),
+        event(
+            "cr-auto",
+            5,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                start: Some(2),
+                through: 1,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "user stopped".into(),
+                },
+            }),
+        ),
+    ];
+    validate_portable_archive(&mk_archive(standalone_concurrent.clone())).unwrap();
+
+    assert!(matches!(
+        validate_portable_archive(&mk_archive(standalone_concurrent[..4].to_vec())),
+        Err(PortableArchiveError::IncompleteExecution { index: Some(1), .. })
+    ));
+
+    let manual_running_with_second_skipped = mk_archive(vec![
+        event("cmp-a", 1, EventKind::ContextCompact(ContextCompactData {})),
+        event(
+            "cs-a",
+            2,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: Some(1),
+                through: 1,
+                trigger: CompactionTrigger::Manual,
+                strategy: "summary".into(),
+            }),
+        ),
+        event("cmp-b", 3, EventKind::ContextCompact(ContextCompactData {})),
+        event(
+            "cr-b",
+            4,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: Some(3),
+                start: None,
+                through: 3,
+                outcome: ContextCompactionResult::Skipped {
+                    reason: "already in progress".into(),
+                    diagnostics: Box::new(CompactionDiagnosticsRecord {
+                        reason: CompactionReason::Manual,
+                        trigger: CompactionTrigger::Manual,
+                        retain_from: None,
+                        retain_limit: None,
+                        estimated_input_tokens: 0.0,
+                        estimated_output_tokens: None,
+                        entries_replaced: 0,
+                        model_call_count: 0,
+                        duration_ms: 0,
+                        model_usage: None,
+                        insufficient_space: None,
+                        strategy: CompactionStrategyRecord {
+                            kind: "summary".into(),
+                            details: Map::new(),
+                        },
+                    }),
+                },
+            }),
+        ),
+        event(
+            "cr-a",
+            5,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: Some(1),
+                start: Some(2),
+                through: 1,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "stopped".into(),
+                },
+            }),
+        ),
+    ]);
+    validate_portable_archive(&manual_running_with_second_skipped).unwrap();
+
+    let started_command_settled_without_start = mk_archive(vec![
+        event("cmp-a", 1, EventKind::ContextCompact(ContextCompactData {})),
+        event(
+            "cs-a",
+            2,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: Some(1),
+                through: 1,
+                trigger: CompactionTrigger::Manual,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cr-a",
+            3,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: Some(1),
+                start: None,
+                through: 1,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "wrongly omits start".into(),
+                },
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&started_command_settled_without_start),
+        Err(PortableArchiveError::InvalidEvent { index: 2, .. })
+    ));
+
+    let cross_wired_command_on_auto_start = mk_archive(vec![
+        event(
+            "cs-auto",
+            1,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                through: 1,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cmp-manual",
+            2,
+            EventKind::ContextCompact(ContextCompactData {}),
+        ),
+        event(
+            "cr-wrong",
+            3,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: Some(2),
+                start: Some(1),
+                through: 1,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "mismatched".into(),
+                },
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&cross_wired_command_on_auto_start),
+        Err(PortableArchiveError::InvalidEvent { index: 2, .. })
+    ));
+
+    let missing_both_start_and_command = mk_archive(vec![
+        event(
+            "cs-auto",
+            1,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                through: 1,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            }),
+        ),
+        event(
+            "cr-none",
+            2,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                start: None,
+                through: 1,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "missing start".into(),
+                },
+            }),
+        ),
+    ]);
+    assert!(matches!(
+        validate_portable_archive(&missing_both_start_and_command),
+        Err(PortableArchiveError::InvalidEvent { index: 1, .. })
+    ));
+}

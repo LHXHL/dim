@@ -1,7 +1,7 @@
 use crate::{
     AgentEvent, ContentBlock, ContextCompactionResult, EventKind, ExtensionEvent, ImageSource,
-    ImageSourceType, InputMode, JS_MAX_SAFE_INTEGER, Message, MessageContent, MessagePart,
-    ModelOutputOutcome, PromptChange, PromptReference, PromptScope, ROOT_BRANCH_ID,
+    ImageSourceType, InputMessageData, InputMode, JS_MAX_SAFE_INTEGER, Message, MessageContent,
+    MessagePart, ModelOutputOutcome, PromptChange, PromptReference, PromptScope, ROOT_BRANCH_ID,
     RequestMetadata, ToolContent, ToolContentBlock, ToolResult,
 };
 use serde::{Deserialize, Serialize};
@@ -1332,57 +1332,78 @@ pub fn validate_portable_archive(
                         ),
                     });
                 }
-                if let Some(open) = open_compaction.take() {
-                    if data.start != Some(open.start_seq) {
-                        return Err(PortableArchiveError::InvalidEvent {
-                            index,
-                            reason: format!(
-                                "context/compaction start {:?} does not match open context/compaction-start at sequence {}",
-                                data.start, open.start_seq
-                            ),
-                        });
+                match data.start {
+                    Some(start_seq) => {
+                        let Some(open) = open_compaction.take() else {
+                            return Err(PortableArchiveError::InvalidEvent {
+                                index,
+                                reason: format!(
+                                    "context/compaction references start sequence {start_seq} with no open context/compaction-start"
+                                ),
+                            });
+                        };
+                        if start_seq != open.start_seq {
+                            return Err(PortableArchiveError::InvalidEvent {
+                                index,
+                                reason: format!(
+                                    "context/compaction start {:?} does not match open context/compaction-start at sequence {}",
+                                    data.start, open.start_seq
+                                ),
+                            });
+                        }
+                        if data.command != open.command_seq {
+                            return Err(PortableArchiveError::InvalidEvent {
+                                index,
+                                reason: format!(
+                                    "context/compaction command {:?} does not match open context/compaction-start command {:?}",
+                                    data.command, open.command_seq
+                                ),
+                            });
+                        }
                     }
-                    if data.command != open.command_seq {
-                        return Err(PortableArchiveError::InvalidEvent {
-                            index,
-                            reason: format!(
-                                "context/compaction command {:?} does not match open context/compaction-start command {:?}",
-                                data.command, open.command_seq
-                            ),
-                        });
-                    }
-                } else {
-                    if let Some(start_seq) = data.start {
-                        return Err(PortableArchiveError::InvalidEvent {
-                            index,
-                            reason: format!(
-                                "context/compaction references start sequence {start_seq} with no open context/compaction-start"
-                            ),
-                        });
-                    }
-                    let Some(command_seq) = data.command else {
-                        return Err(PortableArchiveError::InvalidEvent {
-                            index,
-                            reason: "context/compaction without open start must settle a pending context/compact command"
-                                .into(),
-                        });
-                    };
-                    if command_seq >= event.sequence
-                        || pending_compact_commands.remove(&command_seq).is_none()
-                    {
-                        return Err(PortableArchiveError::InvalidEvent {
-                            index,
-                            reason: format!(
-                                "context/compaction references unknown or already-settled context/compact command {command_seq}"
-                            ),
-                        });
-                    }
-                    if matches!(data.outcome, ContextCompactionResult::Completed { .. }) {
-                        return Err(PortableArchiveError::InvalidEvent {
-                            index,
-                            reason: "completed context/compaction requires a matching context/compaction-start"
-                                .into(),
-                        });
+                    None => {
+                        let Some(command_seq) = data.command else {
+                            return Err(PortableArchiveError::InvalidEvent {
+                                index,
+                                reason: if let Some(open) = &open_compaction {
+                                    format!(
+                                        "context/compaction start None does not match open context/compaction-start at sequence {}",
+                                        open.start_seq
+                                    )
+                                } else {
+                                    "context/compaction without open start must settle a pending context/compact command"
+                                        .into()
+                                },
+                            });
+                        };
+                        if let Some(open) = &open_compaction
+                            && open.command_seq == Some(command_seq)
+                        {
+                            return Err(PortableArchiveError::InvalidEvent {
+                                index,
+                                reason: format!(
+                                    "context/compaction start None does not match open context/compaction-start at sequence {}",
+                                    open.start_seq
+                                ),
+                            });
+                        }
+                        if command_seq >= event.sequence
+                            || pending_compact_commands.remove(&command_seq).is_none()
+                        {
+                            return Err(PortableArchiveError::InvalidEvent {
+                                index,
+                                reason: format!(
+                                    "context/compaction references unknown or already-settled context/compact command {command_seq}"
+                                ),
+                            });
+                        }
+                        if matches!(data.outcome, ContextCompactionResult::Completed { .. }) {
+                            return Err(PortableArchiveError::InvalidEvent {
+                                index,
+                                reason: "completed context/compaction requires a matching context/compaction-start"
+                                    .into(),
+                            });
+                        }
                     }
                 }
                 if let ContextCompactionResult::Completed { retain_from, .. } = &data.outcome
@@ -1519,24 +1540,15 @@ fn validate_event_file_references(
 ) -> Result<(), PortableArchiveError> {
     match kind {
         EventKind::InputMessage(data) => {
-            if let Some(user) = &data.user {
-                for block in &user.content {
-                    match block {
-                        ContentBlock::Attachment { file_id, name, .. } => {
-                            return Err(PortableArchiveError::UnsupportedFileReference {
-                                index,
-                                reason: format!(
-                                    "attachment `{name}` references source-local fileId `{file_id}`"
-                                ),
-                            });
-                        }
-                        ContentBlock::Image { source } => {
-                            validate_image_source(index, source)?;
-                        }
-                        ContentBlock::Text { .. } => {}
-                    }
-                }
+            validate_input_message_file_references(index, data)?;
+        }
+        EventKind::InputWithdraw(data) => {
+            if let Some(steer) = &data.steer {
+                validate_input_message_file_references(index, steer)?;
             }
+        }
+        EventKind::ExecEnded(data) => {
+            validate_tool_result(index, &data.result)?;
         }
         EventKind::ModelContent(data) => {
             for part in &data.content {
@@ -1562,20 +1574,96 @@ fn validate_event_file_references(
             }
         }
         EventKind::ContextCompaction(data) => {
-            if let ContextCompactionResult::Completed { replacement, .. } = &data.outcome {
+            if let ContextCompactionResult::Completed {
+                replacement,
+                context_baseline,
+                ..
+            } = &data.outcome
+            {
                 for message in replacement {
                     validate_message(index, message)?;
                 }
+                for entry in context_baseline {
+                    validate_message(index, &entry.message)?;
+                }
             }
         }
-        EventKind::Extension(ext) if ext.key() == "attachments/referenced" => {
+        EventKind::Extension(ext) if ext.domain() == "attachments" => {
             return Err(PortableArchiveError::UnsupportedFileReference {
                 index,
-                reason: "attachments/referenced carries source-local session file references"
-                    .into(),
+                reason: format!("{} carries source-local session file references", ext.key()),
             });
         }
-        _ => {}
+        EventKind::InputApplied(_)
+        | EventKind::InputConsumed(_)
+        | EventKind::InputDeleted(_)
+        | EventKind::StopInterrupt(_)
+        | EventKind::ApprovalRequest(_)
+        | EventKind::ApprovalRespond(_)
+        | EventKind::ApprovalCancelled(_)
+        | EventKind::PermissionChanged(_)
+        | EventKind::ExecStarted(_)
+        | EventKind::TurnStart(_)
+        | EventKind::TurnEnd(_)
+        | EventKind::PromptChanged(_)
+        | EventKind::PromptConfigureRequest(_)
+        | EventKind::PromptConfigureResult(_)
+        | EventKind::ContextConfigured(_)
+        | EventKind::ContextScope(_)
+        | EventKind::ContextCompact(_)
+        | EventKind::ContextCompactionStart(_)
+        | EventKind::ContextBudget(_)
+        | EventKind::ModelUsage(_)
+        | EventKind::ModelStart(_)
+        | EventKind::Thinking(_)
+        | EventKind::Text(_)
+        | EventKind::ToolUseStart(_)
+        | EventKind::ToolUse(_)
+        | EventKind::ModelOutputEnd(_)
+        | EventKind::ProviderTool(_)
+        | EventKind::Source(_)
+        | EventKind::ToolCall(_)
+        | EventKind::ToolStart(_)
+        | EventKind::BranchCreate(_)
+        | EventKind::BranchStart(_)
+        | EventKind::BranchResume(_)
+        | EventKind::BranchCreateFailed(_)
+        | EventKind::BranchEnd(_)
+        | EventKind::BranchEnded(_)
+        | EventKind::BranchDefault(_)
+        | EventKind::CollaborationRequest(_)
+        | EventKind::CollaborationCancel(_)
+        | EventKind::CollaborationClose(_)
+        | EventKind::CollaborationMessage(_)
+        | EventKind::CollaborationDelivered(_)
+        | EventKind::CollaborationResult(_)
+        | EventKind::SessionForked(_)
+        | EventKind::Extension(_) => {}
+    }
+    Ok(())
+}
+
+fn validate_input_message_file_references(
+    index: usize,
+    data: &InputMessageData,
+) -> Result<(), PortableArchiveError> {
+    if let Some(user) = &data.user {
+        for block in &user.content {
+            match block {
+                ContentBlock::Attachment { file_id, name, .. } => {
+                    return Err(PortableArchiveError::UnsupportedFileReference {
+                        index,
+                        reason: format!(
+                            "attachment `{name}` references source-local fileId `{file_id}`"
+                        ),
+                    });
+                }
+                ContentBlock::Image { source } => {
+                    validate_image_source(index, source)?;
+                }
+                ContentBlock::Text { .. } => {}
+            }
+        }
     }
     Ok(())
 }

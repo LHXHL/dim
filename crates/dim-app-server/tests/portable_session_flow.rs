@@ -2004,3 +2004,588 @@ async fn compaction_rest_point_and_tool_batch_pairing_are_enforced_before_key_re
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test]
+async fn declined_withdrawal_attachment_candidate_is_rejected_on_export_and_import() {
+    let home_a = IsolatedHome::new("dim-portable-steer-att-src-");
+    let server_a = start_server_with(
+        &home_a,
+        CountingModel::new(),
+        CountingRiskyTools::new(),
+        PermissionPolicy::default(),
+        dim_agent_attachments::install,
+    )
+    .await;
+    let mut client_a = WsClient::connect(&server_a).await;
+
+    let created = client_a
+        .call("session.create", json!({ "cwd": home_a.cwd() }))
+        .await
+        .expect("create session");
+    let sid = created["sessionId"].as_str().unwrap().to_owned();
+    client_a
+        .call("session.attach", json!({ "sessionId": sid }))
+        .await
+        .expect("attach session");
+
+    let submitted = client_a
+        .call(
+            "session.submit",
+            json!({ "sessionId": sid, "branchId": "main", "text": "already consumed text" }),
+        )
+        .await
+        .expect("submit turn 1");
+    let consumed_input_id = submitted["event"]["id"].as_str().unwrap().to_owned();
+    let turn1_head = client_a
+        .call(
+            "session.idle",
+            json!({ "sessionId": sid, "branchId": "main" }),
+        )
+        .await
+        .expect("turn 1 idle")["sequence"]
+        .as_u64()
+        .unwrap();
+
+    let uploaded = client_a
+        .call(
+            "attachment.put",
+            json!({ "sessionId": sid, "text": "declined-steer-attachment-body" }),
+        )
+        .await
+        .expect("upload attachment");
+    let file_id = uploaded["attachmentId"].as_str().unwrap().to_owned();
+
+    let withdraw_reply = client_a
+        .call(
+            "session.input.withdraw",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "inputId": consumed_input_id,
+                "steer": {
+                    "content": [{
+                        "type": "attachment",
+                        "fileId": file_id,
+                        "name": "replacement.txt",
+                        "bytes": 30,
+                        "text": "[replacement.txt]"
+                    }]
+                }
+            }),
+        )
+        .await
+        .expect("withdraw consumed input with attachment replacement");
+    assert_eq!(withdraw_reply["status"], json!("notHeld"));
+
+    let stored_events = read_stored_main_events(&server_a, &sid).await;
+    assert!(
+        stored_events
+            .iter()
+            .any(|event| event.kind.key() == "attachments/steer-candidate"),
+        "declined withdrawal replacement must have written attachments/steer-candidate"
+    );
+
+    let full_err = client_a
+        .call("session.export", json!({ "sessionId": sid }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        full_err["data"]["appError"],
+        json!("unsupported_file_reference")
+    );
+
+    let before_withdraw: SessionExportResult = serde_json::from_value(
+        client_a
+            .call(
+                "session.export",
+                json!({ "sessionId": sid, "throughSeq": turn1_head }),
+            )
+            .await
+            .expect("prefix before declined withdrawal exports cleanly"),
+    )
+    .unwrap();
+    let exported_json = serde_json::to_string(&before_withdraw.archive).unwrap();
+    assert!(!exported_json.contains(&file_id));
+
+    let home_b = IsolatedHome::new("dim-portable-steer-att-dst-");
+    let server_b = start_server(
+        &home_b,
+        CountingModel::new(),
+        CountingRiskyTools::new(),
+        PermissionPolicy::default(),
+    )
+    .await;
+    let mut client_b = WsClient::connect(&server_b).await;
+
+    let mk_event = |id: &str, sequence: u64, kind: EventKind| AgentEvent {
+        id: id.into(),
+        sequence,
+        create_at: 1_700_000_000_000 + sequence,
+        tags: None,
+        parent_call_id: None,
+        kind,
+    };
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: None,
+        source_session_id: Some(sid.clone()),
+        source_branch_id: Some("main".into()),
+        cut_seq: Some(events.len() as u64),
+        exported_at_ms: Some(1_700_000_000_000),
+        events,
+    };
+    let file_image_source = ImageSource {
+        file_id: Some(file_id.clone()),
+        source_type: ImageSourceType::File,
+        media_type: "image/png".into(),
+        data: None,
+        url: None,
+    };
+
+    let rejected_archives = [
+        mk_archive(vec![
+            mk_event(
+                "in-1",
+                1,
+                EventKind::InputMessage(InputMessageData::text("consumed", Some(InputMode::Queue))),
+            ),
+            mk_event(
+                "ic-1",
+                2,
+                EventKind::InputConsumed(InputConsumedData {
+                    input_id: "in-1".into(),
+                }),
+            ),
+            mk_event(
+                "sc-1",
+                3,
+                EventKind::Extension(
+                    ExtensionEvent::new(
+                        "attachments",
+                        "steer-candidate",
+                        json!({
+                            "withdrawId": "wd-1",
+                            "attachments": [{
+                                "blockIndex": 0,
+                                "fileId": file_id,
+                                "name": "replacement.txt",
+                                "bytes": 30
+                            }]
+                        }),
+                    )
+                    .unwrap(),
+                ),
+            ),
+            mk_event(
+                "wd-1",
+                4,
+                EventKind::InputWithdraw(InputWithdrawData {
+                    input_id: "in-1".into(),
+                    reason: None,
+                    steer: Some(InputMessageData::text(
+                        "[replacement.txt]",
+                        Some(InputMode::Steer),
+                    )),
+                }),
+            ),
+        ]),
+        mk_archive(vec![
+            mk_event(
+                "ex-s-1",
+                1,
+                EventKind::ExecStarted(ExecStartedData {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                    task_id: "task-1".into(),
+                    description: "bg".into(),
+                    title: None,
+                    output_path: "/tmp/task-1.log".into(),
+                    env: None,
+                }),
+            ),
+            mk_event(
+                "ex-e-1",
+                2,
+                EventKind::ExecEnded(ExecEndedData {
+                    task_id: "task-1".into(),
+                    status: ExecStatus::Completed,
+                    result: ToolResult {
+                        content: ToolContent::Blocks(vec![ToolContentBlock::Image {
+                            source: file_image_source.clone(),
+                        }]),
+                        structured_content: None,
+                        is_error: Some(false),
+                        blob_refs: None,
+                        background_task: None,
+                        context_messages: None,
+                        effects: None,
+                    },
+                }),
+            ),
+        ]),
+        mk_archive(vec![
+            mk_event(
+                "in-1",
+                1,
+                EventKind::InputMessage(InputMessageData::text("note", Some(InputMode::Append))),
+            ),
+            mk_event(
+                "cs-1",
+                2,
+                EventKind::ContextCompactionStart(ContextCompactionStartData {
+                    turn_id: None,
+                    request_id: None,
+                    command: None,
+                    through: 1,
+                    trigger: CompactionTrigger::Threshold,
+                    strategy: "summary".into(),
+                }),
+            ),
+            mk_event(
+                "cr-1",
+                3,
+                EventKind::ContextCompaction(ContextCompactionData {
+                    turn_id: None,
+                    request_id: None,
+                    command: None,
+                    start: Some(2),
+                    through: 1,
+                    outcome: ContextCompactionResult::Completed {
+                        retain_from: "in-1".into(),
+                        replacement: Vec::new(),
+                        strategy: "summary".into(),
+                        diagnostics: Box::new(CompactionDiagnosticsRecord {
+                            reason: CompactionReason::Auto,
+                            trigger: CompactionTrigger::Threshold,
+                            retain_from: Some("in-1".into()),
+                            retain_limit: None,
+                            estimated_input_tokens: 100.0,
+                            estimated_output_tokens: Some(20.0),
+                            entries_replaced: 1,
+                            model_call_count: 1,
+                            duration_ms: 10,
+                            model_usage: None,
+                            insufficient_space: None,
+                            strategy: CompactionStrategyRecord {
+                                kind: "summary".into(),
+                                details: Map::new(),
+                            },
+                        }),
+                        context_baseline: vec![ContextBaselineEntry {
+                            key: "base-1".into(),
+                            source_event: "in-1".into(),
+                            message: Arc::new(dim_agent_types::Message {
+                                role: Role::User,
+                                content: MessageContent::Parts(vec![MessagePart::Image {
+                                    source: file_image_source,
+                                }]),
+                                response_output: None,
+                            }),
+                        }],
+                        replacement_parts: None,
+                        pinned_inputs: None,
+                        digest_entries: None,
+                    },
+                }),
+            ),
+        ]),
+    ];
+
+    for bad_archive in rejected_archives {
+        let err = client_b
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home_b.cwd(),
+                    "importKey": "carrier-key",
+                    "archive": bad_archive
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err["data"]["appError"], json!("unsupported_file_reference"));
+    }
+
+    let summaries = client_b.call("session.summaries", json!({})).await.unwrap();
+    assert_eq!(summaries.as_array().unwrap().len(), 0);
+
+    let clean_import = client_b
+        .call(
+            "session.import",
+            json!({
+                "cwd": home_b.cwd(),
+                "importKey": "carrier-key",
+                "archive": before_withdraw.archive
+            }),
+        )
+        .await
+        .expect("rejected carrier imports must not poison importKey");
+    assert!(!clean_import["sessionId"].as_str().unwrap().is_empty());
+
+    server_b.shutdown();
+    server_b.join().await.unwrap();
+    server_a.shutdown();
+    server_a.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_compaction_sequence_round_trips_and_rejects_partial_cut() {
+    let home_a = IsolatedHome::new("dim-portable-comp-a-");
+    let model_a = CountingModel::new();
+    let server_a = start_server(
+        &home_a,
+        model_a.clone(),
+        CountingRiskyTools::new(),
+        PermissionPolicy::default(),
+    )
+    .await;
+    let mut client_a = WsClient::connect(&server_a).await;
+
+    let mk_event = |id: &str, sequence: u64, kind: EventKind| AgentEvent {
+        id: id.into(),
+        sequence,
+        create_at: 1_700_000_000_000 + sequence,
+        tags: None,
+        parent_call_id: None,
+        kind,
+    };
+    let mk_archive = |events: Vec<AgentEvent>| PortableSessionArchive {
+        format_version: 1,
+        title: Some("Concurrent Compaction".into()),
+        source_session_id: Some("src-comp-1".into()),
+        source_branch_id: Some("main".into()),
+        cut_seq: Some(events.len() as u64),
+        exported_at_ms: Some(1_700_000_000_000),
+        events,
+    };
+
+    let full_events = vec![
+        mk_event(
+            "in-1",
+            1,
+            EventKind::InputMessage(InputMessageData::text("hello", Some(InputMode::Queue))),
+        ),
+        mk_event(
+            "ic-1",
+            2,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "in-1".into(),
+            }),
+        ),
+        mk_event(
+            "ts-1",
+            3,
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "turn-1".into(),
+            }),
+        ),
+        mk_event(
+            "cs-auto",
+            4,
+            EventKind::ContextCompactionStart(ContextCompactionStartData {
+                turn_id: Some("turn-1".into()),
+                request_id: Some("req-1".into()),
+                command: None,
+                through: 3,
+                trigger: CompactionTrigger::Threshold,
+                strategy: "summary".into(),
+            }),
+        ),
+        mk_event(
+            "cmp-manual",
+            5,
+            EventKind::ContextCompact(ContextCompactData {}),
+        ),
+        mk_event(
+            "stop-1",
+            6,
+            EventKind::StopInterrupt(StopInterruptData {
+                reason: "user stopped".into(),
+                scope: InterruptScope::Turn,
+            }),
+        ),
+        mk_event(
+            "cr-manual",
+            7,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: Some("turn-1".into()),
+                request_id: None,
+                command: Some(5),
+                start: None,
+                through: 6,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "user stopped".into(),
+                },
+            }),
+        ),
+        mk_event(
+            "cr-auto",
+            8,
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: Some("turn-1".into()),
+                request_id: Some("req-1".into()),
+                command: None,
+                start: Some(4),
+                through: 3,
+                outcome: ContextCompactionResult::Cancelled {
+                    reason: "user stopped".into(),
+                },
+            }),
+        ),
+        mk_event(
+            "te-1",
+            9,
+            EventKind::TurnEnd(TurnEndData {
+                turn_id: "turn-1".into(),
+                outcome: TurnOutcome::Cancelled {
+                    reason: "user stopped".into(),
+                },
+            }),
+        ),
+    ];
+
+    let cut_before_auto_result = mk_archive(full_events[..7].to_vec());
+    let cut_err = client_a
+        .call(
+            "session.import",
+            json!({
+                "cwd": home_a.cwd(),
+                "importKey": "comp-concurrent-key",
+                "archive": cut_before_auto_result
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(cut_err["code"], json!(-32602));
+    assert_eq!(
+        client_a
+            .call("session.summaries", json!({}))
+            .await
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let imported_a: SessionImportResult = serde_json::from_value(
+        client_a
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home_a.cwd(),
+                    "importKey": "comp-concurrent-key",
+                    "archive": mk_archive(full_events.clone())
+                }),
+            )
+            .await
+            .expect("full concurrent compaction trace imports cleanly"),
+    )
+    .unwrap();
+    assert_eq!(imported_a.sequence, 10);
+
+    client_a
+        .call(
+            "session.attach",
+            json!({ "sessionId": imported_a.session_id }),
+        )
+        .await
+        .expect("attach imported concurrent compaction session");
+    let after_attach = read_stored_main_events(&server_a, &imported_a.session_id).await;
+    let appended_on_attach: Vec<&str> = after_attach[10..]
+        .iter()
+        .map(|event| event.kind.key())
+        .collect();
+    assert!(
+        !appended_on_attach.iter().any(|kind| matches!(
+            *kind,
+            "context/compaction"
+                | "turn/end"
+                | "approval/cancelled"
+                | "step/tool-result"
+                | "step/model-output-end"
+                | "exec/ended"
+                | "input/deleted"
+        )),
+        "opening concurrent compaction archive must append zero historical settlement events: {appended_on_attach:?}"
+    );
+    assert_eq!(model_a.count(), 0);
+
+    let export_cut_err = client_a
+        .call(
+            "session.export",
+            json!({ "sessionId": imported_a.session_id, "throughSeq": 7 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(export_cut_err["code"], json!(-32602));
+
+    let reexported: SessionExportResult = serde_json::from_value(
+        client_a
+            .call(
+                "session.export",
+                json!({ "sessionId": imported_a.session_id }),
+            )
+            .await
+            .expect("re-export settled concurrent compaction session"),
+    )
+    .unwrap();
+    assert_eq!(&reexported.archive.events[..9], &full_events[..]);
+
+    let home_b = IsolatedHome::new("dim-portable-comp-b-");
+    let model_b = CountingModel::new();
+    let server_b = start_server(
+        &home_b,
+        model_b.clone(),
+        CountingRiskyTools::new(),
+        PermissionPolicy::default(),
+    )
+    .await;
+    let mut client_b = WsClient::connect(&server_b).await;
+
+    let imported_b: SessionImportResult = serde_json::from_value(
+        client_b
+            .call(
+                "session.import",
+                json!({
+                    "cwd": home_b.cwd(),
+                    "archive": reexported.archive
+                }),
+            )
+            .await
+            .expect("round-trip import of concurrent compaction archive"),
+    )
+    .unwrap();
+    client_b
+        .call(
+            "session.attach",
+            json!({ "sessionId": imported_b.session_id }),
+        )
+        .await
+        .expect("attach round-tripped session");
+    client_b
+        .call(
+            "session.submit",
+            json!({
+                "sessionId": imported_b.session_id,
+                "branchId": "main",
+                "text": "follow-up after concurrent compaction"
+            }),
+        )
+        .await
+        .expect("submit follow-up turn");
+    client_b
+        .call(
+            "session.idle",
+            json!({ "sessionId": imported_b.session_id, "branchId": "main" }),
+        )
+        .await
+        .expect("follow-up idle");
+    assert_eq!(model_b.count(), 1);
+
+    server_b.shutdown();
+    server_b.join().await.unwrap();
+    server_a.shutdown();
+    server_a.join().await.unwrap();
+}
