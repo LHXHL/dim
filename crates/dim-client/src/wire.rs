@@ -562,6 +562,37 @@ pub struct BranchEntry {
     pub head: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalRespond {
+    pub session_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub branch_id: Option<String>,
+    pub request_id: String,
+    pub decision: ApprovalDecision,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalResolved {
+    pub session_id: String,
+    pub branch_id: String,
+    pub request_id: String,
+    pub decision: ApprovalDecision,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Deserialize)]
 pub struct MethodTable {
     pub methods: Vec<MethodDeclaration>,
@@ -711,5 +742,72 @@ mod tests {
                 "{mcp}"
             );
         }
+    }
+
+    #[test]
+    fn approval_wire_types_round_trip_with_and_without_reason() {
+        let without_reason = serde_json::json!({
+            "sessionId": "s1",
+            "requestId": "req-1",
+            "decision": "deny",
+        });
+        let parsed: ApprovalRespond = serde_json::from_value(without_reason.clone()).unwrap();
+        assert_eq!(parsed.branch_id, None);
+        assert_eq!(parsed.reason, None);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), without_reason);
+
+        let with_reason = serde_json::json!({
+            "sessionId": "s1",
+            "branchId": "main",
+            "requestId": "req-2",
+            "decision": "deny",
+            "reason": "use pnpm instead of npm",
+        });
+        let parsed: ApprovalRespond = serde_json::from_value(with_reason.clone()).unwrap();
+        assert_eq!(parsed.branch_id.as_deref(), Some("main"));
+        assert_eq!(parsed.reason.as_deref(), Some("use pnpm instead of npm"));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), with_reason);
+
+        for invalid in [
+            serde_json::json!({
+                "sessionId": "s1",
+                "requestId": "req-1",
+                "decision": "deny",
+                "reason": null,
+            }),
+            serde_json::json!({
+                "sessionId": "s1",
+                "requestId": "req-1",
+                "decision": "deny",
+                "extra": true,
+            }),
+        ] {
+            assert!(
+                serde_json::from_value::<ApprovalRespond>(invalid.clone()).is_err(),
+                "accepted {invalid}"
+            );
+        }
+
+        let resolved_plain: ApprovalResolved = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "branchId": "main",
+            "requestId": "req-1",
+            "decision": "allow",
+        }))
+        .unwrap();
+        assert_eq!(resolved_plain.reason, None);
+
+        let resolved_reason: ApprovalResolved = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "branchId": "main",
+            "requestId": "req-2",
+            "decision": "deny",
+            "reason": "do not edit migration files",
+        }))
+        .unwrap();
+        assert_eq!(
+            resolved_reason.reason.as_deref(),
+            Some("do not edit migration files")
+        );
     }
 }

@@ -1,5 +1,5 @@
 use dim_agent_runtime::{BranchLifecycle, Dispatcher, Names, SessionLifecycle, SessionScope};
-use dim_agent_types::AgentEvent;
+use dim_agent_types::{AgentEvent, ApprovalRespondData};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Event};
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,10 @@ pub enum SessionBroadcastEvent {
     Event {
         branch_id: String,
         event: Arc<AgentEvent>,
+    },
+    ApprovalResolved {
+        branch_id: String,
+        data: ApprovalRespondData,
     },
     Notice(Arc<SessionNotice>),
     Fence {
@@ -58,6 +62,11 @@ enum WireRef<'a> {
         branch_id: &'a str,
         event: &'a AgentEvent,
     },
+    ApprovalResolved {
+        #[serde(rename = "branchId")]
+        branch_id: &'a str,
+        data: &'a ApprovalRespondData,
+    },
     Notice {
         notice: &'a SessionNotice,
     },
@@ -75,6 +84,11 @@ enum Wire {
         branch_id: String,
         event: Arc<AgentEvent>,
     },
+    ApprovalResolved {
+        #[serde(rename = "branchId")]
+        branch_id: String,
+        data: ApprovalRespondData,
+    },
     Notice {
         notice: Arc<SessionNotice>,
     },
@@ -88,6 +102,9 @@ impl Serialize for SessionBroadcastEvent {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Event { branch_id, event } => WireRef::Event { branch_id, event },
+            Self::ApprovalResolved { branch_id, data } => {
+                WireRef::ApprovalResolved { branch_id, data }
+            }
             Self::Notice(notice) => WireRef::Notice { notice },
             Self::Fence { recipient, token } => WireRef::Fence {
                 recipient,
@@ -102,6 +119,9 @@ impl<'de> Deserialize<'de> for SessionBroadcastEvent {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Ok(match Wire::deserialize(deserializer)? {
             Wire::Event { branch_id, event } => Self::Event { branch_id, event },
+            Wire::ApprovalResolved { branch_id, data } => {
+                Self::ApprovalResolved { branch_id, data }
+            }
             Wire::Notice { notice } => Self::Notice(notice),
             Wire::Fence { recipient, token } => Self::Fence { recipient, token },
             Wire::Closed => Self::Closed,

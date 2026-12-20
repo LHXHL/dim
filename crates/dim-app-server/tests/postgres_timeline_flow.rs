@@ -986,6 +986,7 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
             EventKind::ApprovalRespond(ApprovalRespondData {
                 approval_id: "ap-done".into(),
                 decision: ApprovalDecision::Allow,
+                reason: None,
             }),
         )],
         vec![make(
@@ -1967,7 +1968,7 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
         .await
         .unwrap()
         .get(0);
-    assert_eq!(version, 5);
+    assert_eq!(version, dim_app_server::storage::postgres::FORMAT);
     drop(first);
 
     observer
@@ -1987,7 +1988,7 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
         .await
         .unwrap()
         .get(0);
-    assert_eq!(after, 5);
+    assert_eq!(after, dim_app_server::storage::postgres::FORMAT);
 
     let pg = PostgresTimelineStore::new(upgraded.clone());
     pg.create_session("s1", &SessionConfig::default())
@@ -2420,9 +2421,10 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
 
     pg.shutdown().await.unwrap();
 
+    let future = dim_app_server::storage::postgres::FORMAT + 1;
     observer
         .execute(
-            &format!("UPDATE {schema}.dim_store_format SET version = 6 WHERE singleton"),
+            &format!("UPDATE {schema}.dim_store_format SET version = {future} WHERE singleton"),
             &[],
         )
         .await
@@ -2430,8 +2432,178 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
     let refused = PostgresStorage::open(&scoped)
         .await
         .err()
-        .expect("v6 must be rejected");
-    assert!(refused.to_string().contains("v6"), "{refused}");
+        .expect("future format must be rejected");
+    assert!(
+        refused.to_string().contains(&format!("v{future}")),
+        "{refused}"
+    );
+
+    observer
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
+    let url_file = PathBuf::from(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
+    );
+    let base_url = std::fs::read_to_string(&url_file)
+        .expect("read DIM_TEST_POSTGRES_URL_FILE")
+        .trim()
+        .to_owned();
+    let schema = format!("dim_v5_v6_{}", Uuid::new_v4().simple());
+    let (observer, conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    observer
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+
+    let first = PostgresStorage::open(&scoped).await.unwrap();
+    let pg = PostgresTimelineStore::new(first.clone());
+    pg.create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    let legacy = ApprovalRespondData {
+        approval_id: "ap-legacy".into(),
+        decision: ApprovalDecision::Deny,
+        reason: None,
+    };
+    publish(
+        pg.as_ref(),
+        &TimelineKey {
+            session_id: "s1".into(),
+            branch_id: "main".into(),
+        },
+        &[StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "ap-pg-1".into(),
+                sequence: 1,
+                create_at: 1000,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::ApprovalRespond(legacy.clone()),
+            }),
+            batch_end: 1,
+            trace: None,
+        }],
+    )
+    .await
+    .unwrap();
+    pg.shutdown().await.unwrap();
+    drop(pg);
+    drop(first);
+
+    observer
+        .execute(
+            &format!("UPDATE {schema}.dim_store_format SET version = 5 WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let upgraded = PostgresStorage::open(&scoped).await.unwrap();
+    let after: i32 = observer
+        .query_one(
+            &format!("SELECT version FROM {schema}.dim_store_format WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(after, dim_app_server::storage::postgres::FORMAT);
+    let pg = PostgresTimelineStore::new(upgraded.clone());
+    let with_reason = ApprovalRespondData {
+        approval_id: "ap-reason".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("use pnpm instead of npm".into()),
+    };
+    publish(
+        pg.as_ref(),
+        &TimelineKey {
+            session_id: "s1".into(),
+            branch_id: "main".into(),
+        },
+        &[StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "ap-pg-2".into(),
+                sequence: 2,
+                create_at: 2000,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::ApprovalRespond(with_reason.clone()),
+            }),
+            batch_end: 2,
+            trace: None,
+        }],
+    )
+    .await
+    .unwrap();
+    pg.shutdown().await.unwrap();
+    drop(pg);
+    drop(upgraded);
+
+    let reopened = PostgresStorage::open(&scoped).await.unwrap();
+    let pg = PostgresTimelineStore::new(reopened);
+    let read = pg
+        .query(
+            &TimelineReadScope {
+                key: TimelineKey {
+                    session_id: "s1".into(),
+                    branch_id: "main".into(),
+                },
+                through: 2,
+                segments: vec![TimelineReadSegment {
+                    branch_id: "main".into(),
+                    from: 1,
+                    through: 2,
+                    stored_through: 2,
+                    tail: vec![],
+                }],
+            },
+            &query(None),
+            None,
+        )
+        .await
+        .unwrap();
+    let QueryOutput::Events { events } = read.result else {
+        panic!("expected events");
+    };
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].event.kind, EventKind::ApprovalRespond(legacy));
+    assert_eq!(
+        events[1].event.kind,
+        EventKind::ApprovalRespond(with_reason)
+    );
+    pg.shutdown().await.unwrap();
+
+    let future = dim_app_server::storage::postgres::FORMAT + 1;
+    observer
+        .execute(
+            &format!("UPDATE {schema}.dim_store_format SET version = {future} WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let refused = PostgresStorage::open(&scoped)
+        .await
+        .err()
+        .expect("future format must be rejected");
+    assert!(
+        refused.to_string().contains(&format!(
+            "unsupported PostgreSQL Session store format v{future}"
+        )),
+        "{refused}"
+    );
 
     observer
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))

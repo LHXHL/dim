@@ -1918,6 +1918,12 @@ async fn interactive_approval_allow_and_deny_round_trip() {
             )
             .await,
     );
+    let resolved = client
+        .next_notice(|notice| notice["method"] == "approval.resolved")
+        .await;
+    assert_eq!(resolved["params"]["requestId"], approval_id);
+    assert_eq!(resolved["params"]["decision"], "allow");
+    assert!(resolved["params"].get("reason").is_none(), "{resolved}");
     assert_ok(
         &client
             .rpc(
@@ -1926,16 +1932,9 @@ async fn interactive_approval_allow_and_deny_round_trip() {
             )
             .await,
     );
-    assert_eq!(
-        state
-            .last_approval
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .decision,
-        ExternalApprovalDecision::Allow
-    );
+    let allowed = state.last_approval.lock().unwrap().clone().unwrap();
+    assert_eq!(allowed.decision, ExternalApprovalDecision::Allow);
+    assert_eq!(allowed.reason, None);
 
     assert_ok(
         &client
@@ -1969,6 +1968,12 @@ async fn interactive_approval_allow_and_deny_round_trip() {
             )
             .await,
     );
+    let resolved = client
+        .next_notice(|notice| notice["method"] == "approval.resolved")
+        .await;
+    assert_eq!(resolved["params"]["requestId"], approval_id);
+    assert_eq!(resolved["params"]["decision"], "deny");
+    assert!(resolved["params"].get("reason").is_none(), "{resolved}");
     assert_ok(
         &client
             .rpc(
@@ -1979,7 +1984,127 @@ async fn interactive_approval_allow_and_deny_round_trip() {
     );
     let denied = state.last_approval.lock().unwrap().clone().unwrap();
     assert_eq!(denied.decision, ExternalApprovalDecision::Deny);
-    assert!(denied.reason.is_some());
+    assert_eq!(
+        denied.reason.as_deref(),
+        Some("Tool execution denied by user")
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "run shell denied with reason"
+                }),
+            )
+            .await,
+    );
+    let approval_event = client
+        .next_notice(|notice| notice["method"] == "approval.request")
+        .await;
+    let approval_id = approval_event["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let oversized = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": session_id,
+                "branchId": ROOT_BRANCH_ID,
+                "requestId": approval_id,
+                "decision": "deny",
+                "reason": "x".repeat(dim_agent_types::ApprovalRespondData::MAX_REASON_BYTES + 1)
+            }),
+        )
+        .await;
+    assert_eq!(oversized["error"]["code"], -32602, "{oversized}");
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "requestId": approval_id,
+                    "decision": "deny",
+                    "reason": "  use staging instead  "
+                }),
+            )
+            .await,
+    );
+    let resolved = client
+        .next_notice(|notice| notice["method"] == "approval.resolved")
+        .await;
+    assert_eq!(resolved["params"]["requestId"], approval_id);
+    assert_eq!(resolved["params"]["decision"], "deny");
+    assert_eq!(resolved["params"]["reason"], "use staging instead");
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let denied_with_reason = state.last_approval.lock().unwrap().clone().unwrap();
+    assert_eq!(denied_with_reason.decision, ExternalApprovalDecision::Deny);
+    assert_eq!(
+        denied_with_reason.reason.as_deref(),
+        Some("Tool execution denied by user: use staging instead")
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "run shell cancelled"
+                }),
+            )
+            .await,
+    );
+    let approval_event = client
+        .next_notice(|notice| notice["method"] == "approval.request")
+        .await;
+    let cancelled_id = approval_event["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.stop", json!({ "sessionId": session_id }))
+            .await,
+    );
+    let cancelled = client
+        .next_notice(|notice| notice["method"] == "approval.cancelled")
+        .await;
+    assert_eq!(cancelled["params"]["requestId"], cancelled_id);
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let late = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": session_id,
+                "branchId": ROOT_BRANCH_ID,
+                "requestId": cancelled_id,
+                "decision": "deny",
+                "reason": "late reason after stop"
+            }),
+        )
+        .await;
+    assert_eq!(late["error"]["code"], -32602, "{late}");
 
     server.shutdown();
     server.join().await.expect("server shutdown");

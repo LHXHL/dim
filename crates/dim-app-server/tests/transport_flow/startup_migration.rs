@@ -350,7 +350,10 @@ async fn a_store_that_needs_no_migration_starts_within_the_same_budget() {
     let database = directory.path().join("dimcode.sqlite");
     let existing = SqliteStorage::open(database.clone()).unwrap();
     existing.close().await.unwrap();
-    assert_eq!(stored_format(&database), Some(65));
+    assert_eq!(
+        stored_format(&database),
+        Some(i64::from(dim_app_server::storage::STORE_FORMAT))
+    );
 
     let config = ServerConfig {
         database_path: Some(database.clone()),
@@ -376,7 +379,10 @@ async fn a_store_that_needs_no_migration_starts_within_the_same_budget() {
     );
     server.shutdown();
     server.join().await.unwrap();
-    assert_eq!(stored_format(&database), Some(65));
+    assert_eq!(
+        stored_format(&database),
+        Some(i64::from(dim_app_server::storage::STORE_FORMAT))
+    );
 }
 
 struct StallGate {
@@ -552,7 +558,7 @@ async fn a_stalled_startup_migration_times_out_and_recovers() {
     server.join().await.unwrap();
     assert_eq!(
         stored_format(&database),
-        Some(65),
+        Some(i64::from(dim_app_server::storage::STORE_FORMAT)),
         "the restarted migration must finish upgrading the store"
     );
     let events: i64 =
@@ -927,7 +933,7 @@ async fn the_daemon_exits_within_a_bounded_time_when_startup_times_out() {
     );
     assert_eq!(
         stored_format(&database),
-        Some(65),
+        Some(i64::from(dim_app_server::storage::STORE_FORMAT)),
         "the recovered store must finish the upgrade"
     );
 }
@@ -945,7 +951,10 @@ async fn an_ordinary_v64_store_does_not_receive_a_migration_lease() {
             .pragma_update(None, "journal_mode", "DELETE")
             .unwrap();
     }
-    assert_eq!(stored_format(&database), Some(65));
+    assert_eq!(
+        stored_format(&database),
+        Some(i64::from(dim_app_server::storage::STORE_FORMAT))
+    );
 
     let reader =
         Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
@@ -1154,7 +1163,10 @@ async fn a_cutover_failure_reports_the_actual_backup_path_from_the_journal() {
         let recovered = SqliteStorage::open(database.clone())
             .expect("subsequent startup must recover from the pending cutover journal");
         recovered.close().await.unwrap();
-        assert_eq!(stored_format(&canonical), Some(65));
+        assert_eq!(
+            stored_format(&canonical),
+            Some(i64::from(dim_app_server::storage::STORE_FORMAT))
+        );
         assert!(
             actual_backup.is_file(),
             "recovery must preserve the timestamped backup"
@@ -1314,8 +1326,8 @@ async fn a_final_dir_sync_failure_after_journal_removal_still_reports_the_actual
         );
         assert_eq!(
             stored_format(&database),
-            Some(65),
-            "the migrated v65 store must already be installed at the canonical path"
+            Some(i64::from(dim_app_server::storage::STORE_FORMAT)),
+            "the migrated store must already be installed at the canonical path"
         );
 
         let detail = failure.to_string();
