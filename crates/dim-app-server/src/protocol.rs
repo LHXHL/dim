@@ -1033,14 +1033,24 @@ pub struct Idle {
     pub branch_id: Option<String>,
 }
 pub use dim_agent_types::ApprovalDecision;
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalRespond {
     pub session_id: String,
-    #[serde(default, deserialize_with = "optional_non_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
     pub branch_id: Option<String>,
     pub request_id: String,
     pub decision: ApprovalDecision,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2040,4 +2050,90 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_respond_decodes_with_and_without_reason() {
+        let without = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "approval.respond",
+            "params": {
+                "sessionId": "s1",
+                "requestId": "req-1",
+                "decision": "deny"
+            }
+        });
+        let Request {
+            call: Call::ApprovalRespond(parsed),
+            ..
+        } = decode(&serde_json::to_vec(&without).unwrap()).unwrap()
+        else {
+            panic!("expected ApprovalRespond");
+        };
+        assert_eq!(parsed.branch_id, None);
+        assert_eq!(parsed.decision, ApprovalDecision::Deny);
+        assert_eq!(parsed.reason, None);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), without["params"]);
+
+        let with = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "approval.respond",
+            "params": {
+                "sessionId": "s1",
+                "branchId": "main",
+                "requestId": "req-2",
+                "decision": "deny",
+                "reason": "do not edit migration files"
+            }
+        });
+        let Request {
+            call: Call::ApprovalRespond(parsed),
+            ..
+        } = decode(&serde_json::to_vec(&with).unwrap()).unwrap()
+        else {
+            panic!("expected ApprovalRespond");
+        };
+        assert_eq!(parsed.branch_id.as_deref(), Some("main"));
+        assert_eq!(
+            parsed.reason.as_deref(),
+            Some("do not edit migration files")
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), with["params"]);
+
+        for invalid in [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "approval.respond",
+                "params": {
+                    "sessionId": "s1",
+                    "requestId": "req-3",
+                    "decision": "deny",
+                    "reason": null
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "approval.respond",
+                "params": {
+                    "sessionId": "s1",
+                    "requestId": "req-4",
+                    "decision": "deny",
+                    "extra": true
+                }
+            }),
+        ] {
+            assert!(
+                decode(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
 }

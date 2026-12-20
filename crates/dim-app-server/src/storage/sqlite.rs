@@ -18,7 +18,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 65;
+pub const FORMAT: u32 = 66;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 const FORMAT_MEMBER_INDEX: u32 = 64;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
@@ -100,7 +100,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 65))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66))",
     ),
     (
         "settings_documents",
@@ -2694,11 +2694,32 @@ pub struct StorageReport {
     pub reclaimable_bytes: u64,
 }
 
+const MIN_BACKUP_FORMAT: u32 = 15;
+
+pub(super) fn is_restorable_backup_format(format: u32) -> bool {
+    (MIN_BACKUP_FORMAT..=FORMAT).contains(&format)
+}
+
 pub(super) fn validate_backup_schema(connection: &Connection) -> Result<()> {
     if known_format(&schema(connection)?, Some(i64::from(FORMAT))) != Some(FORMAT)
         || markers(connection)? != [i64::from(FORMAT)]
     {
         return Err(storage("Backup requires the current native storage schema"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_restore_schema(connection: &Connection, expected_format: u32) -> Result<()> {
+    if !is_restorable_backup_format(expected_format) {
+        return Err(storage("Unsupported file backup format"));
+    }
+    if markers(connection)? != [i64::from(expected_format)]
+        || known_format(&schema(connection)?, Some(i64::from(expected_format)))
+            != Some(expected_format)
+    {
+        return Err(storage(
+            "Backup database format does not match archive manifest",
+        ));
     }
     Ok(())
 }
