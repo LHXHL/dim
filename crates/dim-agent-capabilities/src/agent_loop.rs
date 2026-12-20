@@ -153,7 +153,79 @@ impl CompactionSlot {
     }
 }
 pub const ALREADY_IN_PROGRESS: &str = "a compaction is already in progress";
-pub struct AgentLoop {
+
+pub struct AgentLoop(LoopDriver);
+
+enum LoopDriver {
+    Native(Arc<NativeAgentLoop>),
+    External(ExternalLoop),
+}
+
+struct ExternalLoop {
+    observable: Arc<StateCell<LoopSnapshot>>,
+    timeline: Arc<Timeline>,
+    branch: String,
+    lifecycle: CancellationToken,
+    branch_lifecycle: Arc<BranchLifecycle>,
+}
+
+impl ExternalLoop {
+    fn ensure_open(&self) -> std::result::Result<(), LoopOperationError> {
+        if self.branch_lifecycle.phase() >= BranchPhase::Closing {
+            return Err(LoopOperationError::Closed {
+                message: format!("branch {} is closed", self.branch),
+            });
+        }
+        if self.lifecycle.is_cancelled() {
+            return Err(LoopOperationError::Reloading {
+                message: CAPABILITY_RELOADING.into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn stop_turn(
+        &self,
+        turn_id: &str,
+        reason: String,
+    ) -> std::result::Result<Option<u64>, LoopOperationError> {
+        self.ensure_open()?;
+        let snapshot = self.observable.get();
+        if snapshot.turn_id.as_deref() != Some(turn_id) || snapshot.phase == LoopPhase::Idle {
+            return Ok(None);
+        }
+        let interrupt = self
+            .timeline
+            .append(
+                EventKind::StopInterrupt(StopInterruptData {
+                    reason,
+                    scope: InterruptScope::Turn,
+                })
+                .into(),
+            )
+            .map_err(LoopOperationError::from)?;
+        Ok(Some(interrupt.sequence))
+    }
+}
+
+pub fn external_agent_loop(
+    timeline: Arc<Timeline>,
+    branch_lifecycle: Arc<BranchLifecycle>,
+    lifecycle: CancellationToken,
+) -> (Arc<AgentLoop>, Arc<StateCell<LoopSnapshot>>) {
+    let observable = Arc::new(StateCell::new(LoopSnapshot::default()));
+    let branch = branch_lifecycle.identity().branch_id;
+    let service = Arc::new(AgentLoop(LoopDriver::External(ExternalLoop {
+        observable: observable.clone(),
+        timeline,
+        branch,
+        lifecycle,
+        branch_lifecycle,
+    })));
+    (service, observable)
+}
+
+struct NativeAgentLoop {
     turn: Mutex<Option<Turn>>,
     compaction: Mutex<CompactionSlot>,
     projection: Mutex<Option<StreamedFold>>,
@@ -262,6 +334,9 @@ fn start_prepared(
     let owner = line
         .service::<AgentLoop>()
         .map_err(dispatch_or_lookup_error)?;
+    let LoopDriver::Native(owner) = &owner.0 else {
+        return Ok(None);
+    };
     let provider = line
         .service::<crate::model_provider::ModelProvider>()
         .map_err(dispatch_or_lookup_error)?;
@@ -336,8 +411,18 @@ fn start_prepared(
 #[rutis::service]
 impl AgentLoop {
     pub fn compact(&self) -> std::result::Result<u64, LoopOperationError> {
-        self.ensure_open()?;
-        self.compact_inner().map_err(LoopOperationError::from)
+        match &self.0 {
+            LoopDriver::Native(native) => {
+                native.ensure_open()?;
+                native.compact_inner().map_err(LoopOperationError::from)
+            }
+            LoopDriver::External(external) => {
+                external.ensure_open()?;
+                Err(LoopOperationError::Commit {
+                    message: "context compaction is managed by the external agent".into(),
+                })
+            }
+        }
     }
 
     pub fn stop_turn(
@@ -345,13 +430,22 @@ impl AgentLoop {
         turn_id: String,
         reason: String,
     ) -> std::result::Result<Option<u64>, LoopOperationError> {
-        self.ensure_open()?;
-        self.stop_turn_inner(&turn_id, reason)
-            .map_err(LoopOperationError::from)
+        match &self.0 {
+            LoopDriver::Native(native) => {
+                native.ensure_open()?;
+                native
+                    .stop_turn_inner(&turn_id, reason)
+                    .map_err(LoopOperationError::from)
+            }
+            LoopDriver::External(external) => external.stop_turn(&turn_id, reason),
+        }
     }
 
     pub fn state(&self) -> LoopSnapshot {
-        self.observable.get()
+        match &self.0 {
+            LoopDriver::Native(native) => native.observable.get(),
+            LoopDriver::External(external) => external.observable.get(),
+        }
     }
 
     #[allow(
@@ -367,7 +461,20 @@ impl AgentLoop {
         >,
         cancelled: CancelledFn,
     ) {
-        observe_cell(&self.observable, &self.lifecycle, listener, cancelled).await;
+        match &self.0 {
+            LoopDriver::Native(native) => {
+                observe_cell(&native.observable, &native.lifecycle, listener, cancelled).await
+            }
+            LoopDriver::External(external) => {
+                observe_cell(
+                    &external.observable,
+                    &external.lifecycle,
+                    listener,
+                    cancelled,
+                )
+                .await
+            }
+        }
     }
 }
 
@@ -380,21 +487,26 @@ pub trait AgentLoopTestExt {
 #[cfg(feature = "testing")]
 impl AgentLoopTestExt for AgentLoop {
     fn fail_dispatch_for_test(&self, error: AgentError) {
-        self.dispatcher.fail(error.into());
+        if let LoopDriver::Native(native) = &self.0 {
+            native.dispatcher.fail(error.into());
+        }
     }
 
     fn rebuild_for_test(&self) -> BoxFuture<'_, Result<(bool, u64)>> {
         Box::pin(async move {
-            self.rebuild().await?;
+            let LoopDriver::Native(native) = &self.0 else {
+                return Ok((false, 0));
+            };
+            native.rebuild().await?;
             Ok((
-                self.ending.load(Ordering::Acquire),
-                self.interrupted_at.load(Ordering::Acquire),
+                native.ending.load(Ordering::Acquire),
+                native.interrupted_at.load(Ordering::Acquire),
             ))
         })
     }
 }
 
-impl AgentLoop {
+impl NativeAgentLoop {
     fn ensure_open(&self) -> std::result::Result<(), LoopOperationError> {
         if self.branch_lifecycle.phase() >= BranchPhase::Closing {
             return Err(LoopOperationError::Closed {
@@ -2267,7 +2379,7 @@ impl DynPlugin for LoopPlugin {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let policy = ContextPolicy::bind(&timeline, &context, &strategy, &history)
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
-            let service = Arc::new(AgentLoop {
+            let native = Arc::new(NativeAgentLoop {
                 turn: Mutex::new(None),
                 compaction: Mutex::new(CompactionSlot::default()),
                 projection: Mutex::new(None),
@@ -2295,7 +2407,7 @@ impl DynPlugin for LoopPlugin {
                 files: self.files.clone(),
                 staged_files: crate::session_files::RemoteStageCache::default(),
             });
-            let owner = service.clone();
+            let owner = native.clone();
             ctx.effect(move || async move {
                 owner.lifecycle.cancel();
                 drop(owner.turn.lock().unwrap());
@@ -2304,8 +2416,8 @@ impl DynPlugin for LoopPlugin {
                 owner.clear_projection();
                 Ok(())
             })?;
-            let owner = service.clone();
-            let read = service.clone();
+            let owner = native.clone();
+            let read = native.clone();
             dispatcher
                 .consume(
                     ctx,
@@ -2341,7 +2453,10 @@ impl DynPlugin for LoopPlugin {
                     }),
                 )
                 .await?;
-            ctx.provide_at(self.service.clone(), service)?;
+            ctx.provide_at(
+                self.service.clone(),
+                Arc::new(AgentLoop(LoopDriver::Native(native))),
+            )?;
             Ok(Effect::Done)
         })
     }

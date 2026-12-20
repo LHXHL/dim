@@ -1,0 +1,3963 @@
+use std::collections::BTreeMap;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::time::Duration;
+
+use dim_agent_capabilities::adapters::MockTools;
+use dim_agent_capabilities::defaults;
+use dim_agent_capabilities::external_agent::{
+    AvailabilityState, CommitBatchReply, CommitBatchRequest, ConfigEntry, ConfigListReply,
+    ConfigListRequest, ConfigPatchReply, ConfigPatchRequest, ConfigScope, DescribeReply,
+    DescribeRequest, EmitProgressReply, EmitProgressRequest, ExternalAgentError,
+    ExternalApprovalDecision, ExternalHistoryPart, ExternalHistoryRole, ExternalModelEntry,
+    ExternalStepFact, ExternalToolCallResult, FEATURE_AGENT_DRIVERS_V1, PROTOCOL_VERSION,
+    ProbeReply, ProbeRequest, ProgressKind, QuestionItem, QuestionOption, RequestApprovalReply,
+    RequestApprovalRequest, RequestQuestionReply, RequestQuestionRequest,
+    SERVICE_EXTERNAL_TURN_SINK, SessionCloseReply, SessionCloseRequest, TurnOutcome, TurnRunReply,
+    TurnRunRequest,
+};
+use dim_agent_runtime::{AgentBuilder, AgentConfig};
+use dim_agent_types::{ApprovalCallData, ROOT_BRANCH_ID, ToolCall, ToolContent, ToolResult, Usage};
+use dim_app_server::{RunningServer, ServerConfig, serve};
+use futures_util::{SinkExt, StreamExt};
+use rutis::Ctx;
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, TypeKey};
+use rutis_bridge::session::{
+    HostDispatch, Reference as BridgeRef, Reply as BridgeReply, Value as BridgeValue, call_service,
+    host_key, settle,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::Notify;
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+#[cfg(unix)]
+type LocalStream = tokio::net::UnixStream;
+#[cfg(windows)]
+type LocalStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+enum Transport {
+    Ws(Box<WsStream>),
+    Local(BufReader<LocalStream>),
+}
+
+struct RpcClient {
+    transport: Transport,
+    next_id: u64,
+    notices: Vec<Value>,
+    features: Vec<String>,
+}
+
+impl RpcClient {
+    async fn connect_bare_ws(server: &RunningServer) -> Self {
+        let addr = server.websocket_address.expect("websocket address");
+        let url = format!("ws://{addr}/ws");
+        let (ws, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .expect("websocket connect");
+        Self::handshake(Transport::Ws(Box::new(ws))).await
+    }
+
+    async fn connect_local(server: &RunningServer) -> Self {
+        #[cfg(unix)]
+        let stream = {
+            let path = server.unix_path.as_ref().expect("unix socket path");
+            tokio::net::UnixStream::connect(path)
+                .await
+                .expect("unix socket connect")
+        };
+        #[cfg(windows)]
+        let stream = {
+            let pipe = server.pipe_name.as_deref().expect("named pipe name");
+            tokio::net::windows::named_pipe::ClientOptions::new()
+                .open(pipe)
+                .expect("named pipe connect")
+        };
+        Self::handshake(Transport::Local(BufReader::new(stream))).await
+    }
+
+    async fn connect_web(local: &mut Self) -> Self {
+        let opened = local.rpc("web.open", json!({})).await;
+        assert_ok(&opened);
+        let url = opened["result"]["url"].as_str().expect("web url");
+        let (origin_url, bootstrap) = url.split_once("/#bootstrap=").expect("bootstrap token");
+        let address = origin_url.trim_start_matches("http://");
+
+        let http = reqwest::Client::new();
+        let response = http
+            .post(format!("{origin_url}/api/auth/exchange"))
+            .header("Origin", origin_url)
+            .json(&json!({ "token": bootstrap }))
+            .send()
+            .await
+            .expect("web auth exchange");
+        assert!(
+            response.status().is_success(),
+            "web auth exchange failed: {}",
+            response.status()
+        );
+        let cookie = response
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .expect("dim_web cookie")
+            .to_str()
+            .expect("cookie header")
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .to_owned();
+
+        let mut request = format!("ws://{address}/ws")
+            .into_client_request()
+            .expect("ws request");
+        request
+            .headers_mut()
+            .insert("Origin", origin_url.parse().expect("origin header"));
+        request
+            .headers_mut()
+            .insert("Cookie", cookie.parse().expect("cookie header"));
+        let (ws, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("web ws connect");
+        Self::handshake(Transport::Ws(Box::new(ws))).await
+    }
+
+    async fn handshake(transport: Transport) -> Self {
+        let mut client = Self {
+            transport,
+            next_id: 0,
+            notices: Vec::new(),
+            features: Vec::new(),
+        };
+        let hello = client
+            .rpc(
+                "hello",
+                json!({
+                    "protocolVersion": 4,
+                    "clientKind": "cli",
+                    "clientName": "external-agent-test"
+                }),
+            )
+            .await;
+        assert!(hello.get("result").is_some(), "hello failed: {hello}");
+        client.features = hello["result"]["features"]
+            .as_array()
+            .expect("hello features")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        client
+    }
+
+    async fn send_frame(&mut self, payload: &Value) {
+        match &mut self.transport {
+            Transport::Ws(ws) => {
+                ws.send(Message::Text(payload.to_string().into()))
+                    .await
+                    .expect("ws send");
+            }
+            Transport::Local(reader) => {
+                let mut frame = serde_json::to_vec(payload).expect("json frame");
+                frame.push(b'\n');
+                reader
+                    .get_mut()
+                    .write_all(&frame)
+                    .await
+                    .expect("local send");
+            }
+        }
+    }
+
+    async fn read_frame(&mut self, timeout: Duration) -> Value {
+        match &mut self.transport {
+            Transport::Ws(ws) => loop {
+                let msg = tokio::time::timeout(timeout, ws.next())
+                    .await
+                    .expect("ws frame timeout")
+                    .expect("ws open")
+                    .expect("ws frame");
+                let Message::Text(text) = msg else {
+                    continue;
+                };
+                return serde_json::from_str(&text).expect("json frame");
+            },
+            Transport::Local(reader) => {
+                let mut line = String::new();
+                let n = tokio::time::timeout(timeout, reader.read_line(&mut line))
+                    .await
+                    .expect("local frame timeout")
+                    .expect("local read");
+                assert_ne!(n, 0, "local stream closed unexpectedly");
+                serde_json::from_str(&line).expect("json frame")
+            }
+        }
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.send_frame(&payload).await;
+        loop {
+            let frame = self.read_frame(Duration::from_secs(15)).await;
+            if frame.get("id").and_then(Value::as_u64) == Some(id) {
+                return frame;
+            }
+            self.notices.push(frame);
+        }
+    }
+
+    async fn rpc_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Option<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        self.send_frame(&payload).await;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let frame: Value = match &mut self.transport {
+                Transport::Ws(ws) => match tokio::time::timeout(remaining, ws.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        serde_json::from_str(&text).expect("json frame")
+                    }
+                    Ok(Some(Ok(_))) => continue,
+                    Err(_) => return None,
+                    other => panic!("unexpected ws state: {other:?}"),
+                },
+                Transport::Local(reader) => {
+                    let mut line = String::new();
+                    match tokio::time::timeout(remaining, reader.read_line(&mut line)).await {
+                        Ok(Ok(n)) if n > 0 => serde_json::from_str(&line).expect("json frame"),
+                        Err(_) => return None,
+                        other => panic!("unexpected local state: {other:?}"),
+                    }
+                }
+            };
+            if frame.get("id").and_then(Value::as_u64) == Some(id) {
+                return Some(frame);
+            }
+            self.notices.push(frame);
+        }
+    }
+
+    async fn next_notice<F>(&mut self, mut predicate: F) -> Value
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        if let Some(pos) = self.notices.iter().position(&mut predicate) {
+            return self.notices.remove(pos);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for notice; buffered notices: {:?}",
+                self.notices
+            );
+            let frame = self.read_frame(remaining).await;
+            if predicate(&frame) {
+                return frame;
+            }
+            self.notices.push(frame);
+        }
+    }
+}
+
+fn assert_ok(reply: &Value) {
+    assert!(
+        reply.get("result").is_some(),
+        "expected ok reply, got: {reply}"
+    );
+}
+
+fn app_error(reply: &Value) -> &str {
+    reply["error"]["data"]["appError"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected appError in reply: {reply}"))
+}
+
+#[derive(Clone)]
+enum MockTurnBehavior {
+    StreamAndCommit {
+        resume_token: Option<String>,
+        oversized_progress: bool,
+    },
+    RecordChoiceWithTool {
+        call_id: String,
+        choice: String,
+        tool_output: String,
+        summary_text: String,
+        resume_token: Option<String>,
+    },
+    SimpleText {
+        text: String,
+        resume_token: Option<String>,
+    },
+    RequestApproval,
+    RequestQuestion,
+    DelayedCleanupOnApprovalCancel {
+        cleanup_started: Arc<Notify>,
+        release_cleanup: Arc<Notify>,
+        approval_unblocked: Arc<AtomicBool>,
+        cleaned_up: Arc<AtomicBool>,
+    },
+    DelayedCleanupOnQuestionCancel {
+        cleanup_started: Arc<Notify>,
+        release_cleanup: Arc<Notify>,
+        question_unblocked: Arc<AtomicBool>,
+        cleaned_up: Arc<AtomicBool>,
+    },
+    HoldOnApproval {
+        approval_sent: Arc<Notify>,
+    },
+    HoldTurnOpen {
+        turn_started: Arc<Notify>,
+        release_turn: Arc<Notify>,
+    },
+    ReturnEarlyWithOutstandingApproval {
+        allow_return: Arc<Notify>,
+        prompt_done: Arc<Notify>,
+        prompt_error_code: Arc<Mutex<Option<String>>>,
+    },
+    ReturnEarlyWithOutstandingQuestion {
+        allow_return: Arc<Notify>,
+        prompt_done: Arc<Notify>,
+        prompt_error_code: Arc<Mutex<Option<String>>>,
+    },
+}
+
+#[derive(Clone, Default)]
+enum MockCloseBehavior {
+    #[default]
+    Ack,
+    Fail {
+        message: String,
+    },
+    HoldUntilReleased {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        acknowledged: Arc<AtomicBool>,
+    },
+}
+
+struct DescribeHold {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+struct MockDriverState {
+    describe: DescribeReply,
+    describe_hold: Mutex<Option<DescribeHold>>,
+    behavior: Mutex<MockTurnBehavior>,
+    close_behavior: Mutex<MockCloseBehavior>,
+    recorded_turns: Mutex<Vec<TurnRunRequest>>,
+    recorded_raw_turns: Mutex<Vec<Value>>,
+    recorded_closes: Mutex<Vec<String>>,
+    last_approval: Mutex<Option<RequestApprovalReply>>,
+    last_question: Mutex<Option<RequestQuestionReply>>,
+    config_revision: Mutex<u64>,
+    config_entries: Mutex<BTreeMap<String, ConfigEntry>>,
+    probe_calls: AtomicUsize,
+    config_list_calls: AtomicUsize,
+    config_patch_calls: AtomicUsize,
+    tool_executions: AtomicUsize,
+}
+
+impl MockDriverState {
+    fn new(driver_id: &str, behavior: MockTurnBehavior) -> Arc<Self> {
+        Self::with_options(driver_id, "Mock External Agent", true, behavior)
+    }
+
+    fn with_options(
+        driver_id: &str,
+        display_name: &str,
+        prior_history: bool,
+        behavior: MockTurnBehavior,
+    ) -> Arc<Self> {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "srv-1".into(),
+            ConfigEntry {
+                id: "srv-1".into(),
+                name: "docs".into(),
+                scope: ConfigScope::User,
+                enabled: true,
+                editable: true,
+                summary: "Documentation MCP".into(),
+                redacted_fields: vec!["token".into()],
+            },
+        );
+        Arc::new(Self {
+            describe: DescribeReply {
+                driver_id: driver_id.to_owned(),
+                display_name: display_name.to_owned(),
+                description: "Mock pluggable runtime for tests".into(),
+                protocol_version: PROTOCOL_VERSION,
+                config_domains: vec!["mcp".into(), "skills".into()],
+                multi_root_cwd: true,
+                subagents: true,
+                prior_history,
+            },
+            describe_hold: Mutex::new(None),
+            behavior: Mutex::new(behavior),
+            close_behavior: Mutex::new(MockCloseBehavior::Ack),
+            recorded_turns: Mutex::new(Vec::new()),
+            recorded_raw_turns: Mutex::new(Vec::new()),
+            recorded_closes: Mutex::new(Vec::new()),
+            last_approval: Mutex::new(None),
+            last_question: Mutex::new(None),
+            config_revision: Mutex::new(1),
+            config_entries: Mutex::new(entries),
+            probe_calls: AtomicUsize::new(0),
+            config_list_calls: AtomicUsize::new(0),
+            config_patch_calls: AtomicUsize::new(0),
+            tool_executions: AtomicUsize::new(0),
+        })
+    }
+
+    fn set_behavior(&self, behavior: MockTurnBehavior) {
+        *self.behavior.lock().unwrap() = behavior;
+    }
+
+    fn set_close_behavior(&self, close_behavior: MockCloseBehavior) {
+        *self.close_behavior.lock().unwrap() = close_behavior;
+    }
+
+    fn hold_describe(&self, started: Arc<Notify>, release: Arc<Notify>) {
+        *self.describe_hold.lock().unwrap() = Some(DescribeHold { started, release });
+    }
+}
+
+struct MockExternalAgentService {
+    ctx: Ctx,
+    state: Arc<MockDriverState>,
+}
+
+fn bridge_err(error: ExternalAgentError) -> rutis_bridge::session::Error {
+    let data = serde_json::to_value(&error).ok();
+    rutis_bridge::exports::failure("ExternalAgentError", error.code(), error.to_string(), data)
+}
+
+fn decode_single_arg<T: serde::de::DeserializeOwned>(
+    args: BridgeValue,
+) -> Result<T, rutis_bridge::session::Error> {
+    let items = args.list()?;
+    if items.len() != 1 {
+        return Err(bridge_err(ExternalAgentError::InvalidInput {
+            message: format!("expected 1 argument, got {}", items.len()),
+        }));
+    }
+    let json = items.into_iter().next().unwrap().json()?;
+    serde_json::from_value(json).map_err(|error| {
+        bridge_err(ExternalAgentError::InvalidInput {
+            message: error.to_string(),
+        })
+    })
+}
+
+fn decode_turn_run_args(
+    args: BridgeValue,
+) -> Result<(Value, TurnRunRequest, Option<BridgeRef>), rutis_bridge::session::Error> {
+    let mut items = args.list()?;
+    if items.is_empty() || items.len() > 2 {
+        return Err(bridge_err(ExternalAgentError::InvalidInput {
+            message: format!("expected 1 or 2 arguments, got {}", items.len()),
+        }));
+    }
+    let cancel_ref = if items.len() == 2 {
+        Some(items.pop().unwrap().reference()?)
+    } else {
+        None
+    };
+    let raw = items.remove(0).json()?;
+    let decoded: TurnRunRequest = serde_json::from_value(raw.clone()).map_err(|error| {
+        bridge_err(ExternalAgentError::InvalidInput {
+            message: error.to_string(),
+        })
+    })?;
+    Ok((raw, decoded, cancel_ref))
+}
+
+async fn wait_for_cancel(cancel_ref: Option<BridgeRef>) {
+    let Some(reference) = cancel_ref else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if let Ok(reply) = reference.call(BridgeValue::List(Vec::new())) {
+        let _ = settle(reply).await;
+    }
+}
+
+impl HostDispatch for MockExternalAgentService {
+    fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
+        let state = self.state.clone();
+        let ctx = self.ctx.clone();
+        match method {
+            "describe" => {
+                let _: DescribeRequest = decode_single_arg(args)?;
+                let value = serde_json::to_value(&state.describe).unwrap();
+                let hold = state.describe_hold.lock().unwrap().take();
+                Ok(BridgeValue::future(async move {
+                    if let Some(hold) = hold {
+                        hold.started.notify_waiters();
+                        hold.release.notified().await;
+                    }
+                    Ok(value.into())
+                }))
+            }
+            "probe" => {
+                let _: ProbeRequest = decode_single_arg(args)?;
+                state.probe_calls.fetch_add(1, Ordering::SeqCst);
+                let reply = ProbeReply {
+                    availability: AvailabilityState::Ready,
+                    cli_version: Some("1.2.3".into()),
+                    detail: None,
+                    models: vec![ExternalModelEntry {
+                        model_id: "mock-v1".into(),
+                        display_name: "Mock V1".into(),
+                        reasoning_efforts: vec!["low".into(), "high".into()],
+                        context_window: Some(128_000),
+                    }],
+                    default_model_id: Some("mock-v1".into()),
+                };
+                let value = serde_json::to_value(&reply).unwrap();
+                Ok(BridgeValue::future(async move { Ok(value.into()) }))
+            }
+            "configList" => {
+                let req: ConfigListRequest = decode_single_arg(args)?;
+                state.config_list_calls.fetch_add(1, Ordering::SeqCst);
+                let rev = format!("rev-{}", *state.config_revision.lock().unwrap());
+                let entries = if req.domain == "mcp" {
+                    state
+                        .config_entries
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let value = serde_json::to_value(ConfigListReply {
+                    revision: rev,
+                    entries,
+                })
+                .unwrap();
+                Ok(BridgeValue::future(async move { Ok(value.into()) }))
+            }
+            "configPatch" => {
+                let req: ConfigPatchRequest = decode_single_arg(args)?;
+                state.config_patch_calls.fetch_add(1, Ordering::SeqCst);
+                let mut rev = state.config_revision.lock().unwrap();
+                let current = format!("rev-{}", *rev);
+                if let Some(expected) = &req.expected_revision
+                    && expected != &current
+                {
+                    return Err(bridge_err(ExternalAgentError::RevisionConflict {
+                        message: format!("expected {expected}, current is {current}"),
+                    }));
+                }
+                if let Some(entry) = state.config_entries.lock().unwrap().get_mut(&req.entry_id)
+                    && let Some(enabled) = req.patch.get("enabled").and_then(Value::as_bool)
+                {
+                    entry.enabled = enabled;
+                }
+                *rev += 1;
+                let next = format!("rev-{}", *rev);
+                let value = serde_json::to_value(ConfigPatchReply { revision: next }).unwrap();
+                Ok(BridgeValue::future(async move { Ok(value.into()) }))
+            }
+            "sessionClose" => {
+                let req: SessionCloseRequest = decode_single_arg(args)?;
+                state.recorded_closes.lock().unwrap().push(req.session_id);
+                let close_behavior = state.close_behavior.lock().unwrap().clone();
+                Ok(BridgeValue::future(async move {
+                    match close_behavior {
+                        MockCloseBehavior::Ack => {
+                            let value = serde_json::to_value(SessionCloseReply {}).unwrap();
+                            Ok(value.into())
+                        }
+                        MockCloseBehavior::Fail { message } => {
+                            Err(bridge_err(ExternalAgentError::ProcessFailed { message }))
+                        }
+                        MockCloseBehavior::HoldUntilReleased {
+                            started,
+                            release,
+                            acknowledged,
+                        } => {
+                            let released = release.notified();
+                            tokio::pin!(released);
+                            released.as_mut().enable();
+                            started.notify_waiters();
+                            released.await;
+                            acknowledged.store(true, Ordering::SeqCst);
+                            let value = serde_json::to_value(SessionCloseReply {}).unwrap();
+                            Ok(value.into())
+                        }
+                    }
+                }))
+            }
+            "turnRun" => {
+                let (raw, req, cancel_ref) = decode_turn_run_args(args)?;
+                state.recorded_raw_turns.lock().unwrap().push(raw);
+                state.recorded_turns.lock().unwrap().push(req.clone());
+                let behavior = state.behavior.lock().unwrap().clone();
+                Ok(BridgeValue::future(async move {
+                    let reply = run_mock_turn(ctx, state, req, behavior, cancel_ref).await?;
+                    let value = serde_json::to_value(&reply).unwrap();
+                    Ok(value.into())
+                }))
+            }
+            other => Err(bridge_err(ExternalAgentError::Unsupported {
+                message: format!("unknown method {other}"),
+            })),
+        }
+    }
+}
+
+async fn run_mock_turn(
+    ctx: Ctx,
+    state: Arc<MockDriverState>,
+    req: TurnRunRequest,
+    behavior: MockTurnBehavior,
+    cancel_ref: Option<BridgeRef>,
+) -> Result<TurnRunReply, rutis_bridge::session::Error> {
+    match behavior {
+        MockTurnBehavior::StreamAndCommit {
+            resume_token,
+            oversized_progress,
+        } => {
+            let _: EmitProgressReply = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "emitProgress",
+                (EmitProgressRequest {
+                    turn_id: req.turn_id.clone(),
+                    kind: ProgressKind::Thinking,
+                    part_id: "think-1".into(),
+                    call_id: None,
+                    delta: "analyzing...".into(),
+                },),
+            )
+            .await?;
+            let _: EmitProgressReply = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "emitProgress",
+                (EmitProgressRequest {
+                    turn_id: req.turn_id.clone(),
+                    kind: ProgressKind::Text,
+                    part_id: "text-1".into(),
+                    call_id: None,
+                    delta: if oversized_progress {
+                        "x".repeat(300 * 1024)
+                    } else {
+                        "working on it".into()
+                    },
+                },),
+            )
+            .await?;
+            let _: EmitProgressReply = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "emitProgress",
+                (EmitProgressRequest {
+                    turn_id: req.turn_id.clone(),
+                    kind: ProgressKind::ToolOutput,
+                    part_id: "tool-1".into(),
+                    call_id: Some("call-1".into()),
+                    delta: "file contents".into(),
+                },),
+            )
+            .await?;
+            let _: CommitBatchReply = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "commitBatch",
+                (CommitBatchRequest {
+                    turn_id: req.turn_id.clone(),
+                    events: vec![
+                        ExternalStepFact::Thinking {
+                            delta: "planned solution".into(),
+                        },
+                        ExternalStepFact::ToolUseStart {
+                            call_id: "call-1".into(),
+                            name: "read_file".into(),
+                        },
+                        ExternalStepFact::ToolCall {
+                            calls: vec![ToolCall {
+                                id: "call-1".into(),
+                                name: "read_file".into(),
+                                input: serde_json::Map::from_iter([(
+                                    "path".into(),
+                                    json!("README.md"),
+                                )]),
+                            }],
+                        },
+                        ExternalStepFact::ToolCompleted {
+                            call_id: "call-1".into(),
+                            result: ToolResult::text("readme content"),
+                        },
+                        ExternalStepFact::ToolResult {
+                            results: vec![ExternalToolCallResult {
+                                call_id: "call-1".into(),
+                                result: ToolResult::text("readme content"),
+                            }],
+                        },
+                        ExternalStepFact::Text {
+                            delta: "done implementing".into(),
+                        },
+                        ExternalStepFact::ModelUsage {
+                            usage: Usage {
+                                prompt_tokens: 42.0,
+                                completion_tokens: 18.0,
+                                total_tokens: 60.0,
+                                cache_read_tokens: None,
+                                cache_write_tokens: None,
+                                reasoning_tokens: None,
+                                cost: None,
+                                currency: None,
+                            },
+                        },
+                    ],
+                },),
+            )
+            .await?;
+            Ok(TurnRunReply {
+                outcome: TurnOutcome::Completed,
+                resume_token,
+            })
+        }
+        MockTurnBehavior::RecordChoiceWithTool {
+            call_id,
+            choice,
+            tool_output,
+            summary_text,
+            resume_token,
+        } => {
+            state.tool_executions.fetch_add(1, Ordering::SeqCst);
+            let _: CommitBatchReply = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "commitBatch",
+                (CommitBatchRequest {
+                    turn_id: req.turn_id.clone(),
+                    events: vec![
+                        ExternalStepFact::ToolUseStart {
+                            call_id: call_id.clone(),
+                            name: "lookup".into(),
+                        },
+                        ExternalStepFact::ToolCall {
+                            calls: vec![ToolCall {
+                                id: call_id.clone(),
+                                name: "lookup".into(),
+                                input: serde_json::Map::from_iter([(
+                                    "choice".into(),
+                                    json!(choice),
+                                )]),
+                            }],
+                        },
+                        ExternalStepFact::ToolCompleted {
+                            call_id: call_id.clone(),
+                            result: ToolResult::text(tool_output.clone()),
+                        },
+                        ExternalStepFact::ToolResult {
+                            results: vec![ExternalToolCallResult {
+                                call_id,
+                                result: ToolResult::text(tool_output),
+                            }],
+                        },
+                        ExternalStepFact::Text {
+                            delta: summary_text,
+                        },
+                    ],
+                },),
+            )
+            .await?;
+            Ok(TurnRunReply {
+                outcome: TurnOutcome::Completed,
+                resume_token,
+            })
+        }
+        MockTurnBehavior::SimpleText { text, resume_token } => {
+            let _: CommitBatchReply = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "commitBatch",
+                (CommitBatchRequest {
+                    turn_id: req.turn_id.clone(),
+                    events: vec![ExternalStepFact::Text { delta: text }],
+                },),
+            )
+            .await?;
+            Ok(TurnRunReply {
+                outcome: TurnOutcome::Completed,
+                resume_token,
+            })
+        }
+        MockTurnBehavior::RequestApproval => {
+            let reply: RequestApprovalReply = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "requestApproval",
+                (RequestApprovalRequest {
+                    turn_id: req.turn_id.clone(),
+                    call: ApprovalCallData {
+                        name: "shell".into(),
+                        input: serde_json::Map::from_iter([("command".into(), json!("echo hi"))]),
+                    },
+                    reason: "Run echo command".into(),
+                    env: Some("local".into()),
+                },),
+            )
+            .await?;
+            *state.last_approval.lock().unwrap() = Some(reply.clone());
+            let summary = match reply.decision {
+                ExternalApprovalDecision::Allow => "approved",
+                ExternalApprovalDecision::Deny => "denied",
+            };
+            let _: CommitBatchReply = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "commitBatch",
+                (CommitBatchRequest {
+                    turn_id: req.turn_id.clone(),
+                    events: vec![ExternalStepFact::Text {
+                        delta: format!("approval:{summary}"),
+                    }],
+                },),
+            )
+            .await?;
+            Ok(TurnRunReply {
+                outcome: TurnOutcome::Completed,
+                resume_token: None,
+            })
+        }
+        MockTurnBehavior::RequestQuestion => {
+            let reply: RequestQuestionReply = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "requestQuestion",
+                (RequestQuestionRequest {
+                    turn_id: req.turn_id.clone(),
+                    questions: vec![QuestionItem {
+                        id: Some("q1".into()),
+                        header: Some("Mode".into()),
+                        question: "Select mode".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Alpha".into(),
+                                description: Some("First mode".into()),
+                            },
+                            QuestionOption {
+                                label: "Beta".into(),
+                                description: Some("Second mode".into()),
+                            },
+                        ],
+                        multi_select: false,
+                        allow_custom: true,
+                    }],
+                },),
+            )
+            .await?;
+            *state.last_question.lock().unwrap() = Some(reply.clone());
+            let summary = if reply.declined {
+                "declined".to_owned()
+            } else {
+                reply
+                    .answers
+                    .as_ref()
+                    .and_then(|answers| answers.first())
+                    .map(|answer| answer.selected.join(","))
+                    .unwrap_or_default()
+            };
+            let _: CommitBatchReply = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "commitBatch",
+                (CommitBatchRequest {
+                    turn_id: req.turn_id.clone(),
+                    events: vec![ExternalStepFact::Text {
+                        delta: format!("question:{summary}"),
+                    }],
+                },),
+            )
+            .await?;
+            Ok(TurnRunReply {
+                outcome: TurnOutcome::Completed,
+                resume_token: None,
+            })
+        }
+        MockTurnBehavior::DelayedCleanupOnApprovalCancel {
+            cleanup_started,
+            release_cleanup,
+            approval_unblocked,
+            cleaned_up,
+        } => {
+            let approval_result: Result<RequestApprovalReply, _> = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "requestApproval",
+                (RequestApprovalRequest {
+                    turn_id: req.turn_id.clone(),
+                    call: ApprovalCallData {
+                        name: "shell".into(),
+                        input: serde_json::Map::from_iter([("command".into(), json!("sleep 60"))]),
+                    },
+                    reason: "Run long command".into(),
+                    env: Some("local".into()),
+                },),
+            )
+            .await;
+            assert!(
+                approval_result.is_err(),
+                "approval must unblock with cancellation"
+            );
+            assert_eq!(
+                ExternalAgentError::from_bridge(&approval_result.unwrap_err()).code(),
+                "turn_inactive"
+            );
+            approval_unblocked.store(true, Ordering::SeqCst);
+            wait_for_cancel(cancel_ref).await;
+            let release = release_cleanup.notified();
+            tokio::pin!(release);
+            release.as_mut().enable();
+            cleanup_started.notify_waiters();
+            release.await;
+            cleaned_up.store(true, Ordering::SeqCst);
+            Ok(TurnRunReply {
+                outcome: TurnOutcome::Cancelled,
+                resume_token: None,
+            })
+        }
+        MockTurnBehavior::DelayedCleanupOnQuestionCancel {
+            cleanup_started,
+            release_cleanup,
+            question_unblocked,
+            cleaned_up,
+        } => {
+            let question_result: Result<RequestQuestionReply, _> = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "requestQuestion",
+                (RequestQuestionRequest {
+                    turn_id: req.turn_id.clone(),
+                    questions: vec![QuestionItem {
+                        id: Some("q1".into()),
+                        header: Some("Confirm".into()),
+                        question: "Proceed?".into(),
+                        options: vec![
+                            QuestionOption {
+                                label: "Yes".into(),
+                                description: None,
+                            },
+                            QuestionOption {
+                                label: "No".into(),
+                                description: None,
+                            },
+                        ],
+                        multi_select: false,
+                        allow_custom: true,
+                    }],
+                },),
+            )
+            .await;
+            assert!(
+                question_result.is_err(),
+                "question must unblock with cancellation"
+            );
+            assert_eq!(
+                ExternalAgentError::from_bridge(&question_result.unwrap_err()).code(),
+                "turn_inactive"
+            );
+            question_unblocked.store(true, Ordering::SeqCst);
+            wait_for_cancel(cancel_ref).await;
+            let release = release_cleanup.notified();
+            tokio::pin!(release);
+            release.as_mut().enable();
+            cleanup_started.notify_waiters();
+            release.await;
+            cleaned_up.store(true, Ordering::SeqCst);
+            Ok(TurnRunReply {
+                outcome: TurnOutcome::Cancelled,
+                resume_token: None,
+            })
+        }
+        MockTurnBehavior::HoldOnApproval { approval_sent } => {
+            approval_sent.notify_waiters();
+            let _: Result<RequestApprovalReply, _> = call_service(
+                &ctx,
+                SERVICE_EXTERNAL_TURN_SINK,
+                "requestApproval",
+                (RequestApprovalRequest {
+                    turn_id: req.turn_id.clone(),
+                    call: ApprovalCallData {
+                        name: "shell".into(),
+                        input: serde_json::Map::new(),
+                    },
+                    reason: "Pending before unload".into(),
+                    env: None,
+                },),
+            )
+            .await;
+            Ok(TurnRunReply {
+                outcome: TurnOutcome::Cancelled,
+                resume_token: None,
+            })
+        }
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started,
+            release_turn,
+        } => {
+            turn_started.notify_waiters();
+            tokio::select! {
+                _ = release_turn.notified() => Ok(TurnRunReply {
+                    outcome: TurnOutcome::Completed,
+                    resume_token: None,
+                }),
+                _ = wait_for_cancel(cancel_ref) => Ok(TurnRunReply {
+                    outcome: TurnOutcome::Cancelled,
+                    resume_token: None,
+                }),
+            }
+        }
+        MockTurnBehavior::ReturnEarlyWithOutstandingApproval {
+            allow_return,
+            prompt_done,
+            prompt_error_code,
+        } => {
+            let allow = allow_return.notified();
+            tokio::pin!(allow);
+            allow.as_mut().enable();
+            let prompt_ctx = ctx.clone();
+            let prompt_turn_id = req.turn_id.clone();
+            tokio::spawn(async move {
+                let result: Result<RequestApprovalReply, _> = call_service(
+                    &prompt_ctx,
+                    SERVICE_EXTERNAL_TURN_SINK,
+                    "requestApproval",
+                    (RequestApprovalRequest {
+                        turn_id: prompt_turn_id,
+                        call: ApprovalCallData {
+                            name: "shell".into(),
+                            input: serde_json::Map::from_iter([("command".into(), json!("ls"))]),
+                        },
+                        reason: "Outstanding approval when driver returns".into(),
+                        env: Some("local".into()),
+                    },),
+                )
+                .await;
+                let code = result
+                    .err()
+                    .map(|err| ExternalAgentError::from_bridge(&err).code().to_owned());
+                *prompt_error_code.lock().unwrap() = code;
+                prompt_done.notify_waiters();
+            });
+            allow.await;
+            Ok(TurnRunReply {
+                outcome: TurnOutcome::Completed,
+                resume_token: None,
+            })
+        }
+        MockTurnBehavior::ReturnEarlyWithOutstandingQuestion {
+            allow_return,
+            prompt_done,
+            prompt_error_code,
+        } => {
+            let allow = allow_return.notified();
+            tokio::pin!(allow);
+            allow.as_mut().enable();
+            let prompt_ctx = ctx.clone();
+            let prompt_turn_id = req.turn_id.clone();
+            tokio::spawn(async move {
+                let result: Result<RequestQuestionReply, _> = call_service(
+                    &prompt_ctx,
+                    SERVICE_EXTERNAL_TURN_SINK,
+                    "requestQuestion",
+                    (RequestQuestionRequest {
+                        turn_id: prompt_turn_id,
+                        questions: vec![QuestionItem {
+                            id: Some("q-early".into()),
+                            header: Some("Early".into()),
+                            question: "Still pending?".into(),
+                            options: vec![
+                                QuestionOption {
+                                    label: "Yes".into(),
+                                    description: None,
+                                },
+                                QuestionOption {
+                                    label: "No".into(),
+                                    description: None,
+                                },
+                            ],
+                            multi_select: false,
+                            allow_custom: true,
+                        }],
+                    },),
+                )
+                .await;
+                let code = result
+                    .err()
+                    .map(|err| ExternalAgentError::from_bridge(&err).code().to_owned());
+                *prompt_error_code.lock().unwrap() = code;
+                prompt_done.notify_waiters();
+            });
+            allow.await;
+            Ok(TurnRunReply {
+                outcome: TurnOutcome::Completed,
+                resume_token: None,
+            })
+        }
+    }
+}
+
+struct MockExternalAgentPlugin {
+    service_name: String,
+    state: Arc<MockDriverState>,
+}
+
+impl DynPlugin for MockExternalAgentPlugin {
+    fn name(&self) -> &str {
+        "MockExternalAgentPlugin"
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![host_key(SERVICE_EXTERNAL_TURN_SINK).erase()]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        let service_name = self.service_name.clone();
+        let state = self.state.clone();
+        Box::pin(async move {
+            let service: Arc<dyn HostDispatch> = Arc::new(MockExternalAgentService {
+                ctx: ctx.clone(),
+                state,
+            });
+            ctx.provide_at(host_key(&service_name), service)?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+async fn start_server(with_questions: bool) -> (tempfile::TempDir, RunningServer) {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("set private fixture permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-agent-")
+        .tempdir()
+        .expect("temp dir");
+    let web_dir = dir.path().join("web-assets");
+    std::fs::create_dir_all(&web_dir).expect("create web assets dir");
+    std::fs::write(web_dir.join("index.html"), "<html></html>").expect("write index.html");
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    if with_questions {
+        dim_agent_questions::install(&mut builder);
+    }
+    let mut config = ServerConfig {
+        database_path: Some(dir.path().join("dimcode.sqlite")),
+        file_roots: vec![dir.path().to_path_buf()],
+        web_assets: Some(web_dir),
+        ..Default::default()
+    };
+    #[cfg(unix)]
+    {
+        config.unix_path = Some(dir.path().join("dim.sock"));
+    }
+    #[cfg(windows)]
+    {
+        config.pipe_name = Some(format!(r"\\.\pipe\dim-ext-agent-{}", uuid::Uuid::new_v4()));
+    }
+    let server = serve(builder, config).await.expect("server start");
+    (dir, server)
+}
+
+async fn wait_for_agent(client: &mut RpcClient, agent_id: &str, present: bool) -> Option<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = client.rpc("agent.list", json!({})).await;
+        assert_ok(&reply);
+        let found = reply["result"]
+            .as_array()
+            .expect("agents list")
+            .iter()
+            .find(|agent| agent["agentId"] == agent_id)
+            .cloned();
+        if found.is_some() == present {
+            return found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for agent {agent_id} present={present}; list={reply}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_agent_display_name(
+    client: &mut RpcClient,
+    agent_id: &str,
+    expected_name: &str,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = client.rpc("agent.list", json!({})).await;
+        assert_ok(&reply);
+        if let Some(found) = reply["result"]
+            .as_array()
+            .expect("agents list")
+            .iter()
+            .find(|agent| agent["agentId"] == agent_id && agent["name"] == expected_name)
+            .cloned()
+        {
+            return found;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for agent {agent_id} name={expected_name}; list={reply}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn create_attached_session(
+    client: &mut RpcClient,
+    cwd: &std::path::Path,
+    agent_id: Option<&str>,
+) -> String {
+    let mut params = json!({
+        "cwd": cwd.to_str().unwrap(),
+    });
+    if let Some(agent_id) = agent_id {
+        params["agentId"] = json!(agent_id);
+    }
+    let created = client.rpc("session.create", params).await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let attached = client
+        .rpc("session.attach", json!({ "sessionId": session_id }))
+        .await;
+    assert_ok(&attached);
+    session_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_management_access_and_unload_isolation() {
+    let (_dir, server) = start_server(false).await;
+    let mut local = RpcClient::connect_local(&server).await;
+    let mut bare_ws = RpcClient::connect_bare_ws(&server).await;
+    let mut web_ws = RpcClient::connect_web(&mut local).await;
+
+    assert!(
+        local
+            .features
+            .iter()
+            .any(|feature| feature == FEATURE_AGENT_DRIVERS_V1),
+        "hello must advertise {FEATURE_AGENT_DRIVERS_V1}"
+    );
+
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::StreamAndCommit {
+            resume_token: None,
+            oversized_progress: false,
+        },
+    );
+    let plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+
+    let discovered = wait_for_agent(&mut local, "external:mock", true)
+        .await
+        .expect("external:mock discovered");
+    assert_eq!(discovered["name"], "Mock External Agent");
+    assert_eq!(discovered["driver"]["driverId"], "mock");
+    assert_eq!(discovered["driver"]["protocolVersion"], 1);
+    assert_eq!(
+        discovered["driver"]["configDomains"],
+        json!(["mcp", "skills"])
+    );
+    assert_eq!(discovered["driver"]["multiRootCwd"], true);
+    assert_eq!(discovered["driver"]["subagents"], true);
+    assert_eq!(discovered["driver"]["priorHistory"], true);
+
+    let bare_probe = bare_ws
+        .rpc("agent.driver.probe", json!({ "agentId": "external:mock" }))
+        .await;
+    assert_eq!(app_error(&bare_probe), "local_transport_required");
+
+    let bare_list = bare_ws
+        .rpc(
+            "agent.driver.config.list",
+            json!({ "agentId": "external:mock", "domain": "mcp" }),
+        )
+        .await;
+    assert_eq!(app_error(&bare_list), "local_transport_required");
+
+    let bare_patch = bare_ws
+        .rpc(
+            "agent.driver.config.patch",
+            json!({
+                "agentId": "external:mock",
+                "domain": "mcp",
+                "scope": "user",
+                "entryId": "srv-1",
+                "patch": { "enabled": false },
+                "expectedRevision": "rev-1"
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&bare_patch), "local_transport_required");
+
+    let web_probe = web_ws
+        .rpc("agent.driver.probe", json!({ "agentId": "external:mock" }))
+        .await;
+    assert_eq!(app_error(&web_probe), "unknown_method");
+
+    let web_list = web_ws
+        .rpc(
+            "agent.driver.config.list",
+            json!({ "agentId": "external:mock", "domain": "mcp" }),
+        )
+        .await;
+    assert_eq!(app_error(&web_list), "unknown_method");
+
+    let web_patch = web_ws
+        .rpc(
+            "agent.driver.config.patch",
+            json!({
+                "agentId": "external:mock",
+                "domain": "mcp",
+                "scope": "user",
+                "entryId": "srv-1",
+                "patch": { "enabled": false },
+                "expectedRevision": "rev-1"
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&web_patch), "unknown_method");
+
+    assert_eq!(
+        state.probe_calls.load(Ordering::SeqCst),
+        0,
+        "unapproved transports must reject probe before plugin dispatch"
+    );
+    assert_eq!(
+        state.config_list_calls.load(Ordering::SeqCst),
+        0,
+        "unapproved transports must reject config.list before plugin dispatch"
+    );
+    assert_eq!(
+        state.config_patch_calls.load(Ordering::SeqCst),
+        0,
+        "unapproved transports must reject config.patch before plugin dispatch"
+    );
+
+    let probe = local
+        .rpc("agent.driver.probe", json!({ "agentId": "external:mock" }))
+        .await;
+    assert_ok(&probe);
+    assert_eq!(probe["result"]["availability"], "ready");
+    assert_eq!(probe["result"]["cliVersion"], "1.2.3");
+    assert_eq!(probe["result"]["defaultModelId"], "mock-v1");
+    assert_eq!(probe["result"]["models"][0]["modelId"], "mock-v1");
+    assert_eq!(state.probe_calls.load(Ordering::SeqCst), 1);
+
+    let list_mcp = local
+        .rpc(
+            "agent.driver.config.list",
+            json!({ "agentId": "external:mock", "domain": "mcp" }),
+        )
+        .await;
+    assert_ok(&list_mcp);
+    assert_eq!(list_mcp["result"]["revision"], "rev-1");
+    assert_eq!(list_mcp["result"]["entries"][0]["id"], "srv-1");
+    assert_eq!(list_mcp["result"]["entries"][0]["enabled"], true);
+
+    let unsupported = local
+        .rpc(
+            "agent.driver.config.list",
+            json!({ "agentId": "external:mock", "domain": "unsupported-domain" }),
+        )
+        .await;
+    assert_eq!(app_error(&unsupported), "unsupported");
+
+    let conflict = local
+        .rpc(
+            "agent.driver.config.patch",
+            json!({
+                "agentId": "external:mock",
+                "domain": "mcp",
+                "scope": "user",
+                "entryId": "srv-1",
+                "patch": { "enabled": false },
+                "expectedRevision": "rev-999"
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&conflict), "revision_conflict");
+
+    let patched = local
+        .rpc(
+            "agent.driver.config.patch",
+            json!({
+                "agentId": "external:mock",
+                "domain": "mcp",
+                "scope": "user",
+                "entryId": "srv-1",
+                "patch": { "enabled": false },
+                "expectedRevision": "rev-1"
+            }),
+        )
+        .await;
+    assert_ok(&patched);
+    assert_eq!(patched["result"]["revision"], "rev-2");
+
+    let list_after = local
+        .rpc(
+            "agent.driver.config.list",
+            json!({ "agentId": "external:mock", "domain": "mcp" }),
+        )
+        .await;
+    assert_ok(&list_after);
+    assert_eq!(list_after["result"]["entries"][0]["enabled"], false);
+
+    let close_managed = local
+        .rpc("agent.close", json!({ "agentId": "external:mock" }))
+        .await;
+    assert_eq!(app_error(&close_managed), "agent_driver_managed");
+
+    plugin.dispose().await.expect("dispose mock plugin");
+    wait_for_agent(&mut local, "external:mock", false).await;
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_run_streams_progress_commits_facts_persists_and_clears_resume_and_closes_session() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::StreamAndCommit {
+            resume_token: Some("tok-turn-1".into()),
+            oversized_progress: true,
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let session_id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": ROOT_BRANCH_ID,
+                "text": "first prompt"
+            }),
+        )
+        .await;
+    assert_ok(&submitted);
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    let progress_notices: Vec<&Value> = client
+        .notices
+        .iter()
+        .filter(|notice| notice["method"] == "session.model.progress")
+        .collect();
+    assert!(
+        !progress_notices.is_empty(),
+        "expected session.model.progress notifications; got {:?}",
+        client.notices
+    );
+    for notice in &progress_notices {
+        if let Some(text) = notice["params"]["text"].as_str() {
+            assert!(
+                text.len() <= 256 * 1024,
+                "progress buffer must stay bounded, got {} bytes",
+                text.len()
+            );
+        }
+    }
+
+    let history = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&history);
+    let events = history["result"]["events"].as_array().unwrap();
+    let kinds: Vec<String> = events
+        .iter()
+        .map(|ev| {
+            format!(
+                "{}/{}",
+                ev["type"].as_str().unwrap(),
+                ev["name"].as_str().unwrap()
+            )
+        })
+        .collect();
+    for expected in [
+        "turn/start",
+        "step/model-start",
+        "step/thinking",
+        "step/tool-use-start",
+        "step/tool-use",
+        "step/tool-call",
+        "step/tool-completed",
+        "step/tool-result",
+        "step/text",
+        "model/usage",
+        "step/model-output-end",
+        "turn/end",
+    ] {
+        assert!(
+            kinds.iter().any(|kind| kind == expected),
+            "missing {expected} in history kinds: {kinds:?}"
+        );
+    }
+    let tool_call_id = events
+        .iter()
+        .find(|ev| ev["type"] == "step" && ev["name"] == "tool-call")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let tool_completed = events
+        .iter()
+        .find(|ev| ev["type"] == "step" && ev["name"] == "tool-completed")
+        .unwrap();
+    let tool_result = events
+        .iter()
+        .find(|ev| ev["type"] == "step" && ev["name"] == "tool-result")
+        .unwrap();
+    assert_eq!(tool_completed["data"]["call_event_id"], tool_call_id);
+    assert_eq!(tool_result["data"]["call_event_id"], tool_call_id);
+
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "clearing resume token".into(),
+        resume_token: None,
+    });
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "second prompt"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "third prompt"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    let turns = state.recorded_turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 3);
+    assert_eq!(turns[0].session_id, turns[1].session_id);
+    assert_eq!(turns[1].session_id, turns[2].session_id);
+    assert_eq!(turns[0].resume_token, None);
+    assert_eq!(turns[1].resume_token.as_deref(), Some("tok-turn-1"));
+    assert_eq!(
+        turns[2].resume_token, None,
+        "returning resume_token = None on turn 2 must clear persisted token for turn 3"
+    );
+    assert!(
+        !turns[0].execution.cwd.starts_with(r"\\?\"),
+        "cwd must never carry Windows verbatim prefix: {}",
+        turns[0].execution.cwd
+    );
+
+    let closed_ext_session = turns[0].session_id.clone();
+    assert_ok(
+        &client
+            .rpc("session.close", json!({ "sessionId": session_id }))
+            .await,
+    );
+    let closes = state.recorded_closes.lock().unwrap().clone();
+    assert!(
+        closes.contains(&closed_ext_session),
+        "expected sessionClose for {closed_ext_session}; got {closes:?}"
+    );
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_session_close_awaits_acknowledgement_and_surfaces_failures() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::SimpleText {
+            text: "ready to close".into(),
+            resume_token: None,
+        },
+    );
+    let plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let slow_session =
+        create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": slow_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "turn before slow close"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": slow_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let slow_ext_id = state.recorded_turns.lock().unwrap()[0].session_id.clone();
+
+    let slow_started = Arc::new(Notify::new());
+    let slow_release = Arc::new(Notify::new());
+    let slow_acked = Arc::new(AtomicBool::new(false));
+    state.set_close_behavior(MockCloseBehavior::HoldUntilReleased {
+        started: slow_started.clone(),
+        release: slow_release.clone(),
+        acknowledged: slow_acked.clone(),
+    });
+    let slow_started_wait = slow_started.notified();
+    tokio::pin!(slow_started_wait);
+    slow_started_wait.as_mut().enable();
+
+    let mut slow_closer = RpcClient::connect_local(&server).await;
+    let slow_session_arg = slow_session.clone();
+    let slow_close_task = tokio::spawn(async move {
+        slow_closer
+            .rpc("session.close", json!({ "sessionId": slow_session_arg }))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), slow_started_wait)
+        .await
+        .expect("driver received sessionClose for slow session");
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(
+        !slow_close_task.is_finished(),
+        "session.close must not report completion while driver sessionClose is still pending beyond 2s"
+    );
+    assert!(!slow_acked.load(Ordering::SeqCst));
+
+    slow_release.notify_waiters();
+    let slow_reply = tokio::time::timeout(Duration::from_secs(5), slow_close_task)
+        .await
+        .expect("session.close finished after driver acknowledged")
+        .expect("slow close task join");
+    assert_ok(&slow_reply);
+    assert!(slow_acked.load(Ordering::SeqCst));
+    assert_eq!(
+        state
+            .recorded_closes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| *id == &slow_ext_id)
+            .count(),
+        1
+    );
+
+    let fail_session =
+        create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": fail_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "turn before failing close"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": fail_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let fail_ext_id = state.recorded_turns.lock().unwrap()[1].session_id.clone();
+
+    state.set_close_behavior(MockCloseBehavior::Fail {
+        message: "driver failed to clean up session".into(),
+    });
+    let fail_reply = client
+        .rpc("session.close", json!({ "sessionId": fail_session }))
+        .await;
+    assert!(
+        fail_reply.get("error").is_some() && fail_reply.get("result").is_none(),
+        "session.close must return an error when driver sessionClose fails: {fail_reply}"
+    );
+    assert_eq!(
+        state
+            .recorded_closes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| *id == &fail_ext_id)
+            .count(),
+        1
+    );
+
+    let disconnect_session =
+        create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": disconnect_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "turn before disconnect during close"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": disconnect_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    let dc_started = Arc::new(Notify::new());
+    let dc_release = Arc::new(Notify::new());
+    let dc_acked = Arc::new(AtomicBool::new(false));
+    state.set_close_behavior(MockCloseBehavior::HoldUntilReleased {
+        started: dc_started.clone(),
+        release: dc_release.clone(),
+        acknowledged: dc_acked.clone(),
+    });
+    let dc_started_wait = dc_started.notified();
+    tokio::pin!(dc_started_wait);
+    dc_started_wait.as_mut().enable();
+
+    let mut dc_closer = RpcClient::connect_local(&server).await;
+    let dc_session_arg = disconnect_session.clone();
+    let dc_close_task = tokio::spawn(async move {
+        dc_closer
+            .rpc("session.close", json!({ "sessionId": dc_session_arg }))
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), dc_started_wait)
+        .await
+        .expect("driver received sessionClose before disconnect");
+    plugin
+        .dispose()
+        .await
+        .expect("simulate driver disconnect during sessionClose");
+
+    let dc_reply = tokio::time::timeout(Duration::from_secs(5), dc_close_task)
+        .await
+        .expect("session.close settled on driver disconnect")
+        .expect("disconnect close task join");
+    assert!(
+        dc_reply.get("error").is_some() && dc_reply.get("result").is_none(),
+        "session.close must return an error if driver disconnects before ack: {dc_reply}"
+    );
+    assert!(!dc_acked.load(Ordering::SeqCst));
+
+    dc_release.notify_waiters();
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_approval_allow_and_deny_round_trip() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let state = MockDriverState::new("mock", MockTurnBehavior::RequestApproval);
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let session_id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "run shell"
+                }),
+            )
+            .await,
+    );
+
+    let approval_event = client
+        .next_notice(|notice| notice["method"] == "approval.request")
+        .await;
+    let approval_id = approval_event["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(approval_event["params"]["reason"], "Run echo command");
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "requestId": approval_id,
+                    "decision": "allow"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    assert_eq!(
+        state
+            .last_approval
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .decision,
+        ExternalApprovalDecision::Allow
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "run shell denied"
+                }),
+            )
+            .await,
+    );
+    let approval_event = client
+        .next_notice(|notice| notice["method"] == "approval.request")
+        .await;
+    let approval_id = approval_event["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "requestId": approval_id,
+                    "decision": "deny"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let denied = state.last_approval.lock().unwrap().clone().unwrap();
+    assert_eq!(denied.decision, ExternalApprovalDecision::Deny);
+    assert!(denied.reason.is_some());
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_question_answer_and_decline_round_trip() {
+    let (dir, server) = start_server(true).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let state = MockDriverState::new("mock", MockTurnBehavior::RequestQuestion);
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let session_id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "ask me"
+                }),
+            )
+            .await,
+    );
+    let asked = client
+        .next_notice(|notice| {
+            notice["method"] == "session.event"
+                && notice["params"]["event"]["type"] == "step"
+                && notice["params"]["event"]["name"] == "tool-call"
+                && notice["params"]["event"]["data"]["calls"][0]["name"] == "ask_user"
+        })
+        .await;
+    let request_id = asked["params"]["event"]["data"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let call_id = asked["params"]["event"]["data"]["calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let pending = client
+        .rpc(
+            "session.question.pending",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&pending);
+    assert_eq!(pending["result"]["batches"].as_array().unwrap().len(), 1);
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.question.respond",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "requestId": request_id,
+                    "callId": call_id,
+                    "answers": [{ "questionId": "q1", "selected": ["Beta"] }]
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let answered = state.last_question.lock().unwrap().clone().unwrap();
+    assert!(!answered.declined);
+    assert_eq!(answered.answers.unwrap()[0].selected, vec!["Beta"]);
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "ask me again"
+                }),
+            )
+            .await,
+    );
+    let asked = client
+        .next_notice(|notice| {
+            notice["method"] == "session.event"
+                && notice["params"]["event"]["type"] == "step"
+                && notice["params"]["event"]["name"] == "tool-call"
+                && notice["params"]["event"]["data"]["calls"][0]["name"] == "ask_user"
+        })
+        .await;
+    let request_id = asked["params"]["event"]["data"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let call_id = asked["params"]["event"]["data"]["calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.question.respond",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "requestId": request_id,
+                    "callId": call_id,
+                    "declined": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let declined = state.last_question.lock().unwrap().clone().unwrap();
+    assert!(declined.declined);
+    assert!(declined.answers.is_none());
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancellation_unblocks_promptly_waits_for_driver_cleanup_and_allows_next_turn() {
+    let (dir, server) = start_server(true).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let mut observer = RpcClient::connect_local(&server).await;
+
+    let cleanup_started = Arc::new(Notify::new());
+    let release_cleanup = Arc::new(Notify::new());
+    let approval_unblocked = Arc::new(AtomicBool::new(false));
+    let cleaned_up = Arc::new(AtomicBool::new(false));
+
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::DelayedCleanupOnApprovalCancel {
+            cleanup_started: cleanup_started.clone(),
+            release_cleanup: release_cleanup.clone(),
+            approval_unblocked: approval_unblocked.clone(),
+            cleaned_up: cleaned_up.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let session_id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+
+    let cleanup_notified = cleanup_started.notified();
+    tokio::pin!(cleanup_notified);
+    cleanup_notified.as_mut().enable();
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "task awaiting approval"
+                }),
+            )
+            .await,
+    );
+    let _approval_req = client
+        .next_notice(|notice| notice["method"] == "approval.request")
+        .await;
+
+    let mut stopper = RpcClient::connect_local(&server).await;
+    let stop_session = session_id.clone();
+    let stop_task = tokio::spawn(async move {
+        let reply = stopper
+            .rpc(
+                "session.stop",
+                json!({ "sessionId": stop_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await;
+        (stopper, reply)
+    });
+
+    let approval_cancelled = client
+        .next_notice(|notice| notice["method"] == "approval.cancelled")
+        .await;
+    assert_eq!(approval_cancelled["method"], "approval.cancelled");
+    tokio::time::timeout(Duration::from_secs(5), cleanup_notified)
+        .await
+        .expect("driver entered cleanup promptly after cancel");
+    assert!(approval_unblocked.load(Ordering::SeqCst));
+    assert!(!cleaned_up.load(Ordering::SeqCst));
+    assert!(
+        !stop_task.is_finished(),
+        "session.stop must not settle before driver cleanup completes"
+    );
+
+    let cancelled_turn_id = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
+    let late_during_cleanup: Result<CommitBatchReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: cancelled_turn_id.clone(),
+            events: vec![ExternalStepFact::Text {
+                delta: "late during cleanup".into(),
+            }],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&late_during_cleanup.unwrap_err()).code(),
+        "turn_inactive"
+    );
+
+    let early_idle = observer
+        .rpc_timeout(
+            "session.idle",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            Duration::from_millis(150),
+        )
+        .await;
+    assert!(
+        early_idle.is_none(),
+        "session.idle must NOT settle before driver cleanup finishes: {early_idle:?}"
+    );
+
+    let early_history = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&early_history);
+    let early_turn_ends = early_history["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev["type"] == "turn" && ev["name"] == "end")
+        .count();
+    assert_eq!(
+        early_turn_ends, 0,
+        "cancelled turn/end must NOT be published before cleanup finishes"
+    );
+
+    release_cleanup.notify_waiters();
+    let (mut stopper, stop_reply) = stop_task.await.expect("stop task join");
+    assert_ok(&stop_reply);
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    assert!(cleaned_up.load(Ordering::SeqCst));
+
+    let history = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&history);
+    let turn_ends: Vec<&Value> = history["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev["type"] == "turn" && ev["name"] == "end")
+        .collect();
+    assert_eq!(turn_ends.len(), 1, "must publish exactly one turn/end");
+    assert_eq!(turn_ends[0]["data"]["status"], "cancelled");
+
+    let late_after_end: Result<CommitBatchReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: cancelled_turn_id,
+            events: vec![ExternalStepFact::Text {
+                delta: "late after end".into(),
+            }],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&late_after_end.unwrap_err()).code(),
+        "turn_inactive"
+    );
+
+    let q_cleanup_started = Arc::new(Notify::new());
+    let q_release_cleanup = Arc::new(Notify::new());
+    let q_unblocked = Arc::new(AtomicBool::new(false));
+    let q_cleaned_up = Arc::new(AtomicBool::new(false));
+    state.set_behavior(MockTurnBehavior::DelayedCleanupOnQuestionCancel {
+        cleanup_started: q_cleanup_started.clone(),
+        release_cleanup: q_release_cleanup.clone(),
+        question_unblocked: q_unblocked.clone(),
+        cleaned_up: q_cleaned_up.clone(),
+    });
+    let q_cleanup_notified = q_cleanup_started.notified();
+    tokio::pin!(q_cleanup_notified);
+    q_cleanup_notified.as_mut().enable();
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "task awaiting question"
+                }),
+            )
+            .await,
+    );
+    let _asked = client
+        .next_notice(|notice| {
+            notice["method"] == "session.event"
+                && notice["params"]["event"]["type"] == "step"
+                && notice["params"]["event"]["name"] == "tool-call"
+                && notice["params"]["event"]["data"]["calls"][0]["name"] == "ask_user"
+        })
+        .await;
+
+    let q_stop_session = session_id.clone();
+    let q_stop_task = tokio::spawn(async move {
+        stopper
+            .rpc(
+                "session.stop",
+                json!({ "sessionId": q_stop_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), q_cleanup_notified)
+        .await
+        .expect("question unblocked and driver entered cleanup promptly");
+    assert!(q_unblocked.load(Ordering::SeqCst));
+    assert!(!q_cleaned_up.load(Ordering::SeqCst));
+    assert!(
+        !q_stop_task.is_finished(),
+        "session.stop for question turn must wait for cleanup"
+    );
+
+    let q_history_early = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&q_history_early);
+    assert_eq!(
+        q_history_early["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|ev| ev["type"] == "turn" && ev["name"] == "end")
+            .count(),
+        1,
+        "second cancelled turn/end must not appear before cleanup completes"
+    );
+
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "subsequent turn succeeded".into(),
+        resume_token: None,
+    });
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "next turn queued during cleanup"
+                }),
+            )
+            .await,
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        state.recorded_turns.lock().unwrap().len(),
+        2,
+        "session must not be reused while driver cleanup is still held"
+    );
+    assert!(
+        !q_stop_task.is_finished(),
+        "session.stop must remain blocked while driver cleanup is held"
+    );
+
+    q_release_cleanup.notify_waiters();
+    assert_ok(&q_stop_task.await.expect("q stop task join"));
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    assert!(q_cleaned_up.load(Ordering::SeqCst));
+    assert_eq!(state.recorded_turns.lock().unwrap().len(), 3);
+
+    let final_history = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&final_history);
+    let final_ends: Vec<&Value> = final_history["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev["type"] == "turn" && ev["name"] == "end")
+        .collect();
+    assert_eq!(final_ends.len(), 3);
+    assert_eq!(final_ends[0]["data"]["status"], "cancelled");
+    assert_eq!(final_ends[1]["data"]["status"], "cancelled");
+    assert_eq!(final_ends[2]["data"]["status"], "completed");
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn driver_returning_with_outstanding_prompts_releases_prompts_and_drains_before_settling() {
+    let (dir, server) = start_server(true).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let allow_approval_return = Arc::new(Notify::new());
+    let approval_prompt_done = Arc::new(Notify::new());
+    let approval_prompt_error = Arc::new(Mutex::new(None::<String>));
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::ReturnEarlyWithOutstandingApproval {
+            allow_return: allow_approval_return.clone(),
+            prompt_done: approval_prompt_done.clone(),
+            prompt_error_code: approval_prompt_error.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let session_id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let approval_done_wait = approval_prompt_done.notified();
+    tokio::pin!(approval_done_wait);
+    approval_done_wait.as_mut().enable();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "return while approval is pending"
+                }),
+            )
+            .await,
+    );
+    let _approval_req = client
+        .next_notice(|notice| notice["method"] == "approval.request")
+        .await;
+    allow_approval_return.notify_waiters();
+
+    let approval_cancelled = client
+        .next_notice(|notice| notice["method"] == "approval.cancelled")
+        .await;
+    assert_eq!(approval_cancelled["method"], "approval.cancelled");
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    tokio::time::timeout(Duration::from_secs(5), approval_done_wait)
+        .await
+        .expect("approval callback completed after driver returned");
+    assert_eq!(
+        approval_prompt_error.lock().unwrap().as_deref(),
+        Some("turn_inactive")
+    );
+
+    let allow_question_return = Arc::new(Notify::new());
+    let question_prompt_done = Arc::new(Notify::new());
+    let question_prompt_error = Arc::new(Mutex::new(None::<String>));
+    state.set_behavior(MockTurnBehavior::ReturnEarlyWithOutstandingQuestion {
+        allow_return: allow_question_return.clone(),
+        prompt_done: question_prompt_done.clone(),
+        prompt_error_code: question_prompt_error.clone(),
+    });
+    let question_done_wait = question_prompt_done.notified();
+    tokio::pin!(question_done_wait);
+    question_done_wait.as_mut().enable();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "return while question is pending"
+                }),
+            )
+            .await,
+    );
+    let _asked = client
+        .next_notice(|notice| {
+            notice["method"] == "session.event"
+                && notice["params"]["event"]["type"] == "step"
+                && notice["params"]["event"]["name"] == "tool-call"
+                && notice["params"]["event"]["data"]["calls"][0]["name"] == "ask_user"
+        })
+        .await;
+    allow_question_return.notify_waiters();
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    tokio::time::timeout(Duration::from_secs(5), question_done_wait)
+        .await
+        .expect("question callback completed after driver returned");
+    assert_eq!(
+        question_prompt_error.lock().unwrap().as_deref(),
+        Some("turn_inactive")
+    );
+
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "clean follow-up turn".into(),
+        resume_token: None,
+    });
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "follow-up after early prompt returns"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    let history = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&history);
+    let events = history["result"]["events"].as_array().unwrap();
+    let turn_ends: Vec<&Value> = events
+        .iter()
+        .filter(|ev| ev["type"] == "turn" && ev["name"] == "end")
+        .collect();
+    assert_eq!(turn_ends.len(), 3);
+    assert!(
+        turn_ends
+            .iter()
+            .all(|ev| ev["data"]["status"] == "completed")
+    );
+    let ask_results: Vec<&Value> = events
+        .iter()
+        .filter(|ev| ev["type"] == "step" && ev["name"] == "tool-result")
+        .collect();
+    assert_eq!(ask_results.len(), 1);
+    assert_eq!(
+        ask_results[0]["data"]["results"][0]["result"]["isError"],
+        true
+    );
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_unload_during_held_cleanup_settles_single_failed_terminal() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let cleanup_started = Arc::new(Notify::new());
+    let release_cleanup = Arc::new(Notify::new());
+    let approval_unblocked = Arc::new(AtomicBool::new(false));
+    let cleaned_up = Arc::new(AtomicBool::new(false));
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::DelayedCleanupOnApprovalCancel {
+            cleanup_started: cleanup_started.clone(),
+            release_cleanup: release_cleanup.clone(),
+            approval_unblocked: approval_unblocked.clone(),
+            cleaned_up: cleaned_up.clone(),
+        },
+    );
+    let plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state,
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let session_id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let cleanup_notified = cleanup_started.notified();
+    tokio::pin!(cleanup_notified);
+    cleanup_notified.as_mut().enable();
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "stop then crash during cleanup"
+                }),
+            )
+            .await,
+    );
+    let _approval_req = client
+        .next_notice(|notice| notice["method"] == "approval.request")
+        .await;
+
+    let mut stopper = RpcClient::connect_local(&server).await;
+    let stop_session = session_id.clone();
+    let stop_task = tokio::spawn(async move {
+        stopper
+            .rpc(
+                "session.stop",
+                json!({ "sessionId": stop_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), cleanup_notified)
+        .await
+        .expect("driver entered cleanup");
+    assert!(approval_unblocked.load(Ordering::SeqCst));
+    assert!(!cleaned_up.load(Ordering::SeqCst));
+
+    plugin
+        .dispose()
+        .await
+        .expect("simulate driver disconnect during cleanup");
+
+    let turn_end = client
+        .next_notice(|notice| {
+            notice["method"] == "session.event"
+                && notice["params"]["sessionId"] == session_id
+                && notice["params"]["event"]["type"] == "turn"
+                && notice["params"]["event"]["name"] == "end"
+        })
+        .await;
+    assert_eq!(turn_end["params"]["event"]["data"]["status"], "failed");
+
+    let stop_reply = tokio::time::timeout(Duration::from_secs(5), stop_task)
+        .await
+        .expect("session.stop settled after driver unload")
+        .expect("stop task join");
+    if stop_reply.get("result").is_none() {
+        assert_eq!(app_error(&stop_reply), "session_closed");
+    }
+
+    release_cleanup.notify_waiters();
+    wait_for_agent(&mut client, "external:mock", false).await;
+    let extra_turn_ends = client
+        .notices
+        .iter()
+        .filter(|notice| {
+            notice["method"] == "session.event"
+                && notice["params"]["sessionId"] == session_id
+                && notice["params"]["event"]["type"] == "turn"
+                && notice["params"]["event"]["name"] == "end"
+        })
+        .count();
+    assert_eq!(extra_turn_ends, 0, "must publish only one failed turn/end");
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_unload_mid_turn_settles_failed_cancels_approval_and_leaves_native_healthy() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let approval_sent = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldOnApproval {
+            approval_sent: approval_sent.clone(),
+        },
+    );
+    let plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let ext_session = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let native_session = create_attached_session(&mut client, dir.path(), None).await;
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": ext_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "wait for approval then crash"
+                }),
+            )
+            .await,
+    );
+    let _approval_request = client
+        .next_notice(|notice| {
+            notice["method"] == "approval.request" && notice["params"]["sessionId"] == ext_session
+        })
+        .await;
+
+    plugin
+        .dispose()
+        .await
+        .expect("simulate plugin crash/unload");
+
+    let approval_cancelled = client
+        .next_notice(|notice| {
+            notice["method"] == "approval.cancelled" && notice["params"]["sessionId"] == ext_session
+        })
+        .await;
+    assert_eq!(approval_cancelled["method"], "approval.cancelled");
+
+    let turn_end = client
+        .next_notice(|notice| {
+            notice["method"] == "session.event"
+                && notice["params"]["sessionId"] == ext_session
+                && notice["params"]["event"]["type"] == "turn"
+                && notice["params"]["event"]["name"] == "end"
+        })
+        .await;
+    assert_eq!(turn_end["params"]["event"]["data"]["status"], "failed");
+
+    wait_for_agent(&mut client, "external:mock", false).await;
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": native_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "hello native dim"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": native_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let native_history = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": native_session, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&native_history);
+    let native_end = native_history["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|ev| ev["type"] == "turn" && ev["name"] == "end")
+        .expect("native turn end");
+    assert_eq!(native_end["data"]["status"], "completed");
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacement_driver_stays_independent_across_delayed_old_cleanup_and_stale_describe() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let state_v1 = MockDriverState::with_options(
+        "mock",
+        "Mock Driver v1",
+        true,
+        MockTurnBehavior::SimpleText {
+            text: "from v1".into(),
+            resume_token: Some("tok-v1".into()),
+        },
+    );
+    let plugin_v1 = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state_v1.clone(),
+    });
+    wait_for_agent_display_name(&mut client, "external:mock", "Mock Driver v1").await;
+
+    let session_v1 = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_v1,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "run on v1"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_v1, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let retired_ext_session_id = state_v1.recorded_turns.lock().unwrap()[0]
+        .session_id
+        .clone();
+
+    let unload_hold = server
+        .hold_next_external_driver_unload()
+        .expect("external driver unload hold");
+    let hold_reached = unload_hold.reached.notified();
+    tokio::pin!(hold_reached);
+    hold_reached.as_mut().enable();
+
+    plugin_v1.dispose().await.expect("dispose v1");
+    tokio::time::timeout(Duration::from_secs(5), hold_reached)
+        .await
+        .expect("v1 unload cleanup paused at hold");
+
+    let state_v2 = MockDriverState::with_options(
+        "mock",
+        "Mock Driver v2",
+        true,
+        MockTurnBehavior::SimpleText {
+            text: "from v2".into(),
+            resume_token: Some("tok-v2".into()),
+        },
+    );
+    let plugin_v2 = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state_v2.clone(),
+    });
+    wait_for_agent_display_name(&mut client, "external:mock", "Mock Driver v2").await;
+
+    let session_v2 = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_v2,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "run on v2 before v1 cleanup finishes"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_v2, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    unload_hold.release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let listed = client.rpc("agent.list", json!({})).await;
+    assert_ok(&listed);
+    let current = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["agentId"] == "external:mock")
+        .expect("v2 must remain registered after delayed v1 cleanup finishes");
+    assert_eq!(current["name"], "Mock Driver v2");
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_v2,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "run on v2 after v1 cleanup finishes"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_v2, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    let v2_closes = state_v2.recorded_closes.lock().unwrap().clone();
+    assert!(
+        !v2_closes.contains(&retired_ext_session_id),
+        "replacement driver v2 must never receive retired sessionClose {retired_ext_session_id}; got {v2_closes:?}"
+    );
+    let v2_turns = state_v2.recorded_turns.lock().unwrap().clone();
+    assert_eq!(v2_turns.len(), 2);
+    assert!(
+        v2_turns
+            .iter()
+            .all(|turn| turn.session_id != retired_ext_session_id),
+        "replacement driver v2 must never receive retired session's turnRun calls"
+    );
+
+    plugin_v2.dispose().await.expect("dispose v2");
+    wait_for_agent(&mut client, "external:mock", false).await;
+
+    let describe_started = Arc::new(Notify::new());
+    let describe_release = Arc::new(Notify::new());
+    let state_v3 = MockDriverState::with_options(
+        "mock",
+        "Mock Driver v3",
+        true,
+        MockTurnBehavior::SimpleText {
+            text: "from v3".into(),
+            resume_token: None,
+        },
+    );
+    state_v3.hold_describe(describe_started.clone(), describe_release.clone());
+    let started_wait = describe_started.notified();
+    tokio::pin!(started_wait);
+    started_wait.as_mut().enable();
+    let plugin_v3 = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state_v3.clone(),
+    });
+    tokio::time::timeout(Duration::from_secs(5), started_wait)
+        .await
+        .expect("v3 describe started");
+    plugin_v3.dispose().await.expect("dispose v3 mid-describe");
+
+    let state_v4 = MockDriverState::with_options(
+        "mock",
+        "Mock Driver v4",
+        true,
+        MockTurnBehavior::SimpleText {
+            text: "from v4".into(),
+            resume_token: None,
+        },
+    );
+    let _plugin_v4 = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state_v4.clone(),
+    });
+    wait_for_agent_display_name(&mut client, "external:mock", "Mock Driver v4").await;
+
+    describe_release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let listed = client.rpc("agent.list", json!({})).await;
+    assert_ok(&listed);
+    let current = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["agentId"] == "external:mock")
+        .expect("v4 must remain registered after stale v3 describe finishes");
+    assert_eq!(current["name"], "Mock Driver v4");
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_registration_paused_before_publication_does_not_overwrite_replacement() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let publish_hold = server
+        .hold_next_external_driver_publish()
+        .expect("external driver publish hold");
+    let hold_reached = publish_hold.reached.notified();
+    tokio::pin!(hold_reached);
+    hold_reached.as_mut().enable();
+
+    let state_v1 = MockDriverState::with_options(
+        "mock",
+        "Mock Driver v1",
+        true,
+        MockTurnBehavior::SimpleText {
+            text: "from v1".into(),
+            resume_token: None,
+        },
+    );
+    let plugin_v1 = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state_v1.clone(),
+    });
+    tokio::time::timeout(Duration::from_secs(5), hold_reached)
+        .await
+        .expect("v1 registration paused right before publication");
+
+    plugin_v1
+        .dispose()
+        .await
+        .expect("dispose v1 before publish");
+
+    let state_v2 = MockDriverState::with_options(
+        "mock",
+        "Mock Driver v2",
+        true,
+        MockTurnBehavior::SimpleText {
+            text: "from v2".into(),
+            resume_token: None,
+        },
+    );
+    let _plugin_v2 = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state_v2.clone(),
+    });
+    wait_for_agent_display_name(&mut client, "external:mock", "Mock Driver v2").await;
+
+    publish_hold.release.notify_waiters();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let listed = client.rpc("agent.list", json!({})).await;
+    assert_ok(&listed);
+    let current = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["agentId"] == "external:mock")
+        .expect("v2 must remain listed after stale v1 resumes publication");
+    assert_eq!(current["name"], "Mock Driver v2");
+
+    let probe = client
+        .rpc("agent.driver.probe", json!({ "agentId": "external:mock" }))
+        .await;
+    assert_ok(&probe);
+    assert_eq!(state_v2.probe_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state_v1.probe_calls.load(Ordering::SeqCst), 0);
+
+    let session_id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "serve turn on replacement"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    assert_eq!(state_v2.recorded_turns.lock().unwrap().len(), 1);
+    assert!(state_v1.recorded_turns.lock().unwrap().is_empty());
+
+    let history = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&history);
+    let texts: Vec<&str> = history["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev["type"] == "step" && ev["name"] == "text")
+        .filter_map(|ev| ev["data"]["delta"].as_str())
+        .collect();
+    assert_eq!(texts, vec!["from v2"]);
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_create_and_session_fork_preserve_history_at_cut_and_reject_unsupported_drivers() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::RecordChoiceWithTool {
+            call_id: "lookup-a".into(),
+            choice: "A".into(),
+            tool_output: "tool-result-A".into(),
+            summary_text: "Confirmed choice A".into(),
+            resume_token: Some("tok-choice-A".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let session_id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "Select Choice A"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    assert_eq!(state.tool_executions.load(Ordering::SeqCst), 1);
+
+    let history_at_a = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&history_at_a);
+    let cut_at = history_at_a["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|ev| ev["type"] == "turn" && ev["name"] == "end")
+        .expect("turn 1 end")["sequence"]
+        .as_u64()
+        .unwrap();
+
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "Switched to Choice B".into(),
+        resume_token: Some("tok-choice-B".into()),
+    });
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "Actually switch to Choice B"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    assert_eq!(state.tool_executions.load(Ordering::SeqCst), 1);
+
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "Child branch reply".into(),
+        resume_token: Some("tok-branch-1".into()),
+    });
+    let created_branch = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": session_id,
+                "parentBranchId": ROOT_BRANCH_ID,
+                "at": cut_at,
+                "prompt": "Continue on child branch",
+                "title": "alt-from-A"
+            }),
+        )
+        .await;
+    assert_ok(&created_branch);
+    let alt_branch = created_branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": alt_branch }),
+            )
+            .await,
+    );
+
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "Forked session reply".into(),
+        resume_token: Some("tok-fork-1".into()),
+    });
+    let forked = client
+        .rpc(
+            "session.fork",
+            json!({
+                "sessionId": session_id,
+                "at": cut_at
+            }),
+        )
+        .await;
+    assert_ok(&forked);
+    let forked_session = forked["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({ "sessionId": forked_session }))
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": forked_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "Continue on forked session"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": forked_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "Parent continues with B".into(),
+        resume_token: Some("tok-choice-B2".into()),
+    });
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "Parent follow-up"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    assert_eq!(
+        state.tool_executions.load(Ordering::SeqCst),
+        1,
+        "branch_create and session.fork must inherit prior tool results without re-executing tools"
+    );
+
+    let turns = state.recorded_turns.lock().unwrap().clone();
+    let raw_turns = state.recorded_raw_turns.lock().unwrap().clone();
+    assert_eq!(turns.len(), 5);
+    let root_turn_a = &turns[0];
+    let alt_turn = &turns[2];
+    let fork_turn = &turns[3];
+    let parent_followup = &turns[4];
+
+    for (label, turn, raw) in [
+        ("child branch", alt_turn, &raw_turns[2]),
+        ("forked session", fork_turn, &raw_turns[3]),
+    ] {
+        assert_ne!(
+            turn.session_id, root_turn_a.session_id,
+            "{label} must allocate a fresh external sessionId"
+        );
+        assert_eq!(
+            turn.resume_token, None,
+            "{label} first turn must have resumeToken = None"
+        );
+        let serialized = raw.to_string();
+        assert!(
+            !serialized.contains("branchId") && !serialized.contains("branch_id"),
+            "{label} wire request must never leak branchId: {serialized}"
+        );
+        assert!(
+            turn.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::User
+                    && msg.parts.iter().any(|part| {
+                        matches!(part, ExternalHistoryPart::Text { text } if text.contains("Select Choice A"))
+                    })
+            }),
+            "{label} must inherit Choice A input: {:?}",
+            turn.prior_history
+        );
+        assert!(
+            turn.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::Assistant
+                    && msg.parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            ExternalHistoryPart::ToolUse { call_id, name, .. }
+                                if call_id == "lookup-a" && name == "lookup"
+                        )
+                    })
+            }),
+            "{label} must inherit prior tool_use: {:?}",
+            turn.prior_history
+        );
+        assert!(
+            turn.prior_history.iter().any(|msg| {
+                msg.role == ExternalHistoryRole::ToolResult
+                    && msg.parts.iter().any(|part| {
+                        matches!(
+                            part,
+                            ExternalHistoryPart::ToolResult {
+                                call_id,
+                                content: ToolContent::Text(text),
+                                ..
+                            } if call_id == "lookup-a" && text == "tool-result-A"
+                        )
+                    })
+            }),
+            "{label} must inherit prior tool_result: {:?}",
+            turn.prior_history
+        );
+        let history_json = serde_json::to_string(&turn.prior_history).unwrap();
+        assert!(
+            !history_json.contains("Choice B"),
+            "{label} must NOT inherit post-cut Choice B: {history_json}"
+        );
+    }
+
+    assert_eq!(
+        parent_followup.session_id, root_turn_a.session_id,
+        "parent must retain its original external sessionId"
+    );
+    assert_eq!(
+        parent_followup.resume_token.as_deref(),
+        Some("tok-choice-B"),
+        "parent must continue independently with Choice B resumeToken"
+    );
+    assert!(
+        parent_followup.prior_history.is_empty(),
+        "continuing parent turn must not re-send priorHistory"
+    );
+
+    let no_history_state = MockDriverState::with_options(
+        "no-history",
+        "No History Driver",
+        false,
+        MockTurnBehavior::SimpleText {
+            text: "ok".into(),
+            resume_token: None,
+        },
+    );
+    let _no_history_plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@no-history".into(),
+        state: no_history_state,
+    });
+    wait_for_agent(&mut client, "external:no-history", true).await;
+
+    let nh_session =
+        create_attached_session(&mut client, dir.path(), Some("external:no-history")).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": nh_session,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "initial turn"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": nh_session, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+    let nh_history = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": nh_session, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&nh_history);
+    let nh_cut = nh_history["result"]["events"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["sequence"]
+        .as_u64()
+        .unwrap();
+
+    let rejected_branch = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": nh_session,
+                "parentBranchId": ROOT_BRANCH_ID,
+                "at": nh_cut,
+                "prompt": "must fail",
+                "title": "blocked"
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&rejected_branch), "unsupported");
+
+    let branches_after = client
+        .rpc("session.branches", json!({ "sessionId": nh_session }))
+        .await;
+    assert_ok(&branches_after);
+    assert_eq!(
+        branches_after["result"]["branches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "unsupported branch_create must reject before creating any child branch"
+    );
+
+    let rejected_fork = client
+        .rpc(
+            "session.fork",
+            json!({
+                "sessionId": nh_session,
+                "at": nh_cut
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&rejected_fork), "unsupported");
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_event_validation_rejects_invalid_batches_atomically_without_partial_commits() {
+    let (dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let turn_started = Arc::new(Notify::new());
+    let release_turn = Arc::new(Notify::new());
+    let state = MockDriverState::new(
+        "mock",
+        MockTurnBehavior::HoldTurnOpen {
+            turn_started: turn_started.clone(),
+            release_turn: release_turn.clone(),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mock".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:mock", true).await;
+
+    let session_id = create_attached_session(&mut client, dir.path(), Some("external:mock")).await;
+    let started_wait = turn_started.notified();
+    tokio::pin!(started_wait);
+    started_wait.as_mut().enable();
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "test atomic tool validation"
+                }),
+            )
+            .await,
+    );
+    tokio::time::timeout(Duration::from_secs(5), started_wait)
+        .await
+        .expect("turn open");
+    let turn_id = state.recorded_turns.lock().unwrap()[0].turn_id.clone();
+
+    let completed_before_call: Result<CommitBatchReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![
+                ExternalStepFact::Text {
+                    delta: "partial-text-before-tool-completed".into(),
+                },
+                ExternalStepFact::ToolCompleted {
+                    call_id: "c1".into(),
+                    result: ToolResult::text("premature"),
+                },
+            ],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&completed_before_call.unwrap_err()).code(),
+        "invalid_input"
+    );
+
+    let result_before_call: Result<CommitBatchReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![
+                ExternalStepFact::Text {
+                    delta: "partial-text-before-tool-result".into(),
+                },
+                ExternalStepFact::ToolResult {
+                    results: vec![ExternalToolCallResult {
+                        call_id: "c1".into(),
+                        result: ToolResult::text("premature"),
+                    }],
+                },
+            ],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&result_before_call.unwrap_err()).code(),
+        "invalid_input"
+    );
+
+    let _: CommitBatchReply = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![ExternalStepFact::ToolCall {
+                calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        input: serde_json::Map::new(),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "grep".into(),
+                        input: serde_json::Map::new(),
+                    },
+                ],
+            }],
+        },),
+    )
+    .await
+    .expect("valid two-call batch");
+
+    let unknown_completed: Result<CommitBatchReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![
+                ExternalStepFact::ToolCompleted {
+                    call_id: "c1".into(),
+                    result: ToolResult::text("ok1"),
+                },
+                ExternalStepFact::ToolCompleted {
+                    call_id: "unknown-call".into(),
+                    result: ToolResult::text("bad"),
+                },
+            ],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&unknown_completed.unwrap_err()).code(),
+        "invalid_input"
+    );
+
+    let text_while_open: Result<CommitBatchReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![ExternalStepFact::Text {
+                delta: "should-not-open-model-while-tools-open".into(),
+            }],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&text_while_open.unwrap_err()).code(),
+        "invalid_input"
+    );
+
+    let _: CommitBatchReply = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![
+                ExternalStepFact::ToolCompleted {
+                    call_id: "c1".into(),
+                    result: ToolResult::text("ok1"),
+                },
+                ExternalStepFact::ToolCompleted {
+                    call_id: "c2".into(),
+                    result: ToolResult::text("ok2"),
+                },
+            ],
+        },),
+    )
+    .await
+    .expect("valid completions after rejected batch left c1 clean");
+
+    let duplicate_completed: Result<CommitBatchReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![ExternalStepFact::ToolCompleted {
+                call_id: "c1".into(),
+                result: ToolResult::text("dup"),
+            }],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&duplicate_completed.unwrap_err()).code(),
+        "invalid_input"
+    );
+
+    let _: CommitBatchReply = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![ExternalStepFact::ToolResult {
+                results: vec![
+                    ExternalToolCallResult {
+                        call_id: "c1".into(),
+                        result: ToolResult::text("ok1"),
+                    },
+                    ExternalToolCallResult {
+                        call_id: "c2".into(),
+                        result: ToolResult::text("ok2"),
+                    },
+                ],
+            }],
+        },),
+    )
+    .await
+    .expect("valid grouped tool result");
+
+    let duplicate_result: Result<CommitBatchReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![ExternalStepFact::ToolResult {
+                results: vec![ExternalToolCallResult {
+                    call_id: "c1".into(),
+                    result: ToolResult::text("dup"),
+                }],
+            }],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&duplicate_result.unwrap_err()).code(),
+        "invalid_input"
+    );
+
+    let reused_call_id: Result<CommitBatchReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![ExternalStepFact::ToolCall {
+                calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    input: serde_json::Map::new(),
+                }],
+            }],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&reused_call_id.unwrap_err()).code(),
+        "invalid_input"
+    );
+
+    let _: CommitBatchReply = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: turn_id.clone(),
+            events: vec![ExternalStepFact::Text {
+                delta: "final valid answer".into(),
+            }],
+        },),
+    )
+    .await
+    .expect("valid final text");
+
+    release_turn.notify_waiters();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    let history = client
+        .rpc(
+            "session.history",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&history);
+    let history_text = history.to_string();
+    assert!(!history_text.contains("partial-text-before-tool-completed"));
+    assert!(!history_text.contains("partial-text-before-tool-result"));
+    assert!(!history_text.contains("should-not-open-model-while-tools-open"));
+    assert!(history_text.contains("final valid answer"));
+
+    let events = history["result"]["events"].as_array().unwrap();
+    let call_ev_id = events
+        .iter()
+        .find(|ev| ev["type"] == "step" && ev["name"] == "tool-call")
+        .expect("tool-call event")["id"]
+        .as_str()
+        .unwrap();
+    let completed_events: Vec<&Value> = events
+        .iter()
+        .filter(|ev| ev["type"] == "step" && ev["name"] == "tool-completed")
+        .collect();
+    assert_eq!(completed_events.len(), 2);
+    for ev in completed_events {
+        assert_eq!(ev["data"]["call_event_id"], call_ev_id);
+    }
+    let result_events: Vec<&Value> = events
+        .iter()
+        .filter(|ev| ev["type"] == "step" && ev["name"] == "tool-result")
+        .collect();
+    assert_eq!(result_events.len(), 1);
+    assert_eq!(result_events[0]["data"]["call_event_id"], call_ev_id);
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn security_rejections_for_inactive_turns_forged_facts_unknown_fields_and_bad_drivers() {
+    let (_dir, server) = start_server(true).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let inactive_commit: Result<CommitBatchReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (CommitBatchRequest {
+            turn_id: "non-existent-turn".into(),
+            events: vec![ExternalStepFact::Text { delta: "x".into() }],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&inactive_commit.unwrap_err()).code(),
+        "turn_inactive"
+    );
+
+    let inactive_approval: Result<RequestApprovalReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "requestApproval",
+        (RequestApprovalRequest {
+            turn_id: "non-existent-turn".into(),
+            call: ApprovalCallData {
+                name: "shell".into(),
+                input: serde_json::Map::new(),
+            },
+            reason: "run".into(),
+            env: None,
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&inactive_approval.unwrap_err()).code(),
+        "turn_inactive"
+    );
+
+    let inactive_question: Result<RequestQuestionReply, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "requestQuestion",
+        (RequestQuestionRequest {
+            turn_id: "non-existent-turn".into(),
+            questions: vec![QuestionItem {
+                id: None,
+                header: None,
+                question: "Choose?".into(),
+                options: vec![
+                    QuestionOption {
+                        label: "A".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "B".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: false,
+                allow_custom: true,
+            }],
+        },),
+    )
+    .await;
+    assert_eq!(
+        ExternalAgentError::from_bridge(&inactive_question.unwrap_err()).code(),
+        "turn_inactive"
+    );
+
+    let inactive_progress: EmitProgressReply = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "emitProgress",
+        (EmitProgressRequest {
+            turn_id: "non-existent-turn".into(),
+            kind: ProgressKind::Text,
+            part_id: "p1".into(),
+            call_id: None,
+            delta: "ignored".into(),
+        },),
+    )
+    .await
+    .expect("inactive emitProgress must be silently ignored");
+    assert_eq!(inactive_progress, EmitProgressReply {});
+
+    let forged_batch: Result<Value, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (json!({
+            "turnId": "t1",
+            "events": [{ "kind": "input/message", "text": "forged" }]
+        }),),
+    )
+    .await;
+    assert!(
+        forged_batch.is_err(),
+        "forged input/* event must be rejected"
+    );
+
+    let unknown_field_batch: Result<Value, _> = call_service(
+        server.root(),
+        SERVICE_EXTERNAL_TURN_SINK,
+        "commitBatch",
+        (json!({
+            "turnId": "t1",
+            "branchId": "forged",
+            "events": []
+        }),),
+    )
+    .await;
+    assert!(
+        unknown_field_batch.is_err(),
+        "unknown branchId field must be rejected by deny_unknown_fields"
+    );
+
+    let mismatched_state = MockDriverState::new(
+        "other-id",
+        MockTurnBehavior::StreamAndCommit {
+            resume_token: None,
+            oversized_progress: false,
+        },
+    );
+    let _bad_plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@mismatched".into(),
+        state: mismatched_state,
+    });
+    let invalid_suffix_state = MockDriverState::new(
+        "Invalid_Id",
+        MockTurnBehavior::StreamAndCommit {
+            resume_token: None,
+            oversized_progress: false,
+        },
+    );
+    let _bad_suffix = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@Invalid_Id".into(),
+        state: invalid_suffix_state,
+    });
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let listed = client.rpc("agent.list", json!({})).await;
+    assert_ok(&listed);
+    let ids: Vec<&str> = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["agentId"].as_str())
+        .collect();
+    assert!(!ids.contains(&"external:mismatched"));
+    assert!(!ids.contains(&"external:other-id"));
+    assert!(!ids.contains(&"external:Invalid_Id"));
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}

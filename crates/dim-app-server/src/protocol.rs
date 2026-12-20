@@ -133,6 +133,9 @@ pub enum Call {
     AgentCreate(AgentCreate),
     AgentList,
     AgentClose(AgentClose),
+    AgentDriverProbe(AgentDriverProbe),
+    AgentDriverConfigList(AgentDriverConfigList),
+    AgentDriverConfigPatch(AgentDriverConfigPatch),
     HostConfigGet(SessionId),
     HostConfigUpdate(UpdateHostConfig),
     PermissionGet(BranchRequest),
@@ -196,6 +199,14 @@ impl Call {
                 | Self::UiShutdown(_)
                 | Self::UiReplace(_)
         )
+    }
+    pub(crate) fn driver_management_method(&self) -> Option<&'static str> {
+        match self {
+            Self::AgentDriverProbe(_) => Some("agent.driver.probe"),
+            Self::AgentDriverConfigList(_) => Some("agent.driver.config.list"),
+            Self::AgentDriverConfigPatch(_) => Some("agent.driver.config.patch"),
+            _ => None,
+        }
     }
 }
 
@@ -675,6 +686,30 @@ pub struct AgentCreate {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentClose {
     pub agent_id: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDriverProbe {
+    pub agent_id: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDriverConfigList {
+    pub agent_id: String,
+    pub domain: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cwd: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDriverConfigPatch {
+    pub agent_id: String,
+    pub domain: String,
+    pub scope: dim_agent_capabilities::external_agent::ConfigScope,
+    pub entry_id: String,
+    pub patch: Value,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub expected_revision: Option<String>,
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1156,7 +1191,7 @@ pub struct BranchCreate {
     pub title: Option<String>,
 }
 
-const BUILTIN_METHODS: [&str; 51] = [
+const BUILTIN_METHODS: [&str; 54] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1207,6 +1242,9 @@ const BUILTIN_METHODS: [&str; 51] = [
     "agent.create",
     "agent.list",
     "agent.close",
+    "agent.driver.probe",
+    "agent.driver.config.list",
+    "agent.driver.config.patch",
     "session.methods",
 ];
 
@@ -1354,6 +1392,9 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                 Call::AgentList
             }
             "agent.close" => Call::AgentClose(params(raw_params)?),
+            "agent.driver.probe" => Call::AgentDriverProbe(params(raw_params)?),
+            "agent.driver.config.list" => Call::AgentDriverConfigList(params(raw_params)?),
+            "agent.driver.config.patch" => Call::AgentDriverConfigPatch(params(raw_params)?),
             "session.host_config.get" => Call::HostConfigGet(params(raw_params)?),
             "session.host_config.update" => Call::HostConfigUpdate(params(raw_params)?),
             "session.permission.get" => Call::PermissionGet(params(raw_params)?),
@@ -1820,6 +1861,8 @@ pub struct AgentInfo {
     pub name: String,
     pub description: String,
     pub sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
 }
 #[derive(Debug, Serialize)]
 pub struct SubmitResult {
@@ -1874,6 +1917,9 @@ pub enum Reply {
     Barrier(crate::tree_protocol::BarrierResult),
     AgentCreated(AgentCreated),
     Agents(Vec<AgentInfo>),
+    AgentDriverProbe(dim_agent_capabilities::external_agent::ProbeReply),
+    AgentDriverConfigList(dim_agent_capabilities::external_agent::ConfigListReply),
+    AgentDriverConfigPatch(dim_agent_capabilities::external_agent::ConfigPatchReply),
     HostConfig(HostConfigResult),
     Permission(PermissionResult),
     ExecEnded(dim_agent_types::ExecEndedData),

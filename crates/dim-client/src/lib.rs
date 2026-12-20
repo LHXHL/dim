@@ -127,6 +127,20 @@ pub enum Message {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandshakeConfig {
+    pub profile: Option<DaemonProfile>,
+    pub client_kind: &'static str,
+    pub client_name: &'static str,
+    pub protocol_version: u32,
+}
+
+impl From<&HandshakeConfig> for HandshakeConfig {
+    fn from(config: &HandshakeConfig) -> Self {
+        config.clone()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ConnectionConfig {
     pub endpoint: PathBuf,
@@ -137,8 +151,37 @@ pub struct ConnectionConfig {
     pub protocol_version: u32,
 }
 
+impl ConnectionConfig {
+    pub fn handshake(&self) -> HandshakeConfig {
+        HandshakeConfig {
+            profile: self.profile.clone(),
+            client_kind: self.client_kind,
+            client_name: self.client_name,
+            protocol_version: self.protocol_version,
+        }
+    }
+}
+
+impl From<&ConnectionConfig> for HandshakeConfig {
+    fn from(config: &ConnectionConfig) -> Self {
+        config.handshake()
+    }
+}
+
+impl From<ConnectionConfig> for HandshakeConfig {
+    fn from(config: ConnectionConfig) -> Self {
+        Self {
+            profile: config.profile,
+            client_kind: config.client_kind,
+            client_name: config.client_name,
+            protocol_version: config.protocol_version,
+        }
+    }
+}
+
 pub struct Client {
     config: ConnectionConfig,
+    local_transport: bool,
     read: BufReader<Box<dyn AsyncRead + Unpin + Send>>,
     write: Box<dyn AsyncWrite + Unpin + Send>,
     next_id: u64,
@@ -146,12 +189,63 @@ pub struct Client {
     pub notices: VecDeque<Message>,
     features: Vec<String>,
     #[cfg(windows)]
-    bridge: bridge::Bridge,
+    bridge: Option<bridge::Bridge>,
     instance_id: String,
     server_version: String,
     build_id: Option<String>,
 }
 impl Client {
+    fn from_parts(
+        config: ConnectionConfig,
+        local_transport: bool,
+        read: impl AsyncRead + Unpin + Send + 'static,
+        write: impl AsyncWrite + Unpin + Send + 'static,
+        #[cfg(windows)] bridge: Option<bridge::Bridge>,
+    ) -> Self {
+        Self {
+            config,
+            local_transport,
+            read: BufReader::new(Box::new(read)),
+            write: Box::new(write),
+            next_id: 0,
+            frame: Vec::new(),
+            notices: VecDeque::new(),
+            features: Vec::new(),
+            instance_id: String::new(),
+            server_version: String::new(),
+            build_id: None,
+            #[cfg(windows)]
+            bridge,
+        }
+    }
+
+    pub fn from_io(
+        read: impl AsyncRead + Unpin + Send + 'static,
+        write: impl AsyncWrite + Unpin + Send + 'static,
+        config: impl Into<HandshakeConfig>,
+    ) -> Self {
+        let handshake = config.into();
+        let config = ConnectionConfig {
+            endpoint: PathBuf::new(),
+            server: Server {
+                program: PathBuf::new(),
+                embedded: false,
+            },
+            profile: handshake.profile,
+            client_kind: handshake.client_kind,
+            client_name: handshake.client_name,
+            protocol_version: handshake.protocol_version,
+        };
+        Self::from_parts(
+            config,
+            false,
+            read,
+            write,
+            #[cfg(windows)]
+            None,
+        )
+    }
+
     pub async fn open(config: &ConnectionConfig, _starting: bool) -> io::Result<Self> {
         let endpoint = &config.endpoint;
         #[cfg(windows)]
@@ -194,20 +288,14 @@ impl Client {
         };
         #[cfg(unix)]
         let (read, write) = tokio::io::split(stream);
-        Ok(Self {
-            config: config.clone(),
-            read: BufReader::new(Box::new(read)),
-            write: Box::new(write),
-            next_id: 0,
-            frame: Vec::new(),
-            notices: VecDeque::new(),
-            features: Vec::new(),
-            instance_id: String::new(),
-            server_version: String::new(),
-            build_id: None,
+        Ok(Self::from_parts(
+            config.clone(),
+            true,
+            read,
+            write,
             #[cfg(windows)]
-            bridge,
-        })
+            Some(bridge),
+        ))
     }
 
     pub async fn send(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -229,8 +317,10 @@ impl Client {
         match Self::read_message(&mut self.read, &mut self.frame).await {
             Err(error) => {
                 #[cfg(windows)]
-                if is_disconnected(&error) {
-                    return Err(self.bridge.close_error(error).await);
+                if is_disconnected(&error)
+                    && let Some(bridge) = &mut self.bridge
+                {
+                    return Err(bridge.close_error(error).await);
                 }
                 Err(error)
             }
@@ -464,8 +554,37 @@ impl Client {
         Ok(client)
     }
 
+    pub async fn connect_io(
+        read: impl AsyncRead + Unpin + Send + 'static,
+        write: impl AsyncWrite + Unpin + Send + 'static,
+        config: impl Into<HandshakeConfig>,
+    ) -> Result<Self> {
+        let mut client = Self::from_io(read, write, config);
+        client.hello().await?;
+        Ok(client)
+    }
+
+    pub async fn connect_io_with_features(
+        read: impl AsyncRead + Unpin + Send + 'static,
+        write: impl AsyncWrite + Unpin + Send + 'static,
+        config: impl Into<HandshakeConfig>,
+        features: &[&str],
+    ) -> Result<Self> {
+        let mut client = Self::from_io(read, write, config);
+        client.hello_with_features(features).await?;
+        Ok(client)
+    }
+
+    pub fn handshake_config(&self) -> HandshakeConfig {
+        self.config.handshake()
+    }
+
     pub fn connection_config(&self) -> &ConnectionConfig {
         &self.config
+    }
+
+    pub(crate) fn local_connection_config(&self) -> Option<&ConnectionConfig> {
+        self.local_transport.then_some(&self.config)
     }
 
     pub async fn wait_closed(&mut self) -> Result<()> {
@@ -478,7 +597,9 @@ impl Client {
             self.read.consume(size);
         }
         #[cfg(windows)]
-        self.bridge.wait_closed().await?;
+        if let Some(bridge) = &mut self.bridge {
+            bridge.wait_closed().await?;
+        }
         Ok(())
     }
 }
