@@ -18,10 +18,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 66;
+pub const FORMAT: u32 = 67;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 const FORMAT_MEMBER_INDEX: u32 = 64;
-const FORMAT_WORKSPACE_GRANTS: u32 = 66;
+const FORMAT_WORKSPACE_GRANTS: u32 = 67;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
@@ -101,7 +101,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 67))",
     ),
     (
         "settings_documents",
@@ -310,7 +310,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
 ];
 
 const LEGACY_V61_OVERRIDES: &[(&str, &str)] = &[
-    ("session_grants", SESSION_GRANTS_BEFORE_V66),
+    ("session_grants", SESSION_GRANTS_BEFORE_V67),
     (
         "timeline_content",
         "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
@@ -521,12 +521,12 @@ pub(super) const WORKSPACE_GRANTS_SCHEMA: &[(&str, &str)] = &[
     ),
 ];
 
-const SESSION_GRANTS_BEFORE_V66: &str = "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path))";
-const V66_SESSION_GRANTS: &str = "PRAGMA legacy_alter_table=ON;
-ALTER TABLE session_grants RENAME TO session_grants_v65;
+const SESSION_GRANTS_BEFORE_V67: &str = "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path))";
+const V67_SESSION_GRANTS: &str = "PRAGMA legacy_alter_table=ON;
+ALTER TABLE session_grants RENAME TO session_grants_v66;
 CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path, kind));
-INSERT INTO session_grants (session_id, path, kind, mode) SELECT session_id, path, kind, mode FROM session_grants_v65;
-DROP TABLE session_grants_v65;
+INSERT INTO session_grants (session_id, path, kind, mode) SELECT session_id, path, kind, mode FROM session_grants_v66;
+DROP TABLE session_grants_v66;
 PRAGMA legacy_alter_table=OFF;";
 
 pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u32) -> Result<()> {
@@ -540,10 +540,10 @@ pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u3
     }
     if actual
         .iter()
-        .any(|(name, sql)| name == "session_grants" && sql == SESSION_GRANTS_BEFORE_V66)
+        .any(|(name, sql)| name == "session_grants" && sql == SESSION_GRANTS_BEFORE_V67)
     {
         connection
-            .execute_batch(V66_SESSION_GRANTS)
+            .execute_batch(V67_SESSION_GRANTS)
             .map_err(storage)?;
     }
     for (name, sql) in super::members::INDEXES
@@ -606,7 +606,7 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
                         TIMELINE_CONTENT_BEFORE_V63.to_owned()
                     }
                     "session_grants" if version < FORMAT_WORKSPACE_GRANTS => {
-                        SESSION_GRANTS_BEFORE_V66.to_owned()
+                        SESSION_GRANTS_BEFORE_V67.to_owned()
                     }
                     _ => (*sql).to_owned(),
                 };
@@ -2735,11 +2735,32 @@ pub struct StorageReport {
     pub reclaimable_bytes: u64,
 }
 
+const MIN_BACKUP_FORMAT: u32 = 15;
+
+pub(super) fn is_restorable_backup_format(format: u32) -> bool {
+    (MIN_BACKUP_FORMAT..=FORMAT).contains(&format)
+}
+
 pub(super) fn validate_backup_schema(connection: &Connection) -> Result<()> {
     if known_format(&schema(connection)?, Some(i64::from(FORMAT))) != Some(FORMAT)
         || markers(connection)? != [i64::from(FORMAT)]
     {
         return Err(storage("Backup requires the current native storage schema"));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_restore_schema(connection: &Connection, expected_format: u32) -> Result<()> {
+    if !is_restorable_backup_format(expected_format) {
+        return Err(storage("Unsupported file backup format"));
+    }
+    if markers(connection)? != [i64::from(expected_format)]
+        || known_format(&schema(connection)?, Some(i64::from(expected_format)))
+            != Some(expected_format)
+    {
+        return Err(storage(
+            "Backup database format does not match archive manifest",
+        ));
     }
     Ok(())
 }

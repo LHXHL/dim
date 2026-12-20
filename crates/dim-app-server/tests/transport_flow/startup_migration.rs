@@ -1334,7 +1334,7 @@ async fn a_final_dir_sync_failure_after_journal_removal_still_reports_the_actual
         assert_eq!(
             stored_format(&database),
             Some(i64::from(dim_app_server::storage::STORE_FORMAT)),
-            "the migrated current-format store must already be installed at the canonical path"
+            "the migrated store must already be installed at the canonical path"
         );
 
         let detail = failure.to_string();

@@ -88,6 +88,7 @@ fn every_internal_control_is_excluded_by_the_shared_v1_boundary() {
         EventKind::ApprovalRespond(ApprovalRespondData {
             approval_id: "approval".into(),
             decision: ApprovalDecision::Allow,
+            reason: None,
         }),
         EventKind::BranchStart(BranchStartData {
             parent: None,

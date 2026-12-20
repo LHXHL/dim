@@ -47,7 +47,9 @@ impl Events {
                             let _ = sender.send(Some(event.clone()));
                         }
                         SessionBroadcastEvent::Event { .. } => {}
-                        SessionBroadcastEvent::Notice(_) | SessionBroadcastEvent::Fence { .. } => {}
+                        SessionBroadcastEvent::ApprovalResolved { .. }
+                        | SessionBroadcastEvent::Notice(_)
+                        | SessionBroadcastEvent::Fence { .. } => {}
                         SessionBroadcastEvent::Closed => {
                             let _ = sender.send(None);
                         }
@@ -130,29 +132,30 @@ impl Broadcast {
     pub fn listen(ctx: &Ctx, session_id: &str) -> Self {
         let records: Arc<std::sync::Mutex<Vec<Record>>> = Arc::default();
         let changed = Arc::new(tokio::sync::Notify::new());
-        let listener =
-            ctx.listen::<SessionBroadcast>()
-                .name(session_channel(session_id))
-                .on({
-                    let records = Arc::clone(&records);
-                    let changed = changed.clone();
-                    move |event, _| {
-                        let record = match &event.record {
-                            SessionBroadcastEvent::Event { branch_id, event } => {
-                                Some(Some((branch_id.clone(), event.clone())))
-                            }
-                            SessionBroadcastEvent::Closed => Some(None),
-                            SessionBroadcastEvent::Notice(_)
-                            | SessionBroadcastEvent::Fence { .. } => None,
-                        };
-                        if let Some(record) = record {
-                            records.lock().unwrap().push(record);
-                            changed.notify_waiters();
+        let listener = ctx
+            .listen::<SessionBroadcast>()
+            .name(session_channel(session_id))
+            .on({
+                let records = Arc::clone(&records);
+                let changed = changed.clone();
+                move |event, _| {
+                    let record = match &event.record {
+                        SessionBroadcastEvent::Event { branch_id, event } => {
+                            Some(Some((branch_id.clone(), event.clone())))
                         }
-                        async { Ok(None) }
+                        SessionBroadcastEvent::Closed => Some(None),
+                        SessionBroadcastEvent::ApprovalResolved { .. }
+                        | SessionBroadcastEvent::Notice(_)
+                        | SessionBroadcastEvent::Fence { .. } => None,
+                    };
+                    if let Some(record) = record {
+                        records.lock().unwrap().push(record);
+                        changed.notify_waiters();
                     }
-                })
-                .unwrap();
+                    async { Ok(None) }
+                }
+            })
+            .unwrap();
         Self {
             records,
             changed,

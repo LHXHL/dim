@@ -1957,8 +1957,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     let home = home_dir.path().to_path_buf();
     std::fs::create_dir_all(home.join("user/.agents/skills")).unwrap();
     let native = home.join("rust");
-    let work = home.join("work");
-    std::fs::create_dir_all(&work).unwrap();
+    let work_dir = private_temp_dir("dp-work-");
+    let work = work_dir.path().to_path_buf();
     std::fs::write(work.join("AGENTS.md"), "Product prompt before refresh.\n").unwrap();
     let skill_dir = work
         .join(".agents/skills")

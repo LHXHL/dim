@@ -4922,12 +4922,12 @@ impl RpcService {
                     .unwrap_or_else(|| DEFAULT_BRANCH_ID.into());
                 let result = crate::approval::respond(
                     self.index.as_ref(),
-                    &self.ctx,
                     &params.session_id,
                     &branch,
                     &params.request_id,
                     params.decision,
                     params.grant_scope,
+                    params.reason,
                 )
                 .await
                 .map(|_| Reply::empty());

@@ -60,6 +60,7 @@ export type DecideRequest = {
   decision: ApprovalDecision
   delegated?: boolean
   grantScope?: GrantScope | null
+  reason?: string | null
 }
 
 export type DecideError =
@@ -69,6 +70,7 @@ export type DecideError =
   | { invalidGrant: { reason: string } }
   | { grantFailed: { reason: string } }
   | "closed"
+  | { invalid: { reason: string } }
 
 export type AdmitRequest = {
   call: ApprovalCallData
@@ -4542,7 +4544,7 @@ export type CodeModeSlotsErrorThrown = RustError<"CodeModeSlotsError", "closed" 
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
 
 /** What a method returning `Err(DecideError)` throws. */
-export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "humanRequired" | "invalidGrant" | "grantFailed" | "closed", DecideError>
+export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "humanRequired" | "invalidGrant" | "grantFailed" | "closed" | "invalid", DecideError>
 
 /** What a method returning `Err(DecisionError)` throws. */
 export type DecisionErrorThrown = RustError<"DecisionError", "cancelled" | "closed", DecisionError>

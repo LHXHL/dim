@@ -12371,3 +12371,301 @@ async fn sqlite_upgrades_format_64_to_65_as_pure_marker_and_persists_input_refer
     reopened_store.close().await.unwrap();
     reopened.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_upgrades_format_65_to_66_and_persists_approval_denial_reason() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v65-v66-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("dimcode.sqlite");
+    let db = SqliteStorage::open(db_path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    let legacy = ApprovalRespondData {
+        approval_id: "ap-legacy".into(),
+        decision: ApprovalDecision::Deny,
+        reason: None,
+    };
+    append(
+        &store,
+        key("s1", "main"),
+        vec![record(1, EventKind::ApprovalRespond(legacy.clone()))],
+    )
+    .await
+    .unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA legacy_alter_table=ON;
+             DROP TABLE workspace_grants;
+             ALTER TABLE session_grants RENAME TO session_grants_v67;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v67;
+             DROP TABLE session_grants_v67;
+             PRAGMA legacy_alter_table=OFF;
+             DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 65));
+             INSERT INTO agent_store_format VALUES (65);",
+        )
+        .unwrap();
+    }
+
+    let mut exported = Vec::new();
+    dim_app_server::storage::export_timeline(db_path.clone(), "s1", &mut exported)
+        .await
+        .unwrap();
+    let exported_text = String::from_utf8(exported).unwrap();
+    assert!(exported_text.contains("ap-legacy"), "{exported_text}");
+
+    let upgraded = SqliteStorage::open(db_path.clone()).unwrap();
+    let version: u32 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, STORE_FORMAT);
+    let upgraded_store = SqliteTimelineStore::new(upgraded.clone());
+    let with_reason = ApprovalRespondData {
+        approval_id: "ap-reason".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("use pnpm instead of npm".into()),
+    };
+    append(
+        &upgraded_store,
+        key("s1", "main"),
+        vec![record(2, EventKind::ApprovalRespond(with_reason.clone()))],
+    )
+    .await
+    .unwrap();
+    upgraded_store.close().await.unwrap();
+    upgraded.close().await.unwrap();
+
+    let reopened = SqliteStorage::open(db_path.clone()).unwrap();
+    let reopened_store = SqliteTimelineStore::new(reopened.clone());
+    let rows = dim_agent_runtime::testing::store_records(
+        reopened_store.as_ref(),
+        &key("s1", "main"),
+        1..=2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].event.kind, EventKind::ApprovalRespond(legacy));
+    assert_eq!(rows[1].event.kind, EventKind::ApprovalRespond(with_reason));
+    reopened_store.close().await.unwrap();
+    reopened.close().await.unwrap();
+
+    let future = STORE_FORMAT + 1;
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    }
+    let refused = SqliteStorage::open(db_path.clone())
+        .err()
+        .expect("a newer format marker must be rejected up front");
+    let message = refused.to_string();
+    assert!(message.contains("unsupported SQLite schema"), "{message}");
+    let note = read_startup_note(&db_path);
+    assert!(
+        note.contains(&format!("Store format: v{future}"))
+            && note.contains(&format!(
+                "store-newer found={future} supported={STORE_FORMAT}"
+            )),
+        "expected upfront newer-format startup note naming v{future} and v{STORE_FORMAT}: {note}"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_main_v66_to_v67_keeping_sessions_grants_and_denial_reasons() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v66-v67-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("dimcode.sqlite");
+    let workspace = dir.path().join("workspace");
+    let shared_path = dir.path().join("shared-target");
+    let existing_path = dir.path().join("existing-file");
+
+    let db = SqliteStorage::open(db_path.clone()).unwrap();
+    let sessions =
+        dim_app_server::storage::SessionStore::new(db.clone(), rutis::Ctx::root().unwrap(), 0);
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    let denial = ApprovalRespondData {
+        approval_id: "ap-v66".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("keep v66 denial reason".into()),
+    };
+    append(
+        &store,
+        key("s1", "main"),
+        vec![record(1, EventKind::ApprovalRespond(denial.clone()))],
+    )
+    .await
+    .unwrap();
+    sessions
+        .add_grant(
+            "s1",
+            existing_path.clone(),
+            GrantKind::File,
+            GrantMode::Read,
+        )
+        .await
+        .unwrap();
+    drop(sessions);
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA legacy_alter_table=ON;
+             DROP TABLE workspace_grants;
+             ALTER TABLE session_grants RENAME TO session_grants_v67;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v67;
+             DROP TABLE session_grants_v67;
+             PRAGMA legacy_alter_table=OFF;
+             DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66));
+             INSERT INTO agent_store_format VALUES (66);",
+        )
+        .unwrap();
+    }
+
+    let upgraded = SqliteStorage::open(db_path.clone()).unwrap();
+    let version: u32 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, STORE_FORMAT);
+    let upgraded_sessions = dim_app_server::storage::SessionStore::new(
+        upgraded.clone(),
+        rutis::Ctx::root().unwrap(),
+        0,
+    );
+    let upgraded_store = SqliteTimelineStore::new(upgraded.clone());
+    assert!(
+        upgraded_store
+            .session_config_text("s1")
+            .await
+            .unwrap()
+            .is_some(),
+        "existing session must survive v66 -> v67 upgrade"
+    );
+    let rows = dim_agent_runtime::testing::store_records(
+        upgraded_store.as_ref(),
+        &key("s1", "main"),
+        1..=1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].event.kind,
+        EventKind::ApprovalRespond(denial.clone())
+    );
+    assert_eq!(
+        upgraded_sessions.grants("s1").await.unwrap(),
+        vec![SessionGrant {
+            path: existing_path.clone(),
+            kind: GrantKind::File,
+            mode: GrantMode::Read,
+        }]
+    );
+
+    upgraded_sessions
+        .add_grant("s1", shared_path.clone(), GrantKind::File, GrantMode::Write)
+        .await
+        .unwrap();
+    upgraded_sessions
+        .add_grant("s1", shared_path.clone(), GrantKind::Dir, GrantMode::Read)
+        .await
+        .unwrap();
+    upgraded_sessions
+        .add_workspace_grant(
+            workspace.clone(),
+            shared_path.clone(),
+            GrantKind::File,
+            GrantMode::Read,
+        )
+        .await
+        .unwrap();
+    upgraded_sessions
+        .add_workspace_grant(
+            workspace.clone(),
+            shared_path.clone(),
+            GrantKind::Dir,
+            GrantMode::Write,
+        )
+        .await
+        .unwrap();
+    drop(upgraded_sessions);
+    upgraded_store.close().await.unwrap();
+    upgraded.close().await.unwrap();
+
+    let reopened = SqliteStorage::open(db_path.clone()).unwrap();
+    let reopened_sessions = dim_app_server::storage::SessionStore::new(
+        reopened.clone(),
+        rutis::Ctx::root().unwrap(),
+        0,
+    );
+    let reopened_store = SqliteTimelineStore::new(reopened.clone());
+    let rows = dim_agent_runtime::testing::store_records(
+        reopened_store.as_ref(),
+        &key("s1", "main"),
+        1..=1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].event.kind, EventKind::ApprovalRespond(denial));
+    let session_grants = reopened_sessions.grants("s1").await.unwrap();
+    assert_eq!(session_grants.len(), 3);
+    assert!(session_grants.contains(&SessionGrant {
+        path: existing_path,
+        kind: GrantKind::File,
+        mode: GrantMode::Read,
+    }));
+    assert!(session_grants.contains(&SessionGrant {
+        path: shared_path.clone(),
+        kind: GrantKind::File,
+        mode: GrantMode::Write,
+    }));
+    assert!(session_grants.contains(&SessionGrant {
+        path: shared_path.clone(),
+        kind: GrantKind::Dir,
+        mode: GrantMode::Read,
+    }));
+    let ws_grants = reopened_sessions
+        .workspace_grants(Some(workspace))
+        .await
+        .unwrap();
+    assert_eq!(ws_grants.len(), 2);
+    assert!(ws_grants.iter().any(|grant| {
+        grant.path == shared_path && grant.kind == GrantKind::File && grant.mode == GrantMode::Read
+    }));
+    assert!(ws_grants.iter().any(|grant| {
+        grant.path == shared_path && grant.kind == GrantKind::Dir && grant.mode == GrantMode::Write
+    }));
+    drop(reopened_sessions);
+    reopened_store.close().await.unwrap();
+    reopened.close().await.unwrap();
+}

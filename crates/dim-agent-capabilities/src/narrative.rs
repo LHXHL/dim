@@ -380,7 +380,7 @@ struct Call {
 }
 
 enum Approval {
-    Denied,
+    Denied(Option<String>),
     Cancelled(String),
 }
 
@@ -389,6 +389,7 @@ struct Outcome {
     text: String,
     error: bool,
     never_dispatched: bool,
+    reloaded: bool,
     effects: Vec<ToolEffect>,
 }
 
@@ -568,10 +569,11 @@ impl<'a> Narrative<'a> {
         let mut told = Told::default();
         let mut open_turn: Option<usize> = None;
         let mut working = false;
+        let mut turn_interrupted = false;
         let mut inputs: HashMap<&'a str, (usize, &'a InputMessageData)> = HashMap::new();
         let mut replies: HashMap<&'a str, usize> = HashMap::new();
         let mut calls: HashMap<(&'a str, &'a str), usize> = HashMap::new();
-        let mut approvals: HashMap<&'a str, usize> = HashMap::new();
+        let mut approvals: HashMap<&'a str, (usize, bool)> = HashMap::new();
         let mut tasks: HashMap<&'a str, usize> = HashMap::new();
         let mut collaborations: HashMap<&'a str, usize> = HashMap::new();
         let mut summary = None;
@@ -608,6 +610,7 @@ impl<'a> Narrative<'a> {
                     });
                     open_turn = Some(turns.len() - 1);
                     working = false;
+                    turn_interrupted = false;
                 }
                 EventKind::TurnEnd(data) => {
                     if let Some(position) = turns
@@ -621,6 +624,7 @@ impl<'a> Narrative<'a> {
                         });
                         if open_turn == Some(position) {
                             open_turn = None;
+                            turn_interrupted = false;
                         }
                     }
                 }
@@ -713,6 +717,13 @@ impl<'a> Narrative<'a> {
                                 text: result_text(&item.result),
                                 error: item.result.is_error.unwrap_or(false),
                                 never_dispatched: data.call_event_id.is_none(),
+                                reloaded: matches!(
+                                    crate::tool_executor::SettlementDisposition::of(
+                                        event.tags.as_deref(),
+                                        &item.call_id,
+                                    ),
+                                    Some(crate::tool_executor::SettlementDisposition::Reload)
+                                ),
                                 effects: item.result.shortened_effects().unwrap_or_default(),
                             });
                             joined = true;
@@ -728,23 +739,35 @@ impl<'a> Narrative<'a> {
                         && let Some(position) =
                             calls.get(&(request_id.as_str(), call_id.as_str())).copied()
                     {
-                        approvals.insert(data.approval_id.as_str(), position);
+                        approvals.insert(data.approval_id.as_str(), (position, false));
                         joined = true;
                     }
                 }
                 EventKind::ApprovalRespond(data) => {
-                    if let Some(position) = approvals.get(data.approval_id.as_str()).copied() {
-                        if let Some(call) = call_at(&mut things, position) {
-                            call.approval = match data.decision {
-                                ApprovalDecision::Deny => Some(Approval::Denied),
-                                ApprovalDecision::Allow => None,
-                            };
+                    if let Some((position, responded)) =
+                        approvals.get_mut(data.approval_id.as_str())
+                    {
+                        if !*responded && !turn_interrupted {
+                            *responded = true;
+                            let position = *position;
+                            if let Some(call) = call_at(&mut things, position) {
+                                call.approval = match data.decision {
+                                    ApprovalDecision::Deny => Some(Approval::Denied(
+                                        data.reason
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|reason| !reason.is_empty())
+                                            .map(str::to_owned),
+                                    )),
+                                    ApprovalDecision::Allow => None,
+                                };
+                            }
                         }
                         joined = true;
                     }
                 }
                 EventKind::ApprovalCancelled(data) => {
-                    if let Some(position) = approvals.get(data.approval_id.as_str()).copied() {
+                    if let Some((position, _)) = approvals.remove(data.approval_id.as_str()) {
                         if let Some(call) = call_at(&mut things, position) {
                             call.approval = Some(Approval::Cancelled(data.reason.clone()));
                         }
@@ -814,6 +837,7 @@ impl<'a> Narrative<'a> {
                     }
                 }
                 EventKind::StopInterrupt(_) => {
+                    turn_interrupted = true;
                     things.push(Thing {
                         origin: index,
                         anchor: index,
@@ -846,6 +870,7 @@ impl<'a> Narrative<'a> {
                 }
                 EventKind::BranchStart(data) => {
                     open_turn = None;
+                    turn_interrupted = false;
                     if index == own_start
                         && let Some(parent) = &data.parent
                     {
@@ -1697,8 +1722,13 @@ fn call_heading(call: &Call, person: Person) -> String {
 }
 
 fn ending(call: &Call, origin: u64, full: bool) -> String {
-    if matches!(call.approval, Some(Approval::Denied)) {
-        return "denied by the user".into();
+    if let Some(Approval::Denied(reason)) = &call.approval
+        && !call.result.as_ref().is_some_and(|result| result.reloaded)
+    {
+        return match reason {
+            Some(reason) => format!("denied by the user: {}", value(reason, full)),
+            None => "denied by the user".into(),
+        };
     }
     if let Some(Approval::Cancelled(reason)) = &call.approval {
         return format!("approval cancelled: {}", value(reason, full));

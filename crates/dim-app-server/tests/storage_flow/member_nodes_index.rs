@@ -268,7 +268,7 @@ async fn a_daemon_one_format_behind_reads_the_member_index_store_as_newer() {
     indexed.sort();
     assert_eq!(
         current, indexed,
-        "only the v64 index and v66 workspace_grants schema are absent from v63"
+        "only the v64 index and v67 workspace_grants schema are absent from v63"
     );
     drop(connection);
 
