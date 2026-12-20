@@ -609,7 +609,7 @@ pub struct ShellRequest {
     pub output_dir: String,
     pub cols: u16,
     pub rows: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "SpawnConfine::is_settings")]
     pub confine: SpawnConfine,
 }
 
@@ -740,6 +740,12 @@ pub enum SpawnConfine {
     Settings,
     Unsandboxed,
     None,
+}
+
+impl SpawnConfine {
+    fn is_settings(&self) -> bool {
+        matches!(self, Self::Settings)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -5997,5 +6003,57 @@ mod tests {
             "the bin directory is not a root of its own: {granted:?}"
         );
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn shell_request_omits_default_confine_and_empty_grants_for_previous_wire_contract() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct PreviousShellRequest {
+            task_id: String,
+            cwd: String,
+            workspace: String,
+            roots: Vec<String>,
+            output_dir: String,
+            cols: u16,
+            rows: u16,
+        }
+
+        let request = ShellRequest {
+            task_id: "shell-1".into(),
+            cwd: "/workspace".into(),
+            workspace: "/workspace".into(),
+            roots: vec!["/workspace".into()],
+            grants: Vec::new(),
+            output_dir: "/tmp/out".into(),
+            cols: 80,
+            rows: 24,
+            confine: SpawnConfine::Settings,
+        };
+        let encoded = serde_json::to_value(&request).unwrap();
+        let map = encoded.as_object().unwrap();
+        assert!(!map.contains_key("confine"), "encoded={encoded}");
+        assert!(!map.contains_key("grants"), "encoded={encoded}");
+        let decoded: PreviousShellRequest = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded.task_id, "shell-1");
+        assert_eq!(decoded.cwd, "/workspace");
+        assert_eq!(decoded.workspace, "/workspace");
+        assert_eq!(decoded.roots, vec!["/workspace"]);
+        assert_eq!(decoded.output_dir, "/tmp/out");
+        assert_eq!(decoded.cols, 80);
+        assert_eq!(decoded.rows, 24);
+        let round_trip: ShellRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(round_trip.confine, SpawnConfine::Settings);
+        assert!(round_trip.grants.is_empty());
+
+        let unsandboxed = ShellRequest {
+            confine: SpawnConfine::Unsandboxed,
+            ..request
+        };
+        let encoded_unsandboxed = serde_json::to_value(&unsandboxed).unwrap();
+        assert_eq!(encoded_unsandboxed["confine"], "unsandboxed");
+        let decoded_unsandboxed: ShellRequest =
+            serde_json::from_value(encoded_unsandboxed).unwrap();
+        assert_eq!(decoded_unsandboxed.confine, SpawnConfine::Unsandboxed);
     }
 }
