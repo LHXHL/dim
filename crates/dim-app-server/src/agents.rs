@@ -390,6 +390,11 @@ struct Owner {
     load: u64,
 }
 #[derive(Default)]
+struct ExternalGenerationWatermarks {
+    highest_published: u64,
+    highest_retired: u64,
+}
+#[derive(Default)]
 struct Inner {
     agents: BTreeMap<String, Entry>,
     sessions: HashMap<String, Arc<SessionSlot>>,
@@ -401,9 +406,41 @@ struct Inner {
     owners: HashMap<String, Owner>,
     loads: u64,
     instances: HashMap<(String, Option<u64>), FiberView>,
+    external_generations: HashMap<String, ExternalGenerationWatermarks>,
 }
 
 impl Inner {
+    fn can_publish_external(&self, agent_id: &str, generation: u64) -> bool {
+        if let Some(marks) = self.external_generations.get(agent_id)
+            && (generation <= marks.highest_published || generation <= marks.highest_retired)
+        {
+            return false;
+        }
+        !self
+            .agents
+            .get(agent_id)
+            .and_then(|entry| entry.host.driver_generation)
+            .is_some_and(|existing| generation <= existing)
+    }
+    fn is_external_retired(&self, agent_id: &str, generation: u64) -> bool {
+        self.external_generations
+            .get(agent_id)
+            .is_some_and(|marks| generation <= marks.highest_retired)
+    }
+    fn mark_external_published(&mut self, agent_id: &str, generation: u64) {
+        let marks = self
+            .external_generations
+            .entry(agent_id.to_owned())
+            .or_default();
+        marks.highest_published = marks.highest_published.max(generation);
+    }
+    fn mark_external_retired(&mut self, agent_id: &str, generation: u64) {
+        let marks = self
+            .external_generations
+            .entry(agent_id.to_owned())
+            .or_default();
+        marks.highest_retired = marks.highest_retired.max(generation);
+    }
     fn closed(&self, id: &str) -> bool {
         self.sessions
             .get(id)
@@ -506,10 +543,18 @@ impl AgentDirectory {
         let key = (host.agent_id.clone(), host.driver_generation);
         match inner.instances.get(&key).cloned() {
             Some(view) if !inner.pending.contains_key(&key) => {
-                let same_slot = inner
-                    .agents
-                    .get(&host.agent_id)
-                    .is_none_or(|entry| entry.host.driver_generation == host.driver_generation);
+                let same_slot = match host.driver_generation {
+                    Some(generation) => {
+                        !inner.is_external_retired(&host.agent_id, generation)
+                            && inner.agents.get(&host.agent_id).is_some_and(|entry| {
+                                entry.host.driver_generation == Some(generation)
+                            })
+                    }
+                    None => inner
+                        .agents
+                        .get(&host.agent_id)
+                        .is_none_or(|entry| entry.host.driver_generation.is_none()),
+                };
                 if same_slot {
                     inner
                         .agents
@@ -685,10 +730,11 @@ pub struct AgentIndex {
     settings: Option<Arc<Settings>>,
     stopping: CancellationToken,
     #[cfg(feature = "testing")]
-    #[cfg(feature = "testing")]
     close_hold: Arc<Mutex<Option<Arc<crate::CloseHold>>>>,
     #[cfg(feature = "testing")]
     catalog_hold: Arc<Mutex<Option<Arc<crate::ThreadTestHold>>>>,
+    #[cfg(feature = "testing")]
+    external_publish_hold: Arc<Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>>,
 }
 pub(crate) fn changes_nothing(request: &crate::agents::sessions::CallRequest) -> bool {
     matches!(
@@ -2976,6 +3022,37 @@ impl AgentIndex {
         .await
     }
 
+    pub(crate) fn retire_external_generation(&self, agent_id: &str, generation: u64) {
+        self.directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .mark_external_retired(agent_id, generation);
+    }
+
+    #[cfg(feature = "testing")]
+    pub(crate) fn hold_next_external_publish(&self) -> Arc<crate::UnregisteredRemovalHold> {
+        let hold = Arc::new(crate::UnregisteredRemovalHold::default());
+        *self.external_publish_hold.lock().expect("publish hold") = Some(hold.clone());
+        hold
+    }
+
+    #[cfg(feature = "testing")]
+    async fn wait_external_publish_hold(&self) {
+        let hold = self
+            .external_publish_hold
+            .lock()
+            .expect("publish hold")
+            .take();
+        if let Some(hold) = hold {
+            let release = hold.release.notified();
+            tokio::pin!(release);
+            release.as_mut().enable();
+            hold.reached.notify_waiters();
+            release.await;
+        }
+    }
+
     pub(crate) async fn unregister_external(
         &self,
         agent_id: &str,
@@ -2983,6 +3060,7 @@ impl AgentIndex {
     ) -> Result<(), AgentOpError> {
         let entry = {
             let mut inner = self.directory.inner.lock().expect("agent index");
+            inner.mark_external_retired(agent_id, generation);
             let matches = inner
                 .agents
                 .get(agent_id)
@@ -3136,6 +3214,28 @@ impl AgentIndex {
                 return Err(error.into());
             }
         };
+        if let Some(generation) = driver_generation {
+            let stale_entry = {
+                let mut inner = self.directory.inner.lock().expect("agent index");
+                if !inner.can_publish_external(&agent_id, generation) {
+                    inner.closing.insert(key.clone(), host.clone());
+                    Some(Entry {
+                        host: host.clone(),
+                        view: view.clone(),
+                    })
+                } else {
+                    None
+                }
+            };
+            if let Some(entry) = stale_entry {
+                let _ = self.close_entry(entry).await;
+                drop(finish_guard);
+                let _ = creation_task.await;
+                return Err(AgentOpError::Build(AgentError::Cancelled(format!(
+                    "external agent {agent_id} generation {generation} superseded"
+                ))));
+            }
+        }
         if let Some(records) = &self.records
             && let Err(error) = records
                 .save(&agent_id, &host.profile, default, host.owner.as_deref())
@@ -3162,22 +3262,60 @@ impl AgentIndex {
                 .expect_err("Agent record write failed"),
             ));
         }
-        let replaced = {
+        #[cfg(feature = "testing")]
+        if driver_generation.is_some() {
+            self.wait_external_publish_hold().await;
+        }
+        let publication = {
             let mut inner = self.directory.inner.lock().expect("agent index");
-            let previous = inner.agents.insert(
-                agent_id,
-                Entry {
-                    host: host.clone(),
-                    view,
-                },
-            );
-            if let Some(prev) = &previous {
-                inner.closing.insert(
-                    (prev.host.agent_id.clone(), prev.host.driver_generation),
-                    prev.host.clone(),
+            if let Some(generation) = driver_generation {
+                if !inner.can_publish_external(&agent_id, generation) {
+                    inner.closing.insert(key, host.clone());
+                    Err((generation, Entry { host, view }))
+                } else {
+                    inner.mark_external_published(&agent_id, generation);
+                    let previous = inner.agents.insert(
+                        agent_id.clone(),
+                        Entry {
+                            host: host.clone(),
+                            view,
+                        },
+                    );
+                    if let Some(prev) = &previous {
+                        inner.closing.insert(
+                            (prev.host.agent_id.clone(), prev.host.driver_generation),
+                            prev.host.clone(),
+                        );
+                    }
+                    Ok((host, previous))
+                }
+            } else {
+                let previous = inner.agents.insert(
+                    agent_id.clone(),
+                    Entry {
+                        host: host.clone(),
+                        view,
+                    },
                 );
+                if let Some(prev) = &previous {
+                    inner.closing.insert(
+                        (prev.host.agent_id.clone(), prev.host.driver_generation),
+                        prev.host.clone(),
+                    );
+                }
+                Ok((host, previous))
             }
-            previous
+        };
+        let (host, replaced) = match publication {
+            Ok(published) => published,
+            Err((generation, stale_entry)) => {
+                let _ = self.close_entry(stale_entry).await;
+                drop(finish_guard);
+                let _ = creation_task.await;
+                return Err(AgentOpError::Build(AgentError::Cancelled(format!(
+                    "external agent {agent_id} generation {generation} superseded"
+                ))));
+            }
         };
         if let Some(previous) = replaced {
             let _ = self.close_entry(previous).await;
@@ -3349,10 +3487,11 @@ impl DynPlugin for AgentsPlugin {
                 selects_models: self.config.protected_profile(),
                 stopping: CancellationToken::new(),
                 #[cfg(feature = "testing")]
-                #[cfg(feature = "testing")]
                 close_hold: Arc::new(Mutex::new(None)),
                 #[cfg(feature = "testing")]
                 catalog_hold: Arc::new(Mutex::new(None)),
+                #[cfg(feature = "testing")]
+                external_publish_hold: Arc::new(Mutex::new(None)),
             };
             let index = Arc::new(index);
             let cleanup = index.clone();

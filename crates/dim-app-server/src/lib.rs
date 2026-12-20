@@ -439,6 +439,12 @@ impl RunningServer {
             .map(|registry| registry.hold_next_driver_unload())
     }
     #[cfg(feature = "testing")]
+    pub fn hold_next_external_driver_publish(&self) -> Option<Arc<UnregisteredRemovalHold>> {
+        self.root
+            .get::<agents::AgentIndex>()
+            .map(|index| index.hold_next_external_publish())
+    }
+    #[cfg(feature = "testing")]
     pub fn hold_next_worktree_removal(&self) -> Option<Arc<WorktreeCreationHold>> {
         self.root
             .get::<worktrees::ManagedWorktrees>()

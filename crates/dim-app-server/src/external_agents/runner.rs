@@ -50,7 +50,6 @@ use super::{
 
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const TURN_RUN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -508,10 +507,12 @@ impl RunnerState {
             .await;
             if let Err(panic) = outcome {
                 let message = dim_agent_runtime::panic_message(panic);
-                let active = runner.registry.unregister(&turn_id);
+                let active = runner.registry.get(&turn_id);
                 if let Some(active) = active {
+                    active.close_admission();
                     active.cancel.cancel();
                     active.wait_callbacks_drained().await;
+                    runner.registry.unregister(&turn_id);
                     runner.progress_cell.set(ModelProgress::default());
                     let drafts = active.take_settlement_drafts(
                         ModelOutputOutcome::Failed {
@@ -527,6 +528,7 @@ impl RunnerState {
                     );
                     let _ = runner.settle_turn_drafts(&turn_id, drafts);
                 } else {
+                    runner.registry.unregister(&turn_id);
                     runner.progress_cell.set(ModelProgress::default());
                     let _ = runner.settle_turn_raw(
                         &turn_id,
@@ -790,8 +792,9 @@ impl RunnerState {
             .invoke_turn_run(&request, &cancel, &driver_failed, &driver_failed_notify)
             .await;
         active.close_admission();
-        self.registry.unregister(&turn_id);
+        cancel.cancel();
         active.wait_callbacks_drained().await;
+        self.registry.unregister(&turn_id);
         self.progress_cell.set(ModelProgress::default());
 
         let failed_reason = driver_failed.lock().unwrap().clone();
@@ -996,27 +999,16 @@ impl RunnerState {
                 let cleanup = tokio::select! {
                     biased;
                     _ = &mut failed_notified => return TurnCallResult::DriverFailed,
-                    result = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, &mut settled) => result,
+                    result = &mut settled => result,
                 };
-                match cleanup {
-                    Ok(result) => decode_turn_result(result, true),
-                    Err(_) => TurnCallResult::Failed(
-                        ExternalAgentError::CleanupTimeout {
-                            message: format!(
-                                "External agent driver `{}` exceeded cancellation cleanup timeout",
-                                self.driver_id
-                            ),
-                        }
-                        .to_string(),
-                    ),
-                }
+                decode_turn_result(cleanup, true)
             }
             WaitBranch::TimedOut => {
                 cancel.cancel();
                 let _ = tokio::select! {
                     biased;
                     _ = &mut failed_notified => return TurnCallResult::DriverFailed,
-                    result = tokio::time::timeout(CANCEL_CLEANUP_TIMEOUT, &mut settled) => result,
+                    result = &mut settled => result,
                 };
                 TurnCallResult::Failed(format!(
                     "External agent turn timed out after {}s",

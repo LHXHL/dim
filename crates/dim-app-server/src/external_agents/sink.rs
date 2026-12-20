@@ -281,6 +281,10 @@ impl ExternalTurnRegistry {
             .insert(turn.turn_id.clone(), turn);
     }
 
+    pub(crate) fn get(&self, turn_id: &str) -> Option<Arc<ActiveTurn>> {
+        self.turns.lock().unwrap().get(turn_id).cloned()
+    }
+
     pub(crate) fn unregister(&self, turn_id: &str) -> Option<Arc<ActiveTurn>> {
         let turn = self.turns.lock().unwrap().remove(turn_id);
         if let Some(turn) = &turn {

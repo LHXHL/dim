@@ -87,9 +87,12 @@ impl SupervisorInner {
                 };
                 self.registry.register_driver(generation, dispatch.clone());
                 if let Some(previous_generation) = replaced {
+                    let agent_id = external_agent_id(&driver_id);
+                    self.index
+                        .retire_external_generation(&agent_id, previous_generation);
                     let reason = format!("External agent driver `{driver_id}` replaced");
                     self.registry.retire_driver(previous_generation, &reason);
-                    self.spawn_unregister(external_agent_id(&driver_id), previous_generation);
+                    self.spawn_unregister(agent_id, previous_generation);
                 }
                 self.spawn_register(driver_id, service_name, generation, dispatch, cancel);
             }
@@ -99,9 +102,12 @@ impl SupervisorInner {
                     return;
                 };
                 slot.cancel.cancel();
+                let agent_id = external_agent_id(&driver_id);
+                self.index
+                    .retire_external_generation(&agent_id, slot.generation);
                 let reason = format!("External agent driver `{driver_id}` disconnected");
                 self.registry.retire_driver(slot.generation, &reason);
-                self.spawn_unregister(external_agent_id(&driver_id), slot.generation);
+                self.spawn_unregister(agent_id, slot.generation);
             }
             _ => {}
         }
@@ -142,9 +148,11 @@ impl SupervisorInner {
     ) {
         let inner = self.clone();
         self.tasks.spawn(async move {
+            let agent_id = external_agent_id(&driver_id);
             let described = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
+                    inner.index.retire_external_generation(&agent_id, generation);
                     inner.registry.retire_driver(generation, "External agent driver registration cancelled");
                     return;
                 }
@@ -167,6 +175,7 @@ impl SupervisorInner {
                         %error,
                         "external agent describe failed"
                     );
+                    inner.index.retire_external_generation(&agent_id, generation);
                     inner
                         .registry
                         .retire_driver(generation, "External agent describe failed");
@@ -178,6 +187,7 @@ impl SupervisorInner {
                         generation,
                         "external agent describe timed out"
                     );
+                    inner.index.retire_external_generation(&agent_id, generation);
                     inner
                         .registry
                         .retire_driver(generation, "External agent describe timed out");
@@ -191,6 +201,7 @@ impl SupervisorInner {
                     %error,
                     "external agent describe reply failed validation"
                 );
+                inner.index.retire_external_generation(&agent_id, generation);
                 inner
                     .registry
                     .retire_driver(generation, "External agent describe reply invalid");
@@ -200,12 +211,12 @@ impl SupervisorInner {
                 || inner.shutdown.is_cancelled()
                 || !inner.is_current(&driver_id, generation)
             {
+                inner.index.retire_external_generation(&agent_id, generation);
                 inner
                     .registry
                     .retire_driver(generation, "External agent driver superseded");
                 return;
             }
-            let agent_id = external_agent_id(&driver_id);
             let binding = ExternalDriverBinding {
                 driver_id: driver_id.clone(),
                 generation,
@@ -219,6 +230,7 @@ impl SupervisorInner {
                     %error,
                     "external agent registration failed"
                 );
+                inner.index.retire_external_generation(&agent_id, generation);
                 inner
                     .registry
                     .retire_driver(generation, "External agent registration failed");
@@ -228,6 +240,7 @@ impl SupervisorInner {
                 || inner.shutdown.is_cancelled()
                 || !inner.is_current(&driver_id, generation)
             {
+                inner.index.retire_external_generation(&agent_id, generation);
                 inner
                     .registry
                     .retire_driver(generation, "External agent driver superseded");
