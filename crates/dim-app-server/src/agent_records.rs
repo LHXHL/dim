@@ -117,7 +117,13 @@ impl SqliteStorage {
                         && stored_owner == owner
                     {
                         Ok(())
-                    } else if default && is_default == 1 && stored_owner == owner {
+                    } else if (default && is_default == 1 && stored_owner == owner)
+                        || (crate::external_agents::is_external_agent_id(&id)
+                            && is_default == 0
+                            && !default
+                            && stored_owner.is_none()
+                            && owner.is_none())
+                    {
                         connection
                             .execute(
                                 "UPDATE agents SET profile = ?1 WHERE agent_id = ?2",

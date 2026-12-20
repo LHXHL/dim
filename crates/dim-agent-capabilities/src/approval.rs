@@ -46,6 +46,18 @@ pub struct AdmitRequest {
     pub env: Option<String>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptRequest {
+    pub call: ApprovalCallData,
+    pub source: BranchSource,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct ApprovalToolIdentity {
     meta: ApprovalToolMeta,
@@ -324,6 +336,176 @@ impl Approval {
             self.admit_inner(request, None, None, None, &cancel),
         )
         .await
+    }
+
+    pub async fn prompt(
+        &self,
+        request: PromptRequest,
+        cancelled: CancelledFn,
+    ) -> Result<(), AdmitError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.prompt_inner(request, &cancel),
+        )
+        .await
+    }
+
+    async fn prompt_inner(
+        &self,
+        request: PromptRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(), AdmitError> {
+        if self.inner.lock().unwrap().closed {
+            return Err(AdmitError::Closed);
+        }
+        if cancel.is_cancelled() {
+            return Err(AdmitError::Cancelled {
+                reason: CANCELLED.into(),
+            });
+        }
+        let PromptRequest {
+            call,
+            source,
+            reason,
+            risk,
+            env,
+        } = request;
+        let tool = ApprovalToolIdentity {
+            meta: ApprovalToolMeta {
+                name: call.name.clone(),
+                risk: Some(PermissionRisk::of(risk.as_deref())),
+                mcp: None,
+            },
+            owner: None,
+        };
+        let (response, mut received) = oneshot::channel();
+        let committed = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(AdmitError::Closed);
+            }
+            let approval_id = uuid::Uuid::new_v4().to_string();
+            let mut metas = self.metas.get();
+            metas.insert(approval_id.clone(), tool);
+            self.metas.set(metas);
+            let committed = self.timeline.append(
+                EventKind::ApprovalRequest(ApprovalRequestData {
+                    approval_id: approval_id.clone(),
+                    source,
+                    call,
+                    reason,
+                    env,
+                })
+                .into(),
+            );
+            if let Ok(event) = &committed {
+                let EventKind::ApprovalRequest(data) = &event.kind else {
+                    unreachable!("an approval request keeps its kind");
+                };
+                inner.pending.push(Pending {
+                    sequence: event.sequence,
+                    started_at: event.create_at,
+                    request: data.clone(),
+                    human_required: false,
+                    grant: GrantEligibility::Unsupported(
+                        "grantScope is not supported for this approval",
+                    ),
+                    cancel: cancel.clone(),
+                    response,
+                });
+            } else {
+                let mut metas = self.metas.get();
+                metas.remove(&approval_id);
+                self.metas.set(metas);
+            }
+            committed
+        };
+        let event = match committed {
+            Ok(event) => event,
+            Err(error) => {
+                return Err(match error {
+                    AgentError::Closed(_) => AdmitError::Closed,
+                    AgentError::Cancelled(_) => AdmitError::Cancelled {
+                        reason: error.to_string(),
+                    },
+                    error => AdmitError::Denied {
+                        reason: error.to_string(),
+                    },
+                });
+            }
+        };
+        let EventKind::ApprovalRequest(data) = &event.kind else {
+            unreachable!("an approval request keeps its kind");
+        };
+        let response = async {
+            tokio::select! {
+                answer = &mut received => return answer,
+                published = self.timeline.published(event.sequence) => {
+                    if published.is_ok() {
+                        self.attention.changed();
+                    }
+                }
+            }
+            received.await
+        };
+        tokio::pin!(response);
+        let approval_id = &data.approval_id;
+        let mut pending = PendingDrop {
+            approval: self,
+            approval_id: approval_id.clone(),
+            armed: true,
+        };
+        let decision = tokio::select! {
+            biased;
+            decision = &mut response => decision,
+            _ = cancel.cancelled() => {
+                self.cancel_pending(approval_id);
+                return Err(AdmitError::Cancelled {
+                    reason: CANCELLED.into(),
+                });
+            }
+        };
+        pending.disarm();
+        match decision {
+            Err(_) => Err(AdmitError::Closed),
+            Ok(None) => Err(AdmitError::Cancelled {
+                reason: CANCELLED.into(),
+            }),
+            Ok(Some(SettledDecision {
+                decision: ApprovalDecision::Deny,
+                grant,
+            })) => {
+                if let Some(commit) = grant {
+                    let _ = commit.reply.send(Err(DecideError::InvalidGrant {
+                        reason: "grantScope is only valid when decision is allow".into(),
+                    }));
+                }
+                Err(AdmitError::Denied {
+                    reason: "Tool execution denied by user".into(),
+                })
+            }
+            Ok(Some(SettledDecision {
+                decision: ApprovalDecision::Allow,
+                grant,
+            })) => {
+                if let Some(commit) = grant {
+                    let _ = commit.reply.send(Err(DecideError::InvalidGrant {
+                        reason: "grantScope is not supported for this approval".into(),
+                    }));
+                }
+                if cancel.is_cancelled() {
+                    self.cancelled(approval_id, CANCELLED);
+                    Err(AdmitError::Cancelled {
+                        reason: CANCELLED.into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     pub(crate) async fn admit_pinned(

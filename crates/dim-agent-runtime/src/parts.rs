@@ -206,6 +206,7 @@ pub(crate) struct MountSite {
     pub scope: PartScope,
     pub registry: Arc<PartRegistry>,
     pub required: Arc<HashSet<String>>,
+    pub excluded: Arc<HashSet<String>>,
     pub catalog: Arc<rutis_loader::ServiceCatalog>,
     pub build: rutis_loader::resolve::Build,
     pub session: SessionConfig,
@@ -291,7 +292,10 @@ impl PartMounter {
             .retain(|copy| !withdrawn.contains(&copy.id));
         let mut new = vec![];
         for entry in entries {
-            if !self.owns(&entry) || seen.contains_key(&entry.id) {
+            if site.excluded.contains(&entry.name)
+                || !self.owns(&entry)
+                || seen.contains_key(&entry.id)
+            {
                 continue;
             }
             let part = match entry.build(ctx, site) {

@@ -160,9 +160,10 @@ impl SessionCall {
 
 const RELOADING: &str = "Reloading";
 
-pub const LIFECYCLE_METHODS: [(&str, &str); 25] = [
+pub const LIFECYCLE_METHODS: [(&str, &str); 27] = [
     ("agentLoop", "observe"),
     ("approval", "admit"),
+    ("approval", "prompt"),
     ("dispatcher", "consume"),
     ("dispatcher", "listen"),
     ("guideEntries", "observe"),
@@ -174,6 +175,7 @@ pub const LIFECYCLE_METHODS: [(&str, &str); 25] = [
     ("permissionRules", "rules"),
     ("promptSources", "load"),
     ("promptSources", "register"),
+    ("questions", "askInteractive"),
     ("timelineStore", "commits"),
     ("timelineTree", "create"),
     ("toolHost", "execute"),
