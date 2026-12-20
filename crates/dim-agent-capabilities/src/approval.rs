@@ -2,13 +2,13 @@ use crate::{
     host::{CancelledFn, call_until_cancelled},
     mcp_names::LegacyAlias,
     permission::{AdmitDecisionRequest, Decision, DecisionError, Permission, PermissionState},
-    session_broadcast::AttentionSource,
+    session_broadcast::{AttentionSource, SessionBroadcast, SessionBroadcastEvent},
     tool_registry::McpBindingOwner,
 };
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, StateCell,
-    Timeline, TimelineQuery, TimelineQueryScope,
+    QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue, StateCell, Timeline,
+    TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
@@ -186,6 +186,9 @@ struct Inner {
 }
 
 pub struct Approval {
+    ctx: Ctx,
+    session_id: String,
+    branch_id: String,
     attention: AttentionSource,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
@@ -216,54 +219,6 @@ impl Approval {
                 .map(|request| request.started_at),
         )
     }
-    async fn turn_interrupted(&self, through: u64) -> std::result::Result<bool, DecideError> {
-        if through == 0 {
-            return Ok(false);
-        }
-        let reply = self
-            .timeline
-            .query(TimelineQuery {
-                scope: TimelineQueryScope::Branch,
-                from: None,
-                through: Some(through),
-                include_publishing: true,
-                query: QuerySpec {
-                    filter: Some(QueryFilter::In {
-                        value: QueryOperand::Field {
-                            path: "kind".into(),
-                        },
-                        values: vec![
-                            "stop/interrupt".into(),
-                            "turn/start".into(),
-                            "turn/end".into(),
-                        ],
-                    }),
-                    select: QuerySelect::Fields {
-                        fields: vec!["kind".into()],
-                    },
-                    group_by: Vec::new(),
-                    pick: Some(QueryPick::Last),
-                    order_by: Vec::new(),
-                },
-                page: Some(QueryPage {
-                    limit: NonZeroU64::MIN,
-                    after: None,
-                }),
-            })
-            .await
-            .map_err(|_| DecideError::Closed)?;
-        let QueryOutput::Rows { rows } = reply.result else {
-            unreachable!("interrupt check selects event kind")
-        };
-        Ok(rows.first().is_some_and(|row| {
-            matches!(
-                row.values.first(),
-                Some(QueryValue::Value {
-                    value: serde_json::Value::String(kind),
-                }) if kind == "stop/interrupt"
-            )
-        }))
-    }
     fn claimable_pending(
         inner: &Inner,
         approval_id: &str,
@@ -293,70 +248,23 @@ impl Approval {
             })?;
         let (waiter, result) = oneshot::channel();
         let id = uuid::Uuid::now_v7().to_string();
-        let mut waiter = Some(waiter);
-        let is_tool = {
+        {
             let mut inner = self.inner.lock().unwrap();
             let pending_index = Self::claimable_pending(&inner, &request.approval_id)?;
-            if matches!(
-                inner.pending[pending_index].request.source,
-                BranchSource::Tool { .. }
-            ) {
-                true
-            } else {
-                inner.pending[pending_index].responded = true;
-                inner
-                    .responses
-                    .insert(id.clone(), waiter.take().expect("waiter is unused"));
-                let committed = self.timeline.append(
-                    EventDraft::from(EventKind::ApprovalRespond(ApprovalRespondData {
-                        approval_id: request.approval_id.clone(),
-                        decision: request.decision,
-                        reason: reason.clone(),
-                    }))
-                    .with_id(id.clone()),
-                );
-                if committed.is_err() {
-                    inner.responses.remove(&id);
-                    inner.pending[pending_index].responded = false;
-                    return Err(DecideError::Closed);
-                }
-                false
-            }
-        };
-        if is_tool {
-            loop {
-                let through = self.timeline.committed();
-                if self.turn_interrupted(through).await? {
-                    return Err(DecideError::Cancelled);
-                }
-                let committed = {
-                    let mut inner = self.inner.lock().unwrap();
-                    let pending_index = Self::claimable_pending(&inner, &request.approval_id)?;
-                    match self.timeline.append_at(
-                        through,
-                        vec![
-                            EventDraft::from(EventKind::ApprovalRespond(ApprovalRespondData {
-                                approval_id: request.approval_id.clone(),
-                                decision: request.decision,
-                                reason: reason.clone(),
-                            }))
-                            .with_id(id.clone()),
-                        ],
-                    ) {
-                        Ok(Some(_)) => {
-                            inner.pending[pending_index].responded = true;
-                            inner
-                                .responses
-                                .insert(id.clone(), waiter.take().expect("waiter is unused"));
-                            true
-                        }
-                        Ok(None) => false,
-                        Err(_) => return Err(DecideError::Closed),
-                    }
-                };
-                if committed {
-                    break;
-                }
+            inner.pending[pending_index].responded = true;
+            inner.responses.insert(id.clone(), waiter);
+            let committed = self.timeline.append(
+                EventDraft::from(EventKind::ApprovalRespond(ApprovalRespondData {
+                    approval_id: request.approval_id,
+                    decision: request.decision,
+                    reason,
+                }))
+                .with_id(id.clone()),
+            );
+            if committed.is_err() {
+                inner.responses.remove(&id);
+                inner.pending[pending_index].responded = false;
+                return Err(DecideError::Closed);
             }
         }
         result.await.unwrap_or(Err(DecideError::Closed))
@@ -782,6 +690,7 @@ impl Approval {
         };
         let mut inner = self.inner.lock().unwrap();
         let mut cancelled = false;
+        let mut outcome_tx = None;
         let result = match settle(&mut inner, &self.metas, &data.approval_id) {
             Some(item) if item.cancel.is_cancelled() => {
                 let _ = item.response.send(None);
@@ -789,19 +698,33 @@ impl Approval {
                 Err(DecideError::Cancelled)
             }
             Some(item) => {
-                let _ = item.response.send(Some(ApprovalOutcome {
-                    decision: data.decision,
-                    reason: data.reason.clone(),
-                }));
+                outcome_tx = Some(item.response);
                 Ok(())
             }
             None => Err(DecideError::Unknown),
         };
+        let accepted = result.is_ok();
         let changed = result != Err(DecideError::Unknown);
-        if let Some(waiter) = inner.responses.remove(&event.id) {
+        let waiter = inner.responses.remove(&event.id);
+        drop(inner);
+        if accepted {
+            let _ = self.ctx.emit(SessionBroadcast::new(
+                &self.session_id,
+                SessionBroadcastEvent::ApprovalResolved {
+                    branch_id: self.branch_id.clone(),
+                    data: data.clone(),
+                },
+            ));
+        }
+        if let Some(response) = outcome_tx {
+            let _ = response.send(Some(ApprovalOutcome {
+                decision: data.decision,
+                reason: data.reason.clone(),
+            }));
+        }
+        if let Some(waiter) = waiter {
             let _ = waiter.send(result);
         }
-        drop(inner);
         if changed {
             self.attention.changed();
         }
@@ -933,11 +856,12 @@ impl DynPlugin for ApprovalPlugin {
             let permission = ctx.require_at(&self.permission)?;
             let policy = ctx.require_at(&self.policy)?;
             let metas = Arc::new(StateCell::new(ApprovalToolMetas::default()));
+            let identity = ctx.require_at(&self.identity)?.identity();
             let service = Arc::new(Approval {
-                attention: AttentionSource::new(
-                    ctx,
-                    &ctx.require_at(&self.identity)?.identity().session_id,
-                ),
+                ctx: ctx.clone(),
+                attention: AttentionSource::new(ctx, &identity.session_id),
+                session_id: identity.session_id,
+                branch_id: identity.branch_id,
                 timeline,
                 dispatcher: dispatcher.clone(),
                 permission,

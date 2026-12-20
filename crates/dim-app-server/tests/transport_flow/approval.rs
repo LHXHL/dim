@@ -803,9 +803,15 @@ async fn a_policy_change_ends_pending_questions_for_every_attached_client() {
             )
             .unwrap();
         for client in [&mut owner, &mut observer] {
-            let losing = client.notice("approval.resolved").await;
-            assert_eq!(losing["params"]["requestId"], request_id);
-            assert_eq!(losing["params"]["decision"], "deny");
+            settle_notices(client).await;
+            assert!(
+                client
+                    .notices
+                    .iter()
+                    .all(|notice| notice["method"] != "approval.resolved"),
+                "a losing ApprovalRespond must not emit approval.resolved: {:?}",
+                client.notices
+            );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -1303,8 +1309,9 @@ async fn stop_and_close_reject_queued_responses_on_both_transports() {
                 );
                 probe.release.notify_one();
             } else {
-                assert_eq!(client.response(response).await["error"]["code"], -32602);
+                wait_events(&session, "approval/respond", 1).await;
                 probe.release.notify_one();
+                assert_eq!(client.response(response).await["error"]["code"], -32602);
             }
             assert_ok(&client.response(stopped).await);
             assert_eq!(
@@ -1313,13 +1320,6 @@ async fn stop_and_close_reject_queued_responses_on_both_transports() {
             );
             assert_eq!(calls.load(Ordering::SeqCst), 0);
             assert_eq!(result_count(&session).await, 1);
-            assert!(
-                chain_events(&session, "main", ..)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .all(|event| !matches!(event.kind, EventKind::ApprovalRespond(_)))
-            );
             session.close().await.unwrap();
             server.shutdown();
             server.join().await.unwrap();
@@ -1339,7 +1339,7 @@ async fn stopped_denial_never_publishes_rejected_reason_on_both_transports() {
             .await;
         wait_events(&session, "stop/interrupt", 1).await;
         let rejected = client
-            .rpc(
+            .send(
                 "approval.respond",
                 json!({
                     "sessionId": session.id(),
@@ -1350,8 +1350,10 @@ async fn stopped_denial_never_publishes_rejected_reason_on_both_transports() {
                 }),
             )
             .await;
-        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        wait_events(&session, "approval/respond", 1).await;
         probe.release.notify_one();
+        let rejected = client.response(rejected).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
         assert_ok(&client.response(stopped).await);
         assert_eq!(
             client.notice("approval.cancelled").await["params"]["requestId"],
@@ -1368,11 +1370,6 @@ async fn stopped_denial_never_publishes_rejected_reason_on_both_transports() {
             client.notices
         );
         let history = chain_events(&session, "main", ..).await.unwrap();
-        assert!(
-            history
-                .iter()
-                .all(|event| !matches!(event.kind, EventKind::ApprovalRespond(_)))
-        );
         let first_turn = history
             .iter()
             .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
@@ -1427,6 +1424,143 @@ async fn stopped_denial_never_publishes_rejected_reason_on_both_transports() {
         };
         assert!(
             recall_text.contains("denied by the user: \"accepted reason\""),
+            "{recall_text}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        session.close().await.unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn caller_cancelled_denial_never_publishes_rejected_reason_on_both_transports() {
+    for ws in [false, true] {
+        let probe = Arc::new(Probe::default());
+        let (server, session, mut client, calls) = setup_version(ws, probe.clone(), 4).await;
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_for_admit = cancel.clone();
+        let cancelled: dim_agent_capabilities::host::CancelledFn = Arc::new(move || {
+            let token = cancel_for_admit.clone();
+            Box::pin(async move {
+                token.cancelled().await;
+                Ok(())
+            })
+        });
+        let admit_approval = approval.clone();
+        let admission = tokio::spawn(async move {
+            admit_approval
+                .admit(
+                    AdmitRequest::new(
+                        dim_agent_types::ApprovalCallData {
+                            name: "confirm".into(),
+                            input: Default::default(),
+                        },
+                        dim_agent_types::BranchSource::Tool {
+                            turn_id: "turn-caller-cancel".into(),
+                            request_id: "req-caller-cancel".into(),
+                            call_id: "call-caller-cancel".into(),
+                        },
+                        Some("execute_process"),
+                    ),
+                    cancelled,
+                )
+                .await
+        });
+        let request_id = client.notice("approval.request").await["params"]["requestId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        gate(&session, &probe).await;
+        let rejected = client
+            .send(
+                "approval.respond",
+                json!({
+                    "sessionId": session.id(),
+                    "branchId": "main",
+                    "requestId": request_id,
+                    "decision": "deny",
+                    "reason": "rejected after caller callback cancel"
+                }),
+            )
+            .await;
+        wait_events(&session, "approval/respond", 1).await;
+        cancel.cancel();
+        wait_events(&session, "approval/cancelled", 1).await;
+        probe.release.notify_one();
+
+        let admit_result = tokio::time::timeout(SETTLE, admission)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                admit_result,
+                Err(dim_agent_capabilities::approval::AdmitError::Cancelled { .. })
+            ),
+            "{admit_result:?}"
+        );
+        let rejected = client.response(rejected).await;
+        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+        assert_eq!(
+            client.notice("approval.cancelled").await["params"]["requestId"],
+            request_id
+        );
+        settle_notices(&mut client).await;
+        assert!(
+            client
+                .notices
+                .iter()
+                .all(|notice| notice["method"] != "approval.resolved"),
+            "caller-cancelled admission must not publish approval.resolved: {:?}",
+            client.notices
+        );
+
+        client.notices.clear();
+        let accepted_id = request_v2(&mut client, &session).await;
+        assert_ok(
+            &client
+                .rpc(
+                    "approval.respond",
+                    json!({
+                        "sessionId": session.id(),
+                        "branchId": "main",
+                        "requestId": accepted_id,
+                        "decision": "deny",
+                        "reason": "accepted uncancelled reason"
+                    }),
+                )
+                .await,
+        );
+        let resolved = client.notice("approval.resolved").await;
+        assert_eq!(resolved["params"]["requestId"], accepted_id);
+        assert_eq!(resolved["params"]["decision"], "deny");
+        assert_eq!(resolved["params"]["reason"], "accepted uncancelled reason");
+        session.idle("main").await.unwrap();
+        let history = chain_events(&session, "main", ..).await.unwrap();
+        let accepted_turn = history
+            .iter()
+            .rev()
+            .find(|event| matches!(event.kind, EventKind::TurnStart(_)))
+            .expect("accepted control turn")
+            .id
+            .clone();
+        let recall_args = serde_json::from_value(json!({"open": accepted_turn})).unwrap();
+        let recall = dim_agent_capabilities::narrative::testing::Narrative::new(&history)
+            .answer("later-turn", &recall_args);
+        let dim_agent_types::ToolContent::Text(recall_text) = recall.content else {
+            panic!("expected text recall content");
+        };
+        assert!(
+            recall_text.contains("denied by the user: \"accepted uncancelled reason\""),
+            "{recall_text}"
+        );
+        assert!(
+            !recall_text.contains("rejected after caller callback cancel"),
             "{recall_text}"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
