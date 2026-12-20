@@ -10,7 +10,28 @@ async fn execution_settings_decide_the_next_process_boundary() {
     use dim_agent_types::{PermissionPolicy, PermissionPreset};
     use std::os::unix::fs::DirBuilderExt;
 
-    let root = std::path::PathBuf::from("/tmp").join(format!("ex-{}", uuid::Uuid::new_v4()));
+    let temp_root = {
+        #[cfg(target_os = "linux")]
+        {
+            let var_tmp = std::path::Path::new("/var/tmp");
+            let sys_tmp = std::env::temp_dir();
+            if var_tmp.is_dir()
+                && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize(&sys_tmp).ok()
+            {
+                var_tmp.to_path_buf()
+            } else {
+                sys_tmp
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::path::PathBuf::from("/tmp")
+        }
+    };
+    let root = temp_root.join(format!(
+        "ex-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
     let home = root.join("dimcode");
     std::fs::DirBuilder::new()
         .recursive(true)

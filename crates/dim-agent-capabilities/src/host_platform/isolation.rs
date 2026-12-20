@@ -333,6 +333,11 @@ impl HostPlatform {
         if !settings.sandbox {
             return Ok((spec, None, None));
         }
+        if self.strict_boundary {
+            return self
+                .prepare_strict_isolated_process(spec, workspaces, output_dir, &settings)
+                .await;
+        }
         #[cfg(not(target_os = "macos"))]
         if bubblewrap(&self.env).is_none() {
             if settings.strict {
@@ -465,6 +470,117 @@ impl HostPlatform {
         )?;
         Ok((spec, Some(temporary), Some(Isolation)))
     }
+
+    async fn prepare_strict_isolated_process(
+        &self,
+        mut spec: ProcessSpec,
+        workspaces: &[PathBuf],
+        output_dir: Option<&Path>,
+        settings: &crate::execution_settings::Switches,
+    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
+    {
+        let invalid = |reason| ProcessSpecError {
+            code: "isolation_config_invalid",
+            reason,
+        };
+        let mut read_only_paths = baseline_read_paths(self, &spec.env)
+            .await
+            .map_err(invalid)?;
+        read_only_paths.extend(toolchain_roots(self));
+        read_only_paths.sort();
+        read_only_paths.dedup();
+        #[cfg(target_os = "macos")]
+        let default_files = git_configuration(super::ENVIRONMENT, &spec.env).await;
+        #[cfg(not(target_os = "macos"))]
+        let default_files = Vec::new();
+        let (read_only, mut read_only_files) =
+            roots(read_only_paths, true).await.map_err(invalid)?;
+        let writable_paths: Vec<PathBuf> = workspaces
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(output_dir)
+            .map(Path::to_path_buf)
+            .collect();
+        let (mut writable, _) = roots(writable_paths, false).await.map_err(invalid)?;
+        validate_overlap(&read_only, &read_only_files, &writable).map_err(invalid)?;
+        read_only_files.extend(default_files);
+        let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
+        let temporary = temporary_directory(&name, false).await.map_err(|error| {
+            ProcessSpecError {
+                code: "isolation_unavailable",
+                reason: format!(
+                    "Isolated temporary directory: {error}; select Off in /settings > Process isolation"
+                ),
+            }
+        })?;
+        #[cfg(target_os = "macos")]
+        let destination = temporary.path.clone();
+        #[cfg(not(target_os = "macos"))]
+        let destination = Path::new("/").join(name);
+        writable.push((destination.clone(), temporary.path.clone()));
+        spec.env.retain(|(name, value)| {
+            name != "TMPDIR" && super::is_agent_allowed_env(name, value, &settings.env)
+        });
+        spec.env
+            .push(("TMPDIR".into(), destination.into_os_string()));
+        let spec = prepare(
+            self,
+            spec,
+            &read_only,
+            &read_only_files,
+            &writable,
+            settings.network,
+            SystemServices::None,
+        )?;
+        Ok((spec, Some(temporary), Some(Isolation)))
+    }
+}
+
+fn validate_overlap(
+    read_only: &[(PathBuf, PathBuf)],
+    read_only_files: &[(PathBuf, PathBuf)],
+    writable: &[(PathBuf, PathBuf)],
+) -> Result<(), String> {
+    if read_only
+        .iter()
+        .chain(read_only_files)
+        .any(|(read_path, read)| {
+            writable.iter().any(|(write_path, write)| {
+                read.starts_with(write) || read_path.starts_with(write_path)
+            })
+        })
+    {
+        return Err("A read-only isolation root cannot equal or be inside a writable root".into());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+async fn git_configuration(
+    environment: &[&str],
+    env: &[(OsString, OsString)],
+) -> Vec<(PathBuf, PathBuf)> {
+    let home = received(environment, env, "HOME");
+    let config = received(environment, env, "XDG_CONFIG_HOME")
+        .or_else(|| home.as_ref().map(|home| home.join(".config")));
+    let mut files = Vec::new();
+    for path in home
+        .map(|home| home.join(".gitconfig"))
+        .into_iter()
+        .chain(config.into_iter().flat_map(|config| {
+            ["config", "ignore", "attributes"].map(|name| config.join("git").join(name))
+        }))
+        .filter(|path| path.is_absolute())
+    {
+        if let Ok(canonical) = tokio::fs::canonicalize(&path).await
+            && tokio::fs::metadata(&canonical)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+        {
+            files.push((path, canonical));
+        }
+    }
+    files
 }
 
 fn toolchain_roots(platform: &HostPlatform) -> Vec<PathBuf> {

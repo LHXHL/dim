@@ -133,6 +133,9 @@ pub(super) async fn stop(
 }
 
 fn local_confine(tools: &WorkspaceTools, branch_id: &str) -> SpawnConfine {
+    if tools.platform.has_strict_boundary() {
+        return SpawnConfine::Settings;
+    }
     let full_access =
         dim_agent_runtime::line_owner::<crate::permission::Permission>(&tools.scope, branch_id)
             .ok()

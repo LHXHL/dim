@@ -882,8 +882,9 @@ impl ShellSession {
     }
 
     fn current_local_confine(&self) -> crate::host_platform::SpawnConfine {
-        if !self.host.is_local() {
-            return crate::host_platform::SpawnConfine::Settings;
+        match &self.host {
+            ShellBackend::Local(platform) if !platform.has_strict_boundary() => {}
+            _ => return crate::host_platform::SpawnConfine::Settings,
         }
         let full_access = self
             .permission

@@ -1479,6 +1479,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(prompt_settings::PromptSettingsPlugin::new(names)?))
         })?);
+        let strict_boundary = config.workspace_boundary.is_some();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1493,7 +1494,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                             home: platform_home.clone(),
                         },
                     )?
-                    .with_product_home(product_home.clone()),
+                    .with_product_home(product_home.clone())
+                    .with_strict_boundary(strict_boundary),
                 ))
             },
         )?);

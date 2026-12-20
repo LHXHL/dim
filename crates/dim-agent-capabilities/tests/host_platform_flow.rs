@@ -1509,7 +1509,7 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
                     "command": "printf hi",
                     "cwd": path,
                     "workspace": path,
-                    "roots": [],
+                    "roots": [path],
                     "outputDir": path,
                     "timeoutMs": 10000
                 })
@@ -1571,7 +1571,7 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
                 command: "seq 1 2500".into(),
                 cwd: path.clone(),
                 workspace: path.clone(),
-                roots: Vec::new(),
+                roots: vec![path.clone()],
                 grants: Vec::new(),
                 output_dir: path.clone(),
                 timeout_ms: Some(10_000),
@@ -1678,7 +1678,7 @@ async fn the_host_platform_service_serves_a_shell() {
             "taskId": "service-shell",
             "cwd": path,
             "workspace": path,
-            "roots": [],
+            "roots": [path],
             "outputDir": path,
             "cols": 80,
             "rows": 24
@@ -1971,7 +1971,7 @@ async fn a_wait_timeout_leaves_the_command_running() {
                     command: "sleep 0.3".into(),
                     cwd: path_string(&dir),
                     workspace: path_string(&dir),
-                    roots: Vec::new(),
+                    roots: vec![path_string(&dir)],
                     grants: Vec::new(),
                     output_dir: path_string(&dir),
                     timeout_ms: None,
@@ -2177,7 +2177,7 @@ async fn a_shell_burst_completes_without_a_private_subscriber() {
             task_id: "burst-shell".into(),
             cwd: path_string(&dir),
             workspace: path_string(&dir),
-            roots: Vec::new(),
+            roots: vec![path_string(&dir)],
             grants: Vec::new(),
             output_dir: path_string(&dir),
             cols: 80,
@@ -2290,7 +2290,7 @@ async fn a_shell_command_capture_is_owned_by_the_host() {
             task_id: "capture-shell".into(),
             cwd: path_string(&dir),
             workspace: path_string(&dir),
-            roots: Vec::new(),
+            roots: vec![path_string(&dir)],
             grants: Vec::new(),
             output_dir: path_string(&dir),
             cols: 80,
@@ -2521,7 +2521,7 @@ async fn a_job_write_terminalizes_and_reads_its_output() {
             task_id: "job-shell".into(),
             cwd: path_string(&dir),
             workspace: path_string(&dir),
-            roots: Vec::new(),
+            roots: vec![path_string(&dir)],
             grants: Vec::new(),
             output_dir: path_string(&dir),
             cols: 80,
@@ -2648,7 +2648,7 @@ async fn a_job_without_a_pid_stays_running_until_the_shell_sweep() {
             task_id: "pid-shell".into(),
             cwd: path_string(&dir),
             workspace: path_string(&dir),
-            roots: Vec::new(),
+            roots: vec![path_string(&dir)],
             grants: Vec::new(),
             output_dir: path_string(&dir),
             cols: 80,
@@ -5217,7 +5217,25 @@ async fn model_a_sandbox_blocks_sensitive_reads_allows_grants_and_worktrees_insi
         }
     );
 
-    let root = std::env::temp_dir().join(unique("dim-model-a"));
+    let visible_temp = {
+        #[cfg(target_os = "linux")]
+        {
+            let var_tmp = std::path::Path::new("/var/tmp");
+            let sys_tmp = std::env::temp_dir();
+            if var_tmp.is_dir()
+                && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize(&sys_tmp).ok()
+            {
+                var_tmp.to_path_buf()
+            } else {
+                sys_tmp
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::env::temp_dir()
+        }
+    };
+    let root = visible_temp.join(unique("dim-model-a"));
     let fake_home = root.join("home");
     let dimcode_home = fake_home.join(".dimcode");
     let work = root.join("work");

@@ -410,6 +410,7 @@ pub struct HostPlatform {
     execution: Option<Arc<ExecutionSettings>>,
     toolchain: Option<Arc<ToolchainSourceHost>>,
     product_home: Option<PathBuf>,
+    strict_boundary: bool,
 }
 
 struct ResolvedShell {
@@ -981,7 +982,11 @@ impl HostPlatform {
             execution: facts.execution.clone(),
             toolchain: facts.toolchain.map(Arc::new),
             product_home: None,
+            strict_boundary: false,
         })
+    }
+    pub(crate) fn has_strict_boundary(&self) -> bool {
+        self.strict_boundary
     }
     fn command(spec: &ProcessSpec, stdin: Stdio) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&spec.executable);
@@ -2901,6 +2906,7 @@ pub struct HostPlatformPlugin {
     execution: Option<Key<ExecutionSettings>>,
     toolchain: Option<Key<ToolchainSourceHost>>,
     product_home: Option<PathBuf>,
+    strict_boundary: bool,
     target: crate::environment::MountTarget,
     plugin_name: String,
 }
@@ -2917,6 +2923,7 @@ impl HostPlatformPlugin {
             execution,
             toolchain,
             product_home: None,
+            strict_boundary: false,
             target: crate::environment::MountTarget::Local,
             plugin_name: "HostPlatform".into(),
         })
@@ -2935,6 +2942,7 @@ impl HostPlatformPlugin {
             execution: None,
             toolchain: None,
             product_home: None,
+            strict_boundary: false,
             target,
             plugin_name,
         }
@@ -2942,6 +2950,11 @@ impl HostPlatformPlugin {
 
     pub fn with_product_home(mut self, home: Option<PathBuf>) -> Self {
         self.product_home = home;
+        self
+    }
+
+    pub fn with_strict_boundary(mut self, strict: bool) -> Self {
+        self.strict_boundary = strict;
         self
     }
 
@@ -3001,6 +3014,7 @@ impl DynPlugin for HostPlatformPlugin {
                 platform.home = canonical;
             }
             platform.product_home = self.product_home.clone();
+            platform.strict_boundary = self.strict_boundary;
             platform.shell_file = shell_file;
             let execution = match &self.execution {
                 Some(key) => ctx.require_at(key)?,

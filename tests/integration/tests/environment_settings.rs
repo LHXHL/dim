@@ -61,6 +61,18 @@ async fn until_block(session: &Session, needle: &str) {
     .expect("execution settings were adopted");
 }
 
+fn available_backend_env(dirs: &Dirs) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let bin = dirs.dir("bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bwrap = bin.join("bwrap");
+        std::fs::write(&bwrap, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    vec![("PATH".into(), bin.into_os_string())]
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     let dirs = Dirs::new();
@@ -70,6 +82,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
         &dirs,
         Options {
             execution: Some(execution.host()),
+            platform_env: available_backend_env(&dirs),
             ..Options::default()
         },
     )
@@ -206,10 +219,12 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
         strict: false,
         env: Vec::new(),
     });
+    let platform_env = available_backend_env(&dirs);
     let store = Arc::new(dim_agent_runtime::MemoryTimelineStore::default());
     let options = || Options {
         store: Some(store.clone()),
         execution: Some(held.host()),
+        platform_env: platform_env.clone(),
         ..Options::default()
     };
     let first = env(&dirs, options()).await;
@@ -281,6 +296,7 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
         &dirs,
         Options {
             execution: Some(held.host()),
+            platform_env: available_backend_env(&dirs),
             startup_timeout: Some(Duration::from_millis(500)),
             ..Options::default()
         },
@@ -306,5 +322,36 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
         1,
         "the released read appends one snapshot after activation"
     );
+    env.agent.close().await.unwrap();
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_backend_adopts_degraded_execution_state() {
+    let dirs = Dirs::new();
+    let cwd = dirs.dir("work");
+    let execution = Arc::new(Execution(Arc::new(Mutex::new(Switches {
+        sandbox: true,
+        network: false,
+        strict: false,
+        env: Vec::new(),
+    }))));
+    let env = env(
+        &dirs,
+        Options {
+            execution: Some(execution.host()),
+            ..Options::default()
+        },
+    )
+    .await;
+    let session = env.session(&cwd, "").await.unwrap();
+    until_block(
+        &session,
+        "<dim-state source=\"dim/settings/execution\">Execution sandbox: unavailable",
+    )
+    .await;
+    run(&session, "hello").await;
+    let text = request_text(requests(&session).await.last().unwrap());
+    assert!(text.contains("Execution sandbox: unavailable"), "{text}");
     env.agent.close().await.unwrap();
 }
