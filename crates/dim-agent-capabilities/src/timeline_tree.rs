@@ -6209,7 +6209,7 @@ fn receives_note(role: LineRole) -> bool {
 }
 
 fn first_input(parent: &str, data: &BranchCreateData, idle_notice: IdleNotice) -> InputMessageData {
-    let (blocks, user, origin) = match data.source {
+    let (blocks, user) = match data.source {
         BranchSource::Tool { .. } => (
             vec![tool_line_identity(
                 &data.branch,
@@ -6217,7 +6217,6 @@ fn first_input(parent: &str, data: &BranchCreateData, idle_notice: IdleNotice) -
                 &data.prompt,
                 idle_notice,
             )],
-            None,
             None,
         ),
         BranchSource::Host { .. } => (
@@ -6227,7 +6226,6 @@ fn first_input(parent: &str, data: &BranchCreateData, idle_notice: IdleNotice) -
                     text: data.prompt.clone(),
                 }],
             }),
-            None,
         ),
         BranchSource::User { .. } => (
             vec![user_line_identity(&data.branch, parent)],
@@ -6236,14 +6234,12 @@ fn first_input(parent: &str, data: &BranchCreateData, idle_notice: IdleNotice) -
                     text: data.prompt.clone(),
                 }],
             }),
-            Some(InputOrigin::Operator),
         ),
     };
     InputMessageData {
         blocks,
         user,
         mode: Some(InputMode::Queue),
-        origin,
         ..InputMessageData::default()
     }
 }

@@ -2881,9 +2881,6 @@ mod tests {
             },
             reason: "needs permission".into(),
             env: None,
-            review: None,
-            review_fallback: None,
-            unsandboxed: false,
         }
     }
 

@@ -243,7 +243,6 @@ describe("workspace UI", () => {
       retry: undefined,
       lastTurnEnd: 2,
       historyError: undefined,
-      activeReviews: {},
       rows: [
         {
           kind: "user",
@@ -414,7 +413,6 @@ describe("workspace UI", () => {
       retry: undefined,
       lastTurnEnd: 2,
       historyError: undefined,
-      activeReviews: {},
       rows: [
         {
           kind: "user",

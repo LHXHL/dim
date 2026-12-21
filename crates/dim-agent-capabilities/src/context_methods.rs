@@ -288,7 +288,7 @@ async fn totals(tree: &TimelineTree, cancel: &CancellationToken) -> Result<Value
                     values: vec![
                         "model/usage".into(),
                         "context/compaction".into(),
-                        "approval/review".into(),
+                        "auto-review/decision".into(),
                     ],
                 }),
                 select: QuerySelect::Events,
@@ -334,9 +334,13 @@ async fn totals(tree: &TimelineTree, cancel: &CancellationToken) -> Result<Value
                             compaction.add(usage);
                         }
                     }
-                    EventKind::ApprovalReview(data) => {
-                        if let Some(usage) = &data.usage {
-                            approval_review.add(usage);
+                    EventKind::Extension(ext) if ext.key() == "auto-review/decision" => {
+                        if let Some(usage) = ext
+                            .data()
+                            .get("usage")
+                            .and_then(|value| serde_json::from_value::<Usage>(value.clone()).ok())
+                        {
+                            approval_review.add(&usage);
                         }
                     }
                     _ => {}

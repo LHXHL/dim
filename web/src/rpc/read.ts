@@ -4,11 +4,8 @@
  * throws a ProtocolError here; nothing past this file re-checks shapes.
  */
 import type {
-  ActiveReview,
   ApprovalRequest,
   ApprovalReviewOutcome,
-  ApprovalReviewRisk,
-  ApprovalReviewSummary,
   AskCall,
   AskQuestion,
   CompactResult,
@@ -37,7 +34,6 @@ import type {
   ProviderPresentation,
   ProviderSummary,
   RawBlock,
-  RuleSuggestion,
   SessionEnvironmentsReply,
   SessionEvent,
   SessionSummary,
@@ -784,19 +780,18 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
       return { kind: "input-consumed", inputId: str(data, "input_id", at) }
     case "permission/changed":
       return { kind: "permission-changed", policy: readPermissionPolicy(data.policy, `${at}.policy`) }
-    case "approval/review": {
+    case "auto-review/decision": {
       const outcome = str(data, "outcome", at)
       if (outcome !== "allow" && outcome !== "deny" && outcome !== "require_user_approval" && outcome !== "fallback") {
         return fail(`${at}.outcome`, "a review outcome")
       }
-      const approvalId = optStr(data, "approval_id", at)
+      const callId = optStr(data, "callId", at)
       return {
         kind: "approval-review",
-        callId: str(data, "call_id", at),
-        toolName: str(data, "tool_name", at),
+        ...(callId === undefined ? {} : { callId }),
+        toolName: str(data, "toolName", at),
         outcome: outcome as ApprovalReviewOutcome,
         reason: str(data, "reason", at),
-        ...(approvalId === undefined ? {} : { approvalId }),
       }
     }
     case "input/deleted":
@@ -1000,38 +995,6 @@ function readEvent(value: unknown, at: string): SessionEvent {
 }
 
 
-function readRuleSuggestion(value: unknown, at: string): RuleSuggestion {
-  const source = obj(value, at)
-  const kind = str(source, "kind", at)
-  if (kind === "workspace_grant") {
-    const grantKind = str(source, "grant_kind", at)
-    if (grantKind !== "file" && grantKind !== "dir") fail(`${at}.grant_kind`, "file or dir")
-    const mode = str(source, "mode", at)
-    if (mode !== "read" && mode !== "write") fail(`${at}.mode`, "read or write")
-    return { kind, path: str(source, "path", at), grantKind, mode }
-  }
-  if (kind === "command_rule") {
-    const match = str(source, "match", at)
-    if (match !== "exact" && match !== "prefix") fail(`${at}.match`, "exact or prefix")
-    return { kind, command: str(source, "command", at), match }
-  }
-  return fail(`${at}.kind`, "workspace_grant or command_rule")
-}
-
-function readReviewSummary(value: unknown, at: string): ApprovalReviewSummary {
-  const source = obj(value, at)
-  const risk = str(source, "risk", at)
-  if (risk !== "low" && risk !== "medium" && risk !== "high") fail(`${at}.risk`, "low, medium or high")
-  const suggested = source.suggested_rule === undefined || source.suggested_rule === null
-    ? undefined
-    : readRuleSuggestion(source.suggested_rule, `${at}.suggested_rule`)
-  return {
-    risk: risk as ApprovalReviewRisk,
-    summary: str(source, "summary", at),
-    ...(suggested === undefined ? {} : { suggestedRule: suggested }),
-  }
-}
-
 function readApproval(params: Json): ApprovalRequest {
   const at = "approval.request"
   const call = obj(params.call, `${at}.call`)
@@ -1039,11 +1002,6 @@ function readApproval(params: Json): ApprovalRequest {
   const callId = source.kind === "tool" ? str(source, "call_id", `${at}.source`) : undefined
   const env = optStr(params, "env", at)
   const mcp = readMcp(call.mcp, `${at}.call.mcp`)
-  const review = params.review === undefined || params.review === null
-    ? undefined
-    : readReviewSummary(params.review, `${at}.review`)
-  const reviewFallback = optStr(params, "reviewFallback", at)
-  const unsandboxed = params.unsandboxed === undefined ? undefined : bool(params, "unsandboxed", at)
   return {
     sessionId: str(params, "sessionId", at),
     branchId: str(params, "branchId", at),
@@ -1052,9 +1010,6 @@ function readApproval(params: Json): ApprovalRequest {
     call: { name: str(call, "name", `${at}.call`), input: obj(call.input, `${at}.call.input`), ...(mcp === undefined ? {} : { mcp }) },
     reason: str(params, "reason", at),
     ...(env === undefined ? {} : { env }),
-    ...(review === undefined ? {} : { review }),
-    ...(reviewFallback === undefined ? {} : { reviewFallback }),
-    ...(unsandboxed ? { unsandboxed: true } : {}),
   }
 }
 
@@ -1192,20 +1147,6 @@ export function readNotification(method: string, value: unknown): Notification |
     }
     case "approval.request":
       return { method, request: readApproval(params) }
-    case "approval.review_progress":
-      return {
-        method,
-        sessionId: str(params, "sessionId", method),
-        branchId: str(params, "branchId", method),
-        reviews: arr(params.reviews, `${method}.reviews`).map((item, index): ActiveReview => {
-          const entry = obj(item, `${method}.reviews[${index}]`)
-          return {
-            callId: str(entry, "callId", `${method}.reviews[${index}]`),
-            toolName: str(entry, "toolName", `${method}.reviews[${index}]`),
-            startedAt: num(entry, "startedAt", `${method}.reviews[${index}]`),
-          }
-        }),
-      }
     case "approval.resolved":
     case "approval.cancelled":
       return {

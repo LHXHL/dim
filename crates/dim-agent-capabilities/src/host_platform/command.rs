@@ -159,7 +159,7 @@ impl HostPlatform {
     pub(super) async fn start_command(
         &self,
         request: StartCommand<'_>,
-    ) -> Result<bool, ProcessSpecError> {
+    ) -> Result<(), ProcessSpecError> {
         let StartCommand {
             task_id,
             spec,
@@ -203,16 +203,11 @@ impl HostPlatform {
         }
         let (spec, temporary, isolation) = match confine {
             SpawnConfine::Settings => {
-                self.prepare_isolated_process(spec, roots, None, grants, false)
-                    .await?
-            }
-            SpawnConfine::RequiredSandbox => {
-                self.prepare_isolated_process(spec, roots, None, grants, true)
+                self.prepare_isolated_process(spec, roots, None, grants)
                     .await?
             }
             SpawnConfine::Unsandboxed | SpawnConfine::None => (spec, None, None),
         };
-        let isolated = isolation.is_some();
         tokio::select! {
             biased;
             _ = cancelled() => {
@@ -325,7 +320,7 @@ impl HostPlatform {
                 .supervise(supervised, &worker, timeout, shutdown)
                 .await;
         });
-        Ok(isolated)
+        Ok(())
     }
 
     pub(super) fn command_task(&self, task_id: &str) -> Result<Arc<CommandTask>, CaptureError> {

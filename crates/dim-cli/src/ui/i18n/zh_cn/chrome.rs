@@ -1043,18 +1043,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Auto-review model falls back to manual approval on error or timeout." => {
             "自动审批模型出错或超时时会回退为人工审批。"
         }
-        "low risk" => "低风险",
-        "medium risk" => "中风险",
-        "high risk" => "高风险",
-        "Unsandboxed" => "无沙箱",
-        "Host sandbox is inactive; this command runs directly on the host." => {
-            "主机沙箱未启用，此命令将直接在主机上运行。"
-        }
-        "Auto-review unavailable ({reason}); manual approval required." => {
-            "自动审批不可用（{reason}），请人工确认。"
-        }
-        "Save suggested rule" => "保存建议规则",
-        "Reviewing…" => "审批中…",
         "auto-approved" => "自动放行",
         "auto-denied" => "自动拒绝",
         "Agent" => "智能体",

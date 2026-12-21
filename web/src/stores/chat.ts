@@ -1,6 +1,6 @@
 import { shallowReactive } from "@vue/reactivity"
 import { defineStore } from "#workspace-store"
-import { alwaysCommand, alwaysRule, commandRuleMatchesPending, fileGrant, isResourceAccessRequest, sameRule } from "../approvals"
+import { alwaysCommand, alwaysRule, fileGrant, isResourceAccessRequest, sameRule } from "../approvals"
 import { Projection, ThinkingDeltaDecoder, type TimelineRow } from "../projection"
 import { HistoryWindow } from "../history-window"
 import { BRANCH_TITLE_LIMIT, Lines, prepareBranchTitle, type LineView } from "../lines"
@@ -8,9 +8,9 @@ import { ConnectionLost, RpcError } from "../rpc/client"
 import type { Goal, GoalCall } from "../goal"
 import { readLoops as readLoopsReply, readStartedLoop, type Loop } from "../loop"
 import { readSubmit, readUploadedImage } from "../rpc/read"
-import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ActiveReview, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEnvironmentsReply, type SessionEvent, type SessionUsageSummary, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
+import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEnvironmentsReply, type SessionEvent, type SessionUsageSummary, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
 import { E2B_CONNECT_TIMEOUT_MS } from "../rpc/environments"
-import { readRevision, readRules, type CommandRule } from "../rpc/general-settings"
+import { readRevision, readRules } from "../rpc/general-settings"
 import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionEnvironments, readSessionMethods, readSessionUsageTotals, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
 import { useConnectionStore } from "./connection"
 import { useSessionsStore } from "./sessions"
@@ -61,8 +61,6 @@ export type SessionView = {
   sessionRunning: boolean
   /** Pending approvals of every branch, oldest first. */
   approvals: ApprovalRequest[]
-  /** In-flight auto-reviews keyed by branch id. */
-  activeReviews: Record<string, readonly ActiveReview[]>
   /** Waiting `ask_user` questions of every branch, oldest first. */
   questions: PendingQuestion[]
   /** The method names this Session serves (`session.methods`); empty when the daemon offers no table. */
@@ -198,7 +196,6 @@ export const useChatStore = defineStore("chat", () => {
       retry: undefined,
       sessionRunning: stored?.running ?? false,
       approvals: [],
-      activeReviews: {},
       questions: [],
       methods: [],
       delegationRevision: 0,
@@ -556,12 +553,6 @@ export const useChatStore = defineStore("chat", () => {
           view.approvals = [...view.approvals, notification.request]
         }
         break
-      case "approval.review_progress":
-        view.activeReviews = {
-          ...view.activeReviews,
-          [notification.branchId]: notification.reviews,
-        }
-        break
       case "approval.resolved":
       case "approval.cancelled":
         if (view.approvals.some((approval) => approval.branchId === notification.branchId && approval.requestId === notification.requestId)) removeApproval(view, notification.branchId, notification.requestId)
@@ -588,7 +579,6 @@ export const useChatStore = defineStore("chat", () => {
         view.stopping = false
         view.sessionRunning = false
         view.approvals = []
-        view.activeReviews = {}
         view.questions = []
         useSessionsStore().forget(view.sessionId)
         useUiStore().resetSessionTabs(view.sessionId)
@@ -1319,13 +1309,14 @@ function uploadReason(body: string): string {
     if (view !== undefined) removeApproval(view, approval.branchId, approval.requestId)
   }
 
-  /** Allows the approval and saves the given validated command allow rule first. */
-  async function allowCommandRule(sessionId: string, approval: ApprovalRequest, rule: CommandRule): Promise<void> {
-    const validated = commandRuleMatchesPending(approval, rule)
-    if (validated === undefined) throw new Error("Suggested command rule does not match the pending command")
+  /** Allows the approval and, for a simple command, saves an exact allow rule first. */
+  async function allowAlways(sessionId: string, approval: ApprovalRequest): Promise<void> {
+    const command = alwaysCommand(approval)
+    if (command === undefined) throw new Error("This approval has no simple command to allow")
+    const rule = alwaysRule(command)
     const rules = await client().call("permission.rules", {}, readRules)
-    if (!rules.commandRules.some((existing) => sameRule(existing, validated))) {
-      await client().call("permission.set_rules", { expectedRevision: rules.revision, commandRules: [...rules.commandRules, validated] }, readRevision)
+    if (!rules.commandRules.some((existing) => sameRule(existing, rule))) {
+      await client().call("permission.set_rules", { expectedRevision: rules.revision, commandRules: [...rules.commandRules, rule] }, readRevision)
         .catch((cause: unknown) => {
           if (cause instanceof RpcError && cause.appError === "permission_rules_conflict") {
             throw new Error("Command rules changed elsewhere. The rule was not saved; retry or allow once.")
@@ -1334,13 +1325,6 @@ function uploadReason(body: string): string {
         })
     }
     await respond(sessionId, approval, "allow")
-  }
-
-  /** Allows the approval and, for a simple command, saves an exact allow rule first. */
-  async function allowAlways(sessionId: string, approval: ApprovalRequest): Promise<void> {
-    const command = alwaysCommand(approval)
-    if (command === undefined) throw new Error("This approval has no simple command to allow")
-    await allowCommandRule(sessionId, approval, alwaysRule(command))
   }
 
   async function allowWithGrantScope(
@@ -1716,5 +1700,5 @@ function uploadReason(body: string): string {
     return state
   }
 
-  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowCommandRule, allowForSession, allowForWorkspace, answerQuestion, compact, usage, usageTotals, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel, refreshEnvironments, setDefaultEnvironment, attachEnvironment, connectAndAttachE2b, detachEnvironment }
+  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, allowForWorkspace, answerQuestion, compact, usage, usageTotals, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel, refreshEnvironments, setDefaultEnvironment, attachEnvironment, connectAndAttachE2b, detachEnvironment }
 })

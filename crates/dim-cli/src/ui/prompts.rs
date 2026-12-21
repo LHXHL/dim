@@ -96,7 +96,6 @@ pub enum Effect {
         allow: bool,
         remember: bool,
         grant: Option<crate::model::session::GrantRequest>,
-        suggested_rule: Option<dim_agent_types::CommandRule>,
     },
     Answers {
         call: Call,
@@ -428,7 +427,6 @@ pub enum PermissionAction {
     AllowOnce,
     Retry,
     AllowAlways,
-    AllowSuggestedRule,
     AllowSession,
     AllowWorkspace,
     Reject,
@@ -441,7 +439,6 @@ impl PermissionAction {
             Self::AllowOnce => t("Allow once"),
             Self::Retry => t("Retry"),
             Self::AllowAlways => t("Allow always"),
-            Self::AllowSuggestedRule => t("Save suggested rule"),
             Self::AllowSession => t("Allow for this session"),
             Self::AllowWorkspace => t("Allow for workspace"),
             Self::Reject => t("Reject"),
@@ -462,11 +459,7 @@ pub struct PermissionPrompt {
     pub tool_name: String,
     pub input: Value,
     pub env: Option<String>,
-    pub review: Option<dim_agent_types::ApprovalReviewSummary>,
-    pub review_fallback: Option<String>,
-    pub unsandboxed: bool,
     environments_supported: bool,
-    suggested_rule_disclosed: Cell<bool>,
     pub selected: usize,
     actions: Vec<PermissionAction>,
 }
@@ -515,34 +508,16 @@ impl PermissionPrompt {
             tool_name,
             input,
             env: None,
-            review: None,
-            review_fallback: None,
-            unsandboxed: false,
             environments_supported: false,
-            suggested_rule_disclosed: Cell::new(false),
             selected: 0,
             actions,
         }
-    }
-
-    pub fn with_review(
-        mut self,
-        review: Option<dim_agent_types::ApprovalReviewSummary>,
-        review_fallback: Option<String>,
-        unsandboxed: bool,
-    ) -> Self {
-        self.review = review;
-        self.review_fallback = review_fallback;
-        self.unsandboxed = unsandboxed;
-        self.sync_suggested_rule_actions();
-        self
     }
 
     pub fn with_env(mut self, env: Option<String>, environments_supported: bool) -> Self {
         self.env = env;
         self.environments_supported = environments_supported;
         self.sync_session_grant_action();
-        self.sync_suggested_rule_actions();
         self
     }
 
@@ -550,78 +525,7 @@ impl PermissionPrompt {
         if self.environments_supported != environments_supported {
             self.environments_supported = environments_supported;
             self.sync_session_grant_action();
-            self.sync_suggested_rule_actions();
         }
-    }
-
-    fn suggested_command_rule(&self) -> Option<dim_agent_types::CommandRule> {
-        let Some(dim_agent_types::RuleSuggestion::CommandRule {
-            command,
-            match_kind,
-        }) = self
-            .review
-            .as_ref()
-            .and_then(|review| review.suggested_rule.as_ref())
-        else {
-            return None;
-        };
-        let call = dim_agent_types::ApprovalCallView {
-            name: self.tool_name.clone(),
-            input: self.input.as_object()?.clone(),
-            mcp: None,
-        };
-        crate::permission::suggested_command_rule(&call, command, *match_kind)
-    }
-
-    fn action_label(&self, action: PermissionAction) -> String {
-        if action == PermissionAction::AllowSuggestedRule
-            && let Some(rule) = self.suggested_command_rule()
-        {
-            return format!("{}: {}", action.label(), crate::permission::describe(&rule));
-        }
-        action.label().to_owned()
-    }
-
-    fn sync_suggested_rule_actions(&mut self) {
-        if self.tool_name == dim_agent_types::MEMBER_APPROVAL_ALLOW || self.is_resource_request() {
-            return;
-        }
-        let has_cmd = self.suggested_command_rule().is_some();
-        let has_cmd_action = self.actions.contains(&PermissionAction::AllowSuggestedRule);
-        if has_cmd && !has_cmd_action {
-            let index = self
-                .actions
-                .iter()
-                .position(|action| *action == PermissionAction::Reject)
-                .unwrap_or(self.actions.len());
-            self.actions
-                .insert(index, PermissionAction::AllowSuggestedRule);
-        } else if !has_cmd && has_cmd_action {
-            self.actions
-                .retain(|action| *action != PermissionAction::AllowSuggestedRule);
-        }
-
-        let wants_ws_grant = matches!(
-            self.review
-                .as_ref()
-                .and_then(|review| review.suggested_rule.as_ref()),
-            Some(dim_agent_types::RuleSuggestion::WorkspaceGrant { .. })
-        ) && self
-            .grant(crate::model::session::GrantScope::Workspace)
-            .is_some();
-        let has_ws_action = self.actions.contains(&PermissionAction::AllowWorkspace);
-        if wants_ws_grant && !has_ws_action {
-            let index = self
-                .actions
-                .iter()
-                .position(|action| *action == PermissionAction::Reject)
-                .unwrap_or(self.actions.len());
-            self.actions.insert(index, PermissionAction::AllowWorkspace);
-        } else if !wants_ws_grant && has_ws_action {
-            self.actions
-                .retain(|action| *action != PermissionAction::AllowWorkspace);
-        }
-        self.selected = self.selected.min(self.actions.len().saturating_sub(1));
     }
 
     fn is_resource_request(&self) -> bool {
@@ -680,29 +584,16 @@ impl PermissionPrompt {
         }
         let hint = self.hint(false, p);
         let target = self.target();
-        let mut heading = match &self.env {
+        let heading = match &self.env {
             Some(env) => format!("{} [{env}]", t("Permission required")),
             None => t("Permission required").to_owned(),
         };
-        if let Some(review) = &self.review {
-            let risk = t(match review.risk {
-                dim_agent_types::ReviewRisk::Low => "low risk",
-                dim_agent_types::ReviewRisk::Medium => "medium risk",
-                dim_agent_types::ReviewRisk::High => "high risk",
-            });
-            heading.push_str(" · ");
-            heading.push_str(risk);
-        }
-        if self.unsandboxed {
-            heading.push_str(" · ");
-            heading.push_str(t("Unsandboxed"));
-        }
         if height < 5 {
             return self.compact(
                 width,
                 height,
                 &heading,
-                Some(&format!("$ {}", self.command_preview())),
+                target.last().map(String::as_str),
                 &hint,
                 p,
             );
@@ -716,44 +607,18 @@ impl PermissionPrompt {
                 ..Paint::default()
             },
         );
-        let suggested_rule_prefix = format!("# {}:", t("Save suggested rule"));
-        let mut target_lines: Vec<String> = Vec::new();
-        let mut disclosed_rule = false;
-        for line in target {
-            if line.starts_with(&suggested_rule_prefix) {
-                for wrapped in wrap_cells(&line, inner) {
-                    target_lines.push(fg(
-                        if wrapped.is_empty() { " " } else { &wrapped },
-                        &p.muted,
-                    ));
-                }
-                disclosed_rule = true;
-            } else {
+        let target: Vec<String> = target
+            .into_iter()
+            .map(|line| {
                 let text = truncate_cells(&line, inner);
-                let color = if line.starts_with("! ") {
-                    &p.warning
-                } else if line.starts_with("# ") {
+                let color = if line.starts_with("# ") {
                     &p.muted
                 } else {
                     &p.text
                 };
-                target_lines.push(fg(if text.is_empty() { " " } else { &text }, color));
-            }
-        }
-        let available = height.saturating_sub(2);
-        let fixed = target_lines.len() + 1;
-        if fixed > available {
-            return self.compact(
-                width,
-                height,
-                &heading,
-                Some(&format!("$ {}", self.command_preview())),
-                &hint,
-                p,
-            );
-        }
-        self.suggested_rule_disclosed.set(disclosed_rule);
-        let target = target_lines;
+                fg(if text.is_empty() { " " } else { &text }, color)
+            })
+            .collect();
         let branch = (self.branch_id != ROOT_BRANCH_ID).then(|| {
             fg(
                 &truncate_cells(
@@ -767,8 +632,10 @@ impl PermissionPrompt {
             )
         });
         let rows = self.details();
-        let labels: Vec<String> = self.actions.iter().map(|a| self.action_label(*a)).collect();
+        let labels: Vec<String> = self.actions.iter().map(|a| a.label().to_owned()).collect();
         let decision = choices(&labels, self.selected, p);
+        let available = height.saturating_sub(2);
+        let fixed = target.len() + 1;
         let mut framing = [true, branch.is_some(), true, true];
         for drop in [3, 0, 2, 1] {
             if framing.iter().filter(|keep| **keep).count() + fixed + rows.len().min(3) <= available
@@ -847,34 +714,8 @@ impl PermissionPrompt {
         hint: &str,
         p: &Palette,
     ) -> Vec<String> {
-        let choice_budget = if height <= 2 {
-            width
-        } else {
-            width.saturating_sub(4)
-        };
-        let all_labels: Vec<String> = self.actions.iter().map(|a| self.action_label(*a)).collect();
-        let full_decision = choices(&all_labels, self.selected, p);
-        let has_suggested = self.actions.contains(&PermissionAction::AllowSuggestedRule);
-        let decision =
-            if has_suggested && (height == 0 || visible_width(&full_decision) > choice_budget) {
-                self.suggested_rule_disclosed.set(false);
-                let mut filtered_labels = Vec::with_capacity(self.actions.len());
-                let mut filtered_selected = 0;
-                for (index, action) in self.actions.iter().enumerate() {
-                    if *action == PermissionAction::AllowSuggestedRule {
-                        continue;
-                    }
-                    if index == self.selected {
-                        filtered_selected = filtered_labels.len();
-                    }
-                    filtered_labels.push(self.action_label(*action));
-                }
-                choices(&filtered_labels, filtered_selected, p)
-            } else {
-                self.suggested_rule_disclosed
-                    .set(has_suggested && height > 0);
-                full_decision
-            };
+        let labels: Vec<String> = self.actions.iter().map(|a| a.label().to_owned()).collect();
+        let decision = choices(&labels, self.selected, p);
         let inner = width.saturating_sub(2).max(1);
         match height {
             0 => Vec::new(),
@@ -1060,40 +901,6 @@ impl PermissionPrompt {
     }
 
     fn target(&self) -> Vec<String> {
-        let mut lines = Vec::new();
-        if self.unsandboxed {
-            lines.push(format!(
-                "! {}",
-                t("Host sandbox is inactive; this command runs directly on the host.")
-            ));
-        }
-        if let Some(review) = &self.review {
-            let summary = crate::sanitize::safe(&collapse(&review.summary))
-                .trim()
-                .to_owned();
-            if !summary.is_empty() {
-                lines.push(format!("# {summary}"));
-            }
-            lines.push(format!("$ {}", self.command_preview()));
-            if let Some(rule) = self.suggested_command_rule() {
-                lines.push(format!(
-                    "# {}: {}",
-                    t("Save suggested rule"),
-                    crate::permission::describe(&rule)
-                ));
-            }
-            return lines;
-        }
-        if let Some(fallback) = &self.review_fallback {
-            let reason = crate::sanitize::safe(&collapse(fallback)).trim().to_owned();
-            lines.push(format!(
-                "# {}",
-                tf(
-                    "Auto-review unavailable ({reason}); manual approval required.",
-                    &[("reason", &reason)],
-                )
-            ));
-        }
         let title = self
             .input
             .get("title")
@@ -1101,6 +908,7 @@ impl PermissionPrompt {
             .map(collapse)
             .filter(|title| !title.trim().is_empty())
             .map(|title| crate::sanitize::safe(&title).trim().to_owned());
+        let mut lines = Vec::new();
         match &title {
             Some(title) => {
                 lines.push(format!("# {title}"));
@@ -1113,12 +921,10 @@ impl PermissionPrompt {
                 }
             }
             None if self.reason.trim().is_empty() => {
-                if self.review_fallback.is_none() {
-                    lines.push(format!(
-                        "# {}",
-                        tf("Run {tool}", &[("tool", &self.tool_name)])
-                    ));
-                }
+                lines.push(format!(
+                    "# {}",
+                    tf("Run {tool}", &[("tool", &self.tool_name)])
+                ));
             }
             None => lines.push(format!("# {}", collapse(&self.reason))),
         }
@@ -1135,7 +941,6 @@ impl PermissionPrompt {
         allow: bool,
         remember: bool,
         grant: Option<crate::model::session::GrantRequest>,
-        suggested_rule: Option<dim_agent_types::CommandRule>,
     ) -> Effect {
         if allow
             && self.tool_name == dim_agent_types::MEMBER_APPROVAL_ALLOW
@@ -1149,7 +954,6 @@ impl PermissionPrompt {
             allow,
             remember,
             grant,
-            suggested_rule,
         }
     }
 
@@ -1189,66 +993,43 @@ impl PermissionPrompt {
                         true,
                         false,
                         self.grant(crate::model::session::GrantScope::Session),
-                        None,
                     )
                 } else {
-                    self.decide(true, false, None, None)
+                    self.decide(true, false, None)
                 }
             }
             KeyCode::Char('n') | KeyCode::Char('N') if plain(key) => {
-                self.decide(false, false, None, None)
+                self.decide(false, false, None)
             }
             KeyCode::Char('a') | KeyCode::Char('A') if plain(key) && self.always() => {
-                self.decide(true, true, None, None)
+                self.decide(true, true, None)
             }
             KeyCode::Right | KeyCode::Tab => {
-                for _ in 0..self.actions.len() {
-                    self.selected = (self.selected + 1) % self.actions.len();
-                    if self.actions[self.selected] != PermissionAction::AllowSuggestedRule
-                        || self.suggested_rule_disclosed.get()
-                    {
-                        break;
-                    }
-                }
+                self.selected = (self.selected + 1) % self.actions.len();
                 Effect::None
             }
             KeyCode::Left | KeyCode::BackTab => {
-                for _ in 0..self.actions.len() {
-                    self.selected = (self.selected + self.actions.len() - 1) % self.actions.len();
-                    if self.actions[self.selected] != PermissionAction::AllowSuggestedRule
-                        || self.suggested_rule_disclosed.get()
-                    {
-                        break;
-                    }
-                }
+                self.selected = (self.selected + self.actions.len() - 1) % self.actions.len();
                 Effect::None
             }
             KeyCode::Enter => match self.actions[self.selected] {
-                PermissionAction::AllowOnce => self.decide(true, false, None, None),
+                PermissionAction::AllowOnce => self.decide(true, false, None),
                 PermissionAction::Retry => Effect::RetryApproval {
                     request_id: self.request_id.clone(),
                     branch_id: self.branch_id.clone(),
                 },
-                PermissionAction::AllowAlways => self.decide(true, true, None, None),
-                PermissionAction::AllowSuggestedRule => {
-                    if !self.suggested_rule_disclosed.get() {
-                        return Effect::None;
-                    }
-                    self.decide(true, false, None, self.suggested_command_rule())
-                }
+                PermissionAction::AllowAlways => self.decide(true, true, None),
                 PermissionAction::AllowSession => self.decide(
                     true,
                     false,
                     self.grant(crate::model::session::GrantScope::Session),
-                    None,
                 ),
                 PermissionAction::AllowWorkspace => self.decide(
                     true,
                     false,
                     self.grant(crate::model::session::GrantScope::Workspace),
-                    None,
                 ),
-                PermissionAction::Reject => self.decide(false, false, None, None),
+                PermissionAction::Reject => self.decide(false, false, None),
                 PermissionAction::Permissions => Effect::OpenPermissions,
             },
             _ => Effect::None,
@@ -3164,170 +2945,5 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn permission_prompt_renders_review_summary_unsandboxed_warning_and_suggested_rule() {
-        let palette = crate::ui::theme::palette::terminal_palette(
-            crate::ui::theme::ColorMode::TrueColor,
-            crate::ui::theme::Appearance::Dark,
-        );
-        let mut prompt = PermissionPrompt::new(
-            "req-rev".into(),
-            "main".into(),
-            "exec asks".into(),
-            "exec".into(),
-            serde_json::json!({"command": "cargo test --locked"}),
-            true,
-        )
-        .with_review(
-            Some(dim_agent_types::ApprovalReviewSummary {
-                risk: dim_agent_types::ReviewRisk::High,
-                summary: "Runs test suite directly on host".into(),
-                suggested_rule: Some(dim_agent_types::RuleSuggestion::CommandRule {
-                    command: "cargo test".into(),
-                    match_kind: dim_agent_types::CommandMatch::Prefix,
-                }),
-            }),
-            None,
-            true,
-        );
-        let drawn = prompt
-            .render_sized(80, 14, &palette)
-            .iter()
-            .map(|row| crate::ui::render::panel::strip_escapes(row))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(drawn.contains("high risk"), "{drawn}");
-        assert!(drawn.contains("Unsandboxed"), "{drawn}");
-        assert!(
-            drawn.contains("Runs test suite directly on host"),
-            "{drawn}"
-        );
-        assert!(drawn.contains("Host sandbox is inactive"), "{drawn}");
-        assert!(drawn.contains("Save suggested rule"), "{drawn}");
-        assert!(drawn.contains("allow prefix `cargo test`"), "{drawn}");
-
-        let suggested_idx = prompt
-            .actions
-            .iter()
-            .position(|a| *a == PermissionAction::AllowSuggestedRule)
-            .expect("suggested rule action offered");
-        prompt.selected = suggested_idx;
-        match prompt.handle_key(key(KeyCode::Enter)) {
-            Effect::Approval {
-                allow: true,
-                suggested_rule: Some(rule),
-                ..
-            } => {
-                assert_eq!(rule.command, "cargo test");
-                assert_eq!(rule.matching, dim_agent_types::CommandMatch::Prefix);
-                assert_eq!(rule.decision, dim_agent_types::CommandRuleDecision::Allow);
-            }
-            other => panic!("expected suggested rule approval, got {other:?}"),
-        }
-
-        for (w, h) in [(40, 2), (80, 2), (80, 4)] {
-            let compact_rows = prompt.render_sized(w, h, &palette);
-            assert_eq!(compact_rows.len(), h);
-            let compact_text = compact_rows
-                .iter()
-                .map(|row| crate::ui::render::panel::strip_escapes(row))
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(
-                !compact_text.contains("Save suggested rule"),
-                "compact {w}x{h} must omit truncated suggested rule: {compact_text}"
-            );
-            prompt.selected = suggested_idx;
-            assert!(
-                matches!(prompt.handle_key(key(KeyCode::Enter)), Effect::None),
-                "compact {w}x{h} must refuse saving undisclosed suggested rule"
-            );
-            prompt.selected = 0;
-            for _ in 0..prompt.actions.len() {
-                prompt.handle_key(key(KeyCode::Right));
-                assert_ne!(
-                    prompt.actions[prompt.selected],
-                    PermissionAction::AllowSuggestedRule,
-                    "Right navigation in compact {w}x{h} must skip undisclosed suggested rule"
-                );
-            }
-        }
-
-        let narrow_wrapped = prompt
-            .render_sized(40, 14, &palette)
-            .iter()
-            .map(|row| crate::ui::render::panel::strip_escapes(row))
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(
-            narrow_wrapped.contains("allow prefix") && narrow_wrapped.contains("cargo test"),
-            "normal narrow prompt wraps full rule without hiding it: {narrow_wrapped}"
-        );
-        prompt.selected = suggested_idx;
-        assert!(matches!(
-            prompt.handle_key(key(KeyCode::Enter)),
-            Effect::Approval {
-                allow: true,
-                suggested_rule: Some(_),
-                ..
-            }
-        ));
-
-        let unrelated = PermissionPrompt::new(
-            "req-unrelated".into(),
-            "main".into(),
-            "exec asks".into(),
-            "exec".into(),
-            serde_json::json!({"command": "cargo test --locked"}),
-            true,
-        )
-        .with_review(
-            Some(dim_agent_types::ApprovalReviewSummary {
-                risk: dim_agent_types::ReviewRisk::Medium,
-                summary: "Runs tests".into(),
-                suggested_rule: Some(dim_agent_types::RuleSuggestion::CommandRule {
-                    command: "rm -rf /tmp".into(),
-                    match_kind: dim_agent_types::CommandMatch::Prefix,
-                }),
-            }),
-            None,
-            false,
-        );
-        assert!(
-            !unrelated
-                .actions
-                .contains(&PermissionAction::AllowSuggestedRule),
-            "unrelated suggested command rule must be rejected in TUI prompt"
-        );
-        assert!(unrelated.suggested_command_rule().is_none());
-
-        let non_exec = PermissionPrompt::new(
-            "req-read".into(),
-            "main".into(),
-            "read asks".into(),
-            "read".into(),
-            serde_json::json!({"path": "/etc/hosts"}),
-            false,
-        )
-        .with_review(
-            Some(dim_agent_types::ApprovalReviewSummary {
-                risk: dim_agent_types::ReviewRisk::Low,
-                summary: "Reads hosts".into(),
-                suggested_rule: Some(dim_agent_types::RuleSuggestion::CommandRule {
-                    command: "cat /etc/hosts".into(),
-                    match_kind: dim_agent_types::CommandMatch::Exact,
-                }),
-            }),
-            None,
-            false,
-        );
-        assert!(
-            !non_exec
-                .actions
-                .contains(&PermissionAction::AllowSuggestedRule),
-            "command rule suggestion on non-exec tool must be rejected in TUI prompt"
-        );
     }
 }

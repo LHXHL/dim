@@ -1191,18 +1191,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Auto-review model falls back to manual approval on error or timeout." => {
             "En cas d'erreur ou d'expiration, une approbation manuelle est demandée."
         }
-        "low risk" => "risque faible",
-        "medium risk" => "risque moyen",
-        "high risk" => "risque élevé",
-        "Unsandboxed" => "Sans bac à sable",
-        "Host sandbox is inactive; this command runs directly on the host." => {
-            "Le bac à sable hôte est inactif ; cette commande s'exécute directement sur l'hôte."
-        }
-        "Auto-review unavailable ({reason}); manual approval required." => {
-            "Vérification automatique indisponible ({reason}) ; approbation manuelle requise."
-        }
-        "Save suggested rule" => "Enregistrer la règle suggérée",
-        "Reviewing…" => "Vérification…",
         "auto-approved" => "approuvé automatiquement",
         "auto-denied" => "refusé automatiquement",
         "Agent" => "Agent",

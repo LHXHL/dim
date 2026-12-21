@@ -394,7 +394,7 @@ export class Projection {
         for (const result of content.results) this.completeTool(result.callId, result.result)
         break
       case "approval-review": {
-        if (content.outcome !== "allow" && content.outcome !== "deny") break
+        if ((content.outcome !== "allow" && content.outcome !== "deny") || content.callId === undefined) break
         const index = this.tools.get(content.callId)
         if (index !== undefined) {
           const row = this.rows[index]

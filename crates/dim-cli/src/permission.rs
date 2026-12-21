@@ -414,44 +414,6 @@ pub fn always_command(call: &ApprovalCallView) -> Option<&str> {
         .then_some(command.as_str())
 }
 
-pub fn validate_suggested_rule(
-    pending_command: &str,
-    candidate: &CommandRule,
-) -> Option<CommandRule> {
-    if candidate.decision != CommandRuleDecision::Allow {
-        return None;
-    }
-    if pending_command.contains(COMMAND_SEPARATORS) {
-        return None;
-    }
-    let normalized = rule(
-        &candidate.command,
-        candidate.matching,
-        CommandRuleDecision::Allow,
-    )
-    .ok()?;
-    let pending_words: Vec<_> = pending_command.split_whitespace().collect();
-    let rule_words: Vec<_> = normalized.command.split_whitespace().collect();
-    if pending_words.is_empty() || rule_words.is_empty() {
-        return None;
-    }
-    let matches = match normalized.matching {
-        CommandMatch::Exact => pending_words == rule_words,
-        CommandMatch::Prefix => pending_words.starts_with(&rule_words),
-    };
-    matches.then_some(normalized)
-}
-
-pub fn suggested_command_rule(
-    call: &ApprovalCallView,
-    command: &str,
-    matching: CommandMatch,
-) -> Option<CommandRule> {
-    let pending = always_command(call)?;
-    let candidate = rule(command, matching, CommandRuleDecision::Allow).ok()?;
-    validate_suggested_rule(pending, &candidate)
-}
-
 pub fn proposed(command: &str, typed: &str) -> Option<CommandRule> {
     let words: Vec<_> = command.split_whitespace().collect();
     let chosen: Vec<_> = typed.split_whitespace().collect();

@@ -12719,52 +12719,23 @@ async fn sqlite_upgrades_v67_to_v68_and_persists_auto_review_facts() {
             ..Default::default()
         },
     };
-    let operator = dim_agent_types::InputMessageData::operator_text("allow running tests", None);
-    let review = dim_agent_types::ApprovalReviewData {
-        call_id: "c1".into(),
-        tool_name: "exec".into(),
-        outcome: dim_agent_types::ReviewOutcome::RequireUserApproval,
-        reason: "sandbox inactive".into(),
-        approval_id: Some("ap-1".into()),
-        model: Some(dim_agent_types::ModelId {
-            provider_id: "p".into(),
-            model_id: "m".into(),
+    let review = dim_agent_types::ExtensionEvent::new(
+        "auto-review",
+        "decision",
+        serde_json::json!({
+            "callId": "c1",
+            "toolName": "exec",
+            "outcome": "require_user_approval",
+            "reason": "sandbox inactive",
         }),
-        decision_model: None,
-        usage: None,
-    };
-    let request = dim_agent_types::ApprovalRequestData {
-        approval_id: "ap-1".into(),
-        source: dim_agent_types::BranchSource::Tool {
-            turn_id: "t1".into(),
-            request_id: "r1".into(),
-            call_id: "c1".into(),
-        },
-        call: dim_agent_types::ApprovalCallData {
-            name: "exec".into(),
-            input: serde_json::json!({"command": "cargo test --locked"})
-                .as_object()
-                .cloned()
-                .unwrap(),
-        },
-        reason: "asks".into(),
-        env: Some("local".into()),
-        review: Some(dim_agent_types::ApprovalReviewSummary {
-            risk: dim_agent_types::ReviewRisk::High,
-            summary: "Runs tests directly on host".into(),
-            suggested_rule: None,
-        }),
-        review_fallback: None,
-        unsandboxed: true,
-    };
+    )
+    .unwrap();
     append(
         &upgraded_store,
         key("s1", "main"),
         vec![
             record(2, EventKind::PermissionChanged(perm.clone())),
-            record(3, EventKind::InputMessage(operator.clone())),
-            record(4, EventKind::ApprovalReview(review.clone())),
-            record(5, EventKind::ApprovalRequest(request.clone())),
+            record(3, EventKind::Extension(review.clone())),
         ],
     )
     .await
@@ -12777,16 +12748,14 @@ async fn sqlite_upgrades_v67_to_v68_and_persists_auto_review_facts() {
     let rows = dim_agent_runtime::testing::store_records(
         reopened_store.as_ref(),
         &key("s1", "main"),
-        1..=5,
+        1..=3,
     )
     .await
     .unwrap();
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].event.kind, EventKind::InputMessage(legacy));
     assert_eq!(rows[1].event.kind, EventKind::PermissionChanged(perm));
-    assert_eq!(rows[2].event.kind, EventKind::InputMessage(operator));
-    assert_eq!(rows[3].event.kind, EventKind::ApprovalReview(review));
-    assert_eq!(rows[4].event.kind, EventKind::ApprovalRequest(request));
+    assert_eq!(rows[2].event.kind, EventKind::Extension(review));
     reopened_store.close().await.unwrap();
     reopened.close().await.unwrap();
 

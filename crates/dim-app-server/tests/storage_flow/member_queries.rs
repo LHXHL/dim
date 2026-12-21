@@ -181,9 +181,6 @@ fn origin(family: usize, sequence: u64, other_group: bool) -> EventKind {
             },
             reason: "choose".into(),
             env: None,
-            review: None,
-            review_fallback: None,
-            unsandboxed: false,
         }),
         5 => EventKind::CollaborationMessage(CollaborationMessageData {
             turn_id: "turn".into(),

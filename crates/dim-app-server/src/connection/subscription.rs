@@ -4,7 +4,7 @@ use crate::session_tree::ended_head;
 use crate::session_tree::lines;
 use crate::tree_protocol as wire;
 use crate::{mcp_identity, mcp_identity::ToolIdentities};
-use dim_agent_capabilities::approval::{Approval, ApprovalToolMetas, ReviewProgress};
+use dim_agent_capabilities::approval::ApprovalToolMetas;
 use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_capabilities::session_broadcast::{
@@ -66,162 +66,6 @@ fn progress_change(branch: String, mut receiver: watch::Receiver<ModelProgress>)
         }
         (branch, Some(receiver))
     })
-}
-
-type ReviewChange = Pending<'static, (String, Option<watch::Receiver<ReviewProgress>>)>;
-fn review_change(branch: String, mut receiver: watch::Receiver<ReviewProgress>) -> ReviewChange {
-    Box::pin(async move {
-        if receiver.changed().await.is_err() {
-            return (branch, None);
-        }
-        (branch, Some(receiver))
-    })
-}
-
-struct FollowedReview {
-    approval: Arc<Approval>,
-    receiver: watch::Receiver<ReviewProgress>,
-    _stop: tokio_util::sync::DropGuard,
-}
-
-#[derive(Default)]
-struct ReviewWatcher {
-    cells: HashMap<String, Option<FollowedReview>>,
-    sent: HashMap<String, ReviewProgress>,
-    changes: FuturesUnordered<ReviewChange>,
-}
-
-impl ReviewWatcher {
-    fn follow(
-        &mut self,
-        connection: &Connection,
-        session: &Session,
-        generation: u64,
-        branch: String,
-    ) -> bool {
-        let current = session
-            .line(&branch)
-            .and_then(|owner| owner.service::<Approval>())
-            .ok();
-        let entry = self.cells.entry(branch.clone()).or_default();
-        let Some(approval) = current else {
-            *entry = None;
-            if self.sent.contains_key(&branch) {
-                return self.report(
-                    connection,
-                    session,
-                    generation,
-                    branch,
-                    &ReviewProgress::default(),
-                );
-            }
-            return true;
-        };
-        if entry
-            .as_ref()
-            .is_some_and(|existing| Arc::ptr_eq(&existing.approval, &approval))
-        {
-            return true;
-        }
-        let snapshot = approval.review_progress();
-        let (tx, receiver) = watch::channel(snapshot.clone());
-        let stop = CancellationToken::new();
-        let observed = approval.clone();
-        let observe_stop = stop.clone();
-        tokio::spawn(async move {
-            let listener = Arc::new(move |next: ReviewProgress| {
-                tx.send_if_modified(|current| {
-                    if *current != next {
-                        *current = next;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                Box::pin(async { Ok(()) })
-                    as rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
-            });
-            observed
-                .observe_review_progress(listener, dim_agent_runtime::cancelled_on(&observe_stop))
-                .await;
-        });
-        *entry = Some(FollowedReview {
-            approval,
-            receiver: receiver.clone(),
-            _stop: stop.drop_guard(),
-        });
-        self.changes.push(review_change(branch.clone(), receiver));
-        if snapshot.is_empty() && !self.sent.contains_key(&branch) {
-            return true;
-        }
-        self.report(connection, session, generation, branch, &snapshot)
-    }
-
-    fn changed(
-        &mut self,
-        connection: &Connection,
-        session: &Session,
-        generation: u64,
-        branch: String,
-        receiver: Option<watch::Receiver<ReviewProgress>>,
-    ) -> bool {
-        let Some(mut receiver) = receiver else {
-            return true;
-        };
-        let followed = matches!(
-            self.cells.get(&branch),
-            Some(Some(existing)) if existing.receiver.same_channel(&receiver)
-        );
-        if !followed {
-            return true;
-        }
-        let delivered = {
-            let snapshot = receiver.borrow_and_update();
-            self.report(connection, session, generation, branch.clone(), &snapshot)
-        };
-        if !delivered {
-            return false;
-        }
-        self.changes.push(review_change(branch, receiver));
-        true
-    }
-
-    fn reacquire(&mut self, connection: &Connection, session: &Session, generation: u64) -> bool {
-        let branches: Vec<_> = self.cells.keys().cloned().collect();
-        branches
-            .into_iter()
-            .all(|branch| self.follow(connection, session, generation, branch))
-    }
-
-    fn report(
-        &mut self,
-        connection: &Connection,
-        session: &Session,
-        generation: u64,
-        branch: String,
-        progress: &ReviewProgress,
-    ) -> bool {
-        if self.sent.get(&branch) == Some(progress) {
-            return true;
-        }
-        let delivered = connection.notify(
-            session.id(),
-            generation,
-            Notification::ApprovalReviewProgress(wire::ApprovalReviewProgressNotice {
-                session_id: session.id().to_owned(),
-                branch_id: branch.clone(),
-                reviews: progress.reviews.clone(),
-            }),
-        );
-        if delivered {
-            if progress.is_empty() {
-                self.sent.remove(&branch);
-            } else {
-                self.sent.insert(branch, progress.clone());
-            }
-        }
-        delivered
-    }
 }
 
 struct FollowedProgress {
@@ -840,13 +684,6 @@ fn approval_request(
             reason: request.reason,
             env: request.env,
             tool: approval_tool,
-            review: if version >= 3 { request.review } else { None },
-            review_fallback: if version >= 3 {
-                request.review_fallback
-            } else {
-                None
-            },
-            unsandboxed: version >= 3 && request.unsandboxed,
         })
     }
 }
@@ -1392,12 +1229,10 @@ impl Connection {
         let mut watches = FuturesUnordered::<StateChange>::new();
         let mut reported = HashMap::<String, BranchStatus>::new();
         let mut progress = active.is_some().then(Progress::default);
-        let mut reviews = active.is_some().then(ReviewWatcher::default);
         let watch_branch = |branch: String,
                             watches: &mut FuturesUnordered<StateChange>,
                             reported: &mut HashMap<String, BranchStatus>,
-                            progress: &mut Option<Progress>,
-                            reviews: &mut Option<ReviewWatcher>| {
+                            progress: &mut Option<Progress>| {
             let Ok(line) = self.line(&session, &branch) else {
                 if ended_head(&session, &branch).unwrap_or(None).is_some() {
                     let closed = BranchStatus {
@@ -1434,14 +1269,8 @@ impl Connection {
                 Err(_) => return true,
             };
             watches.push(state_change(branch.clone(), line, receiver));
-            let sent = match progress {
-                Some(progress) if sent => {
-                    progress.follow(self, &session, generation, branch.clone())
-                }
-                _ => sent,
-            };
-            match reviews {
-                Some(reviews) if sent => reviews.follow(self, &session, generation, branch),
+            match progress {
+                Some(progress) if sent => progress.follow(self, &session, generation, branch),
                 _ => sent,
             }
         };
@@ -1455,13 +1284,7 @@ impl Connection {
                 .collect()
         };
         for branch in branches {
-            if !watch_branch(
-                branch,
-                &mut watches,
-                &mut reported,
-                &mut progress,
-                &mut reviews,
-            ) {
+            if !watch_branch(branch, &mut watches, &mut reported, &mut progress) {
                 return;
             }
         }
@@ -1472,17 +1295,10 @@ impl Connection {
                 signal = signals.recv() => match signal {
                     Some(Signal::Branch(branch)) => {
                         let known = watched.lock().expect("watched").contains(&branch);
-                        if !known {
-                            let attached = watch_branch(
-                                branch,
-                                &mut watches,
-                                &mut reported,
-                                &mut progress,
-                                &mut reviews,
-                            );
-                            if !attached {
-                                return;
-                            }
+                        if !known
+                            && !watch_branch(branch, &mut watches, &mut reported, &mut progress)
+                        {
+                            return;
                         }
                     }
                     Some(Signal::Closed) | None => ended = true,
@@ -1552,21 +1368,6 @@ impl Connection {
                         return;
                     }
                 }
-                changed = async {
-                    match &mut reviews {
-                        Some(reviews) if !reviews.changes.is_empty() => {
-                            reviews.changes.next().await
-                        }
-                        _ => std::future::pending().await,
-                    }
-                } => {
-                    let reviews = reviews.as_mut().expect("reviews follow v3");
-                    if let Some((branch, receiver)) = changed
-                        && !reviews.changed(self, &session, generation, branch, receiver)
-                    {
-                        return;
-                    }
-                }
                 result = async {
                     match &mut active {
                         Some(active) => active.changed().await,
@@ -1579,10 +1380,6 @@ impl Connection {
                     }
                     let progress = progress.as_mut().expect("progress follows v3");
                     if !progress.reacquire(self, &session, generation) {
-                        return;
-                    }
-                    let reviews = reviews.as_mut().expect("reviews follow v3");
-                    if !reviews.reacquire(self, &session, generation) {
                         return;
                     }
                 }

@@ -457,7 +457,6 @@ impl DynPlugin for ToolExecutorPlugin {
                                 request_id: batch.request_id.clone(),
                                 branch_id: branch.identity().branch_id,
                                 env_cwd: None,
-                                require_sandbox: false,
                             },
                         });
                         let batch = batch.clone();
@@ -520,7 +519,6 @@ impl DynPlugin for ToolExecutorPlugin {
                                         request_id: batch.request_id.clone(),
                                         branch_id: branch.identity().branch_id,
                                         env_cwd: None,
-                                        require_sandbox: false,
                                     };
                                     async move {
                                         let _settled = Settled { turn, segment };
@@ -873,7 +871,6 @@ struct Admitted {
     adoption: AdoptionId,
     call: ToolCall,
     bound_env: Option<BoundEnv>,
-    require_sandbox: bool,
 }
 
 impl Admitted {
@@ -1014,7 +1011,7 @@ async fn admit(
         call
     };
     let pinned_legacy = binding.legacy_alias(&context.request_id, &call.name);
-    let grant = approval
+    approval
         .admit_pinned(
             AdmitRequest::new(
                 ApprovalCallData {
@@ -1049,7 +1046,6 @@ async fn admit(
         adoption,
         call,
         bound_env,
-        require_sandbox: grant.require_sandbox,
     })
 }
 
@@ -1061,7 +1057,6 @@ async fn run(
     publication: Option<ToolCallPublication>,
 ) -> Result<ToolResult, HostError> {
     context.env_cwd = admitted.bound_env.map(|bound| bound.resolved.cwd);
-    context.require_sandbox = admitted.require_sandbox;
     let request = RunCall {
         adoption: admitted.adoption,
         call: admitted.call,

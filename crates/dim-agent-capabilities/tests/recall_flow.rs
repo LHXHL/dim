@@ -1469,9 +1469,6 @@ fn every_call_ending_is_folded_onto_its_one_line() {
         },
         reason: "writes outside the workspace".into(),
         env: None,
-        review: None,
-        review_fallback: None,
-        unsandboxed: false,
     }));
     recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
         approval_id: "a1".into(),
@@ -1708,9 +1705,6 @@ fn every_call_ending_is_folded_onto_its_one_line() {
         },
         reason: "runs a command".into(),
         env: None,
-        review: None,
-        review_fallback: None,
-        unsandboxed: false,
     }));
     cancelled.push(EventKind::ApprovalCancelled(ApprovalCancelledData {
         approval_id: "a1".into(),
@@ -3380,9 +3374,6 @@ fn approval_denial_reason_keeps_first_authoritative_response_in_recall() {
         },
         reason: "starts a process".into(),
         env: None,
-        review: None,
-        review_fallback: None,
-        unsandboxed: false,
     }));
     recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
         approval_id: "a1".into(),
@@ -3451,9 +3442,6 @@ fn recall_omits_unaccepted_denials_after_stop_or_reload_while_keeping_accepted_d
         },
         reason: "starts a process".into(),
         env: None,
-        review: None,
-        review_fallback: None,
-        unsandboxed: false,
     }));
     recorded.push(EventKind::StopInterrupt(StopInterruptData {
         reason: "user stopped".into(),
@@ -3507,9 +3495,6 @@ fn recall_omits_unaccepted_denials_after_stop_or_reload_while_keeping_accepted_d
         },
         reason: "starts a process".into(),
         env: None,
-        review: None,
-        review_fallback: None,
-        unsandboxed: false,
     }));
     recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
         approval_id: "a2".into(),
@@ -3559,9 +3544,6 @@ fn recall_omits_unaccepted_denials_after_stop_or_reload_while_keeping_accepted_d
         },
         reason: "starts a process".into(),
         env: None,
-        review: None,
-        review_fallback: None,
-        unsandboxed: false,
     }));
     recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
         approval_id: "a3".into(),

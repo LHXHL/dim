@@ -572,7 +572,7 @@ test("approval.request preserves target env and session.notice decodes SessionEn
   })
 })
 
-test("auto-review protocol readers decode preset, enriched approvals, progress, events, and usage totals", () => {
+test("auto-review protocol readers decode preset, extension events, and usage totals", () => {
   assert.deepEqual(readPermissionState({
     version: 3,
     policy: { preset: "auto-review", allowedTools: [], disallowedTools: [] },
@@ -587,13 +587,7 @@ test("auto-review protocol readers decode preset, enriched approvals, progress, 
     requestId: "r2",
     source: { kind: "tool", call_id: "c2" },
     call: { name: "exec", input: { command: "cargo test" } },
-    reason: "requires confirmation",
-    review: {
-      risk: "medium",
-      summary: "Runs workspace tests",
-      suggested_rule: { kind: "command_rule", command: "cargo test", match: "prefix" },
-    },
-    unsandboxed: true,
+    reason: "[medium risk] Runs workspace tests",
   }), {
     method: "approval.request",
     request: {
@@ -602,25 +596,8 @@ test("auto-review protocol readers decode preset, enriched approvals, progress, 
       requestId: "r2",
       callId: "c2",
       call: { name: "exec", input: { command: "cargo test" } },
-      reason: "requires confirmation",
-      review: {
-        risk: "medium",
-        summary: "Runs workspace tests",
-        suggestedRule: { kind: "command_rule", command: "cargo test", match: "prefix" },
-      },
-      unsandboxed: true,
+      reason: "[medium risk] Runs workspace tests",
     },
-  })
-
-  assert.deepEqual(readNotification("approval.review_progress", {
-    sessionId: "s1",
-    branchId: "main",
-    reviews: [{ callId: "c2", toolName: "exec", startedAt: 1_700_000_000_000 }],
-  }), {
-    method: "approval.review_progress",
-    sessionId: "s1",
-    branchId: "main",
-    reviews: [{ callId: "c2", toolName: "exec", startedAt: 1_700_000_000_000 }],
   })
 
   const totals = readSessionUsageTotals({

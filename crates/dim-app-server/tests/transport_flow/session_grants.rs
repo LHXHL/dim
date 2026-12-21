@@ -774,7 +774,6 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
                 run_in_background: false,
                 env: None,
                 expected_cwd: None,
-                require_sandbox: false,
             })
             .await
             .unwrap();
@@ -808,7 +807,6 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
                 run_in_background: false,
                 env: None,
                 expected_cwd: None,
-                require_sandbox: false,
             })
             .await
             .unwrap();
@@ -850,7 +848,6 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
                 run_in_background: false,
                 env: None,
                 expected_cwd: None,
-                require_sandbox: false,
             })
             .await
             .unwrap();
@@ -910,7 +907,6 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
                 run_in_background: false,
                 env: None,
                 expected_cwd: None,
-                require_sandbox: false,
             })
             .await
             .unwrap();
@@ -1485,7 +1481,6 @@ async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_
                     run_in_background: false,
                     env: None,
                     expected_cwd: None,
-                    require_sandbox: false,
                 })
                 .await
                 .unwrap()

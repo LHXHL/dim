@@ -6180,7 +6180,6 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                 submission_id: None,
                 handover: None,
                 references: Vec::new(),
-                origin: None,
             })
             .into(),
         )
@@ -6312,7 +6311,6 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                 submission_id: None,
                 handover: None,
                 references: Vec::new(),
-                origin: None,
             })
             .into(),
         )

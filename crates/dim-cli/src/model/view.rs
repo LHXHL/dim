@@ -72,7 +72,6 @@ pub struct ViewRow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolReviewBadge {
-    Reviewing { started_at_ms: u64 },
     AutoApproved,
     AutoDenied,
 }
@@ -251,9 +250,6 @@ pub struct ApprovalView {
     pub tool_input: serde_json::Value,
     pub always: Option<String>,
     pub env: Option<String>,
-    pub review: Option<dim_agent_types::ApprovalReviewSummary>,
-    pub review_fallback: Option<String>,
-    pub unsandboxed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

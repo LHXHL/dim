@@ -230,7 +230,6 @@ pub enum Command {
         allow: bool,
         remember: bool,
         grant: Option<GrantRequest>,
-        suggested_rule: Option<dim_agent_types::CommandRule>,
     },
     RetryApproval {
         request_id: String,

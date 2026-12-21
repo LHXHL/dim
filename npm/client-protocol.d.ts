@@ -220,21 +220,7 @@ export type ApprovalToolMeta = { name: string; risk?: PermissionRisk; mcp?: McpT
 /** One tool declaration in `context/configured`'s lightweight projection. */
 export type ConfiguredTool = { name: string; source: string; mcp?: McpToolIdentity }
 
-export type ApprovalReviewRisk = "low" | "medium" | "high"
 export type ApprovalReviewOutcome = "allow" | "deny" | "require_user_approval" | "fallback"
-export type RuleSuggestion =
-  | { kind: "workspace_grant"; path: string; grantKind: "file" | "dir"; mode: "read" | "write" }
-  | { kind: "command_rule"; command: string; match: "exact" | "prefix" }
-export type ApprovalReviewSummary = {
-  risk: ApprovalReviewRisk
-  summary: string
-  suggestedRule?: RuleSuggestion
-}
-export type ActiveReview = {
-  callId: string
-  toolName: string
-  startedAt: number
-}
 
 export type UsageTotals = {
   calls: number
@@ -281,7 +267,7 @@ export type EventContent =
   | { kind: "tool-result"; requestId: string; results: Array<{ callId: string; result: ToolResult }> }
   | { kind: "model-end"; requestId: string; error?: string; presentation?: ProviderPresentation; failure?: ModelFailure; cancelled?: string }
   | { kind: "context-configured"; model: ModelId; tools?: ConfiguredTool[] }
-  | { kind: "approval-review"; callId: string; toolName: string; outcome: ApprovalReviewOutcome; reason: string; approvalId?: string }
+  | { kind: "approval-review"; callId?: string; toolName: string; outcome: ApprovalReviewOutcome; reason: string }
   | { kind: "other" }
 
 /** A provider's own wording for a failure; it wins over the kind's line. */
@@ -395,9 +381,6 @@ export type ApprovalRequest = {
   env?: string
   /** Present only when the connection declared "session.approval.tool". */
   tool?: ApprovalToolMeta
-  review?: ApprovalReviewSummary
-  reviewFallback?: string
-  unsandboxed?: boolean
 }
 
 export type EnvironmentManifest = {
@@ -500,7 +483,6 @@ export type Notification =
   | ({ method: "session.state" } & StateNotice)
   | { method: "session.model.progress"; progress: ModelProgress }
   | { method: "approval.request"; request: ApprovalRequest }
-  | { method: "approval.review_progress"; sessionId: string; branchId: string; reviews: ActiveReview[] }
   | { method: "approval.cancelled" | "approval.resolved"; sessionId: string; branchId: string; requestId: string }
   | { method: "memberApprovalEnded"; sessionId: string; branchId: string; approvalId: string }
   | { method: "session.title"; sessionId: string; data: SessionTitle }

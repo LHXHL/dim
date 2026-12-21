@@ -42,51 +42,6 @@ pub struct ApprovalCallData {
     pub input: JsonObject,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewOutcome {
-    Allow,
-    Deny,
-    RequireUserApproval,
-    Fallback,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewRisk {
-    Low,
-    Medium,
-    High,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum RuleSuggestion {
-    WorkspaceGrant {
-        path: String,
-        grant_kind: crate::grant::GrantKind,
-        mode: crate::grant::GrantMode,
-    },
-    CommandRule {
-        command: String,
-        #[serde(rename = "match")]
-        match_kind: CommandMatch,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApprovalReviewSummary {
-    pub risk: ReviewRisk,
-    pub summary: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::optional_non_null"
-    )]
-    pub suggested_rule: Option<RuleSuggestion>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApprovalRequestData {
@@ -96,53 +51,6 @@ pub struct ApprovalRequestData {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::optional_non_null"
-    )]
-    pub review: Option<ApprovalReviewSummary>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::optional_non_null"
-    )]
-    pub review_fallback: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unsandboxed: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApprovalReviewData {
-    pub call_id: String,
-    pub tool_name: String,
-    pub outcome: ReviewOutcome,
-    pub reason: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::optional_non_null"
-    )]
-    pub approval_id: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::optional_non_null"
-    )]
-    pub model: Option<ModelId>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::optional_non_null"
-    )]
-    pub decision_model: Option<ModelId>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::optional_non_null"
-    )]
-    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,12 +186,6 @@ pub struct InputHandover {
     pub request_id: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InputOrigin {
-    Operator,
-}
-
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputMessageData {
@@ -317,12 +219,6 @@ pub struct InputMessageData {
     pub handover: Option<InputHandover>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<InputReference>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::optional_non_null"
-    )]
-    pub origin: Option<InputOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,18 +330,6 @@ impl InputMessageData {
             mode,
             ..Self::default()
         }
-    }
-
-    pub fn operator_text(text: impl Into<String>, mode: Option<InputMode>) -> Self {
-        let mut data = Self::text(text, mode);
-        if data.user.is_some() {
-            data.origin = Some(InputOrigin::Operator);
-        }
-        data
-    }
-
-    pub fn is_operator(&self) -> bool {
-        self.origin == Some(InputOrigin::Operator)
     }
 
     pub fn effective_mode(&self) -> InputMode {
@@ -1598,7 +1482,6 @@ pub enum EventKind {
     ApprovalRequest(ApprovalRequestData),
     ApprovalRespond(ApprovalRespondData),
     ApprovalCancelled(ApprovalCancelledData),
-    ApprovalReview(ApprovalReviewData),
     PermissionChanged(PermissionChangedData),
     ExecStarted(ExecStartedData),
     ExecEnded(ExecEndedData),
@@ -1851,7 +1734,6 @@ impl EventKind {
             Self::ApprovalRequest(_) => "approval/request",
             Self::ApprovalRespond(_) => "approval/respond",
             Self::ApprovalCancelled(_) => "approval/cancelled",
-            Self::ApprovalReview(_) => "approval/review",
             Self::PermissionChanged(_) => "permission/changed",
             Self::ExecStarted(_) => "exec/started",
             Self::ExecEnded(_) => "exec/ended",
@@ -1991,8 +1873,6 @@ enum ApprovalEvent {
     Respond(ApprovalRespondData),
     #[serde(rename = "cancelled")]
     Cancelled(ApprovalCancelledData),
-    #[serde(rename = "review")]
-    Review(ApprovalReviewData),
 }
 
 #[derive(Deserialize)]
@@ -2232,7 +2112,6 @@ impl From<TaggedEvent> for EventKind {
             TaggedEvent::Approval(ApprovalEvent::Request(data)) => Self::ApprovalRequest(data),
             TaggedEvent::Approval(ApprovalEvent::Respond(data)) => Self::ApprovalRespond(data),
             TaggedEvent::Approval(ApprovalEvent::Cancelled(data)) => Self::ApprovalCancelled(data),
-            TaggedEvent::Approval(ApprovalEvent::Review(data)) => Self::ApprovalReview(data),
             TaggedEvent::Permission(PermissionEvent::Changed(data)) => {
                 Self::PermissionChanged(data)
             }
@@ -2349,11 +2228,6 @@ impl Serialize for EventKind {
             Self::ApprovalCancelled(data) => {
                 state.serialize_field("type", "approval")?;
                 state.serialize_field("name", "cancelled")?;
-                state.serialize_field("data", data)?;
-            }
-            Self::ApprovalReview(data) => {
-                state.serialize_field("type", "approval")?;
-                state.serialize_field("name", "review")?;
                 state.serialize_field("data", data)?;
             }
             Self::PermissionChanged(data) => {

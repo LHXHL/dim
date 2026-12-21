@@ -84,9 +84,6 @@ fn every_internal_control_is_excluded_by_the_shared_v1_boundary() {
             },
             reason: "approval".into(),
             env: None,
-            review: None,
-            review_fallback: None,
-            unsandboxed: false,
         }),
         EventKind::ApprovalRespond(ApprovalRespondData {
             approval_id: "approval".into(),

@@ -1161,12 +1161,20 @@ struct ApprovalNotice {
     reason: String,
     #[serde(default)]
     env: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AutoReviewDocument {
     #[serde(default)]
-    review: Option<dim_agent_types::ApprovalReviewSummary>,
+    model: Option<dim_agent_types::ModelId>,
     #[serde(default)]
-    review_fallback: Option<String>,
-    #[serde(default)]
-    unsandboxed: bool,
+    decision_model: Option<dim_agent_types::ModelId>,
+}
+
+fn parse_auto_review_document(value: serde_json::Value) -> Result<AutoReviewDocument, String> {
+    serde_json::from_value(value)
+        .map_err(|error| format!("Invalid auto-review settings document: {error}"))
 }
 
 #[derive(Deserialize)]
@@ -2809,9 +2817,7 @@ impl Worker {
                 .as_str()
                 .ok_or_else(|| "Invalid auto-review settings reply".to_owned())?
                 .to_owned();
-            let config: dim_agent_capabilities::approval_review_settings::ApprovalReviewConfig =
-                serde_json::from_value(value["document"].clone())
-                    .map_err(|error| format!("Invalid auto-review settings document: {error}"))?;
+            let config = parse_auto_review_document(value["document"].clone())?;
             Ok((revision, config))
         });
         match parsed {
@@ -2865,11 +2871,7 @@ impl Worker {
                         .as_str()
                         .ok_or_else(|| "Invalid auto-review settings reply".to_owned())?
                         .to_owned();
-                    use dim_agent_capabilities::approval_review_settings::ApprovalReviewConfig;
-                    let config: ApprovalReviewConfig =
-                        serde_json::from_value(value["document"].clone()).map_err(|error| {
-                            format!("Invalid auto-review settings document: {error}")
-                        })?;
+                    let config = parse_auto_review_document(value["document"].clone())?;
                     Ok((revision, config))
                 })();
                 match parsed {
@@ -3411,7 +3413,6 @@ impl Worker {
                 allow,
                 remember,
                 grant,
-                suggested_rule,
             } => {
                 let matching_approval = self.projection.approvals().into_iter().find(|approval| {
                     approval.request_id == request_id && approval.branch_id == branch_id
@@ -3456,16 +3457,12 @@ impl Worker {
                         ));
                     }
                 }
-                if allow && (remember || suggested_rule.is_some()) {
-                    let pending_command = self.projection.approval_always(&branch_id, &request_id);
-                    let rule = match suggested_rule {
-                        Some(candidate) => pending_command.as_deref().and_then(|command| {
-                            permission::validate_suggested_rule(command, &candidate)
-                        }),
-                        None => pending_command
-                            .as_deref()
-                            .and_then(|command| permission::proposed(command, "")),
-                    };
+                if allow && remember {
+                    let rule = self
+                        .projection
+                        .approval_always(&branch_id, &request_id)
+                        .as_deref()
+                        .and_then(|command| permission::proposed(command, ""));
                     let notice = match rule {
                         Some(rule) => {
                             match permission::add_rule(&mut self.client, rule.clone()).await {
@@ -5198,9 +5195,6 @@ impl Worker {
                             tool_input: Value::Object(notice.call.input),
                             always,
                             env: notice.env,
-                            review: notice.review,
-                            review_fallback: notice.review_fallback,
-                            unsandboxed: notice.unsandboxed,
                         });
                     self.changed();
                     if member {
@@ -5208,16 +5202,6 @@ impl Worker {
                         self.read_member_approval(&branch_id, &request_id, false)
                             .await?;
                     }
-                }
-            }
-            "approval.review_progress" => {
-                let notice: dim_client::wire::ApprovalReviewProgress =
-                    serde_json::from_value(params)?;
-                if notice.session_id == self.session_id
-                    && notice.branch_id == self.focus
-                    && self.projection.set_active_reviews(&notice.reviews)
-                {
-                    self.changed();
                 }
             }
             "approval.resolved" | "approval.cancelled" => {
@@ -10573,9 +10557,6 @@ mod tests {
                     tool_input: json!({"path": "/tmp/target.txt"}),
                     always: None,
                     env: env.map(str::to_owned),
-                    review: None,
-                    review_fallback: None,
-                    unsandboxed: false,
                 });
         };
 
@@ -10593,7 +10574,6 @@ mod tests {
                     mode: "write".into(),
                     scope: crate::model::session::GrantScope::Session,
                 }),
-                suggested_rule: None,
             })
             .await
             .unwrap();
@@ -10628,7 +10608,6 @@ mod tests {
                     mode: "write".into(),
                     scope: crate::model::session::GrantScope::Session,
                 }),
-                suggested_rule: None,
             })
             .await
             .unwrap();
@@ -10663,7 +10642,6 @@ mod tests {
                     mode: "write".into(),
                     scope: crate::model::session::GrantScope::Session,
                 }),
-                suggested_rule: None,
             })
             .await
             .unwrap();

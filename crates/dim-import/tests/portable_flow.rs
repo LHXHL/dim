@@ -151,9 +151,6 @@ fn minimal_turn_with_tool_and_approval() -> Vec<AgentEvent> {
                 },
                 reason: "run shell".into(),
                 env: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             }),
         ),
         event(
@@ -596,9 +593,6 @@ fn broken_tool_integrity_and_open_execution_are_rejected() {
                 },
                 reason: "confirm".into(),
                 env: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             }),
         )],
     };
@@ -790,7 +784,6 @@ fn source_local_file_references_are_rejected_while_inline_base64_images_pass() {
             web_search: None,
             handover: None,
             references: Vec::new(),
-            origin: None,
         }),
     );
     let referenced_ext = event(
@@ -834,7 +827,6 @@ fn source_local_file_references_are_rejected_while_inline_base64_images_pass() {
             web_search: None,
             handover: None,
             references: Vec::new(),
-            origin: None,
         }),
     );
     let blob_ref_events = vec![
@@ -931,7 +923,6 @@ fn source_local_file_references_are_rejected_while_inline_base64_images_pass() {
                 web_search: None,
                 handover: None,
                 references: Vec::new(),
-                origin: None,
             }),
         )],
     };
@@ -1419,7 +1410,6 @@ fn file_reference_boundary_covers_candidates_exec_results_and_compaction_baselin
                     web_search: None,
                     handover: None,
                     references: Vec::new(),
-                    origin: None,
                 }),
             }),
         ),
@@ -1456,7 +1446,6 @@ fn file_reference_boundary_covers_candidates_exec_results_and_compaction_baselin
                     web_search: None,
                     handover: None,
                     references: Vec::new(),
-                    origin: None,
                 }),
             }),
         ),
@@ -2851,9 +2840,6 @@ fn scope_rule_matches_native_recovery_and_retains_nested_tool_histories() {
                 },
                 reason: "confirm".into(),
                 env: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             }),
         ),
         scoped(

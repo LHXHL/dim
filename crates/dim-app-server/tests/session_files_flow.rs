@@ -1421,10 +1421,8 @@ async fn restore_upgrades_main_v66_backup_keeping_grants_denial_reason_and_indep
 async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
     use dim_agent_runtime::{StoredEvent, TimelineKey, testing::store_events};
     use dim_agent_types::{
-        AgentEvent, ApprovalCallData, ApprovalRequestData, ApprovalReviewData,
-        ApprovalReviewSummary, BranchSource, CommandMatch, EventKind, InputMessageData, ModelId,
-        PermissionChangedData, PermissionPolicy, PermissionPreset, ReviewOutcome, ReviewRisk,
-        RuleSuggestion,
+        AgentEvent, EventKind, ExtensionEvent, InputMessageData, PermissionChangedData,
+        PermissionPolicy, PermissionPreset,
     };
     use dim_app_server::storage::{STORE_FORMAT, SqliteStorage, SqliteTimelineStore};
     use sha2::{Digest, Sha256};
@@ -1543,47 +1541,17 @@ async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
             ..Default::default()
         },
     };
-    let operator_input = InputMessageData::operator_text("run tests", None);
-    let review_event = ApprovalReviewData {
-        call_id: "c1".into(),
-        tool_name: "exec".into(),
-        outcome: ReviewOutcome::RequireUserApproval,
-        reason: "unsandboxed execution".into(),
-        approval_id: Some("ap-v68".into()),
-        model: Some(ModelId {
-            provider_id: "p".into(),
-            model_id: "m".into(),
+    let review_event = ExtensionEvent::new(
+        "auto-review",
+        "decision",
+        serde_json::json!({
+            "callId": "c1",
+            "toolName": "exec",
+            "outcome": "require_user_approval",
+            "reason": "unsandboxed execution",
         }),
-        decision_model: None,
-        usage: None,
-    };
-    let request_event = ApprovalRequestData {
-        approval_id: "ap-v68".into(),
-        source: BranchSource::Tool {
-            turn_id: "t1".into(),
-            request_id: "r1".into(),
-            call_id: "c1".into(),
-        },
-        call: ApprovalCallData {
-            name: "exec".into(),
-            input: serde_json::json!({"command": "cargo test --locked"})
-                .as_object()
-                .cloned()
-                .unwrap(),
-        },
-        reason: "asks".into(),
-        env: Some("local".into()),
-        review: Some(ApprovalReviewSummary {
-            risk: ReviewRisk::Medium,
-            summary: "Runs cargo test".into(),
-            suggested_rule: Some(RuleSuggestion::CommandRule {
-                command: "cargo test --locked".into(),
-                match_kind: CommandMatch::Exact,
-            }),
-        }),
-        review_fallback: None,
-        unsandboxed: true,
-    };
+    )
+    .unwrap();
     let batch = vec![
         StoredEvent {
             event: Arc::new(AgentEvent {
@@ -1594,43 +1562,19 @@ async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
                 parent_call_id: None,
                 kind: EventKind::PermissionChanged(auto_permission.clone()),
             }),
-            batch_end: 5,
-            trace: None,
-        },
-        StoredEvent {
-            event: Arc::new(AgentEvent {
-                id: "evt-v68-input".into(),
-                sequence: 3,
-                create_at: 2001,
-                tags: None,
-                parent_call_id: None,
-                kind: EventKind::InputMessage(operator_input.clone()),
-            }),
-            batch_end: 5,
+            batch_end: 3,
             trace: None,
         },
         StoredEvent {
             event: Arc::new(AgentEvent {
                 id: "evt-v68-review".into(),
-                sequence: 4,
+                sequence: 3,
                 create_at: 2002,
                 tags: None,
                 parent_call_id: None,
-                kind: EventKind::ApprovalReview(review_event.clone()),
+                kind: EventKind::Extension(review_event.clone()),
             }),
-            batch_end: 5,
-            trace: None,
-        },
-        StoredEvent {
-            event: Arc::new(AgentEvent {
-                id: "evt-v68-req".into(),
-                sequence: 5,
-                create_at: 2003,
-                tags: None,
-                parent_call_id: None,
-                kind: EventKind::ApprovalRequest(request_event.clone()),
-            }),
-            batch_end: 5,
+            batch_end: 3,
             trace: None,
         },
     ];
@@ -1650,15 +1594,13 @@ async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
 
     let reopened_db = SqliteStorage::open(restored_home.database()).unwrap();
     let reopened_store = SqliteTimelineStore::new(reopened_db.clone());
-    let rows = store_events(reopened_store.as_ref(), &key, 1..=5)
+    let rows = store_events(reopened_store.as_ref(), &key, 1..=3)
         .await
         .unwrap();
-    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].kind, EventKind::InputMessage(legacy_input));
     assert_eq!(rows[1].kind, EventKind::PermissionChanged(auto_permission));
-    assert_eq!(rows[2].kind, EventKind::InputMessage(operator_input));
-    assert_eq!(rows[3].kind, EventKind::ApprovalReview(review_event));
-    assert_eq!(rows[4].kind, EventKind::ApprovalRequest(request_event));
+    assert_eq!(rows[2].kind, EventKind::Extension(review_event));
     reopened_store.close().await.unwrap();
     reopened_db.close().await.unwrap();
 }

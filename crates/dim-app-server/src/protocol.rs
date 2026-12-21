@@ -2056,7 +2056,6 @@ notifications! {
     TreeApprovalRequest(crate::tree_protocol::ApprovalRequest) = "approval.request",
     TreeApprovalCancelled(crate::tree_protocol::ApprovalCancelled) = "approval.cancelled",
     TreeApprovalResolved(crate::tree_protocol::ApprovalResolved) = "approval.resolved",
-    ApprovalReviewProgress(crate::tree_protocol::ApprovalReviewProgressNotice) = "approval.review_progress",
     ModelProgress(crate::tree_protocol::ModelProgressNotice) = "session.model.progress",
     Notice(crate::tree_protocol::ForwardedNotice) = "session.notice",
     Progress(ProgressNotice) = "management.progress",

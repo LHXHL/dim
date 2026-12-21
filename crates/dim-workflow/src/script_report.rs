@@ -157,7 +157,6 @@ pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
         web_search: None,
         handover: None,
         references: Vec::new(),
-        origin: None,
     };
     match deliver_input(
         shared.sessions.as_ref(),

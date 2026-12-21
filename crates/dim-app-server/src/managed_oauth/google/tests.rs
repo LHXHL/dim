@@ -608,7 +608,6 @@ async fn google_ultra_plan_entry_tool_turn_renewal_and_rejection_have_no_paid_fa
                 request_id: "request-fixture".into(),
                 branch_id: "branch-fixture".into(),
                 env_cwd: None,
-                require_sandbox: false,
             },
             cancel.clone(),
         )

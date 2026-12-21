@@ -2908,7 +2908,6 @@ impl App {
                         a.tool_input.clone(),
                         a.always.is_some(),
                     )
-                    .with_review(a.review.clone(), a.review_fallback.clone(), a.unsandboxed)
                     .with_env(
                         a.env.clone(),
                         self.environments_supported || self.session_envs.is_some(),
@@ -2948,16 +2947,6 @@ impl App {
         let mut changed = false;
         if let Some(Prompt::RemoteAccess(panel)) = &mut self.prompt {
             changed = panel.tick();
-        }
-        if self.snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.rows.iter().any(|row| {
-                matches!(
-                    row.review,
-                    Some(crate::model::view::ToolReviewBadge::Reviewing { .. })
-                )
-            })
-        }) {
-            changed = true;
         }
         for excerpt in self.excerpts.values_mut() {
             if !excerpt.revealed
@@ -5881,7 +5870,6 @@ impl App {
                 allow,
                 remember,
                 grant,
-                suggested_rule,
             } => {
                 self.answered
                     .insert((branch_id.clone(), request_id.clone()));
@@ -5891,7 +5879,6 @@ impl App {
                     allow,
                     remember,
                     grant,
-                    suggested_rule,
                 });
                 self.prompt = None;
                 self.sync_prompt();
@@ -15485,9 +15472,6 @@ mod tests {
                     tool_input: serde_json::Value::Null,
                     env: None,
                     always: None,
-                    review: None,
-                    review_fallback: None,
-                    unsandboxed: false,
                 }],
                 ..ViewSnapshot::default()
             })));
@@ -15558,9 +15542,6 @@ mod tests {
                     tool_input: serde_json::Value::Null,
                     env: None,
                     always: None,
-                    review: None,
-                    review_fallback: None,
-                    unsandboxed: false,
                 }],
                 ..ViewSnapshot::default()
             })));
@@ -15601,9 +15582,6 @@ mod tests {
                     tool_input: serde_json::Value::Null,
                     env: None,
                     always: None,
-                    review: None,
-                    review_fallback: None,
-                    unsandboxed: false,
                 }],
                 ..ViewSnapshot::default()
             })));
@@ -15971,9 +15949,6 @@ mod tests {
                 tool_input: serde_json::json!({"command": "echo hi"}),
                 env: None,
                 always: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             }],
             ..ViewSnapshot::default()
         })));
@@ -16065,9 +16040,6 @@ mod tests {
                 tool_input: serde_json::json!({"command": "echo hi"}),
                 env: None,
                 always: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             }],
             ..ViewSnapshot::default()
         })));
@@ -19011,9 +18983,6 @@ mod tests {
                     tool_input: serde_json::Value::Null,
                     env: None,
                     always: None,
-                    review: None,
-                    review_fallback: None,
-                    unsandboxed: false,
                 }],
                 ..ViewSnapshot::default()
             }))
@@ -19124,9 +19093,6 @@ mod tests {
                     tool_input: serde_json::json!({"path": "src/lib.rs", "edits": edits}),
                     env: None,
                     always: None,
-                    review: None,
-                    review_fallback: None,
-                    unsandboxed: false,
                 }],
                 ..ViewSnapshot::default()
             })));

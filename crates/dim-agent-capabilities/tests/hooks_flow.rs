@@ -5186,9 +5186,6 @@ async fn a_host_approval_reads_the_configuration_at_its_trigger() {
                 },
                 reason: "needs permission".into(),
                 env: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             })
             .into(),
         )

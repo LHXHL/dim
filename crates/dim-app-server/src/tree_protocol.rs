@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use crate::mcp_identity::{self, ToolIdentities};
 use dim_agent_types::{
-    ApprovalCallView, ApprovalReviewSummary, ApprovalToolMeta, McpToolIdentity, ToolCall,
-    ToolCallBatchView, ToolCallView, ToolDefinition, ToolUseStartView, ToolUseView,
+    ApprovalCallView, ApprovalToolMeta, McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView,
+    ToolDefinition, ToolUseStartView, ToolUseView,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,7 +134,7 @@ const V3_EVENT_KINDS: &[&str] = &[
     "context/compact",
     "context/compaction-start",
     "context/compaction",
-    "approval/review",
+    "auto-review/decision",
     "branch/end",
     "branch/ended",
     "branch/default",
@@ -658,19 +658,6 @@ pub struct ApprovalRequest {
     pub env: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<ApprovalToolMeta>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub review: Option<ApprovalReviewSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub review_fallback: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub unsandboxed: bool,
-}
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApprovalReviewProgressNotice {
-    pub session_id: String,
-    pub branch_id: String,
-    pub reviews: Vec<dim_agent_capabilities::approval::ActiveReview>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -819,15 +819,9 @@ fn append_interactive(
             header.body_of = Some(owner.to_owned());
         }
         if call.state == State::Running {
-            let label = match call.review {
-                Some(ToolReviewBadge::Reviewing { started_at_ms })
-                    if now_ms().saturating_sub(started_at_ms) >= 200 =>
-                {
-                    t("Reviewing…")
-                }
-                _ => t("Running…"),
-            };
-            header.spans.push(span(format!(" · {label}"), Tone::Muted));
+            header
+                .spans
+                .push(span(format!(" · {}", t("Running…")), Tone::Muted));
         } else if let Some(badge) = call.review {
             match badge {
                 ToolReviewBadge::AutoApproved => {
@@ -840,7 +834,6 @@ fn append_interactive(
                         .spans
                         .push(span(format!(" · {}", t("auto-denied")), Tone::Muted));
                 }
-                ToolReviewBadge::Reviewing { .. } => {}
             }
         }
         lines.push(header);

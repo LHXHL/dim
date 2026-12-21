@@ -669,7 +669,6 @@ async fn shell(session: &Session, command: String) -> ToolResult {
             run_in_background: false,
             env: None,
             expected_cwd: None,
-            require_sandbox: false,
         })
         .await
         .unwrap()
@@ -1817,7 +1816,6 @@ async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss(
                 run_in_background: true,
                 env: None,
                 expected_cwd: None,
-                require_sandbox: false,
             })
             .await
             .unwrap();

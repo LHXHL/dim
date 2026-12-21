@@ -1831,7 +1831,6 @@ fn validate_event_file_references(
         | EventKind::ApprovalRequest(_)
         | EventKind::ApprovalRespond(_)
         | EventKind::ApprovalCancelled(_)
-        | EventKind::ApprovalReview(_)
         | EventKind::PermissionChanged(_)
         | EventKind::TurnStart(_)
         | EventKind::TurnEnd(_)
@@ -2218,9 +2217,6 @@ mod tests {
                             },
                             reason: "confirm".into(),
                             env: None,
-                            review: None,
-                            review_fallback: None,
-                            unsandboxed: false,
                         }),
                     },
                     AgentEvent {
@@ -2287,9 +2283,6 @@ mod tests {
                 },
                 reason: "confirm".into(),
                 env: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             }),
         };
         let respond = |id: &str, seq: u64, approval_id: &str, reason: Option<&str>| AgentEvent {

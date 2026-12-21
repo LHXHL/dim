@@ -614,18 +614,17 @@ impl Display {
                     self.requests.clear();
                 }
             }
-            EventContent::ApprovalReview(data) => match data.outcome {
-                dim_agent_types::ReviewOutcome::Allow => {
+            EventContent::AutoReviewDecision(data) => match data.outcome.as_str() {
+                "allow" => {
                     self.record(&format!("[auto-review] allowed {}", data.tool_name))?;
                 }
-                dim_agent_types::ReviewOutcome::Deny => {
+                "deny" => {
                     self.record(&format!(
                         "[auto-review] denied {}: {}",
                         data.tool_name, data.reason
                     ))?;
                 }
-                dim_agent_types::ReviewOutcome::RequireUserApproval
-                | dim_agent_types::ReviewOutcome::Fallback => {}
+                _ => {}
             },
             _ => {}
         }

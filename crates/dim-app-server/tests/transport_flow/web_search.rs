@@ -283,8 +283,6 @@ struct LegacyInputMessage {
     mode: Option<dim_agent_types::InputMode>,
     #[serde(default)]
     handover: Option<dim_agent_types::InputHandover>,
-    #[serde(default)]
-    origin: Option<dim_agent_types::InputOrigin>,
 }
 
 fn assert_legacy_input(event: &Value) {
@@ -793,14 +791,12 @@ async fn assert_steered(
         json!({
             "user":{"content":[{"type":"text","text":"queued"}]},
             "mode":"steer",
-            "web_search":queue_web_search,
-            "origin":"operator"
+            "web_search":queue_web_search
         })
     } else {
         json!({
             "user":{"content":[{"type":"text","text":"explicit"}]},
-            "mode":"steer",
-            "origin":"operator"
+            "mode":"steer"
         })
     };
     assert_eq!(serde_json::to_value(data).unwrap(), expected);

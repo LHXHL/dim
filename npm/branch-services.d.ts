@@ -38,48 +38,17 @@ export type ApprovalCallData = {
   input: import('./plugin.js').BridgeJsonObject
 }
 
-export type ReviewRisk = "low" | "medium" | "high"
-
-export type GrantKind = "file" | "dir"
-
-export type GrantMode = "read" | "write"
-
-export type CommandMatch = "exact" | "prefix"
-
-export type RuleSuggestion =
-  | { kind: "workspace_grant"; path: string; grant_kind: GrantKind; mode: GrantMode }
-  | { kind: "command_rule"; command: string; match: CommandMatch }
-
-export type ApprovalReviewSummary = {
-  risk: ReviewRisk
-  summary: string
-  suggested_rule?: RuleSuggestion | null
-}
-
 export type ApprovalRequestData = {
   approval_id: string
   source: BranchSource
   call: ApprovalCallData
   reason: string
   env?: string | null
-  review?: ApprovalReviewSummary | null
-  review_fallback?: string | null
-  unsandboxed?: boolean
 }
 
 export type PendingRequestSummary = {
   count: number | bigint
   oldestAt?: number | bigint | null
-}
-
-export type ActiveReview = {
-  callId: string
-  toolName: string
-  startedAt: number | bigint
-}
-
-export type ReviewProgress = {
-  reviews?: ActiveReview[]
 }
 
 export type ApprovalDecision = "allow" | "deny"
@@ -123,8 +92,6 @@ export type PromptRequest = {
 export interface Approval {
   pending(): Promise<ApprovalRequestData[]>
   pendingSummary(): Promise<PendingRequestSummary>
-  reviewProgress(): Promise<ReviewProgress>
-  observeReviewProgress(listener: (arg0: ReviewProgress) => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<void>
   /** @throws {DecideErrorThrown} */
   decide(request: DecideRequest): Promise<void>
   /** @throws {AdmitErrorThrown} */
@@ -506,7 +473,6 @@ export type ToolExecutionContext = {
   requestId: string
   branchId: string
   envCwd?: string | null
-  requireSandbox?: boolean
 }
 
 export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
@@ -677,13 +643,17 @@ export type HostInfo = {
   execShell: ShellStatus
 }
 
+export type GrantKind = "file" | "dir"
+
+export type GrantMode = "read" | "write"
+
 export type SandboxGrant = {
   path: string
   kind: GrantKind
   mode: GrantMode
 }
 
-export type SpawnConfine = "settings" | "required_sandbox" | "unsandboxed" | "none"
+export type SpawnConfine = "settings" | "unsandboxed" | "none"
 
 export type SpawnStdin = "null" | "pipe"
 
@@ -713,7 +683,6 @@ export type SpawnRequest = {
 export type SpawnReply = {
   taskId: string
   outputPath?: string | null
-  isolated?: boolean
 }
 
 export type WaitRequest = {
@@ -950,8 +919,6 @@ export type InputHandover = {
 
 export type InputReference = { kind: "session"; sessionId: string }
 
-export type InputOrigin = "operator"
-
 export type InputMessageData = {
   submission_id?: string | null
   user?: UserInput | null
@@ -960,7 +927,6 @@ export type InputMessageData = {
   web_search?: boolean
   handover?: InputHandover | null
   references?: InputReference[]
-  origin?: InputOrigin | null
 }
 
 export type InputWithdrawData = {
@@ -1174,6 +1140,8 @@ export interface ModelProvider {
   progress(): Promise<ModelProgress>
   observe(listener: (arg0: ModelProgress) => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<void>
 }
+
+export type CommandMatch = "exact" | "prefix"
 
 export type CommandRuleDecision = "allow" | "deny"
 
@@ -1801,7 +1769,6 @@ export type ShellCommandRequest = {
   runInBackground: boolean
   env?: string | null
   expectedCwd?: string | null
-  requireSandbox?: boolean
 }
 
 export type ShellCommandError = {
@@ -4872,7 +4839,7 @@ export interface Services {
 /** The data faces a line reaches. */
 export type LineFaces = {
   agentLoop: Omit<AgentLoop, 'observe'>
-  approval: Omit<Approval, 'admit' | 'observeReviewProgress' | 'prompt'>
+  approval: Omit<Approval, 'admit' | 'prompt'>
   backgroundExec: BackgroundExec
   branchLine: BranchLine
   codeModeLine: CodeModeLine

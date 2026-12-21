@@ -265,10 +265,6 @@ impl EventHeaders {
             }
             EventKind::ApprovalRespond(d) => h.approval_id = bytes(&d.approval_id),
             EventKind::ApprovalCancelled(d) => h.approval_id = bytes(&d.approval_id),
-            EventKind::ApprovalReview(d) => {
-                h.call_id = bytes(&d.call_id);
-                h.approval_id = d.approval_id.as_deref().and_then(bytes);
-            }
             EventKind::ExecStarted(d) => {
                 h.turn_id = bytes(&d.turn_id);
                 h.request_id = bytes(&d.request_id);

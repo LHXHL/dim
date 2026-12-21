@@ -1878,7 +1878,6 @@ async fn file_backed_attachments_are_rejected_on_both_export_and_import() {
                 web_search: None,
                 handover: None,
                 references: Vec::new(),
-                origin: None,
             }),
         }],
     };
@@ -3785,9 +3784,6 @@ async fn scope_aligned_admission_and_nested_tool_history_flow() {
                 },
                 reason: "confirm".into(),
                 env: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             }),
         ),
         scoped(
@@ -4138,9 +4134,6 @@ async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_r
                 },
                 reason: "confirm".into(),
                 env: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             }),
         ),
         ev(
@@ -4289,9 +4282,6 @@ async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_r
                 },
                 reason: "confirm".into(),
                 env: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             }),
         ),
         ev(

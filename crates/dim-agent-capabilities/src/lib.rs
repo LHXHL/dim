@@ -1,7 +1,6 @@
 pub mod adapters;
 pub mod agent_loop;
 pub mod approval;
-pub mod approval_review_settings;
 pub mod auxiliary_model;
 pub(crate) mod branch_input;
 pub mod build;
@@ -104,8 +103,6 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared_instance(name_of::<permission::PermissionRules>(), SESSION_GROUP);
     register::<execution_settings::ExecutionSettings>(catalog, None);
     catalog.register_shared(name_of::<execution_settings::ExecutionSettings>());
-    register::<approval_review_settings::ApprovalReviewSettings>(catalog, None);
-    catalog.register_shared(name_of::<approval_review_settings::ApprovalReviewSettings>());
     register::<prompt_settings::PromptSettings>(catalog, None);
     catalog.register_shared(name_of::<prompt_settings::PromptSettings>());
     register::<hooks::HookSourcesHost>(catalog, session);

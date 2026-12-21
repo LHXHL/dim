@@ -860,9 +860,6 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
                 },
                 reason: "confirm".into(),
                 env: None,
-                review: None,
-                review_fallback: None,
-                unsandboxed: false,
             }),
         )
     };
@@ -2668,18 +2665,17 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
         .get(0);
     assert_eq!(after_v8, dim_app_server::storage::postgres::FORMAT);
     let pg = PostgresTimelineStore::new(upgraded_v8.clone());
-    let operator_input =
-        dim_agent_types::InputMessageData::operator_text("auto-review pg check", None);
-    let review_fact = dim_agent_types::ApprovalReviewData {
-        call_id: "pg-c1".into(),
-        tool_name: "exec".into(),
-        outcome: dim_agent_types::ReviewOutcome::Allow,
-        reason: "safe command".into(),
-        approval_id: None,
-        model: None,
-        decision_model: None,
-        usage: None,
-    };
+    let review_fact = dim_agent_types::ExtensionEvent::new(
+        "auto-review",
+        "decision",
+        serde_json::json!({
+            "callId": "pg-c1",
+            "toolName": "exec",
+            "outcome": "allow",
+            "reason": "safe command",
+        }),
+    )
+    .unwrap();
     let perm_fact = dim_agent_types::PermissionChangedData {
         policy: dim_agent_types::PermissionPolicy {
             preset: dim_agent_types::PermissionPreset::AutoReview,
@@ -2702,31 +2698,19 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
                     parent_call_id: None,
                     kind: EventKind::PermissionChanged(perm_fact.clone()),
                 }),
-                batch_end: 5,
-                trace: None,
-            },
-            StoredEvent {
-                event: Arc::new(AgentEvent {
-                    id: "pg-v8-input".into(),
-                    sequence: 4,
-                    create_at: 3001,
-                    tags: None,
-                    parent_call_id: None,
-                    kind: EventKind::InputMessage(operator_input.clone()),
-                }),
-                batch_end: 5,
+                batch_end: 4,
                 trace: None,
             },
             StoredEvent {
                 event: Arc::new(AgentEvent {
                     id: "pg-v8-review".into(),
-                    sequence: 5,
+                    sequence: 4,
                     create_at: 3002,
                     tags: None,
                     parent_call_id: None,
-                    kind: EventKind::ApprovalReview(review_fact.clone()),
+                    kind: EventKind::Extension(review_fact.clone()),
                 }),
-                batch_end: 5,
+                batch_end: 4,
                 trace: None,
             },
         ],
@@ -2746,12 +2730,12 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
                     session_id: "s1".into(),
                     branch_id: "main".into(),
                 },
-                through: 5,
+                through: 4,
                 segments: vec![TimelineReadSegment {
                     branch_id: "main".into(),
                     from: 3,
-                    through: 5,
-                    stored_through: 5,
+                    through: 4,
+                    stored_through: 4,
                     tail: vec![],
                 }],
             },
@@ -2763,16 +2747,12 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
     let QueryOutput::Events { events } = read.result else {
         panic!("expected events");
     };
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 2);
     assert_eq!(
         events[0].event.kind,
         EventKind::PermissionChanged(perm_fact)
     );
-    assert_eq!(
-        events[1].event.kind,
-        EventKind::InputMessage(operator_input)
-    );
-    assert_eq!(events[2].event.kind, EventKind::ApprovalReview(review_fact));
+    assert_eq!(events[1].event.kind, EventKind::Extension(review_fact));
     pg.shutdown().await.unwrap();
 
     observer

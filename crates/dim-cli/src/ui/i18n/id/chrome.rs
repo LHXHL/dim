@@ -1159,18 +1159,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Auto-review model falls back to manual approval on error or timeout." => {
             "Kembali ke persetujuan manual jika terjadi kesalahan atau waktu habis."
         }
-        "low risk" => "risiko rendah",
-        "medium risk" => "risiko sedang",
-        "high risk" => "risiko tinggi",
-        "Unsandboxed" => "Tanpa sandbox",
-        "Host sandbox is inactive; this command runs directly on the host." => {
-            "Sandbox host tidak aktif; perintah ini berjalan langsung di host."
-        }
-        "Auto-review unavailable ({reason}); manual approval required." => {
-            "Tinjauan otomatis tidak tersedia ({reason}); persetujuan manual diperlukan."
-        }
-        "Save suggested rule" => "Simpan aturan yang disarankan",
-        "Reviewing…" => "Meninjau…",
         "auto-approved" => "disetujui otomatis",
         "auto-denied" => "ditolak otomatis",
         "Agent" => "Agen",

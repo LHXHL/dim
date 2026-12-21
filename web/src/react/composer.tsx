@@ -1,7 +1,7 @@
 import { Button, Checkbox, CheckboxGroup, Disclosure, Dropdown, Input, Label, ProgressBar, Radio, RadioGroup } from "@heroui/react"
 import { ArrowUp, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
 import { useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
-import { alwaysCommand, fileGrant, isResourceAccessRequest, suggestedCommandRule as validatedSuggestedCommandRule } from "../approvals"
+import { alwaysCommand, fileGrant, isResourceAccessRequest } from "../approvals"
 import { RpcError } from "../rpc/client"
 import { moveImageOffsets, restoreQueuedContent, type RecalledImage } from "../features/chat/recall"
 import { translate } from "./i18n"
@@ -655,15 +655,11 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
   const [reading, setReading] = useState(false)
   const memberRequest = request.call.name === "member_approval_allow"
   const resourceAccess = isResourceAccessRequest(request)
-  const canSaveRules = connection.supports("permission.rules") && connection.supports("permission.set_rules")
-  const permanent = !memberRequest && !resourceAccess && alwaysCommand(request) !== undefined && canSaveRules
-  const suggestedCommandRule = !memberRequest && !resourceAccess && canSaveRules
-    ? validatedSuggestedCommandRule(request)
-    : undefined
+  const permanent = !memberRequest && !resourceAccess && alwaysCommand(request) !== undefined
+    && connection.supports("permission.rules") && connection.supports("permission.set_rules")
   const localFileGrant = !memberRequest && !resourceAccess && fileGrant(request, { environmentsSupported }) !== undefined
   const sessionGrant = resourceAccess || (localFileGrant && methods.includes("session.grants.add"))
   const workspaceGrant = resourceAccess || (localFileGrant && connection.supports("workspace.grants.add"))
-  const suggestsWorkspaceGrant = workspaceGrant && request.review?.suggestedRule?.kind === "workspace_grant"
 
   const [unsupported, setUnsupported] = useState(false)
   /** Each read is asked for once: an earlier reply cannot describe the newest one. */
@@ -697,7 +693,7 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
     if (memberRequest && enabled) void loadMember()
   }, [memberRequest, enabled, loadMember])
 
-  async function decide(decision: "allow" | "deny" | "always" | "suggested-rule" | "session" | "workspace" | "full-access") {
+  async function decide(decision: "allow" | "deny" | "always" | "session" | "workspace" | "full-access") {
     if (!enabled || busy || (decision === "allow" && memberRequest && (reading || member === undefined))) return
     setBusy(true)
     setError("")
@@ -711,9 +707,6 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
       }
       if (decision === "allow" && memberRequest && !await loadMember()) return
       if (decision === "always") await chat.allowAlways(sessionId, request)
-      else if (decision === "suggested-rule") {
-        if (suggestedCommandRule !== undefined) await chat.allowCommandRule(sessionId, request, suggestedCommandRule)
-      }
       else if (decision === "session") await chat.allowForSession(sessionId, request)
       else if (decision === "workspace") await chat.allowForWorkspace(sessionId, request)
       else await chat.respond(sessionId, request, decision)
@@ -727,29 +720,14 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
       <h2>
         Approval required · {call.name}
         {request.env && <span className="rw-env-badge">[{request.env}]</span>}
-        {request.review && <span className="rw-env-badge">[{translate(`approval.risk.${request.review.risk}`)}]</span>}
-        {request.unsandboxed && <span className="rw-env-badge">[{translate("approval.unsandboxed")}]</span>}
       </h2>
-      {request.unsandboxed && <p className="rw-error" role="alert">{translate("approval.unsandboxedWarning")}</p>}
-      {request.review
-        ? <p>{request.review.summary}</p>
-        : <>
-          {request.reviewFallback && <p className="rw-muted">{translate("approval.fallbackNotice", { reason: request.reviewFallback })}</p>}
-          <p>{request.reason}</p>
-        </>}
+      <p>{request.reason}</p>
       {memberRequest && <p>Leader branch: {request.branchId}</p>}
       {member && <>
         <p>Member: {member.member.agentId} · Session: {member.member.sessionId} · Branch: {member.member.branchId}</p>
         <p>Original reason: {member.reason}</p>
       </>}
       {reading && <p role="status">Reading member action…</p>}
-      {suggestedCommandRule && <p className="rw-muted">
-        {translate("approval.suggestedRuleDetail", {
-          scope: translate(suggestedCommandRule.match === "prefix" ? "approval.matchScope.prefix" : "approval.matchScope.exact"),
-          match: suggestedCommandRule.match,
-          command: suggestedCommandRule.command,
-        })}
-      </p>}
       {(!memberRequest || member !== undefined) && <pre>{JSON.stringify(call.input, null, 2)}</pre>}
     </div>
     {error && <p className="rw-error" role="alert">{error}</p>}
@@ -767,15 +745,8 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
       <Button size="sm" variant="tertiary" isDisabled={!enabled || busy} onPress={() => { void decide("deny") }}>Deny</Button>
       {sessionGrant && <Button size="sm" variant={resourceAccess ? "primary" : "secondary"} isDisabled={!enabled || busy}
         onPress={() => { void decide("session") }}>{translate("prompt.allowSession")}</Button>}
-      {workspaceGrant && <Button size="sm" variant={suggestsWorkspaceGrant ? "primary" : "secondary"} isDisabled={!enabled || busy}
+      {workspaceGrant && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
         onPress={() => { void decide("workspace") }}>{translate("prompt.allowWorkspace")}</Button>}
-      {suggestedCommandRule && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
-        onPress={() => { void decide("suggested-rule") }}>
-        {translate("approval.saveSuggestedRule", {
-          scope: translate(suggestedCommandRule.match === "prefix" ? "approval.matchScope.prefix" : "approval.matchScope.exact"),
-          command: suggestedCommandRule.command,
-        })}
-      </Button>}
       {permanent && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
         onPress={() => { void decide("always") }}>{translate("prompt.allowAlways")}</Button>}
       {!memberRequest && !resourceAccess && canEnableFullAccess && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}

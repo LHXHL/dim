@@ -454,14 +454,6 @@ pub enum SandboxBackend {
     Unavailable { reason: &'static str },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LocalSandboxStatus {
-    pub active: bool,
-    pub sandbox_enabled: bool,
-    pub network_enabled: bool,
-    pub strict: bool,
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct Isolation;
 
@@ -747,7 +739,6 @@ pub struct SpawnWithStdinReply {
 pub enum SpawnConfine {
     #[default]
     Settings,
-    RequiredSandbox,
     Unsandboxed,
     None,
 }
@@ -853,8 +844,6 @@ pub struct SpawnReply {
     pub task_id: String,
     #[serde(default)]
     pub output_path: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub isolated: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1282,18 +1271,6 @@ impl HostPlatform {
         }
     }
 
-    pub(crate) async fn local_sandbox_status(&self) -> LocalSandboxStatus {
-        let switches = self.execution_settings().await.unwrap_or_default();
-        let active =
-            switches.sandbox && matches!(self.sandbox_backend(), SandboxBackend::Available);
-        LocalSandboxStatus {
-            active,
-            sandbox_enabled: switches.sandbox,
-            network_enabled: switches.network,
-            strict: switches.strict,
-        }
-    }
-
     fn exec_root_path(&self) -> PathBuf {
         let root = self.home.join(".dim").join("exec");
         std::fs::canonicalize(&root).unwrap_or(root)
@@ -1413,7 +1390,7 @@ impl HostPlatform {
                     .any(|prefix| env_name_has_prefix(OsStr::new("PATH"), prefix)));
         let policy_storage;
         let policy = match request.confine {
-            SpawnConfine::Settings | SpawnConfine::RequiredSandbox | SpawnConfine::Unsandboxed => {
+            SpawnConfine::Settings | SpawnConfine::Unsandboxed => {
                 policy_storage = self
                     .execution_settings()
                     .await
@@ -1470,26 +1447,24 @@ impl HostPlatform {
         }
         let output_path = matches!(request.stdout, StdoutSink::Capture)
             .then(|| output_dir.join(format!("{}.log", request.task_id)));
-        let isolated = self
-            .start_command(command::StartCommand {
-                task_id: &request.task_id,
-                spec,
-                roots: &roots,
-                grants: &request.grants,
-                output_dir: &output_dir,
-                timeout: request.timeout_ms,
-                confine: request.confine,
-                stdin: request.stdin,
-                stdout: request.stdout,
-                stderr: request.stderr,
-                cancelled,
-            })
-            .await
-            .map_err(Self::process_error)?;
+        self.start_command(command::StartCommand {
+            task_id: &request.task_id,
+            spec,
+            roots: &roots,
+            grants: &request.grants,
+            output_dir: &output_dir,
+            timeout: request.timeout_ms,
+            confine: request.confine,
+            stdin: request.stdin,
+            stdout: request.stdout,
+            stderr: request.stderr,
+            cancelled,
+        })
+        .await
+        .map_err(Self::process_error)?;
         Ok(SpawnReply {
             task_id: request.task_id,
             output_path: output_path.map(|path| path.to_string_lossy().into_owned()),
-            isolated,
         })
     }
 
@@ -1764,7 +1739,6 @@ impl HostPlatform {
         Ok(SpawnReply {
             task_id: request.task_id,
             output_path: Some(shell.output_path().to_string_lossy().into_owned()),
-            isolated: shell.isolated(),
         })
     }
 
@@ -2273,20 +2247,13 @@ impl HostPlatform {
         _workspaces: &[PathBuf],
         _output_dir: Option<&Path>,
         _grants: &[SandboxGrant],
-        require_sandbox: bool,
     ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
     {
         let settings = self.execution_settings().await?;
         if !settings.sandbox {
-            if require_sandbox {
-                return Err(ProcessSpecError {
-                    code: "isolation_unavailable",
-                    reason: "Approved command requires sandbox isolation, but process sandbox is disabled.".into(),
-                });
-            }
             return Ok((spec, None, None));
         }
-        if require_sandbox || settings.strict {
+        if settings.strict {
             return Err(ProcessSpecError {
                 code: "isolation_unavailable",
                 reason: WINDOWS_SANDBOX_UNAVAILABLE.into(),
@@ -4635,7 +4602,6 @@ pub(crate) mod shell {
         kill: CancellationToken,
         path: PathBuf,
         edition: super::ShellEdition,
-        isolated: bool,
     }
 
     pub(crate) struct ShellCommand {
@@ -5033,9 +4999,7 @@ pub(crate) mod shell {
             };
             let policy_storage;
             let env_policy = match confine {
-                super::SpawnConfine::Settings
-                | super::SpawnConfine::RequiredSandbox
-                | super::SpawnConfine::Unsandboxed => {
+                super::SpawnConfine::Settings | super::SpawnConfine::Unsandboxed => {
                     policy_storage = self.execution_settings().await?;
                     super::EnvPolicy::Allowlist(&policy_storage.env)
                 }
@@ -5079,18 +5043,13 @@ pub(crate) mod shell {
                 cwd: cwd.into(),
                 env,
             };
-            let (spec, temporary, isolation) = match confine {
+            let (spec, temporary, _) = match confine {
                 super::SpawnConfine::Settings => {
-                    self.prepare_isolated_process(spec, roots, Some(directory), grants, false)
-                        .await?
-                }
-                super::SpawnConfine::RequiredSandbox => {
-                    self.prepare_isolated_process(spec, roots, Some(directory), grants, true)
+                    self.prepare_isolated_process(spec, roots, Some(directory), grants)
                         .await?
                 }
                 super::SpawnConfine::Unsandboxed | super::SpawnConfine::None => (spec, None, None),
             };
-            let isolated = isolation.is_some();
             let (shell, record, mut file) = {
                 let mut commands = self.commands.lock().unwrap();
                 if self.command_shutdown.is_cancelled() {
@@ -5133,7 +5092,6 @@ pub(crate) mod shell {
                     kill: CancellationToken::new(),
                     path,
                     edition: runtime.edition,
-                    isolated,
                 });
                 let record = TaskRecord::new(id.to_owned(), TaskKind::Shell(shell.clone()));
                 commands.insert(id.to_owned(), record.clone());
@@ -5294,10 +5252,6 @@ pub(crate) mod shell {
     impl ShellTask {
         pub(crate) fn output_path(&self) -> &Path {
             &self.path
-        }
-
-        pub(crate) fn isolated(&self) -> bool {
-            self.isolated
         }
 
         pub(crate) fn pwsh(&self) -> bool {
@@ -6022,7 +5976,7 @@ mod tests {
             .await
             .unwrap();
         let (spec, temporary, _) = platform
-            .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None, &[], false)
+            .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None, &[])
             .await
             .unwrap();
         let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();

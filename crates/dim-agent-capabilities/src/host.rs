@@ -908,8 +908,6 @@ pub struct ToolExecutionContext {
     pub branch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_cwd: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub require_sandbox: bool,
 }
 pub trait ToolDriver: Send + Sync + 'static {
     fn definitions(&self) -> Vec<ToolDefinition> {
