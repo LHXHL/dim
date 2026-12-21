@@ -15,8 +15,8 @@ use dim_agent_runtime::{
 use dim_agent_types::{
     ApprovalCallData, ApprovalDecision, ApprovalReviewData, ApprovalReviewSummary,
     COMMAND_SEPARATORS, CommandMatch, ContentBlock, ContextCompactionResult, EventKind,
-    ImageSource, InputBlock, MEMBER_APPROVAL_ALLOW, MemberApprovalDescriptor, Message,
-    MessageContent, MessagePart, ModelId, ModelRequest, ReviewOutcome, ReviewRisk, Role,
+    ImageSource, InputBlock, InputMessageData, MEMBER_APPROVAL_ALLOW, MemberApprovalDescriptor,
+    Message, MessageContent, MessagePart, ModelId, ModelRequest, ReviewOutcome, ReviewRisk, Role,
     RuleSuggestion, SystemPrompt, ToolContent, ToolContentBlock, Usage, UsageAccumulator,
     markup::runtime_context,
 };
@@ -757,8 +757,16 @@ struct MemberApprovalEnvelope {
     descriptor: MemberApprovalDescriptor,
 }
 
-fn parse_member_approval_block(blocks: &[InputBlock]) -> Option<MemberApprovalEnvelope> {
-    let Some(InputBlock::Raw { text, .. }) = blocks.first() else {
+fn parse_member_approval_block(data: &InputMessageData) -> Option<MemberApprovalEnvelope> {
+    if data.user.is_some() || data.blocks.len() != 1 {
+        return None;
+    }
+    let Some(InputBlock::Raw {
+        text,
+        key: None,
+        retire: false,
+    }) = data.blocks.first()
+    else {
         return None;
     };
     let body = text
@@ -768,7 +776,23 @@ fn parse_member_approval_block(blocks: &[InputBlock]) -> Option<MemberApprovalEn
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&");
-    serde_json::from_str(&unescaped).ok()
+    let envelope: MemberApprovalEnvelope = serde_json::from_str(&unescaped).ok()?;
+    let expected_submission = format!("collaboration-approval:{}", envelope.approval_id);
+    if data.submission_id.as_deref() != Some(expected_submission.as_str()) {
+        return None;
+    }
+    let identity = serde_json::to_vec(&(
+        &envelope.descriptor.delegation_id,
+        &envelope.descriptor.member.session_id,
+        &envelope.descriptor.member.branch_id,
+        &envelope.descriptor.request_id,
+    ))
+    .ok()?;
+    let expected_id: String = Sha256::digest(identity)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    (envelope.approval_id == expected_id).then_some(envelope)
 }
 
 async fn build_snapshot(
@@ -843,9 +867,7 @@ async fn build_snapshot(
                     deleted_inputs.insert(data.input_id.clone());
                 }
                 EventKind::InputMessage(data) => {
-                    if data.user.is_none()
-                        && let Some(envelope) = parse_member_approval_block(&data.blocks)
-                    {
+                    if let Some(envelope) = parse_member_approval_block(data) {
                         member_approvals.insert(envelope.approval_id, envelope.descriptor);
                     }
                     if let Some(user) = &data.user {

@@ -1825,7 +1825,10 @@ impl Approval {
                     None,
                 );
                 audit.outcome = ReviewOutcome::Fallback;
-                audit.reason = reason.to_owned();
+                audit.reason = format!(
+                    "{reason} (original review {:?}: {})",
+                    review_result.outcome, review_result.reason
+                );
                 audit
             };
             let judge_decision = self
@@ -1868,21 +1871,6 @@ impl Approval {
                         response: response.take().expect("response"),
                         unsandboxed: gate.unsandboxed,
                         human_required: gate.human_required,
-                    });
-                }
-                Decision::Allow
-                    if outcome == ReviewOutcome::Fallback
-                        && !gate.human_required
-                        && !review_result.human_required =>
-                {
-                    if !self.commit_audit_at(
-                        through,
-                        superseded_audit("Superseded by permission policy allow"),
-                    )? {
-                        continue;
-                    }
-                    return Ok(AutoReviewFlow::Allowed {
-                        require_sandbox: false,
                     });
                 }
                 Decision::Allow | Decision::Ask { .. } => {}

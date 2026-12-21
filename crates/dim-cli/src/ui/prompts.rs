@@ -466,6 +466,7 @@ pub struct PermissionPrompt {
     pub review_fallback: Option<String>,
     pub unsandboxed: bool,
     environments_supported: bool,
+    suggested_rule_disclosed: Cell<bool>,
     pub selected: usize,
     actions: Vec<PermissionAction>,
 }
@@ -518,6 +519,7 @@ impl PermissionPrompt {
             review_fallback: None,
             unsandboxed: false,
             environments_supported: false,
+            suggested_rule_disclosed: Cell::new(false),
             selected: 0,
             actions,
         }
@@ -700,7 +702,7 @@ impl PermissionPrompt {
                 width,
                 height,
                 &heading,
-                target.last().map(String::as_str),
+                Some(&format!("$ {}", self.command_preview())),
                 &hint,
                 p,
             );
@@ -714,9 +716,19 @@ impl PermissionPrompt {
                 ..Paint::default()
             },
         );
-        let target: Vec<String> = target
-            .into_iter()
-            .map(|line| {
+        let suggested_rule_prefix = format!("# {}:", t("Save suggested rule"));
+        let mut target_lines: Vec<String> = Vec::new();
+        let mut disclosed_rule = false;
+        for line in target {
+            if line.starts_with(&suggested_rule_prefix) {
+                for wrapped in wrap_cells(&line, inner) {
+                    target_lines.push(fg(
+                        if wrapped.is_empty() { " " } else { &wrapped },
+                        &p.muted,
+                    ));
+                }
+                disclosed_rule = true;
+            } else {
                 let text = truncate_cells(&line, inner);
                 let color = if line.starts_with("! ") {
                     &p.warning
@@ -725,9 +737,23 @@ impl PermissionPrompt {
                 } else {
                     &p.text
                 };
-                fg(if text.is_empty() { " " } else { &text }, color)
-            })
-            .collect();
+                target_lines.push(fg(if text.is_empty() { " " } else { &text }, color));
+            }
+        }
+        let available = height.saturating_sub(2);
+        let fixed = target_lines.len() + 1;
+        if fixed > available {
+            return self.compact(
+                width,
+                height,
+                &heading,
+                Some(&format!("$ {}", self.command_preview())),
+                &hint,
+                p,
+            );
+        }
+        self.suggested_rule_disclosed.set(disclosed_rule);
+        let target = target_lines;
         let branch = (self.branch_id != ROOT_BRANCH_ID).then(|| {
             fg(
                 &truncate_cells(
@@ -743,8 +769,6 @@ impl PermissionPrompt {
         let rows = self.details();
         let labels: Vec<String> = self.actions.iter().map(|a| self.action_label(*a)).collect();
         let decision = choices(&labels, self.selected, p);
-        let available = height.saturating_sub(2);
-        let fixed = target.len() + 1;
         let mut framing = [true, branch.is_some(), true, true];
         for drop in [3, 0, 2, 1] {
             if framing.iter().filter(|keep| **keep).count() + fixed + rows.len().min(3) <= available
@@ -823,8 +847,34 @@ impl PermissionPrompt {
         hint: &str,
         p: &Palette,
     ) -> Vec<String> {
-        let labels: Vec<String> = self.actions.iter().map(|a| self.action_label(*a)).collect();
-        let decision = choices(&labels, self.selected, p);
+        let choice_budget = if height <= 2 {
+            width
+        } else {
+            width.saturating_sub(4)
+        };
+        let all_labels: Vec<String> = self.actions.iter().map(|a| self.action_label(*a)).collect();
+        let full_decision = choices(&all_labels, self.selected, p);
+        let has_suggested = self.actions.contains(&PermissionAction::AllowSuggestedRule);
+        let decision =
+            if has_suggested && (height == 0 || visible_width(&full_decision) > choice_budget) {
+                self.suggested_rule_disclosed.set(false);
+                let mut filtered_labels = Vec::with_capacity(self.actions.len());
+                let mut filtered_selected = 0;
+                for (index, action) in self.actions.iter().enumerate() {
+                    if *action == PermissionAction::AllowSuggestedRule {
+                        continue;
+                    }
+                    if index == self.selected {
+                        filtered_selected = filtered_labels.len();
+                    }
+                    filtered_labels.push(self.action_label(*action));
+                }
+                choices(&filtered_labels, filtered_selected, p)
+            } else {
+                self.suggested_rule_disclosed
+                    .set(has_suggested && height > 0);
+                full_decision
+            };
         let inner = width.saturating_sub(2).max(1);
         match height {
             0 => Vec::new(),
@@ -1152,11 +1202,25 @@ impl PermissionPrompt {
                 self.decide(true, true, None, None)
             }
             KeyCode::Right | KeyCode::Tab => {
-                self.selected = (self.selected + 1) % self.actions.len();
+                for _ in 0..self.actions.len() {
+                    self.selected = (self.selected + 1) % self.actions.len();
+                    if self.actions[self.selected] != PermissionAction::AllowSuggestedRule
+                        || self.suggested_rule_disclosed.get()
+                    {
+                        break;
+                    }
+                }
                 Effect::None
             }
             KeyCode::Left | KeyCode::BackTab => {
-                self.selected = (self.selected + self.actions.len() - 1) % self.actions.len();
+                for _ in 0..self.actions.len() {
+                    self.selected = (self.selected + self.actions.len() - 1) % self.actions.len();
+                    if self.actions[self.selected] != PermissionAction::AllowSuggestedRule
+                        || self.suggested_rule_disclosed.get()
+                    {
+                        break;
+                    }
+                }
                 Effect::None
             }
             KeyCode::Enter => match self.actions[self.selected] {
@@ -1167,6 +1231,9 @@ impl PermissionPrompt {
                 },
                 PermissionAction::AllowAlways => self.decide(true, true, None, None),
                 PermissionAction::AllowSuggestedRule => {
+                    if !self.suggested_rule_disclosed.get() {
+                        return Effect::None;
+                    }
                     self.decide(true, false, None, self.suggested_command_rule())
                 }
                 PermissionAction::AllowSession => self.decide(
@@ -3141,9 +3208,6 @@ mod tests {
         assert!(drawn.contains("Save suggested rule"), "{drawn}");
         assert!(drawn.contains("allow prefix `cargo test`"), "{drawn}");
 
-        let compact = prompt.render_sized(80, 4, &palette);
-        assert_eq!(compact.len(), 4);
-
         let suggested_idx = prompt
             .actions
             .iter()
@@ -3162,6 +3226,54 @@ mod tests {
             }
             other => panic!("expected suggested rule approval, got {other:?}"),
         }
+
+        for (w, h) in [(40, 2), (80, 2), (80, 4)] {
+            let compact_rows = prompt.render_sized(w, h, &palette);
+            assert_eq!(compact_rows.len(), h);
+            let compact_text = compact_rows
+                .iter()
+                .map(|row| crate::ui::render::panel::strip_escapes(row))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !compact_text.contains("Save suggested rule"),
+                "compact {w}x{h} must omit truncated suggested rule: {compact_text}"
+            );
+            prompt.selected = suggested_idx;
+            assert!(
+                matches!(prompt.handle_key(key(KeyCode::Enter)), Effect::None),
+                "compact {w}x{h} must refuse saving undisclosed suggested rule"
+            );
+            prompt.selected = 0;
+            for _ in 0..prompt.actions.len() {
+                prompt.handle_key(key(KeyCode::Right));
+                assert_ne!(
+                    prompt.actions[prompt.selected],
+                    PermissionAction::AllowSuggestedRule,
+                    "Right navigation in compact {w}x{h} must skip undisclosed suggested rule"
+                );
+            }
+        }
+
+        let narrow_wrapped = prompt
+            .render_sized(40, 14, &palette)
+            .iter()
+            .map(|row| crate::ui::render::panel::strip_escapes(row))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            narrow_wrapped.contains("allow prefix") && narrow_wrapped.contains("cargo test"),
+            "normal narrow prompt wraps full rule without hiding it: {narrow_wrapped}"
+        );
+        prompt.selected = suggested_idx;
+        assert!(matches!(
+            prompt.handle_key(key(KeyCode::Enter)),
+            Effect::Approval {
+                allow: true,
+                suggested_rule: Some(_),
+                ..
+            }
+        ));
 
         let unrelated = PermissionPrompt::new(
             "req-unrelated".into(),
