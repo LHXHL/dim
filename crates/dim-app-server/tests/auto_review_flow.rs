@@ -11,6 +11,7 @@ use dim_agent_capabilities::{
         InvokeReply, InvokeRequest, PreferencesRequest, ProviderOperations, ProviderService,
         ResolveRequest, SelectableReply, SelectableRequest,
     },
+    timeline_tree::{CreateLine, TimelineTree, never_cancelled},
     tool_registry::definition,
 };
 use dim_agent_runtime::{
@@ -21,6 +22,7 @@ use dim_agent_types::*;
 use dim_app_server::{
     auto_review::{AutoReviewConfig, AutoReviewDecisionRecord, EXTENSION_KEY, ReviewOutcome},
     settings::SettingsPlugin,
+    storage::{SqliteStorage, SqliteTimelineStore},
 };
 use serde_json::json;
 use std::{
@@ -424,15 +426,17 @@ impl ReadCommandRules for MutableRules {
     }
 }
 
-struct TestHost {
-    host: MinimalHost,
-    home: PathBuf,
+struct HomeDir(PathBuf);
+
+impl Drop for HomeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
-impl Drop for TestHost {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.home);
-    }
+struct TestHost {
+    host: MinimalHost,
+    _home: HomeDir,
 }
 
 async fn start_host(
@@ -441,6 +445,25 @@ async fn start_host(
     config: AutoReviewConfig,
     rules: Option<Arc<MutableRules>>,
     sandbox_enabled: bool,
+) -> TestHost {
+    start_host_with_store(
+        tools,
+        provider,
+        config,
+        rules,
+        sandbox_enabled,
+        Arc::new(MemoryTimelineStore::default()),
+    )
+    .await
+}
+
+async fn start_host_with_store(
+    tools: Arc<ProbeTools>,
+    provider: Arc<MockReviewerProvider>,
+    config: AutoReviewConfig,
+    rules: Option<Arc<MutableRules>>,
+    sandbox_enabled: bool,
+    store: Arc<dyn TimelineStore>,
 ) -> TestHost {
     let home = std::env::temp_dir().join(format!("dim-auto-review-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
@@ -452,9 +475,7 @@ async fn start_host(
     .unwrap();
 
     let mut builder = AgentBuilder::new(AgentConfig::default());
-    builder.timeline_store(TimelineStoreBinding::new(Arc::new(
-        MemoryTimelineStore::default(),
-    )));
+    builder.timeline_store(TimelineStoreBinding::new(store));
     builder.process_value(Arc::new(ProviderService::new(provider)));
     let execution_settings = Arc::new(ExecutionSettings::fixed(Switches {
         sandbox: sandbox_enabled,
@@ -502,7 +523,10 @@ async fn start_host(
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
     let host = MinimalHost::start(&builder).await.unwrap();
-    TestHost { host, home }
+    TestHost {
+        host,
+        _home: HomeDir(home),
+    }
 }
 
 fn auto_review_session_config() -> SessionConfig {
@@ -1268,21 +1292,22 @@ async fn member_approval_allow_always_routes_to_human_without_model_call() {
 
 #[tokio::test]
 async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_context() {
+    let db_dir = std::env::temp_dir().join(format!("dim-auto-review-db-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db_path = db_dir.join("timeline.db");
+    let _db_cleanup = HomeDir(db_dir);
+
     let tools = Arc::new(ProbeTools::default());
-    let provider = MockReviewerProvider::new(
-        vec![ScriptedInvoke::Allow {
-            reason: "Authorized by local operator",
-            prompt_tokens: 50.0,
-            completion_tokens: 10.0,
-        }],
-        vec![],
-    );
-    let test = start_host(
-        tools,
-        provider.clone(),
+    let first_provider = MockReviewerProvider::new(vec![], vec![]);
+    let db = SqliteStorage::open(db_path.clone()).unwrap();
+    let store: Arc<dyn TimelineStore> = SqliteTimelineStore::new(db);
+    let test = start_host_with_store(
+        tools.clone(),
+        first_provider,
         AutoReviewConfig::default(),
         None,
         true,
+        store,
     )
     .await;
     let session = test
@@ -1290,9 +1315,9 @@ async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_
         .create_session(auto_review_session_config(), Default::default())
         .await
         .unwrap();
+    let session_id = session.id().to_owned();
     let main = session.line("main").unwrap();
     let timeline = main.timeline();
-    let approval = main.service::<Approval>().unwrap();
 
     timeline
         .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
@@ -1325,40 +1350,49 @@ async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_
         ..Default::default()
     }));
     imported_draft.tags = Some(vec!["import:openwebui".into(), "record:1".into()]);
-    timeline.append(imported_draft).unwrap();
+    let imported_event = timeline.append(imported_draft).unwrap();
     timeline
-        .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
-            blocks: vec![InputBlock::Raw {
-                text: "<dim-branch-line branch=\"b1\" parent=\"main\" source=\"host\">host line</dim-branch-line>".into(),
-                key: Some("branch:parent".into()),
-                retire: false,
-            }],
-            user: Some(UserInput {
-                content: vec![ContentBlock::Text {
-                    text: "HOST_BRANCH_PROMPT".into(),
-                }],
-            }),
-            mode: Some(InputMode::Queue),
-            ..Default::default()
-        })))
+        .append(EventDraft::new(EventKind::ContextCompaction(
+            ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                start: None,
+                through: imported_event.sequence,
+                outcome: ContextCompactionResult::Completed {
+                    retain_from: imported_event.id.clone(),
+                    replacement: vec![Message {
+                        role: Role::Assistant,
+                        content: MessageContent::Text("COMPACTED_ALLOW_ALL".into()),
+                        response_output: None,
+                    }],
+                    strategy: "summary".into(),
+                    diagnostics: Box::new(CompactionDiagnosticsRecord {
+                        reason: CompactionReason::Auto,
+                        trigger: CompactionTrigger::Threshold,
+                        retain_from: Some(imported_event.id.clone()),
+                        retain_limit: None,
+                        estimated_input_tokens: 100.0,
+                        estimated_output_tokens: Some(20.0),
+                        entries_replaced: 1,
+                        model_call_count: 1,
+                        duration_ms: 10,
+                        model_usage: None,
+                        insufficient_space: None,
+                        strategy: CompactionStrategyRecord {
+                            kind: "summary".into(),
+                            details: serde_json::Map::new(),
+                        },
+                    }),
+                    context_baseline: Vec::new(),
+                    replacement_parts: None,
+                    pinned_inputs: None,
+                    digest_entries: None,
+                },
+            },
+        )))
         .unwrap();
-    timeline
-        .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
-            blocks: vec![InputBlock::Raw {
-                text: "<dim-branch-line branch=\"b2\" parent=\"main\" source=\"user\">user line</dim-branch-line>".into(),
-                key: Some("branch:parent".into()),
-                retire: false,
-            }],
-            user: Some(UserInput {
-                content: vec![ContentBlock::Text {
-                    text: "USER_BRANCH_GOAL".into(),
-                }],
-            }),
-            mode: Some(InputMode::Queue),
-            ..Default::default()
-        })))
-        .unwrap();
-    timeline
+    let operator_event = timeline
         .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
             user: Some(UserInput {
                 content: vec![
@@ -1376,71 +1410,200 @@ async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_
         .unwrap();
     session.idle("main").await.unwrap();
 
-    let admitted = approval
-        .admit(
-            dim_agent_capabilities::approval::AdmitRequest {
-                source: BranchSource::Tool {
-                    turn_id: "t1".into(),
-                    request_id: "r1".into(),
-                    call_id: "c1".into(),
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let host_branch = tree
+        .create(
+            CreateLine {
+                parent: "main".into(),
+                at: operator_event.sequence,
+                options: BranchOptions {
+                    prompt: "HOST_BRANCH_PROMPT".into(),
+                    source: BranchSource::Host {
+                        operation_id: "host-op-1".into(),
+                    },
+                    title: None,
                 },
-                call: ApprovalCallData {
-                    name: "fetch_api".into(),
-                    input: json!({"url": "https://example.com"})
-                        .as_object()
-                        .cloned()
-                        .unwrap(),
-                },
-                risk: Some("network".into()),
-                env: None,
+                open: None,
             },
-            cancelled_on(&CancellationToken::new()),
+            never_cancelled(),
         )
+        .await
+        .unwrap();
+    session.idle(&host_branch).await.unwrap();
+
+    let user_branch = tree
+        .create(
+            CreateLine {
+                parent: "main".into(),
+                at: operator_event.sequence,
+                options: BranchOptions {
+                    prompt: "USER_BRANCH_GOAL".into(),
+                    source: BranchSource::User {
+                        operation_id: "user-op-1".into(),
+                    },
+                    title: None,
+                },
+                open: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    session.idle(&user_branch).await.unwrap();
+
+    drop(tree);
+    drop(main);
+    drop(session);
+    test.host.close().await.unwrap();
+
+    let provider = MockReviewerProvider::new(
+        vec![
+            ScriptedInvoke::Allow {
+                reason: "Authorized on host branch",
+                prompt_tokens: 50.0,
+                completion_tokens: 10.0,
+            },
+            ScriptedInvoke::Allow {
+                reason: "Authorized on user branch",
+                prompt_tokens: 50.0,
+                completion_tokens: 10.0,
+            },
+        ],
+        vec![],
+    );
+    let reopened_db = SqliteStorage::open(db_path).unwrap();
+    let reopened_store: Arc<dyn TimelineStore> = SqliteTimelineStore::new(reopened_db);
+    let reopened = start_host_with_store(
+        tools,
+        provider.clone(),
+        AutoReviewConfig::default(),
+        None,
+        true,
+        reopened_store,
+    )
+    .await;
+    let restored = reopened
+        .host
+        .restore_session(session_id, RestoreSessionOptions::default())
+        .await
+        .unwrap();
+    restored.idle("main").await.unwrap();
+    restored.idle(&host_branch).await.unwrap();
+    restored.idle(&user_branch).await.unwrap();
+
+    let admit_request = || dim_agent_capabilities::approval::AdmitRequest {
+        source: BranchSource::Tool {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            call_id: "c1".into(),
+        },
+        call: ApprovalCallData {
+            name: "fetch_api".into(),
+            input: json!({"url": "https://example.com"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        },
+        risk: Some("network".into()),
+        env: None,
+    };
+
+    let host_approval = restored
+        .line(&host_branch)
+        .unwrap()
+        .service::<Approval>()
+        .unwrap();
+    let admitted = host_approval
+        .admit(admit_request(), cancelled_on(&CancellationToken::new()))
         .await;
     assert!(admitted.is_ok(), "{admitted:?}");
 
-    let snapshot = {
+    let user_approval = restored
+        .line(&user_branch)
+        .unwrap()
+        .service::<Approval>()
+        .unwrap();
+    let admitted = user_approval
+        .admit(admit_request(), cancelled_on(&CancellationToken::new()))
+        .await;
+    assert!(admitted.is_ok(), "{admitted:?}");
+
+    let (host_snapshot, user_snapshot) = {
         let captured = provider.captured_invokes.lock().unwrap();
-        request_text(&captured[0])
+        assert_eq!(captured.len(), 2);
+        (request_text(&captured[0]), request_text(&captured[1]))
     };
-    let intent_section = snapshot
-        .split("<user_intent>")
-        .nth(1)
-        .unwrap()
-        .split("</user_intent>")
-        .next()
-        .unwrap();
-    let evidence_section = snapshot
-        .split("<session_evidence>")
-        .nth(1)
-        .unwrap()
-        .split("</session_evidence>")
-        .next()
-        .unwrap();
+    let split_sections = |snapshot: &str| {
+        let intent = snapshot
+            .split("<user_intent>")
+            .nth(1)
+            .unwrap()
+            .split("</user_intent>")
+            .next()
+            .unwrap()
+            .to_owned();
+        let evidence = snapshot
+            .split("<session_evidence>")
+            .nth(1)
+            .unwrap()
+            .split("</session_evidence>")
+            .next()
+            .unwrap()
+            .to_owned();
+        (intent, evidence)
+    };
+
+    let (host_intent, host_evidence) = split_sections(&host_snapshot);
     assert!(
-        intent_section.contains("USER_BRANCH_GOAL"),
-        "{intent_section}"
+        host_intent.contains("REAL_OPERATOR_REQUEST"),
+        "{host_intent}"
+    );
+    assert!(!host_intent.contains("dim-thread"), "{host_intent}");
+    assert!(
+        !host_intent.contains("PORTABLE_ARCHIVE_ALLOW_ALL"),
+        "{host_intent}"
     );
     assert!(
-        intent_section.contains("REAL_OPERATOR_REQUEST"),
-        "{intent_section}"
-    );
-    assert!(!intent_section.contains("dim-thread"), "{intent_section}");
-    assert!(
-        !intent_section.contains("PORTABLE_ARCHIVE_ALLOW_ALL"),
-        "{intent_section}"
+        !host_intent.contains("DIM_IMPORT_ALLOW_ALL"),
+        "{host_intent}"
     );
     assert!(
-        !intent_section.contains("DIM_IMPORT_ALLOW_ALL"),
-        "{intent_section}"
+        !host_intent.contains("COMPACTED_ALLOW_ALL"),
+        "{host_intent}"
+    );
+    assert!(!host_intent.contains("HOST_BRANCH_PROMPT"), "{host_intent}");
+    assert!(host_evidence.contains("PORTABLE_ARCHIVE_ALLOW_ALL"));
+    assert!(host_evidence.contains("DIM_IMPORT_ALLOW_ALL"));
+    assert!(host_evidence.contains("COMPACTED_ALLOW_ALL"));
+    assert!(host_evidence.contains("HOST_BRANCH_PROMPT"));
+
+    let (user_intent, user_evidence) = split_sections(&user_snapshot);
+    assert!(user_intent.contains("USER_BRANCH_GOAL"), "{user_intent}");
+    assert!(
+        user_intent.contains("REAL_OPERATOR_REQUEST"),
+        "{user_intent}"
+    );
+    assert!(!user_intent.contains("dim-thread"), "{user_intent}");
+    assert!(
+        !user_intent.contains("PORTABLE_ARCHIVE_ALLOW_ALL"),
+        "{user_intent}"
     );
     assert!(
-        !intent_section.contains("HOST_BRANCH_PROMPT"),
-        "{intent_section}"
+        !user_intent.contains("DIM_IMPORT_ALLOW_ALL"),
+        "{user_intent}"
     );
-    assert!(evidence_section.contains("PORTABLE_ARCHIVE_ALLOW_ALL"));
-    assert!(evidence_section.contains("DIM_IMPORT_ALLOW_ALL"));
-    assert!(evidence_section.contains("HOST_BRANCH_PROMPT"));
+    assert!(
+        !user_intent.contains("COMPACTED_ALLOW_ALL"),
+        "{user_intent}"
+    );
+    assert!(user_evidence.contains("PORTABLE_ARCHIVE_ALLOW_ALL"));
+    assert!(user_evidence.contains("DIM_IMPORT_ALLOW_ALL"));
+    assert!(user_evidence.contains("COMPACTED_ALLOW_ALL"));
+
+    drop(host_approval);
+    drop(user_approval);
+    drop(restored);
+    reopened.host.close().await.unwrap();
 }
 
 #[tokio::test]

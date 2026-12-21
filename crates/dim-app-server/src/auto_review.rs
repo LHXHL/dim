@@ -1424,19 +1424,30 @@ fn is_operator_input(data: &InputMessageData, tags: Option<&[String]>) -> bool {
     if tags.is_some_and(|list| !list.is_empty()) {
         return false;
     }
-    if data.blocks.is_empty() {
+    let Some((first, rest)) = data.blocks.split_first() else {
         return true;
-    }
-    matches!(
-        data.blocks.as_slice(),
-        [InputBlock::Raw {
+    };
+    let is_user_line = matches!(
+        first,
+        InputBlock::Raw {
             key: Some(key),
             text,
             retire: false,
-        }] if key == "branch:parent"
-            && text.starts_with("<dim-branch-line ")
-            && text.contains("source=\"user\"")
-    )
+        } if key == "branch:line"
+            && text.lines().next().is_some_and(|line| {
+                line.starts_with("<dim-branch-line ") && line.contains("source=\"user\"")
+            })
+    );
+    is_user_line
+        && rest.iter().all(|block| {
+            matches!(
+                block,
+                InputBlock::Raw {
+                    key: Some(key),
+                    ..
+                } if key == "branch:roster" || key == "branch:parent"
+            )
+        })
 }
 
 fn extract_message_text(message: &Message) -> String {
