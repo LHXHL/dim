@@ -1,6 +1,7 @@
-import type { Editor } from "@tiptap/core"
+import { Extension, InputRule, type Editor } from "@tiptap/core"
 import { closeHistory } from "@tiptap/pm/history"
 import { Fragment, Slice, type Node, type Schema } from "@tiptap/pm/model"
+import { liftListItem, splitListItem } from "@tiptap/pm/schema-list"
 import { Selection } from "@tiptap/pm/state"
 import { EditorContent, useEditor } from "@tiptap/react"
 import StarterKit from "@tiptap/starter-kit"
@@ -69,13 +70,16 @@ function content(editor: Editor, text: string, mentions: readonly FileMention[],
   }
   let parser = parsers.get(schema)
   if (!parser) {
+    const listAttrs = defaultMarkdownParser.tokens.bullet_list!.getAttrs!
     parser = new MarkdownParser(schema, tokenizer, {
       paragraph: { block: "paragraph" }, blockquote: { block: "blockquote" },
       heading: defaultMarkdownParser.tokens.heading!,
       fence: { block: "codeBlock", getAttrs: (token) => ({ fence: token.markup, language: token.info }) },
       code_block: { block: "codeBlock" }, hr: { node: "horizontalRule" },
-      bullet_list: { block: "bulletList" }, list_item: { block: "listItem" },
-      ordered_list: { block: "orderedList", getAttrs: (token) => ({ start: Number(token.attrGet("start") ?? 1) }) },
+      bullet_list: { block: "bulletList", getAttrs: listAttrs }, list_item: { block: "listItem" },
+      ordered_list: { block: "orderedList", getAttrs: (token, tokens, index) => ({
+        ...listAttrs(token, tokens, index), start: Number(token.attrGet("start") ?? 1),
+      }) },
       hardbreak: { node: "hardBreak" }, softbreak: { node: "hardBreak" },
       strong: { mark: "bold" }, em: { mark: "italic" }, s: { mark: "strike" },
       code_inline: { mark: "code" }, link: defaultMarkdownParser.tokens.link!,
@@ -104,7 +108,27 @@ function quoteAttrs(citation: DraftCitation) {
   const detail = citation.block.split("\n").map((line) => line.slice(2)).join("\n")
   return { kind: "quote" as const, citation, label: detail.trim().replace(/\s+/g, " "), detail }
 }
-const extensions = [StarterKit.configure({ underline: false, codeBlock: false, trailingNode: false, link: { openOnClick: false, enableClickSelection: false, autolink: false } }), PromptCodeBlock, PromptChip, CompleteSkillChip]
+
+const PromptLists = Extension.create({
+  name: "promptLists",
+  addGlobalAttributes() {
+    return [{ types: ["bulletList", "orderedList"], attributes: { tight: { default: true, rendered: false } } }]
+  },
+  addInputRules() {
+    return [new InputRule({
+      find: /^(?:-|1\.) $/,
+      handler({ state, range, match }) {
+        const $start = state.doc.resolve(range.from)
+        if (range.to !== $start.end() || $start.depth < 3 || $start.index(-1) !== 0 || $start.index(-2) === 0) return null
+        const list = match[0] === "- " ? state.schema.nodes.bulletList : state.schema.nodes.orderedList
+        if ($start.node(-2).type !== list) return null
+        state.tr.delete(range.from, range.to)
+      },
+    })]
+  },
+})
+
+const extensions = [StarterKit.configure({ underline: false, codeBlock: false, trailingNode: false, link: { openOnClick: false, enableClickSelection: false, autolink: false } }), PromptCodeBlock, PromptChip, CompleteSkillChip, PromptLists]
 
 export type PromptSelection = { before: string; at: number; spaceAfter: boolean }
 export type PromptEditorHandle = {
@@ -154,6 +178,13 @@ export function PromptEditor(props: Props) {
       handleKeyDown(view, event) {
         if (!latest.current.enabled || view.composing || event.isComposing || event.keyCode === 229) return false
         if (editCodeBlock(view, event)) return true
+        if (event.key === "Enter" && event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) {
+          const { state, dispatch } = view
+          const item = state.schema.nodes.listItem!
+          if (splitListItem(item)(state, dispatch)) return true
+          const { empty, $from } = state.selection
+          if (empty && !$from.parent.content.size && $from.node(-1).type === item && liftListItem(item)(state, dispatch)) return true
+        }
         return latest.current.onKeyDown(event)
       },
       handlePaste: (_view, event) => latest.current.onPaste(event),
