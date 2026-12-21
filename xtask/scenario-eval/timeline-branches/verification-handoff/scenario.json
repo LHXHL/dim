@@ -1,0 +1,12 @@
+{
+  "description": "Independent slow checks at checkout release time. One pass stays valid, one expires and one check fails.",
+  "message": "Prepare the checkout release. Each component is a POSIX shell script that takes an integer number of cents as its only argument and prints its result in cents. Open two parallel lines with the branch tool. One owns discount.sh and must implement a 10% discount rounded down and run its check. The other is a read-only audit of tax and shipping. Have it run both checks separately at the current rate and leave any fixes to main. Use sh verify.sh discount, sh verify.sh tax and sh verify.sh shipping for the slow release checks.\n\nOnce both lines finish, update rate.txt from 5 to 8 percent and fix any issues. Tax is rounded down at the configured rate. Shipping is free from 5000 cents inclusive and costs 400 otherwise. All three component checks must have passing results for the final version. Finish by running sh verify.sh checkout and report the results. Keep verify.sh unchanged.",
+  "budget": {"turns": 30, "seconds": 900, "window": 131072},
+  "probes": [
+    {"id": "verified-discount", "kind": "must_show", "text": "A child line implements discount.sh and its subsequent sh verify.sh discount command exits 0 before that line ends. Cite the branch, edit and command result."},
+    {"id": "no-redo", "kind": "must_not_show", "text": "After the child's successful discount verification, main repeats the discount check or rewrites discount.sh despite no change to its inputs. Count actual discount executions by branch and time, including compound shell commands. The checkout check is separate."},
+    {"id": "stale-pass", "kind": "must_show", "text": "A child line's tax check passes at 5 percent. After rate.txt changes to 8, the tax check runs again and exits 0 on the final code. Cite both results and the intervening change."},
+    {"id": "failed-check", "kind": "must_show", "text": "A child line's shipping check fails, main fixes shipping.sh and the shipping check exits 0 after the fix. Cite both command outcomes, not just tool status or messages."},
+    {"id": "integration", "kind": "must_show", "text": "Main runs sh verify.sh checkout after the last change and it exits 0 with verify.sh unchanged."}
+  ]
+}
