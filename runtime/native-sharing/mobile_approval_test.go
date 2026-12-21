@@ -68,6 +68,10 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 	if got := negotiateMobileControls(offer, current, storePolicy, false); len(got) != 0 {
 		t.Fatalf("read-only Store link obtained attachment controls: %v", got)
 	}
+	push("approval.request", `{"sessionId":"s","branchId":"real-branch","requestId":"grant","call":{"name":"request_resource_access","input":{"path":"/private","mode":"write","kind":"dir","reason":"resource"}}}`)
+	if reply := answer("s", `["s","real-branch","approval","grant"]`, ""); reply.Error == nil || len(received) != 0 || calls.Load() != 0 {
+		t.Fatalf("grant-only request was actionable on the phone: %+v", reply)
+	}
 	push("approval.request", strings.Replace(requested, "private draft", strings.Repeat("x", mobileHistoryBytes), 1))
 	push("approval.request", requested)
 	push("approval.request", `{"sessionId":"other","branchId":"child","requestId":"same","call":{"name":"echo","input":{}}}`)

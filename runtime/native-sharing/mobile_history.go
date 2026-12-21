@@ -785,6 +785,9 @@ func (b *mobileBusiness) bufferNotice(message mobileBackendMessage) error {
 			return nil
 		}
 		if message.Method == "approval.request" {
+			if approval.Call.Name == "request_resource_access" {
+				return nil
+			}
 			if approval.Call.Name == "" || len(approval.Call.Input) == 0 || approval.Call.Input[0] != '{' {
 				return errMobileHistoryIncomplete
 			}

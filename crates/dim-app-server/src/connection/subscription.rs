@@ -950,7 +950,9 @@ impl Connection {
             ));
         }
         #[cfg(feature = "testing")]
-        if let Some(hold) = self.hub.take_attach_publish_hold() {
+        let publish_hold = self.hub.take_attach_publish_hold();
+        #[cfg(feature = "testing")]
+        if let Some(hold) = publish_hold.as_ref().filter(|h| !h.after_reply) {
             hold.entered.notify_one();
             hold.release.notified().await;
         }
@@ -1080,6 +1082,11 @@ impl Connection {
         };
         drop(admitted);
         drop(scoped_admission);
+        #[cfg(feature = "testing")]
+        if let Some(hold) = publish_hold.filter(|h| h.after_reply) {
+            hold.entered.notify_one();
+            hold.release.notified().await;
+        }
         forward.release(pending_notices, &pending_ids).await;
         if let Some(previous) = previous {
             previous.retire().await;

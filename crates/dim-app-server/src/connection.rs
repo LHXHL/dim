@@ -1374,6 +1374,14 @@ impl Connection {
                 "File-path import requires a local connection",
             ));
         }
+        if self.submission_authorization.get().is_some()
+            && let Call::ApprovalRespond(params) = call
+            && params.grant_scope.is_some()
+        {
+            return Err(RpcError::invalid(
+                "Bound connections only support one-time approval decisions",
+            ));
+        }
         if let (Some(auth), Call::Create(create)) = (self.submission_authorization.get(), call) {
             let Create {
                 cwd: _,
@@ -4055,8 +4063,14 @@ impl ConnectionHub {
             .take()
     }
     #[cfg(feature = "testing")]
-    pub(crate) fn hold_next_attach_publish(&self) -> Arc<crate::AttachPublishHold> {
-        let hold = Arc::new(crate::AttachPublishHold::default());
+    pub(crate) fn hold_next_attach_publish(
+        &self,
+        after_reply: bool,
+    ) -> Arc<crate::AttachPublishHold> {
+        let hold = Arc::new(crate::AttachPublishHold {
+            after_reply,
+            ..Default::default()
+        });
         *self
             .attach_publish_hold
             .lock()

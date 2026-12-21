@@ -429,6 +429,9 @@ impl Connection {
         display: bool,
         options: crate::protocol::DisplayOptions,
     ) -> Result<Reply, RpcError> {
+        if self.is_attached(&params.session_id) {
+            drop(self.transitions.lock().await);
+        }
         let crate::protocol::DisplayOptions {
             tail,
             transcript,

@@ -291,6 +291,7 @@ pub struct AttachCheckHold {
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct AttachPublishHold {
+    pub(crate) after_reply: bool,
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
 }
@@ -547,7 +548,13 @@ impl RunningServer {
     pub fn hold_next_attach_publish(&self) -> Option<Arc<AttachPublishHold>> {
         self.root
             .get::<ConnectionHub>()
-            .map(|hub| hub.hold_next_attach_publish())
+            .map(|hub| hub.hold_next_attach_publish(false))
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_attach_replay(&self) -> Option<Arc<AttachPublishHold>> {
+        self.root
+            .get::<ConnectionHub>()
+            .map(|hub| hub.hold_next_attach_publish(true))
     }
     #[cfg(feature = "testing")]
     pub fn fail_next_attach_before_registration(&self) {

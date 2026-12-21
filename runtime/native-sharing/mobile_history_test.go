@@ -13,7 +13,7 @@ import (
 func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 	conn, native := net.Pipe()
 	t.Cleanup(func() { conn.Close(); native.Close() })
-	frames := make(chan mobileBackendMessage, 3)
+	frames := make(chan mobileBackendMessage, 6)
 	business := mobileBusiness{reader: frames, writer: json.NewEncoder(conn), closer: conn, mobileRead: true, controls: []string{mobileApprovalCapability}}
 	store := newMobileInputStore(t.TempDir(), accountTicket{Generation: "fixture"})
 	business.input = &store
@@ -106,6 +106,9 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 			}
 			if replayApprovals {
 				for _, frame := range []mobileBackendMessage{
+					{Method: "approval.request", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","requestId":"grant","call":{"name":"request_resource_access","input":{}}}`)},
+					{Method: "approval.request", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","requestId":"settled","call":{"name":"exec","input":{}}}`)},
+					{Method: "approval.resolved", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","requestId":"settled"}`)},
 					{Method: "approval.request", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","requestId":"same","call":{"name":"first","input":{}}}`)},
 					{Method: "approval.request", Params: json.RawMessage(`{"sessionId":"a","branchId":"child","requestId":"same","call":{"name":"write","input":{"path":"/private/notes.txt","content":"` + strings.Repeat("x", mobileHistoryBytes) + `"}}}`)},
 				} {

@@ -2316,6 +2316,36 @@ async fn attach_replies_first_and_replays_only_current_pending_approvals() {
             control.notice("approval.request").await["params"]["requestId"].clone();
         assert_ne!(current_request, old_request);
 
+        let mut client = Client::new_version(&server, ws, 4).await;
+        let hold = server.hold_next_attach_replay().unwrap();
+        let attach = client
+            .send("session.attach", json!({"sessionId":session.id()}))
+            .await;
+        let reply = client.read(&format!("response {attach}")).await;
+        assert_eq!(reply["id"], attach, "the reply precedes every notification");
+        assert_eq!(reply["result"]["sessionId"], session.id());
+        tokio::time::timeout(FLOW_GUARD, hold.entered.notified())
+            .await
+            .unwrap();
+        let history = client
+            .send(
+                "session.history",
+                json!({"sessionId":session.id(),"branchId":"main","after":0}),
+            )
+            .await;
+        let early =
+            tokio::time::timeout(Duration::from_millis(150), client.response(history)).await;
+        hold.release.notify_one();
+        assert!(early.is_err(), "history overtook approval replay");
+        assert_ok(&client.response(history).await);
+        let approvals: Vec<_> = client
+            .notices
+            .iter()
+            .filter(|n| n["method"] == "approval.request")
+            .collect();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0]["params"]["requestId"], current_request);
+        drop(client);
         let mut client = Client::new(&server, ws).await;
         let attach = client
             .send("session.attach", json!({"sessionId":session.id()}))
