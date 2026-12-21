@@ -1,6 +1,6 @@
-use crate::modules::{self, BridgeItem, SourceInventory};
+use crate::modules::{self, BridgeItem, CargoMetadata, SourceInventory};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -72,13 +72,10 @@ fn check_dependency(name: &str, dep: &str, products: &ProductDependencies) -> Re
 }
 
 fn visit_dependencies(
-    metadata: &Value,
+    metadata: &CargoMetadata,
     mut visit: impl FnMut(&str, &str) -> Result<()>,
 ) -> Result<()> {
-    let packages = metadata["packages"]
-        .as_array()
-        .ok_or("cargo metadata packages missing")?;
-    for package in packages {
+    for package in &metadata.packages {
         let name = package["name"].as_str().ok_or("package name missing")?;
         let deps = package["dependencies"]
             .as_array()
@@ -238,15 +235,9 @@ fn verify_package_roles(
     Ok(roles)
 }
 
-fn product_dependencies(root: &Path, metadata: &Value) -> Result<ProductDependencies> {
-    let packages = metadata["packages"]
-        .as_array()
-        .ok_or("cargo metadata packages missing")?;
+fn product_dependencies(metadata: &CargoMetadata) -> Result<ProductDependencies> {
     let mut normal_deps = BTreeMap::new();
-    for package in packages {
-        if !modules::is_product_package(root, package) {
-            continue;
-        }
+    for package in metadata.product_packages() {
         let name = package["name"].as_str().ok_or("package name missing")?;
         let deps = package["dependencies"]
             .as_array()
@@ -424,14 +415,15 @@ fn load_direct_base_boundaries(
 
 fn check_with_env(root: &Path, event: Option<&str>, push_before: Option<&str>) -> Result<()> {
     let metadata = modules::cargo_metadata(root)?;
-    let deps = product_dependencies(root, &metadata)?;
+    let root = &metadata.workspace_root;
+    let deps = product_dependencies(&metadata)?;
     visit_dependencies(&metadata, |name, dep| check_dependency(name, dep, &deps))?;
     let boundaries = load_boundaries(root)?;
     let roles = verify_package_roles(&boundaries, &deps)?;
     if let Some(base) = load_direct_base_boundaries(root, event, push_before)? {
         verify_ratchet_against_base(&base, &boundaries, &roles)?;
     }
-    let sources = modules::check_with_metadata(root, &metadata)?;
+    let sources = modules::check_with_metadata(&metadata)?;
     verify_sources(&boundaries, &sources)?;
     println!("crate and module boundaries passed");
     Ok(())
@@ -447,7 +439,7 @@ pub fn check(root: &Path) -> Result<()> {
 
 pub fn write(root: &Path, out: &Path) -> Result<()> {
     let metadata = modules::cargo_metadata(root)?;
-    let products = product_dependencies(root, &metadata)?;
+    let products = product_dependencies(&metadata)?;
     let mut edges = Vec::new();
     let mut graph = String::from("%% Generated from cargo metadata; do not edit.\nflowchart LR\n");
     visit_dependencies(&metadata, |name, dep| {
@@ -634,6 +626,7 @@ mod tests {
         git(root, &["add", "--", FILE]).unwrap();
         commit("Bootstrap");
         pr().unwrap();
+        check_with_env(&root.join("crates/.."), Some("pull_request"), None).unwrap();
         let before = git(root, &["rev-parse", "HEAD"]).unwrap();
         git(root, &["switch", "-qc", "candidate"]).unwrap();
         let mut raised = base.clone();

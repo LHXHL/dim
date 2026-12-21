@@ -22,11 +22,21 @@ pub(crate) const APP_SERVER_COMPOSITION_BELOW: &[&str] = &[
     "dim-modality-aimux",
 ];
 
-pub(crate) fn is_product_package(workspace: &Path, package: &Value) -> bool {
-    let crates_dir = workspace.join("crates");
-    package["manifest_path"]
-        .as_str()
-        .is_some_and(|manifest| Path::new(manifest).starts_with(&crates_dir))
+#[derive(Deserialize)]
+pub(crate) struct CargoMetadata {
+    pub workspace_root: PathBuf,
+    pub packages: Vec<Value>,
+}
+
+impl CargoMetadata {
+    pub fn product_packages(&self) -> impl Iterator<Item = &Value> {
+        let crates_dir = self.workspace_root.join("crates");
+        self.packages.iter().filter(move |package| {
+            package["manifest_path"]
+                .as_str()
+                .is_some_and(|manifest| Path::new(manifest).starts_with(&crates_dir))
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -123,12 +133,12 @@ struct SourceGraph {
 }
 
 pub fn check(workspace: &Path) -> Result<()> {
-    check_with_metadata(workspace, &cargo_metadata(workspace)?)?;
+    check_with_metadata(&cargo_metadata(workspace)?)?;
     Ok(())
 }
 
-pub(crate) fn check_with_metadata(workspace: &Path, metadata: &Value) -> Result<SourceInventory> {
-    let graph = analyze(workspace, metadata)?;
+pub(crate) fn check_with_metadata(metadata: &CargoMetadata) -> Result<SourceInventory> {
+    let graph = analyze(metadata)?;
     println!(
         "module source boundaries passed ({} modules, {} edges)",
         graph.modules.len(),
@@ -138,7 +148,7 @@ pub(crate) fn check_with_metadata(workspace: &Path, metadata: &Value) -> Result<
 }
 
 pub fn generate(workspace: &Path) -> Result<Vec<(&'static str, String)>> {
-    let graph = analyze(workspace, &cargo_metadata(workspace)?)?;
+    let graph = analyze(&cargo_metadata(workspace)?)?;
     let nodes: Vec<_> = graph
         .modules
         .iter()
@@ -159,7 +169,15 @@ pub fn generate(workspace: &Path) -> Result<Vec<(&'static str, String)>> {
             "source":"syn AST: mod declarations, use trees, item definitions and symbol paths",
             "scope":"all product packages under crates/; cfg branches included",
             "glob":"glob/re-export chains are resolved for referenced names; an unused glob does not create every possible dependency",
-            "limitations":["Macros are not expanded; unexpandedMacros names are reported per module", "Method receiver types, local-variable shadowing and trait-associated item inference are not resolved", "Qualified unresolved paths are reported; this graph supplements cargo check and is not complete rustc name resolution"],
+            "limitations":[
+                "Macros are not expanded; unexpandedMacros names are reported per module",
+                "Method receiver types, local-variable shadowing and trait-associated item \
+                 inference are not resolved",
+                "Qualified unresolved paths are reported; this graph supplements cargo check \
+                 and is not complete rustc name resolution",
+                "Root module counts and bridge identities treat non-test cfg declarations \
+                 separately, even when their conditions are mutually exclusive"
+            ],
             "typesAllowedDependencies":TYPES_VALUE_DEPENDENCIES,
         },
         "modules":nodes,"edges":edges,
@@ -195,7 +213,7 @@ pub fn generate(workspace: &Path) -> Result<Vec<(&'static str, String)>> {
     Ok(vec![("modules.json", json), ("modules.mmd", mermaid)])
 }
 
-pub(crate) fn cargo_metadata(workspace: &Path) -> Result<Value> {
+pub(crate) fn cargo_metadata(workspace: &Path) -> Result<CargoMetadata> {
     let output = Command::new("cargo")
         .args([
             "metadata",
@@ -213,16 +231,9 @@ pub(crate) fn cargo_metadata(workspace: &Path) -> Result<Value> {
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn analyze(workspace: &Path, metadata: &Value) -> Result<SourceGraph> {
-    let packages = metadata["packages"]
-        .as_array()
-        .ok_or("cargo metadata packages missing")?;
-    let products: Vec<_> = packages
-        .iter()
-        .filter(|package| is_product_package(workspace, package))
-        .collect();
+fn analyze(metadata: &CargoMetadata) -> Result<SourceGraph> {
     let mut graph = SourceGraph::default();
-    for package in &products {
+    for package in metadata.product_packages() {
         let name = package["name"].as_str().ok_or("package name missing")?;
         if name == "dim-agent-types" {
             for dependency in package["dependencies"]
@@ -299,7 +310,14 @@ fn analyze(workspace: &Path, metadata: &Value) -> Result<SourceGraph> {
                 graph.inventory.root_modules.insert(name.to_owned(), count);
             }
             graph.read_module(
-                &root, &root, None, &file, &directory, ast.items, workspace, false,
+                &root,
+                &root,
+                None,
+                &file,
+                &directory,
+                ast.items,
+                &metadata.workspace_root,
+                false,
             )?;
         }
     }
@@ -988,6 +1006,7 @@ mod tests {
                     && edge["to"] == "plain_tool::thing"),
             "a binary must resolve its library through the crate name"
         );
+        assert_eq!(generate(&workspace.join("crates/..")).unwrap(), output);
     }
 
     #[test]
