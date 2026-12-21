@@ -4875,11 +4875,6 @@ fn acp_stdio_runs_against_the_production_daemon_and_a_local_model() {
             && update.to_string().contains("Skipped:")
     };
     peer.wait_update("a native skipped compaction", &skipped);
-    assert_eq!(
-        peer.updates.iter().filter(|frame| skipped(frame)).count(),
-        1,
-        "an empty conversation reports one native skipped compaction"
-    );
     peer.send(
         30,
         "session/prompt",
@@ -4887,6 +4882,11 @@ fn acp_stdio_runs_against_the_production_daemon_and_a_local_model() {
     );
     let limited = peer.response(30);
     assert_eq!(limited["result"]["stopReason"], "max_tokens", "{limited}");
+    assert_eq!(
+        peer.updates.iter().filter(|frame| skipped(frame)).count(),
+        1,
+        "an empty conversation reports one native skipped compaction"
+    );
     peer.updates.clear();
     peer.send(
         3,
