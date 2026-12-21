@@ -352,7 +352,9 @@ impl Permission {
                 });
             }
             let (mut allow, mut ask, mut deny) = (false, None, None);
+            let mut ran_advisors = false;
             for registration in self.advisors.all() {
+                ran_advisors = true;
                 if effective.is_cancelled() {
                     return Err(DecisionError::Cancelled {
                         reason: CANCELLED.into(),
@@ -388,6 +390,20 @@ impl Permission {
                         ask.get_or_insert(reason);
                     }
                     Some(Ok(AdviceReply::Allow)) => allow = true,
+                }
+            }
+            if ran_advisors && deny.is_none() {
+                let live = self
+                    .judge_call(&request.call, request.risk.as_deref(), &effective, pinned)
+                    .await?;
+                if let Decision::Deny { reason } = live {
+                    return Ok(AdmissionEvaluation {
+                        reply: DecisionReply {
+                            decision: Decision::Deny { reason },
+                            advisor_approval: false,
+                        },
+                        grant,
+                    });
                 }
             }
             let human_required = is_human_required_tool(&request.call.name);

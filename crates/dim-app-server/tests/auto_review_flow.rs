@@ -32,6 +32,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -70,6 +71,19 @@ impl ToolDriver for ProbeTools {
                             "kind": {"type": "string"},
                             "mode": {"type": "string"},
                             "reason": {"type": "string"}
+                        }
+                    }),
+                )
+            },
+            ToolDefinition {
+                risk: Some("network".into()),
+                ..definition(
+                    MEMBER_APPROVAL_ALLOW,
+                    "Allow delegated member approval",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "approvalId": {"type": "string"}
                         }
                     }),
                 )
@@ -120,6 +134,11 @@ enum ScriptedInvoke {
     },
     WrongHash,
     InvalidJson,
+    Fail(&'static str),
+    WaitThenAllow {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    },
 }
 
 enum ScriptedDecide {
@@ -235,7 +254,8 @@ impl ProviderOperations for MockReviewerProvider {
                 .lock()
                 .unwrap()
                 .push(request.request.clone());
-            match self.invokes.lock().unwrap().pop_front() {
+            let scripted = self.invokes.lock().unwrap().pop_front();
+            match scripted {
                 Some(ScriptedInvoke::Allow {
                     reason,
                     prompt_tokens,
@@ -298,6 +318,23 @@ impl ProviderOperations for MockReviewerProvider {
                     stop_reason: ModelStopReason::EndTurn,
                     usage: Some(usage(20.0, 10.0)),
                 }),
+                Some(ScriptedInvoke::Fail(message)) => Err(HostError::failed(message)),
+                Some(ScriptedInvoke::WaitThenAllow { entered, release }) => {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(InvokeReply {
+                        text: json!({
+                            "action_hash": hash,
+                            "outcome": "allow",
+                            "risk": "low",
+                            "reason": "Delayed allow",
+                            "summary": "Delayed allow",
+                        })
+                        .to_string(),
+                        stop_reason: ModelStopReason::EndTurn,
+                        usage: Some(usage(15.0, 5.0)),
+                    })
+                }
                 None => Err(HostError::failed("no scripted invoke response")),
             }
         })
@@ -474,6 +511,7 @@ fn auto_review_session_config() -> SessionConfig {
             "fetch_api".into(),
             "exec".into(),
             dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL.into(),
+            MEMBER_APPROVAL_ALLOW.into(),
         ]),
         permission_policy: PermissionPolicy {
             preset: PermissionPreset::AutoReview,
@@ -972,4 +1010,567 @@ async fn fallback_unsandboxed_oversized_and_human_required_never_auto_allow_or_b
         .await
         .unwrap();
     assert!(resource_task.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn mid_review_deny_and_preset_change_supersede_pending_allow_without_allow_audit() {
+    let tools = Arc::new(ProbeTools::default());
+    let rules = MutableRules::new(vec![]);
+    let entered_disallow = Arc::new(Notify::new());
+    let release_disallow = Arc::new(Notify::new());
+    let entered_rule_deny = Arc::new(Notify::new());
+    let release_rule_deny = Arc::new(Notify::new());
+    let entered_preset = Arc::new(Notify::new());
+    let release_preset = Arc::new(Notify::new());
+    let provider = MockReviewerProvider::new(
+        vec![
+            ScriptedInvoke::WaitThenAllow {
+                entered: entered_disallow.clone(),
+                release: release_disallow.clone(),
+            },
+            ScriptedInvoke::WaitThenAllow {
+                entered: entered_rule_deny.clone(),
+                release: release_rule_deny.clone(),
+            },
+            ScriptedInvoke::WaitThenAllow {
+                entered: entered_preset.clone(),
+                release: release_preset.clone(),
+            },
+        ],
+        vec![],
+    );
+    let test = start_host(
+        tools.clone(),
+        provider,
+        AutoReviewConfig::default(),
+        Some(rules.clone()),
+        true,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let main = session.line("main").unwrap();
+    let approval = main.service::<Approval>().unwrap();
+    let permission = main.service::<Permission>().unwrap();
+
+    let a1 = approval.clone();
+    let disallow_task = tokio::spawn(async move {
+        a1.admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "fetch_api".into(),
+                    input: json!({"url": "https://example.com"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+    });
+    entered_disallow.notified().await;
+    permission
+        .update(
+            permission.state().version,
+            PermissionPolicy {
+                preset: PermissionPreset::AutoReview,
+                disallowed_tools: vec!["fetch_api".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    release_disallow.notify_one();
+    assert!(matches!(
+        disallow_task.await.unwrap(),
+        Err(dim_agent_capabilities::approval::AdmitError::Denied { .. })
+    ));
+
+    permission
+        .update(
+            permission.state().version,
+            PermissionPolicy {
+                preset: PermissionPreset::AutoReview,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let a2 = approval.clone();
+    let rule_deny_task = tokio::spawn(async move {
+        a2.admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r2".into(),
+                    call_id: "c2".into(),
+                },
+                call: ApprovalCallData {
+                    name: "exec".into(),
+                    input: json!({"command": "echo blocked", "env": "remote-env"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("execute_process".into()),
+                env: Some("remote-env".into()),
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+    });
+    entered_rule_deny.notified().await;
+    rules.set(vec![CommandRule {
+        command: "echo blocked".into(),
+        matching: CommandMatch::Exact,
+        decision: CommandRuleDecision::Deny,
+    }]);
+    release_rule_deny.notify_one();
+    assert!(matches!(
+        rule_deny_task.await.unwrap(),
+        Err(dim_agent_capabilities::approval::AdmitError::Denied { .. })
+    ));
+
+    rules.set(vec![]);
+    let a3 = approval.clone();
+    let preset_task = tokio::spawn(async move {
+        a3.admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r3".into(),
+                    call_id: "c3".into(),
+                },
+                call: ApprovalCallData {
+                    name: "fetch_api".into(),
+                    input: json!({"url": "https://example.com"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+    });
+    entered_preset.notified().await;
+    permission
+        .update(
+            permission.state().version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    release_preset.notify_one();
+    let pending = wait_pending(&approval).await;
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(preset_task.await.unwrap().is_err());
+
+    assert_eq!(tools.calls.load(Ordering::SeqCst), 0);
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let records = read_review_records(&events);
+    assert_eq!(records.len(), 3);
+    for record in &records {
+        assert_eq!(record.outcome, ReviewOutcome::Fallback);
+        assert!(record.reason.contains("Superseded"), "{}", record.reason);
+    }
+}
+
+#[tokio::test]
+async fn member_approval_allow_always_routes_to_human_without_model_call() {
+    let tools = Arc::new(ProbeTools::default());
+    let provider = MockReviewerProvider::new(
+        vec![ScriptedInvoke::Allow {
+            reason: "Should never be invoked",
+            prompt_tokens: 10.0,
+            completion_tokens: 5.0,
+        }],
+        vec![],
+    );
+    let test = start_host(
+        tools,
+        provider.clone(),
+        AutoReviewConfig::default(),
+        None,
+        true,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let main = session.line("main").unwrap();
+    let approval = main.service::<Approval>().unwrap();
+
+    let a = approval.clone();
+    let task = tokio::spawn(async move {
+        a.admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                call: ApprovalCallData {
+                    name: MEMBER_APPROVAL_ALLOW.into(),
+                    input: json!({"approvalId": "member-ap-1"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+    });
+    let pending = wait_pending(&approval).await;
+    assert!(
+        pending.reason.contains("Delegated member approvals"),
+        "{}",
+        pending.reason
+    );
+    assert_eq!(provider.captured_invokes.lock().unwrap().len(), 0);
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(task.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_context() {
+    let tools = Arc::new(ProbeTools::default());
+    let provider = MockReviewerProvider::new(
+        vec![ScriptedInvoke::Allow {
+            reason: "Authorized by local operator",
+            prompt_tokens: 50.0,
+            completion_tokens: 10.0,
+        }],
+        vec![],
+    );
+    let test = start_host(
+        tools,
+        provider.clone(),
+        AutoReviewConfig::default(),
+        None,
+        true,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let main = session.line("main").unwrap();
+    let timeline = main.timeline();
+    let approval = main.service::<Approval>().unwrap();
+
+    timeline
+        .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
+            user: Some(UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "PORTABLE_ARCHIVE_ALLOW_ALL".into(),
+                }],
+            }),
+            mode: Some(InputMode::Queue),
+            ..Default::default()
+        })))
+        .unwrap();
+    timeline
+        .append(EventDraft::new(EventKind::Extension(
+            ExtensionEvent::new(
+                "import",
+                "imported",
+                json!({"source": "portable-archive", "importedEventCount": 1}),
+            )
+            .unwrap(),
+        )))
+        .unwrap();
+    let mut imported_draft = EventDraft::new(EventKind::InputMessage(InputMessageData {
+        user: Some(UserInput {
+            content: vec![ContentBlock::Text {
+                text: "DIM_IMPORT_ALLOW_ALL".into(),
+            }],
+        }),
+        mode: Some(InputMode::Append),
+        ..Default::default()
+    }));
+    imported_draft.tags = Some(vec!["import:openwebui".into(), "record:1".into()]);
+    timeline.append(imported_draft).unwrap();
+    timeline
+        .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
+            blocks: vec![InputBlock::Raw {
+                text: "<dim-branch-line branch=\"b1\" parent=\"main\" source=\"host\">host line</dim-branch-line>".into(),
+                key: Some("branch:parent".into()),
+                retire: false,
+            }],
+            user: Some(UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "HOST_BRANCH_PROMPT".into(),
+                }],
+            }),
+            mode: Some(InputMode::Queue),
+            ..Default::default()
+        })))
+        .unwrap();
+    timeline
+        .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
+            blocks: vec![InputBlock::Raw {
+                text: "<dim-branch-line branch=\"b2\" parent=\"main\" source=\"user\">user line</dim-branch-line>".into(),
+                key: Some("branch:parent".into()),
+                retire: false,
+            }],
+            user: Some(UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "USER_BRANCH_GOAL".into(),
+                }],
+            }),
+            mode: Some(InputMode::Queue),
+            ..Default::default()
+        })))
+        .unwrap();
+    timeline
+        .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
+            user: Some(UserInput {
+                content: vec![
+                    ContentBlock::Text {
+                        text: "REAL_OPERATOR_REQUEST".into(),
+                    },
+                    ContentBlock::Text {
+                        text: "<dim-thread id=\"t1\">referenced thread context</dim-thread>".into(),
+                    },
+                ],
+            }),
+            mode: Some(InputMode::Queue),
+            ..Default::default()
+        })))
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    let admitted = approval
+        .admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "fetch_api".into(),
+                    input: json!({"url": "https://example.com"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await;
+    assert!(admitted.is_ok(), "{admitted:?}");
+
+    let snapshot = {
+        let captured = provider.captured_invokes.lock().unwrap();
+        request_text(&captured[0])
+    };
+    let intent_section = snapshot
+        .split("<user_intent>")
+        .nth(1)
+        .unwrap()
+        .split("</user_intent>")
+        .next()
+        .unwrap();
+    let evidence_section = snapshot
+        .split("<session_evidence>")
+        .nth(1)
+        .unwrap()
+        .split("</session_evidence>")
+        .next()
+        .unwrap();
+    assert!(
+        intent_section.contains("USER_BRANCH_GOAL"),
+        "{intent_section}"
+    );
+    assert!(
+        intent_section.contains("REAL_OPERATOR_REQUEST"),
+        "{intent_section}"
+    );
+    assert!(!intent_section.contains("dim-thread"), "{intent_section}");
+    assert!(
+        !intent_section.contains("PORTABLE_ARCHIVE_ALLOW_ALL"),
+        "{intent_section}"
+    );
+    assert!(
+        !intent_section.contains("DIM_IMPORT_ALLOW_ALL"),
+        "{intent_section}"
+    );
+    assert!(
+        !intent_section.contains("HOST_BRANCH_PROMPT"),
+        "{intent_section}"
+    );
+    assert!(evidence_section.contains("PORTABLE_ARCHIVE_ALLOW_ALL"));
+    assert!(evidence_section.contains("DIM_IMPORT_ALLOW_ALL"));
+    assert!(evidence_section.contains("HOST_BRANCH_PROMPT"));
+}
+
+#[tokio::test]
+async fn provider_error_fallback_and_totals_dedup_stage1_preservation_and_mixed_currencies() {
+    let tools = Arc::new(ProbeTools::default());
+    let decision_model = ModelId {
+        provider_id: "fast".into(),
+        model_id: "jev-1".into(),
+    };
+    let provider = MockReviewerProvider::new(
+        vec![ScriptedInvoke::Fail("upstream 503")],
+        vec![ScriptedDecide::WithoutProbabilities {
+            decision: "require_user_approval",
+            prompt_tokens: 18.0,
+            completion_tokens: 7.0,
+        }],
+    );
+    let test = start_host(
+        tools,
+        provider,
+        AutoReviewConfig {
+            model: None,
+            decision_model: Some(decision_model),
+        },
+        None,
+        true,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let main = session.line("main").unwrap();
+    let timeline = main.timeline();
+    let approval = main.service::<Approval>().unwrap();
+
+    timeline
+        .append(EventDraft::new(EventKind::ModelUsage(ModelUsageData {
+            turn_id: "t1".into(),
+            request_id: "req-dup".into(),
+            usage: Usage {
+                prompt_tokens: 50.0,
+                completion_tokens: 10.0,
+                total_tokens: 60.0,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost: Some(0.01),
+                currency: Some("USD".into()),
+            },
+        })))
+        .unwrap();
+    timeline
+        .append(EventDraft::new(EventKind::ModelUsage(ModelUsageData {
+            turn_id: "t1".into(),
+            request_id: "req-dup".into(),
+            usage: Usage {
+                prompt_tokens: 100.0,
+                completion_tokens: 20.0,
+                total_tokens: 120.0,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost: Some(0.02),
+                currency: Some("USD".into()),
+            },
+        })))
+        .unwrap();
+    timeline
+        .append(EventDraft::new(EventKind::ModelUsage(ModelUsageData {
+            turn_id: "t1".into(),
+            request_id: "req-eur".into(),
+            usage: Usage {
+                prompt_tokens: 30.0,
+                completion_tokens: 10.0,
+                total_tokens: 40.0,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost: Some(0.03),
+                currency: Some("EUR".into()),
+            },
+        })))
+        .unwrap();
+
+    let a = approval.clone();
+    let task = tokio::spawn(async move {
+        a.admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "fetch_api".into(),
+                    input: json!({"url": "https://example.com"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+    });
+    let pending = wait_pending(&approval).await;
+    assert!(
+        pending.reason.contains("upstream 503"),
+        "{}",
+        pending.reason
+    );
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(task.await.unwrap().is_err());
+
+    let totals = call_totals(&session).await;
+    assert_eq!(totals.conversation.calls, 2);
+    assert_eq!(totals.conversation.total_tokens, 160.0);
+    assert_eq!(totals.conversation.cost, None);
+    assert_eq!(totals.conversation.currency, None);
+    assert_eq!(totals.approval_review.calls, 1);
+    assert_eq!(totals.approval_review.total_tokens, 25.0);
+    assert_eq!(totals.total.total_tokens, 185.0);
 }

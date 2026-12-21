@@ -7,7 +7,7 @@ use dim_agent_capabilities::{
         ModelDecisionRequest, SessionFiles, cancelled_on,
     },
     host_platform::{HostPlatform, SandboxBackend},
-    permission::{AdviceReply, AdviceRequest, Decision, Permission},
+    permission::{AdviceReply, AdviceRequest, Decision, DecisionRequest, Permission},
     provider_service::{InvokeMode, InvokeRequest, ProviderService, SelectableRequest},
     session_grants::SessionGrantsHost,
     workspace_tools::is_human_required_tool,
@@ -19,9 +19,10 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     ApprovalCallData, ApprovalDecision, ContentBlock, ContextCompactionResult, EventDraft,
-    EventKind, ExtensionEvent, ImageSource, Message, MessageContent, MessagePart, ModelId,
-    ModelRequest, PermissionPreset, Role, SystemPrompt, ToolContent, ToolContentBlock, Usage,
-    UsageAccumulator, markup::runtime_context,
+    EventKind, ExtensionEvent, ImageSource, InputBlock, InputMessageData, InputMode,
+    MEMBER_APPROVAL_ALLOW, Message, MessageContent, MessagePart, ModelId, ModelRequest,
+    PermissionPreset, Role, SystemPrompt, ToolContent, ToolContentBlock, Usage, UsageAccumulator,
+    markup::runtime_context,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -351,6 +352,13 @@ impl AutoReviewer {
         {
             return AdviceReply::None;
         }
+        if request.call.name == MEMBER_APPROVAL_ALLOW {
+            return AdviceReply::Ask {
+                reason: format!(
+                    "{permission_reason} — Delegated member approvals require direct human confirmation."
+                ),
+            };
+        }
 
         let cancel = self.unloading.child_token();
         let _drop = cancel.clone().drop_guard();
@@ -504,6 +512,39 @@ impl AutoReviewer {
 
         let preset_still_auto =
             self.permission.state().policy.preset == PermissionPreset::AutoReview;
+        let live_denied = matches!(
+            self.permission
+                .decide(
+                    DecisionRequest {
+                        call: request.call.clone(),
+                        risk: request.risk.clone(),
+                    },
+                    cancelled_on(&cancel),
+                )
+                .await,
+            Ok(Decision::Deny { .. })
+        );
+        let superseded = !preset_still_auto || live_denied || cancel.is_cancelled();
+        if superseded {
+            let reason = bound_text(
+                &format!(
+                    "Superseded by permission policy change (original {:?}: {})",
+                    evaluated.outcome, evaluated.reason
+                ),
+                MAX_REASON_BYTES,
+            );
+            self.record_decision(AutoReviewDecisionRecord {
+                call_id: snapshot.call_id,
+                tool_name: request.call.name,
+                outcome: ReviewOutcome::Fallback,
+                reason,
+                risk: evaluated.risk,
+                model: evaluated.model,
+                decision_model: evaluated.decision_model,
+                usage: evaluated.usage,
+            });
+            return AdviceReply::None;
+        }
         self.record_decision(AutoReviewDecisionRecord {
             call_id: snapshot.call_id,
             tool_name: request.call.name,
@@ -514,9 +555,6 @@ impl AutoReviewer {
             decision_model: evaluated.decision_model,
             usage: evaluated.usage,
         });
-        if !preset_still_auto || cancel.is_cancelled() {
-            return AdviceReply::None;
-        }
         match evaluated.outcome {
             ReviewOutcome::Allow => AdviceReply::Allow,
             ReviewOutcome::Deny => AdviceReply::Deny {
@@ -1077,6 +1115,7 @@ async fn build_snapshot(
                     "step/tool-result".into(),
                     "approval/request".into(),
                     "approval/respond".into(),
+                    "import/imported".into(),
                     EXTENSION_KEY.into(),
                 ],
             }),
@@ -1116,7 +1155,7 @@ async fn build_snapshot(
                 }
                 EventKind::InputMessage(data) => {
                     if let Some(user) = &data.user {
-                        let operator = data.blocks.is_empty();
+                        let operator = is_operator_input(data, event.event.tags.as_deref());
                         let mut parts = Vec::new();
                         for (index, block) in user.content.iter().enumerate() {
                             match block {
@@ -1142,7 +1181,7 @@ async fn build_snapshot(
                                 evidence.push((
                                     Some(event_id),
                                     format!(
-                                        "[automated_input (non-authoritative)] {}",
+                                        "[non_operator_input (non-authoritative)] {}",
                                         bound_text(&joined, MAX_EVIDENCE_ENTRY_BYTES)
                                     ),
                                 ));
@@ -1223,6 +1262,18 @@ async fn build_snapshot(
                         .map(|reason| format!(" reason={}", bound_text(reason, 160)))
                         .unwrap_or_default();
                     approval_history.push(format!("respond {} {decision}{note}", data.approval_id));
+                }
+                EventKind::Extension(ext) if ext.key() == "import/imported" => {
+                    for (id, text) in user_intents.drain(..) {
+                        evidence.push((
+                            Some(id),
+                            format!(
+                                "[imported_input (non-authoritative)] {}",
+                                bound_text(&text, MAX_EVIDENCE_ENTRY_BYTES)
+                            ),
+                        ));
+                    }
+                    raw_images.clear();
                 }
                 EventKind::Extension(ext) if ext.key() == EXTENSION_KEY => {
                     if let Ok(record) =
@@ -1359,6 +1410,28 @@ arguments:\n\
         expected_hash,
         force_human: args_truncated,
     })
+}
+
+fn is_operator_input(data: &InputMessageData, tags: Option<&[String]>) -> bool {
+    if data.mode == Some(InputMode::Append) {
+        return false;
+    }
+    if tags.is_some_and(|list| !list.is_empty()) {
+        return false;
+    }
+    if data.blocks.is_empty() {
+        return true;
+    }
+    matches!(
+        data.blocks.as_slice(),
+        [InputBlock::Raw {
+            key: Some(key),
+            text,
+            retire: false,
+        }] if key == "branch:parent"
+            && text.starts_with("<dim-branch-line ")
+            && text.contains("source=\"user\"")
+    )
 }
 
 fn extract_message_text(message: &Message) -> String {
