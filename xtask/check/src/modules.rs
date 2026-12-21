@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -20,6 +21,74 @@ pub(crate) const APP_SERVER_COMPOSITION_BELOW: &[&str] = &[
     "dim-image-understanding",
     "dim-modality-aimux",
 ];
+
+pub(crate) fn is_product_package(workspace: &Path, package: &Value) -> bool {
+    let crates_dir = workspace.join("crates");
+    package["manifest_path"]
+        .as_str()
+        .is_some_and(|manifest| Path::new(manifest).starts_with(&crates_dir))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BridgeItem {
+    pub file: String,
+    pub module: String,
+    pub item: String,
+}
+
+impl std::fmt::Display for BridgeItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({}::{})", self.file, self.module, self.item)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SourceInventory {
+    pub root_modules: BTreeMap<String, usize>,
+    pub capabilities_host_bridges: BTreeSet<BridgeItem>,
+}
+
+fn resolve_child_module_path(
+    file: &Path,
+    directory: &Path,
+    child: &syn::ItemMod,
+    child_id: &str,
+) -> Result<PathBuf> {
+    let explicit = child.attrs.iter().find_map(|attr| {
+        if attr.path().is_ident("path")
+            && let syn::Meta::NameValue(value) = &attr.meta
+            && let syn::Expr::Lit(value) = &value.value
+            && let syn::Lit::Str(path) = &value.lit
+        {
+            Some(path.value())
+        } else {
+            None
+        }
+    });
+    if let Some(path) = explicit {
+        let candidate = directory.join(&path);
+        if candidate.exists() {
+            Ok(candidate)
+        } else {
+            Ok(file.parent().unwrap_or(directory).join(path))
+        }
+    } else {
+        let name = child.ident.to_string();
+        let single = directory.join(format!("{name}.rs"));
+        let nested = directory.join(&name).join("mod.rs");
+        match (single.exists(), nested.exists()) {
+            (true, false) => Ok(single),
+            (false, true) => Ok(nested),
+            (true, true) => Err(format!("ambiguous module files for {child_id}").into()),
+            _ => Err(format!(
+                "cannot locate source for {child_id}; \
+                 generated/cfg path modules require explicit analysis support"
+            )
+            .into()),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Symbol {
@@ -45,6 +114,7 @@ struct Module {
 }
 #[derive(Default)]
 struct SourceGraph {
+    inventory: SourceInventory,
     modules: BTreeMap<String, Module>,
     dependencies: BTreeMap<String, BTreeMap<String, String>>,
     edges: BTreeMap<(String, String), BTreeSet<String>>,
@@ -53,17 +123,22 @@ struct SourceGraph {
 }
 
 pub fn check(workspace: &Path) -> Result<()> {
-    let graph = analyze(workspace)?;
+    check_with_metadata(workspace, &cargo_metadata(workspace)?)?;
+    Ok(())
+}
+
+pub(crate) fn check_with_metadata(workspace: &Path, metadata: &Value) -> Result<SourceInventory> {
+    let graph = analyze(workspace, metadata)?;
     println!(
         "module source boundaries passed ({} modules, {} edges)",
         graph.modules.len(),
         graph.edges.len()
     );
-    Ok(())
+    Ok(graph.inventory)
 }
 
 pub fn generate(workspace: &Path) -> Result<Vec<(&'static str, String)>> {
-    let graph = analyze(workspace)?;
+    let graph = analyze(workspace, &cargo_metadata(workspace)?)?;
     let nodes: Vec<_> = graph
         .modules
         .iter()
@@ -82,7 +157,7 @@ pub fn generate(workspace: &Path) -> Result<Vec<(&'static str, String)>> {
     let report = json!({
         "analysis": {
             "source":"syn AST: mod declarations, use trees, item definitions and symbol paths",
-            "scope":"all product crates (dim-* and dimcode); cfg branches included",
+            "scope":"all product packages under crates/; cfg branches included",
             "glob":"glob/re-export chains are resolved for referenced names; an unused glob does not create every possible dependency",
             "limitations":["Macros are not expanded; unexpandedMacros names are reported per module", "Method receiver types, local-variable shadowing and trait-associated item inference are not resolved", "Qualified unresolved paths are reported; this graph supplements cargo check and is not complete rustc name resolution"],
             "typesAllowedDependencies":TYPES_VALUE_DEPENDENCIES,
@@ -120,7 +195,7 @@ pub fn generate(workspace: &Path) -> Result<Vec<(&'static str, String)>> {
     Ok(vec![("modules.json", json), ("modules.mmd", mermaid)])
 }
 
-fn analyze(workspace: &Path) -> Result<SourceGraph> {
+pub(crate) fn cargo_metadata(workspace: &Path) -> Result<Value> {
     let output = Command::new("cargo")
         .args([
             "metadata",
@@ -135,22 +210,16 @@ fn analyze(workspace: &Path) -> Result<SourceGraph> {
     if !output.status.success() {
         return Err(String::from_utf8_lossy_owned(output.stderr).into());
     }
-    let metadata: Value = serde_json::from_slice(&output.stdout)?;
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn analyze(workspace: &Path, metadata: &Value) -> Result<SourceGraph> {
     let packages = metadata["packages"]
         .as_array()
         .ok_or("cargo metadata packages missing")?;
-    let tests_dir = workspace.join("tests");
     let products: Vec<_> = packages
         .iter()
-        .filter(|p| {
-            let in_tests = p["manifest_path"]
-                .as_str()
-                .is_some_and(|manifest| Path::new(manifest).starts_with(&tests_dir));
-            !in_tests
-                && p["name"]
-                    .as_str()
-                    .is_some_and(|name| name == "dimcode" || name.starts_with("dim-"))
-        })
+        .filter(|package| is_product_package(workspace, package))
         .collect();
     let mut graph = SourceGraph::default();
     for package in &products {
@@ -223,7 +292,15 @@ fn analyze(workspace: &Path) -> Result<SourceGraph> {
                 .parent()
                 .ok_or("source directory missing")?
                 .to_path_buf();
-            graph.read_module(&root, &root, None, &file, &directory, ast.items, workspace)?;
+            if is_lib {
+                let count = ast.items.iter().filter(|item| {
+                    matches!(item, Item::Mod(m) if !crate::access::is_cfg_test(&m.attrs))
+                }).count();
+                graph.inventory.root_modules.insert(name.to_owned(), count);
+            }
+            graph.read_module(
+                &root, &root, None, &file, &directory, ast.items, workspace, false,
+            )?;
         }
     }
     graph.resolve_symbols()?;
@@ -246,6 +323,7 @@ impl SourceGraph {
         directory: &Path,
         items: Vec<Item>,
         workspace: &Path,
+        test_only: bool,
     ) -> Result<()> {
         if self.modules.contains_key(id) {
             return Err(format!("duplicate module identity {id}").into());
@@ -253,7 +331,10 @@ impl SourceGraph {
         let mut module = Module {
             root: root.to_owned(),
             parent,
-            file: file.trim_prefix(workspace).to_string_lossy().into_owned(),
+            file: file
+                .trim_prefix(workspace)
+                .to_string_lossy()
+                .replace('\\', "/"),
             definitions: BTreeMap::new(),
             imports: vec![],
             paths: BTreeSet::new(),
@@ -263,6 +344,7 @@ impl SourceGraph {
         let mut children = vec![];
         for item in items {
             if let Item::Mod(child) = item {
+                let child_test = test_only || crate::access::is_cfg_test(&child.attrs);
                 let name = child.ident.to_string();
                 let child_id = format!("{id}::{name}");
                 module
@@ -273,35 +355,15 @@ impl SourceGraph {
                     .or_default()
                     .insert(format!("mod {name}"));
                 if let Some((_, items)) = child.content {
-                    children.push((child_id, file.to_owned(), directory.join(&name), items));
+                    children.push((
+                        child_id,
+                        file.to_owned(),
+                        directory.join(&name),
+                        items,
+                        child_test,
+                    ));
                 } else {
-                    let explicit = child.attrs.iter().find_map(|attr| {
-                        if attr.path().is_ident("path")
-                            && let syn::Meta::NameValue(value) = &attr.meta
-                            && let syn::Expr::Lit(value) = &value.value
-                            && let syn::Lit::Str(path) = &value.lit
-                        {
-                            Some(path.value())
-                        } else {
-                            None
-                        }
-                    });
-                    let source = if let Some(path) = explicit {
-                        let candidate = directory.join(&path);
-                        if candidate.exists() {
-                            candidate
-                        } else {
-                            file.parent().unwrap_or(directory).join(path)
-                        }
-                    } else {
-                        let single = directory.join(format!("{name}.rs"));
-                        let nested = directory.join(&name).join("mod.rs");
-                        match (single.exists(),nested.exists()) {
-                            (true,false)=>single,(false,true)=>nested,
-                            (true,true)=>return Err(format!("ambiguous module files for {child_id}").into()),
-                            _=>return Err(format!("cannot locate source for {child_id}; generated/cfg path modules require explicit analysis support").into()),
-                        }
-                    };
+                    let source = resolve_child_module_path(file, directory, &child, &child_id)?;
                     let ast = syn::parse_file(&fs::read_to_string(&source)?)?;
                     let child_directory = if source.file_name().is_some_and(|name| name == "mod.rs")
                     {
@@ -309,13 +371,33 @@ impl SourceGraph {
                     } else {
                         source.with_extension("")
                     };
-                    children.push((child_id, source, child_directory, ast.items));
+                    children.push((child_id, source, child_directory, ast.items, child_test));
                 }
                 continue;
             }
             if let Item::Use(import) = &item {
                 flatten_import(&import.tree, vec![], &mut module.imports);
             } else if let Some(name) = item_name(&item) {
+                if !test_only
+                    && root == "dim_agent_capabilities"
+                    && (name.ends_with("Host") || name.ends_with("Cell"))
+                    && let Item::Struct(item) = &item
+                    && matches!(item.vis, syn::Visibility::Public(_))
+                    && !crate::access::is_cfg_test(&item.attrs)
+                {
+                    let bridge = BridgeItem {
+                        file: module.file.clone(),
+                        module: id.to_owned(),
+                        item: name.clone(),
+                    };
+                    if !self.inventory.capabilities_host_bridges.insert(bridge) {
+                        return Err(format!(
+                            "duplicate capabilities bridge {id}::{name} in {}",
+                            module.file
+                        )
+                        .into());
+                    }
+                }
                 module.definitions.insert(name, Symbol::Item(id.to_owned()));
             }
             let mut visitor = Paths::default();
@@ -325,7 +407,7 @@ impl SourceGraph {
             module.business_document |= visitor.business_document;
         }
         self.modules.insert(id.to_owned(), module);
-        for (child, source, child_directory, items) in children {
+        for (child, source, child_directory, items, child_test) in children {
             self.read_module(
                 &child,
                 root,
@@ -334,6 +416,7 @@ impl SourceGraph {
                 &child_directory,
                 items,
                 workspace,
+                child_test,
             )?;
         }
         Ok(())
@@ -759,16 +842,20 @@ fn escape(label: &str) -> String {
 mod tests {
     use super::*;
 
-    fn temporary_workspace(prefix: &str) -> PathBuf {
-        let workspace = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        fs::create_dir_all(workspace.join("src")).unwrap();
+    fn temporary_workspace(package: &str) -> tempfile::TempDir {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path();
+        fs::create_dir_all(root.join("crates/demo/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = '2'\nmembers = ['crates/demo']\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/demo/Cargo.toml"),
+            format!("[package]\nname = '{package}'\nversion = '0.0.0'\nedition = '2024'\n"),
+        )
+        .unwrap();
         workspace
     }
 
@@ -803,16 +890,8 @@ mod tests {
 
     #[test]
     fn business_boundaries_follow_source_aliases_and_preserve_builtin_contracts() {
-        let workspace = std::env::temp_dir().join(format!(
-            "dim-module-boundaries-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        fs::create_dir_all(workspace.join("src")).unwrap();
-        fs::write(workspace.join("Cargo.toml"), "[package]\nname = \"dim-app-server\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
+        let dir = temporary_workspace("dim-app-server");
+        let workspace = dir.path();
         let definitions = r#"
             mod mcp { pub struct Config; pub mod management { pub struct Request; } }
             mod storage { pub struct Database; }
@@ -858,12 +937,12 @@ mod tests {
             ),
         ] {
             fs::write(
-                workspace.join("src/lib.rs"),
+                workspace.join("crates/demo/src/lib.rs"),
                 format!("{definitions}\n{source}"),
             )
             .unwrap();
-            let checked = check(&workspace);
-            let result = generate(&workspace);
+            let checked = check(workspace);
+            let result = generate(workspace);
             match expected {
                 None => {
                     checked.unwrap();
@@ -875,24 +954,23 @@ mod tests {
                 }
             }
         }
-        fs::remove_dir_all(workspace).unwrap();
     }
 
     #[test]
     fn a_package_binary_resolves_its_library_through_the_crate_name() {
-        let workspace = temporary_workspace("dim-module-bin");
-        fs::write(workspace.join("Cargo.toml"), "[package]\nname = \"dim-agent-demo\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[lib]\npath = \"src/lib.rs\"\n[[bin]]\nname = \"demo\"\npath = \"src/main.rs\"\n[workspace]\n").unwrap();
+        let dir = temporary_workspace("plain-tool");
+        let workspace = dir.path();
         fs::write(
-            workspace.join("src/lib.rs"),
+            workspace.join("crates/demo/src/lib.rs"),
             "pub mod thing { pub struct Value; }\n",
         )
         .unwrap();
         fs::write(
-            workspace.join("src/main.rs"),
-            "use dim_agent_demo::thing::Value;\nfn main() { let _: Option<Value> = None; }\n",
+            workspace.join("crates/demo/src/main.rs"),
+            "use plain_tool::thing::Value;\nfn main() { let _: Option<Value> = None; }\n",
         )
         .unwrap();
-        let output = generate(&workspace).unwrap();
+        let output = generate(workspace).unwrap();
         let json: Value = serde_json::from_str(
             &output
                 .iter()
@@ -906,23 +984,22 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|edge| edge["from"] == "dim_agent_demo::@bin:demo"
-                    && edge["to"] == "dim_agent_demo::thing"),
+                .any(|edge| edge["from"] == "plain_tool::@bin:plain-tool"
+                    && edge["to"] == "plain_tool::thing"),
             "a binary must resolve its library through the crate name"
         );
-        fs::remove_dir_all(workspace).unwrap();
     }
 
     #[test]
     fn cyclic_crate_globs_terminate_without_adding_unused_edges() {
-        let workspace = temporary_workspace("dim-module-glob");
-        fs::write(workspace.join("Cargo.toml"), "[package]\nname = \"dim-agent-demo\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n").unwrap();
+        let dir = temporary_workspace("dim-agent-demo");
+        let workspace = dir.path();
         fs::write(
-            workspace.join("src/lib.rs"),
+            workspace.join("crates/demo/src/lib.rs"),
             "mod a { use crate::b::*; pub struct A; }\nmod b { use crate::a::*; pub struct B; }\nmod c { use crate::a::A; pub fn read(_: A) {} }\n",
         )
         .unwrap();
-        let output = generate(&workspace).unwrap();
+        let output = generate(workspace).unwrap();
         let json: Value = serde_json::from_str(
             &output
                 .iter()
@@ -946,6 +1023,5 @@ mod tests {
             ),
             "an actual use creates the edge"
         );
-        fs::remove_dir_all(workspace).unwrap();
     }
 }
