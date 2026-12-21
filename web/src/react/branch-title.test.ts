@@ -206,6 +206,62 @@ describe("workspace UI", () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("unavailable")
   })
 
+  it("shows active context after the first turn and warns at 90% of the compaction threshold", async () => {
+    let input = 71_999
+    let reads = 0
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      const line = { branchId: params.branchId, through: 0 }
+      const replies: Record<string, unknown> = {
+        "session.attach": { model: { providerId: "p", modelId: "m" } },
+        "session.methods": { methods: ["session.input.pending", "session.question.pending", "session.turn.get", "session.context.usage"].map(name => ({ name })) },
+        "session.branches": { branches: [{ branchId: ROOT_BRANCH_ID, state: "open", head: 0 }], defaultBranchId: ROOT_BRANCH_ID },
+        "session.history": { events: [], through: 0, nextAfter: 0, done: true },
+        "session.input.pending": { ...line, inputs: [], next: null },
+        "session.question.pending": { ...line, batches: [], next: null },
+        "session.turn.get": { ...line, turn: null, output: null },
+        "session.context.usage": { estimatedInputTokens: input, contextWindow: 128_000, thresholdTokens: 80_000, outputTokens: 1024, baselineSource: "estimated" },
+        "ui.extensions.list": { revision: 1, extensions: [], errors: [] },
+        "schedule.list": { jobs: [] },
+      }
+      if (method === "session.context.usage") reads++
+      if (!(method in replies)) throw new Error(`Unexpected RPC: ${method}`)
+      return read ? read(replies[method]) : replies[method]
+    })
+    chat.open("s-1")
+    await waitForState(() => chat.views["s-1"]?.status !== "loading")
+    expect(chat.views["s-1"]?.status).toBe("ready")
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const pane = (active: boolean) => createElement(SessionPane, {
+      id: "s-1", active, readOnly: false, sessionDirectoryError: "", connected: true,
+      openSession() {}, openMember() {}, openBranch() {}, newSession() {}, scheduled() {}, openSettings() {},
+    })
+    const meter = () => container.querySelector<HTMLElement>(".rw-composer-bar .rw-context-meter")
+    const publish = () => act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    await render(pane(true))
+    await publish()
+    expect(meter()).toBeNull()
+    expect(reads).toBe(0)
+    chat.receive({ method: "session.event", sessionId: "s-1", branchId: ROOT_BRANCH_ID,
+      event: { id: "end", sequence: 1, createAt: 1, content: { kind: "turn-end", outcome: "completed" } } })
+    await publish()
+    expect(meter()?.textContent).toContain("71.9K / 128K")
+    expect(meter()?.textContent).not.toContain("near the compaction threshold")
+    input = 71_999.5
+    chat.receive({ method: "session.display", sessionId: "s-1", branchId: ROOT_BRANCH_ID,
+      event: { id: "compact", sequence: 2, createAt: 2, content: { kind: "context-compacted" } } })
+    await publish()
+    expect(meter()?.textContent).toContain("72K / 128K · near the compaction threshold")
+    expect(meter()?.dataset.warning).toBe("true")
+    await render(pane(false))
+    await publish()
+    expect(meter()).toBeNull()
+    input = 800
+    await render(pane(true))
+    await publish()
+    expect(meter()?.textContent).toContain("800 / 128K")
+    expect(meter()?.dataset.warning).toBe("false")
+  })
+
   it("wires the real new-line modal through BranchConversation to session.branch_create with verbatim prompt and optional title", async () => {
     const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
     const openedBranches: string[] = []

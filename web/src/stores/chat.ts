@@ -8,7 +8,7 @@ import { ConnectionLost, RpcError } from "../rpc/client"
 import type { Goal, GoalCall } from "../goal"
 import { readLoops as readLoopsReply, readStartedLoop, type Loop } from "../loop"
 import { readSubmit, readUploadedImage } from "../rpc/read"
-import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEnvironmentsReply, type SessionEvent, type SessionUsageSummary, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
+import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type ContextUsage, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEnvironmentsReply, type SessionEvent, type SessionUsageSummary, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
 import { E2B_CONNECT_TIMEOUT_MS } from "../rpc/environments"
 import { readRevision, readRules } from "../rpc/general-settings"
 import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionEnvironments, readSessionMethods, readSessionUsageTotals, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
@@ -35,6 +35,7 @@ export type BranchView = {
   status: "loading" | "ready" | "failed"
   error: string
   lastTurnEnd: number | undefined
+  contextUsage?: ContextUsage
   earlier: boolean
   loadingEarlier: boolean
   historyError: HistoryReadFailure | undefined
@@ -83,6 +84,7 @@ export type SessionView = {
   /** Opened line transcripts, by branch id. */
   branches: Record<string, BranchView>
   lastTurnEnd: number | undefined
+  contextUsage?: ContextUsage
   earlier: boolean
   loadingEarlier: boolean
   historyError: HistoryReadFailure | undefined
@@ -101,6 +103,7 @@ type WindowFacts = { turnEnded: boolean; active: string | undefined; seen: Reado
 
 type BranchStream = {
   projection: Projection
+  context: { watched: boolean; stale: boolean; pending: boolean; reading?: ContextUsage }
   liveTask: Promise<void> | undefined
   progress: ModelProgress | undefined
   syncing: boolean
@@ -149,7 +152,7 @@ const HISTORY_TIMEOUT_MS = 60_000
 const PUBLISH_INTERVAL_MS = 16
 
 function stream(): BranchStream {
-  return { projection: new Projection(), opened: false, before: undefined, through: 0, loadingEarlier: false, historyError: undefined, liveTask: undefined, progress: undefined, syncing: false, done: false, error: "", queued: [] }
+  return { projection: new Projection(), context: { watched: false, stale: false, pending: false }, opened: false, before: undefined, through: 0, loadingEarlier: false, historyError: undefined, liveTask: undefined, progress: undefined, syncing: false, done: false, error: "", queued: [] }
 }
 
 function idleState(): { running: boolean; stopping: boolean } {
@@ -537,9 +540,10 @@ export const useChatStore = defineStore("chat", () => {
         if (notification.branchId === view.defaultBranchId) {
           if (view.running && !notification.running) refreshDirectorySoon()
         }
+        const branch = ensureBranch(channel, notification.branchId)
+        if (!notification.running && stateOf(channel, notification.branchId).running) branch.context.stale = true
         channel.states.set(notification.branchId, { running: notification.running, stopping: notification.stopping })
         channel.lines.setRunning(notification.branchId, notification.running)
-        ensureBranch(channel, notification.branchId)
         const running = anyRunning(channel)
         view.running = stateOf(channel, view.defaultBranchId).running
         view.stopping = stateOf(channel, view.defaultBranchId).stopping
@@ -596,6 +600,11 @@ export const useChatStore = defineStore("chat", () => {
     }
     if (!stream.projection.apply(event)) return
     const applied = event.content
+    if (applied.kind === "turn-end" || applied.kind === "model-end") stream.context.stale = true
+    if (applied.kind === "context-configured" || applied.kind === "context-compacted") {
+      stream.context.stale = true
+      stream.context.reading = undefined
+    }
     if (applied.kind === "turn-end" || ((applied.kind === "model-end" || applied.kind === "tool-use-start" || applied.kind === "tool-use") && applied.requestId === stream.progress?.requestId)) stream.progress = undefined
     if (event.content.kind === "branch-create") ensureBranch(channel, event.content.branchId)
     if (branchId === channel.view.defaultBranchId && event.content.kind === "permission-changed") {
@@ -930,6 +939,8 @@ export const useChatStore = defineStore("chat", () => {
         applyLineEvents(channel, branchId, loaded.events)
         loaded.projection.cursor = through
         branch.projection = loaded.projection
+        branch.context.stale = true
+        branch.context.reading = undefined
         branch.before = loaded.window.before
         branch.through = through
         branch.loadingEarlier = false
@@ -1061,6 +1072,7 @@ export const useChatStore = defineStore("chat", () => {
     const centre = stateOf(channel, view.defaultBranchId)
     view.rows = channel.main.projection.rows.slice()
     view.lastTurnEnd = channel.main.projection.lastTurnEnd
+    view.contextUsage = contextReading(channel, view.defaultBranchId, channel.main)
     view.earlier = channel.main.before !== undefined
     view.loadingEarlier = channel.main.loadingEarlier
     view.historyError = channel.main.historyError
@@ -1089,6 +1101,7 @@ export const useChatStore = defineStore("chat", () => {
         error: branch.error,
         retry: branch.progress?.retry,
         lastTurnEnd: branch.projection.lastTurnEnd,
+        contextUsage: contextReading(channel, id, branch),
         earlier: branch.before !== undefined, loadingEarlier: branch.loadingEarlier, historyError: branch.historyError,
       }
     }
@@ -1420,6 +1433,37 @@ function uploadReason(body: string): string {
     return client().call("session.context.usage", { sessionId, branchId }, readContextUsage)
   }
 
+  function watchUsage(sessionId: string, branchId: string) {
+    const channel = channels.get(sessionId)
+    if (channel === undefined) return
+    const { context } = ensureBranch(channel, branchId)
+    context.watched = true
+    context.stale = true
+    changed(channel)
+    return () => {
+      context.watched = false
+      context.reading = undefined
+      if (channels.get(sessionId) === channel) changed(channel)
+    }
+  }
+
+  function contextReading(channel: Channel, branchId: string, branch: BranchStream): ContextUsage | undefined {
+    const { context, projection } = branch
+    if (!context.watched || channel.view.status !== "ready" || !branch.done) return
+    if (context.stale && !context.pending) {
+      context.stale = false
+      if (projection.lastTurnEnd === undefined && branch.before === undefined && !projection.rows.some(row => row.kind === "assistant" || row.kind === "tool")) return
+      context.pending = true
+      void usage(channel.view.sessionId, branchId).catch(() => undefined).then(reading => {
+        context.pending = false
+        if (!context.watched || channels.get(channel.view.sessionId) !== channel) return
+        if (!context.stale) context.reading = reading
+        changed(channel)
+      })
+    }
+    return context.reading
+  }
+
   /** Reads cumulative session token usage across conversation, compaction, and auto-review. */
   async function usageTotals(sessionId: string): Promise<SessionUsageSummary | undefined> {
     const view = views[sessionId]
@@ -1637,6 +1681,8 @@ function uploadReason(body: string): string {
     // arrived meanwhile is newer (design §14).
     if (channels.get(sessionId) !== channel || branch.projection.model !== before) return
     branch.projection.model = result.model
+    branch.context.stale = true
+    branch.context.reading = undefined
     publish(channel)
   }
 
@@ -1700,5 +1746,5 @@ function uploadReason(body: string): string {
     return state
   }
 
-  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, allowForWorkspace, answerQuestion, compact, usage, usageTotals, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel, refreshEnvironments, setDefaultEnvironment, attachEnvironment, connectAndAttachE2b, detachEnvironment }
+  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, allowForWorkspace, answerQuestion, compact, usage, watchUsage, usageTotals, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel, refreshEnvironments, setDefaultEnvironment, attachEnvironment, connectAndAttachE2b, detachEnvironment }
 })

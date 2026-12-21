@@ -543,6 +543,67 @@ for (const display of [true, false]) test(`conversation windows negotiate ${disp
   assert.equal(chat.views.session.status, "ready")
 })
 
+test("context readings follow the watched line and discard results overtaken by compaction or a move", async t => {
+  const requests = []
+  const reading = estimatedInputTokens => ({ contextWindow: 1000, thresholdTokens: 800, outputTokens: 10, baselineSource: "estimated", estimatedInputTokens })
+  const chat = session(t, () => page([event(1, { kind: "turn-end", outcome: "completed" })], 1), {
+    "session.context.usage": params => {
+      const reply = deferred()
+      requests.push({ ...reply, ...params })
+      return reply.promise
+    },
+    "session.branch_set_default": params => params.branchId,
+  })
+  const view = chat.views.session
+  await until(() => view.status === "ready")
+  const stop = chat.watchUsage("session", "main")
+  await until(() => requests.length === 1)
+  receive(chat, "main", event(2, { kind: "model-end", requestId: "r" }))
+  receive(chat, "main", event(3, { kind: "turn-end", outcome: "completed" }))
+  receive(chat, "main", event(4, { kind: "context-compacted" }))
+  await until(() => view.lastTurnEnd === 3)
+  assert.equal(requests.length, 1)
+  requests[0].resolve(reading(900))
+  await until(() => requests.length === 2)
+  assert.equal(view.contextUsage, undefined)
+  requests[1].resolve(reading(100))
+  await until(() => view.contextUsage !== undefined)
+  assert.deepEqual(view.contextUsage, reading(100))
+  receive(chat, "main", event(5, { kind: "model-end", requestId: "next" }))
+  await until(() => requests.length === 3)
+  requests[2].reject(new RpcError(-32000, "unavailable", "context_usage_unavailable"))
+  await until(() => view.contextUsage === undefined)
+  assert.equal(view.contextUsage, undefined)
+  receive(chat, "main", input(6, "next"))
+  await until(() => view.rows.some(row => row.text === "next"))
+  assert.equal(requests.length, 3)
+  receive(chat, "main", event(7, { kind: "turn-end", outcome: "completed" }))
+  await until(() => requests.length === 4)
+  await chat.setDefaultBranch("session", "worker")
+  stop()
+  const stopWorker = chat.watchUsage("session", "worker")
+  await until(() => requests.length === 5)
+  assert.equal(requests[4].branchId, "worker")
+  requests[4].resolve(reading(222))
+  requests[3].resolve(reading(888))
+  await until(() => view.contextUsage !== undefined)
+  assert.deepEqual(view.contextUsage, reading(222))
+  assert.equal(view.branches.main.contextUsage, undefined)
+  stopWorker()
+  await chat.resync()
+  const stopAgain = chat.watchUsage("session", "main")
+  await until(() => requests.length === 6)
+  assert.equal(requests[5].branchId, "main")
+  await chat.resync()
+  requests[5].resolve(reading(999))
+  await until(() => requests.length === 7)
+  assert.equal(view.contextUsage, undefined)
+  requests[6].resolve(reading(333))
+  await until(() => view.contextUsage !== undefined)
+  assert.deepEqual(view.contextUsage, reading(333))
+  stopAgain()
+})
+
 test("a failed backward window remains retryable and never applies half a window", async t => {
   let calls = 0
   let fail = true

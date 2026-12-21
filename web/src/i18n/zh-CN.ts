@@ -113,6 +113,8 @@ const zhCN: Messages = {
   "queue.remove": "移除",
   "queue.steer": "插话",
   "queue.title": "排队中的消息",
+  "composer.contextUsage": "上下文：{input} / {window} tokens",
+  "composer.nearCompaction": "接近压缩阈值",
   "command.usage": "上下文：{input} / {window} tokens（{percent}%），{basis} · 输出最多 {output} · 在 {threshold} 时压缩",
   "command.usageTotal": "会话累计：{total} tokens（输入 {input} · 输出 {output}）",
   "command.usageBreakdownConversation": "对话 {tokens}",

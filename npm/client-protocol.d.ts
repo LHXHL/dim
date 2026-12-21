@@ -267,6 +267,7 @@ export type EventContent =
   | { kind: "tool-result"; requestId: string; results: Array<{ callId: string; result: ToolResult }> }
   | { kind: "model-end"; requestId: string; error?: string; presentation?: ProviderPresentation; failure?: ModelFailure; cancelled?: string }
   | { kind: "context-configured"; model: ModelId; tools?: ConfiguredTool[] }
+  | { kind: "context-compacted" }
   | { kind: "approval-review"; callId?: string; toolName: string; outcome: ApprovalReviewOutcome; reason: string }
   | { kind: "other" }
 
