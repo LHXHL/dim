@@ -221,6 +221,7 @@ impl ProviderService {
                 ModelProtocol::Gemini => "google",
                 ModelProtocol::Xai | ModelProtocol::XaiResponses => "xai",
                 ModelProtocol::Bedrock => "amazon-bedrock",
+                ModelProtocol::Jev => "jev",
             };
             let projection = ProviderProjection {
                 provider_id: provider_id.into(),

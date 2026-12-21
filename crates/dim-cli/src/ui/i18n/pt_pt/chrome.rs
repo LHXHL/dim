@@ -1174,6 +1174,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "Sem sandbox",
         "Read only" => "Apenas leitura",
         "Workspace write" => "Escrita no espaço de trabalho",
+        "Auto review" => "Revisão automática",
+        "Auto-review model" => "Modelo de revisão automática",
+        "Choose the model used for Auto review." => {
+            "Escolha o modelo utilizado para a revisão automática."
+        }
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "Pedidos seguros são revistos automaticamente; ações de risco seguem para si com um resumo."
+        }
+        "Loading auto-review settings…" => "A carregar definições de revisão automática…",
+        "Follow session model" => "Seguir modelo da sessão",
+        "Fast approval" => "Aprovação rápida",
+        "Optional decision model for faster approval checks." => {
+            "Modelo de decisão opcional para verificações de aprovação mais rápidas."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "Recorre à aprovação manual em caso de erro ou tempo excedido."
+        }
+        "auto-approved" => "aprovado automaticamente",
+        "auto-denied" => "recusado automaticamente",
         "Agent" => "Agente",
         "agent" => "agente",
         "command" => "comando",

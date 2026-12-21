@@ -67,6 +67,13 @@ pub struct ViewRow {
     pub compaction: Option<CompactionView>,
     pub failure: Option<FailureDetail>,
     pub reportable: bool,
+    pub review: Option<ToolReviewBadge>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolReviewBadge {
+    AutoApproved,
+    AutoDenied,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

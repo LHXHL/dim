@@ -122,7 +122,18 @@ pub enum EventContent {
     CompactionStart(ContextCompactionStartData),
     Compaction(ContextCompactionData),
     CompactionSummary(CompactionSummary),
+    AutoReviewDecision(AutoReviewDecision),
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoReviewDecision {
+    #[serde(default)]
+    pub call_id: Option<String>,
+    pub tool_name: String,
+    pub outcome: String,
+    pub reason: String,
 }
 
 impl<'de> Deserialize<'de> for Event {
@@ -253,6 +264,9 @@ impl<'de> Deserialize<'de> for Event {
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
             ("context", "compaction") => EventContent::Compaction(
+                serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
+            ),
+            ("auto-review", "decision") => EventContent::AutoReviewDecision(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
             _ => EventContent::Other,

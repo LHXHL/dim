@@ -1028,6 +1028,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "无沙箱",
         "Read only" => "只读",
         "Workspace write" => "工作区写入",
+        "Auto review" => "智能审批",
+        "Auto-review model" => "自动审批模型",
+        "Choose the model used for Auto review." => "选择用于智能审批的模型。",
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "安全请求会自动审批；有风险的操作会附带说明交由你确认。"
+        }
+        "Loading auto-review settings…" => "正在读取智能审批设置…",
+        "Follow session model" => "跟随当前会话模型",
+        "Fast approval" => "加速审批",
+        "Optional decision model for faster approval checks." => {
+            "可选的决策模型，用于加快审批判断。"
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "自动审批模型出错或超时时会回退为人工审批。"
+        }
+        "auto-approved" => "自动放行",
+        "auto-denied" => "自动拒绝",
         "Agent" => "智能体",
         "agent" => "智能体",
         "command" => "命令",

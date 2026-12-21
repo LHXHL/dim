@@ -28,6 +28,34 @@ pub enum ModelProtocol {
     Gemini,
     #[serde(rename = "bedrock")]
     Bedrock,
+    #[serde(rename = "jev")]
+    Jev,
+}
+
+impl ModelProtocol {
+    pub fn supports_decision_model(self, preset: Option<&str>) -> bool {
+        match self {
+            Self::Jev
+            | Self::OpenaiChat
+            | Self::OpenaiResponses
+            | Self::Anthropic
+            | Self::Gemini => true,
+            Self::OpenaiCompatible => matches!(
+                preset,
+                Some(
+                    "ollama"
+                        | "llamacpp"
+                        | "localai"
+                        | "laya"
+                        | "vllm"
+                        | "sglang"
+                        | "cloudflare"
+                        | "cloudflare_workers_ai"
+                )
+            ),
+            Self::Xai | Self::XaiResponses | Self::Bedrock => false,
+        }
+    }
 }
 
 pub const DEEPSEEK_RESPONSES_ENDPOINT: &str = "https://api.deepseek.com/responses";
@@ -103,6 +131,8 @@ pub struct ModelCapabilities {
     pub reasoning: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_web_search: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision: bool,
     pub context_window: u64,
     pub max_output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +151,7 @@ impl ModelCapabilities {
             audio: false,
             reasoning: false,
             provider_web_search: false,
+            decision: false,
             context_window,
             max_output_tokens,
             provider_state: None,
@@ -142,6 +173,8 @@ pub struct CatalogCapabilities {
     pub reasoning: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub provider_web_search: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +195,7 @@ impl Default for CatalogCapabilities {
             audio: false,
             reasoning: false,
             provider_web_search: false,
+            decision: false,
             context_window: None,
             max_output_tokens: None,
             provider_state: None,
@@ -200,6 +234,7 @@ impl CatalogCapabilities {
             audio: self.audio,
             reasoning: self.reasoning,
             provider_web_search: self.provider_web_search,
+            decision: self.decision,
             context_window: self.context_window?,
             max_output_tokens: self.max_output_tokens?,
             provider_state: self.provider_state.clone(),
@@ -1280,4 +1315,194 @@ pub struct CompactionDetail {
     #[serde(with = "crate::safe_integer")]
     pub sequence: u64,
     pub data: ContextCompactionData,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UsageTotals {
+    #[serde(with = "crate::safe_integer")]
+    pub calls: u64,
+    #[serde(with = "crate::finite_number")]
+    pub prompt_tokens: f64,
+    #[serde(with = "crate::finite_number")]
+    pub completion_tokens: f64,
+    #[serde(with = "crate::finite_number")]
+    pub total_tokens: f64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null",
+        serialize_with = "crate::finite_number::serialize_optional"
+    )]
+    pub cache_read_tokens: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null",
+        serialize_with = "crate::finite_number::serialize_optional"
+    )]
+    pub cache_write_tokens: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null",
+        serialize_with = "crate::finite_number::serialize_optional"
+    )]
+    pub cost: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub currency: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+enum CostAccumulation {
+    #[default]
+    Empty,
+    Single {
+        amount: f64,
+        currency: Option<String>,
+    },
+    Mixed,
+}
+
+impl CostAccumulation {
+    fn add(&mut self, amount: f64, currency: Option<&str>) {
+        if !amount.is_finite() {
+            return;
+        }
+        match self {
+            Self::Empty => {
+                *self = Self::Single {
+                    amount,
+                    currency: currency.map(str::to_owned),
+                };
+            }
+            Self::Single {
+                amount: existing,
+                currency: existing_currency,
+            } if existing_currency.as_deref() == currency => {
+                *existing += amount;
+            }
+            Self::Single { .. } | Self::Mixed => {
+                *self = Self::Mixed;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        match other {
+            Self::Empty => {}
+            Self::Single { amount, currency } => self.add(*amount, currency.as_deref()),
+            Self::Mixed => *self = Self::Mixed,
+        }
+    }
+
+    fn finish(&self) -> (Option<f64>, Option<String>) {
+        match self {
+            Self::Single { amount, currency } => (Some(*amount), currency.clone()),
+            Self::Empty | Self::Mixed => (None, None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageAccumulator {
+    calls: u64,
+    prompt_tokens: f64,
+    completion_tokens: f64,
+    total_tokens: f64,
+    cache_read_tokens: Option<f64>,
+    cache_write_tokens: Option<f64>,
+    reasoning_tokens: Option<f64>,
+    cost: CostAccumulation,
+}
+
+impl UsageAccumulator {
+    pub fn add(&mut self, usage: &Usage) {
+        self.calls = self.calls.saturating_add(1);
+        if usage.prompt_tokens.is_finite() {
+            self.prompt_tokens += usage.prompt_tokens;
+        }
+        if usage.completion_tokens.is_finite() {
+            self.completion_tokens += usage.completion_tokens;
+        }
+        if usage.total_tokens.is_finite() {
+            self.total_tokens += usage.total_tokens;
+        }
+        if let Some(value) = usage.cache_read_tokens.filter(|value| value.is_finite()) {
+            *self.cache_read_tokens.get_or_insert(0.0) += value;
+        }
+        if let Some(value) = usage.cache_write_tokens.filter(|value| value.is_finite()) {
+            *self.cache_write_tokens.get_or_insert(0.0) += value;
+        }
+        if let Some(value) = usage.reasoning_tokens.filter(|value| value.is_finite()) {
+            *self.reasoning_tokens.get_or_insert(0.0) += value;
+        }
+        if let Some(cost) = usage.cost {
+            self.cost.add(cost, usage.currency.as_deref());
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if other.calls == 0 {
+            return;
+        }
+        self.calls = self.calls.saturating_add(other.calls);
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.total_tokens += other.total_tokens;
+        if let Some(value) = other.cache_read_tokens {
+            *self.cache_read_tokens.get_or_insert(0.0) += value;
+        }
+        if let Some(value) = other.cache_write_tokens {
+            *self.cache_write_tokens.get_or_insert(0.0) += value;
+        }
+        if let Some(value) = other.reasoning_tokens {
+            *self.reasoning_tokens.get_or_insert(0.0) += value;
+        }
+        self.cost.merge(&other.cost);
+    }
+
+    pub fn totals(&self) -> UsageTotals {
+        let (cost, currency) = self.cost.finish();
+        UsageTotals {
+            calls: self.calls,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            total_tokens: self.total_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            cost,
+            currency,
+        }
+    }
+
+    pub fn to_usage(&self) -> Option<Usage> {
+        if self.calls == 0 {
+            return None;
+        }
+        let (cost, currency) = self.cost.finish();
+        Some(Usage {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            total_tokens: self.total_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            cost,
+            currency,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionUsageSummary {
+    pub total: UsageTotals,
+    pub conversation: UsageTotals,
+    pub compaction: UsageTotals,
+    pub approval_review: UsageTotals,
 }

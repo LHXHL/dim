@@ -134,6 +134,7 @@ const V3_EVENT_KINDS: &[&str] = &[
     "context/compact",
     "context/compaction-start",
     "context/compaction",
+    "auto-review/decision",
     "branch/end",
     "branch/ended",
     "branch/default",

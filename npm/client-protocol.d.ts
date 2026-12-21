@@ -155,7 +155,7 @@ export type SubmitMode = "queue" | "steer"
 export type FileCandidate = { relativePath: string; absolutePath: string; dir: boolean }
 
 /** The session permission presets, named as the server's `PermissionPreset` serializes them. */
-export type PermissionPreset = "read-only" | "workspace-write" | "full-access"
+export type PermissionPreset = "read-only" | "workspace-write" | "auto-review" | "full-access"
 
 /** The preset and explicit tool exceptions of `main`. */
 export type PermissionPolicy = {
@@ -220,6 +220,26 @@ export type ApprovalToolMeta = { name: string; risk?: PermissionRisk; mcp?: McpT
 /** One tool declaration in `context/configured`'s lightweight projection. */
 export type ConfiguredTool = { name: string; source: string; mcp?: McpToolIdentity }
 
+export type ApprovalReviewOutcome = "allow" | "deny" | "require_user_approval" | "fallback"
+
+export type UsageTotals = {
+  calls: number
+  promptTokens: number
+  completionTokens: number
+  totalTokens: number
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  cost?: number
+  currency?: string
+}
+
+export type SessionUsageSummary = {
+  total: UsageTotals
+  conversation: UsageTotals
+  compaction: UsageTotals
+  approvalReview: UsageTotals
+}
+
 export type EventContent =
   | { kind: "delegation-changed"; delivered: boolean }
   | { kind: "input"; text?: string; user?: UserInput; mode?: SubmitMode | "append"; content: OperatorBlock[]; skills?: string[]; hooks?: number; blocks: RawBlock[] }
@@ -247,6 +267,7 @@ export type EventContent =
   | { kind: "tool-result"; requestId: string; results: Array<{ callId: string; result: ToolResult }> }
   | { kind: "model-end"; requestId: string; error?: string; presentation?: ProviderPresentation; failure?: ModelFailure; cancelled?: string }
   | { kind: "context-configured"; model: ModelId; tools?: ConfiguredTool[] }
+  | { kind: "approval-review"; callId?: string; toolName: string; outcome: ApprovalReviewOutcome; reason: string }
   | { kind: "other" }
 
 /** A provider's own wording for a failure; it wins over the kind's line. */

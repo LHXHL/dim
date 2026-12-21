@@ -805,7 +805,13 @@ function Execution({ item, sessionId, expanded, toggle }: {
               ? <code className="rw-activity-label rw-tool-target" data-shimmer={step.pending || undefined} title={target}>{target}</code>
               : <span className="rw-activity-label rw-tool-target" data-shimmer={step.pending || undefined} title={delegation ? `${verb} ${target}` : target}>{target}</span>)}
             {range && <small>{range}</small>}
-            {step.pending ? <small>Running</small> : step.result?.isError && <small className="rw-error">Failed</small>}
+            {step.pending
+              ? <small>Running</small>
+              : <>
+                {step.reviewOutcome === "allow" && <small className="rw-muted">{translate("approval.autoApproved")}</small>}
+                {step.reviewOutcome === "deny" && <small className="rw-muted">{translate("approval.autoDenied")}</small>}
+                {step.result?.isError && <small className="rw-error">Failed</small>}
+              </>}
             <ChevronRight className="rw-disclosure-chevron" size={13} aria-hidden="true" />
           </Disclosure.Trigger>
           <Disclosure.Content>{expanded.has(step.key) && <div className="rw-tool-output">

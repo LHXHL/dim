@@ -395,7 +395,21 @@ impl Permission {
             let final_decision = match (deny, ask) {
                 (Some(reason), _) => Decision::Deny { reason },
                 (None, Some(reason)) => Decision::Ask { reason },
-                (None, None) if allow && !human_required => Decision::Allow,
+                (None, None) if allow && !human_required => {
+                    match self
+                        .judge_call_with_grant(
+                            &request.call,
+                            request.risk.as_deref(),
+                            &effective,
+                            pinned,
+                        )
+                        .await?
+                        .0
+                    {
+                        Decision::Deny { reason } => Decision::Deny { reason },
+                        _ => Decision::Allow,
+                    }
+                }
                 (None, None) => decision,
             };
             if matches!(final_decision, Decision::Ask { .. })
@@ -1512,8 +1526,11 @@ fn decide(
                 _ => false,
             },
         ),
-        PermissionPreset::WorkspaceWrite => (
-            "workspace-write",
+        PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview => (
+            match policy.preset {
+                PermissionPreset::AutoReview => "auto-review",
+                _ => "workspace-write",
+            },
             match risk {
                 PermissionRisk::ReadFilesystem
                 | PermissionRisk::WriteFilesystem

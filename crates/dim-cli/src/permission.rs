@@ -9,9 +9,10 @@ use dim_agent_types::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-pub const PRESETS: [PermissionPreset; 3] = [
+pub const PRESETS: [PermissionPreset; 4] = [
     PermissionPreset::ReadOnly,
     PermissionPreset::WorkspaceWrite,
+    PermissionPreset::AutoReview,
     PermissionPreset::FullAccess,
 ];
 pub const PRESET_METHODS: [&str; 2] = ["session.permission.get", "session.permission.update"];
@@ -29,7 +30,8 @@ impl PresetSelection {
             Self::Preset(preset) => preset,
             Self::Next => match current {
                 PermissionPreset::ReadOnly => PermissionPreset::WorkspaceWrite,
-                PermissionPreset::WorkspaceWrite => PermissionPreset::FullAccess,
+                PermissionPreset::WorkspaceWrite => PermissionPreset::AutoReview,
+                PermissionPreset::AutoReview => PermissionPreset::FullAccess,
                 PermissionPreset::FullAccess => PermissionPreset::ReadOnly,
             },
         }
@@ -78,7 +80,8 @@ pub fn parse_preset(value: &str) -> Result<PermissionPreset> {
         .into_iter()
         .find(|preset| name(*preset) == value)
         .ok_or_else(|| {
-            "Unknown permission preset; use read-only, workspace-write or full-access".into()
+            "Unknown permission preset; use read-only, workspace-write, auto-review or full-access"
+                .into()
         })
 }
 
@@ -86,6 +89,7 @@ pub fn name(preset: PermissionPreset) -> &'static str {
     match preset {
         PermissionPreset::ReadOnly => "read-only",
         PermissionPreset::WorkspaceWrite => "workspace-write",
+        PermissionPreset::AutoReview => "auto-review",
         PermissionPreset::FullAccess => "full-access",
     }
 }

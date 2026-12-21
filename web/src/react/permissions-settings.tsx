@@ -1,17 +1,23 @@
 import { FieldSelect } from "./field-select"
+import { ModelPicker } from "./composer-controls"
 import { useConfirmation } from "./confirmation"
 import { Button, Input, Label } from "@heroui/react"
 import { Plus, Trash2 } from "lucide-react"
 import { useEffect, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import {
-  buildIsolationDocument, readExecutionSettings, readRevision, readRules, readSandboxBackend, readWorkspaceGrants,
-  type CommandRule, type ExecutionSettings, type RulesView, type SandboxBackend, type WorkspaceGrant,
+  buildIsolationDocument, readApprovalReviewSettings, readExecutionSettings, readRevision, readRules, readSandboxBackend, readWorkspaceGrants,
+  type ApprovalReviewSettings, type CommandRule, type ExecutionSettings, type RulesView, type SandboxBackend, type WorkspaceGrant,
 } from "../rpc/general-settings"
-import { readAck } from "../rpc/read"
+import type { ModelId } from "../rpc/protocol"
+import { readAck, readModelPage } from "../rpc/read"
 import { connection, errorMessage, readPhase, useDirtyGuard, useStoreValue } from "./stores"
 
 type Isolation = Pick<ExecutionSettings, "sandbox" | "network">
+
+function sameModel(a: ModelId | undefined, b: ModelId | undefined) {
+  return a?.providerId === b?.providerId && a?.modelId === b?.modelId
+}
 
 function sameRule(a: CommandRule, b: CommandRule) {
   return a.command === b.command && a.match === b.match && a.decision === b.decision
@@ -29,6 +35,12 @@ export function PermissionsSettings({ text, onDirty }: {
   const [backend, setBackend] = useState<SandboxBackend>()
   const [workspaceGrants, setWorkspaceGrants] = useState<WorkspaceGrant[]>()
   const [grantsError, setGrantsError] = useState("")
+  const [reviewSettings, setReviewSettings] = useState<ApprovalReviewSettings>()
+  const [reviewModel, setReviewModel] = useState<ModelId | undefined>()
+  const [decisionModel, setDecisionModel] = useState<ModelId | undefined>()
+  const [hasDecisionModels, setHasDecisionModels] = useState(false)
+  const [reviewError, setReviewError] = useState("")
+  const [reviewConflict, setReviewConflict] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [isolationError, setIsolationError] = useState("")
@@ -43,7 +55,8 @@ export function PermissionsSettings({ text, onDirty }: {
   const rulesDirty = rulesView !== undefined && (rules.length !== rulesView.commandRules.length
     || rules.some((rule, index) => !sameRule(rule, rulesView.commandRules[index]!)))
   const isolationDirty = execution !== undefined && (isolation.sandbox !== execution.sandbox || isolation.network !== execution.network)
-  const dirty = rulesDirty || isolationDirty
+  const reviewDirty = reviewSettings !== undefined && (!sameModel(reviewModel, reviewSettings.model) || !sameModel(decisionModel, reviewSettings.decisionModel))
+  const dirty = rulesDirty || isolationDirty || reviewDirty
 
   useDirtyGuard(dirty, onDirty)
   const [confirm, dialog] = useConfirmation()
@@ -55,8 +68,9 @@ export function PermissionsSettings({ text, onDirty }: {
     setError("")
     setIsolationError("")
     setGrantsError("")
+    setReviewError("")
     setStatus("")
-    const [rulesResult, executionResult, backendResult, grantsResult] = await Promise.allSettled([
+    const [rulesResult, executionResult, backendResult, grantsResult, reviewResult, decisionModelsResult] = await Promise.allSettled([
       connection.supports("permission.rules") ? connection.client.call("permission.rules", {}, readRules)
         : Promise.reject(new Error(text("Command rules are unavailable on this server.", "当前服务器不支持命令规则。"))),
       connection.supports("settings.read") ? connection.client.call("settings.read", { source: "execution", scope: "user" }, readExecutionSettings)
@@ -64,6 +78,10 @@ export function PermissionsSettings({ text, onDirty }: {
       connection.supports("host.execution.backend") ? connection.client.call("host.execution.backend", {}, readSandboxBackend)
         : Promise.reject(new Error(text("Sandbox status is unavailable on this server.", "当前服务器不支持查询沙盒状态。"))),
       connection.supports("workspace.grants.list") ? connection.client.call("workspace.grants.list", {}, readWorkspaceGrants)
+        : Promise.resolve(undefined),
+      connection.supports("settings.read") ? connection.client.call("settings.read", { source: "approval-review", scope: "user" }, readApprovalReviewSettings)
+        : Promise.resolve(undefined),
+      connection.supports("provider.models.query") ? connection.client.call("provider.models.query", { decisionOnly: true, limit: 1 }, readModelPage)
         : Promise.resolve(undefined),
     ])
     if (rulesResult.status === "fulfilled") {
@@ -84,6 +102,19 @@ export function PermissionsSettings({ text, onDirty }: {
       setWorkspaceGrants(grantsResult.value)
     } else {
       setGrantsError(errorMessage(grantsResult.reason))
+    }
+    if (reviewResult.status === "fulfilled" && reviewResult.value !== undefined) {
+      setReviewSettings(reviewResult.value)
+      setReviewModel(reviewResult.value.model)
+      setDecisionModel(reviewResult.value.decisionModel)
+      setReviewConflict(false)
+    } else if (reviewResult.status === "rejected") {
+      setReviewError(errorMessage(reviewResult.reason))
+    }
+    if (decisionModelsResult.status === "fulfilled" && decisionModelsResult.value !== undefined) {
+      setHasDecisionModels(decisionModelsResult.value.models.some((row) => !row.disabled))
+    } else {
+      setHasDecisionModels(false)
     }
     const isolationFailure = executionResult.status === "rejected" ? executionResult : backendResult
     if (isolationFailure.status === "rejected") {
@@ -158,6 +189,34 @@ export function PermissionsSettings({ text, onDirty }: {
     }
   }
 
+  async function saveReviewSettings(reset = false) {
+    if (!reviewSettings || disabled || reviewConflict || !canSetIsolation || (!reset && !reviewDirty)) return
+    setBusy(true)
+    setReviewError("")
+    setStatus("")
+    const nextModel = reset ? undefined : reviewModel
+    const nextDecision = reset ? undefined : decisionModel
+    const document: Record<string, unknown> = {}
+    if (nextModel !== undefined) document.model = nextModel
+    if (nextDecision !== undefined) document.decisionModel = nextDecision
+    try {
+      const next = await connection.client.call("settings.update", {
+        source: "approval-review", scope: "user", expectedRevision: reviewSettings.revision, document,
+      }, readApprovalReviewSettings)
+      setReviewSettings(next)
+      setReviewModel(next.model)
+      setDecisionModel(next.decisionModel)
+      setStatus(text("Auto-review settings saved.", "自动审批设置已保存。"))
+    } catch (cause) {
+      const conflict = cause instanceof RpcError && cause.appError === "settings_conflict"
+      setReviewConflict(conflict)
+      setReviewError(conflict ? text("Auto-review settings changed. Reload before saving again. Your draft is still here.", "自动审批设置已变更。请重新加载后再保存，当前草稿已保留。")
+        : errorMessage(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function removeGrant(grant: WorkspaceGrant) {
     if (disabled || !canRemoveGrants) return
     setBusy(true)
@@ -218,6 +277,51 @@ export function PermissionsSettings({ text, onDirty }: {
           onPress={() => void saveIsolation(true)}>{text("Reset to default", "恢复默认")}</Button>
         <Button type="submit" size="sm" isDisabled={disabled || isolationConflict || !isolationDirty || !canSetIsolation}>
           {text("Save isolation settings", "保存隔离设置")}
+        </Button>
+      </div>
+    </form>}
+    {reviewError && <p className="rw-error" role="alert">{reviewError}</p>}
+    {reviewSettings && <form className="rw-settings-card" onSubmit={(event) => { event.preventDefault(); void saveReviewSettings() }}>
+      <h2>{text("Auto review", "智能审批")}</h2>
+      <p>{text(
+        "Choose the model used when permission mode is set to Auto review. Falls back to manual approval on error or timeout.",
+        "选择智能审批模式下使用的模型。模型出错或超时时会直接回退为人工审批。",
+      )}</p>
+      <div className="rw-select-field">
+        <span>{text("Auto-review model", "自动审批模型")}</span>
+        <ModelPicker
+          model={reviewModel}
+          disabled={disabled || !canSetIsolation}
+          label={text("Auto-review model", "自动审批模型")}
+          placeholder={text("Follow session model", "跟随当前会话模型")}
+          follow={() => { setReviewModel(undefined); setStatus("") }}
+          followLabel={text("Follow session model", "跟随当前会话模型")}
+          choose={(model) => { setReviewModel(model); setStatus("") }}
+        />
+      </div>
+      {(hasDecisionModels || decisionModel !== undefined) && <div className="rw-select-field">
+        <span>{text("Fast approval", "加速审批")}</span>
+        <small className="rw-muted">{text(
+          "Optional decision model to speed up approval checks before invoking the review model.",
+          "可选的决策模型，用于在调用审批模型前加速判断。",
+        )}</small>
+        <ModelPicker
+          model={decisionModel}
+          disabled={disabled || !canSetIsolation}
+          decisionOnly
+          label={text("Fast approval", "加速审批")}
+          placeholder={text("Off", "关闭")}
+          follow={() => { setDecisionModel(undefined); setStatus("") }}
+          followLabel={text("Off", "关闭")}
+          choose={(model) => { setDecisionModel(model); setStatus("") }}
+        />
+      </div>}
+      <div className="rw-setting-options">
+        <Button type="button" size="sm" variant="secondary"
+          isDisabled={disabled || reviewConflict || !canSetIsolation || (reviewSettings.model === undefined && reviewSettings.decisionModel === undefined)}
+          onPress={() => void saveReviewSettings(true)}>{text("Reset to default", "恢复默认")}</Button>
+        <Button type="submit" size="sm" isDisabled={disabled || reviewConflict || !reviewDirty || !canSetIsolation}>
+          {text("Save auto-review settings", "保存自动审批设置")}
         </Button>
       </div>
     </form>}

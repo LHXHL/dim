@@ -923,7 +923,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
         .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
         .chain(V64_ADDITIONS.iter().filter(|_| version >= 64))
-        .chain(V66_ADDITIONS.iter().filter(|_| version >= 66))
+        .chain(V66_ADDITIONS.iter().filter(|_| version >= 67))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .filter(|sql| {
@@ -931,7 +931,7 @@ fn schema_of(version: u32) -> Vec<String> {
         })
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
         .map(|sql| {
-            if version >= 66 && sql.starts_with("CREATE TABLE session_grants ") {
+            if version >= 67 && sql.starts_with("CREATE TABLE session_grants ") {
                 sql.replace(
                     "PRIMARY KEY (session_id, path)",
                     "PRIMARY KEY (session_id, path, kind)",
@@ -12668,4 +12668,118 @@ async fn sqlite_upgrades_main_v66_to_v67_keeping_sessions_grants_and_denial_reas
     drop(reopened_sessions);
     reopened_store.close().await.unwrap();
     reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_v67_to_v68_and_persists_auto_review_facts() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v67-v68-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("native.sqlite");
+    let first = SqliteStorage::open(db_path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(first.clone());
+    let legacy = dim_agent_types::InputMessageData::text("legacy v67 prompt", None);
+    store
+        .create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(
+        &store,
+        key("s1", "main"),
+        vec![record(1, EventKind::InputMessage(legacy.clone()))],
+    )
+    .await
+    .unwrap();
+    store.close().await.unwrap();
+    first.close().await.unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 67));
+             INSERT INTO agent_store_format VALUES (67);",
+        )
+        .unwrap();
+    }
+
+    let upgraded = SqliteStorage::open(db_path.clone()).unwrap();
+    let version: u32 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, STORE_FORMAT);
+    let upgraded_store = SqliteTimelineStore::new(upgraded.clone());
+    let perm = dim_agent_types::PermissionChangedData {
+        policy: dim_agent_types::PermissionPolicy {
+            preset: dim_agent_types::PermissionPreset::AutoReview,
+            ..Default::default()
+        },
+    };
+    let review = dim_agent_types::ExtensionEvent::new(
+        "auto-review",
+        "decision",
+        serde_json::json!({
+            "callId": "c1",
+            "toolName": "exec",
+            "outcome": "require_user_approval",
+            "reason": "sandbox inactive",
+        }),
+    )
+    .unwrap();
+    append(
+        &upgraded_store,
+        key("s1", "main"),
+        vec![
+            record(2, EventKind::PermissionChanged(perm.clone())),
+            record(3, EventKind::Extension(review.clone())),
+        ],
+    )
+    .await
+    .unwrap();
+    upgraded_store.close().await.unwrap();
+    upgraded.close().await.unwrap();
+
+    let reopened = SqliteStorage::open(db_path.clone()).unwrap();
+    let reopened_store = SqliteTimelineStore::new(reopened.clone());
+    let rows = dim_agent_runtime::testing::store_records(
+        reopened_store.as_ref(),
+        &key("s1", "main"),
+        1..=3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].event.kind, EventKind::InputMessage(legacy));
+    assert_eq!(rows[1].event.kind, EventKind::PermissionChanged(perm));
+    assert_eq!(rows[2].event.kind, EventKind::Extension(review));
+    reopened_store.close().await.unwrap();
+    reopened.close().await.unwrap();
+
+    let future = STORE_FORMAT + 1;
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    }
+    let refused = SqliteStorage::open(db_path.clone())
+        .err()
+        .expect("future v69 store must be rejected up front");
+    let message = refused.to_string();
+    assert!(message.contains("unsupported SQLite schema"), "{message}");
+    let note = read_startup_note(&db_path);
+    assert!(
+        note.contains(&format!("Store format: v{future}"))
+            && note.contains(&format!(
+                "store-newer found={future} supported={STORE_FORMAT}"
+            )),
+        "expected upfront newer-format rejection naming v{future} and v{STORE_FORMAT}: {note}"
+    );
 }
