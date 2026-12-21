@@ -69,6 +69,8 @@ pub struct ShellCommandRequest {
     pub env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sandbox: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, thiserror::Error)]
@@ -97,6 +99,7 @@ struct QueuedCommand {
     cancel: CancellationToken,
     context: CallContext,
     scope: Option<QueuedScope>,
+    require_sandbox: bool,
     done: oneshot::Sender<Result<ToolResult, String>>,
 }
 
@@ -259,6 +262,7 @@ struct Inner {
     grants_revision: u64,
     sandbox_grants: Vec<crate::host_platform::SandboxGrant>,
     confine: crate::host_platform::SpawnConfine,
+    isolated: bool,
     dialect: ShellDialect,
     shell_exe: Option<PathBuf>,
     queue: VecDeque<QueuedCommand>,
@@ -329,6 +333,7 @@ impl ShellSession {
                 grants_revision: 0,
                 sandbox_grants: Vec::new(),
                 confine: crate::host_platform::SpawnConfine::Settings,
+                isolated: false,
                 dialect: ShellDialect::Posix,
                 shell_exe: None,
                 queue: VecDeque::new(),
@@ -552,6 +557,7 @@ impl ShellSession {
             request.timeout_ms,
             request.run_in_background,
             scope,
+            request.require_sandbox,
             cancel,
         )
         .await
@@ -570,6 +576,7 @@ impl ShellSession {
         timeout_ms: u64,
         run_in_background: bool,
         scope: Option<QueuedScope>,
+        require_sandbox: bool,
         cancel: CancellationToken,
     ) -> Result<ToolResult, String> {
         let timeout_ms = timeout_ms.min(MAX_TIMEOUT_MS);
@@ -584,6 +591,7 @@ impl ShellSession {
                 cancel: cancel.clone(),
                 context,
                 scope,
+                require_sandbox,
                 done: done_tx,
             });
         }
@@ -693,7 +701,7 @@ impl ShellSession {
             return result;
         }
         let reset_note = match self
-            .ensure_shell(queued.scope.as_ref())
+            .ensure_shell(queued.scope.as_ref(), queued.require_sandbox)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -1024,19 +1032,40 @@ impl ShellSession {
     async fn ensure_shell(
         self: &Arc<Self>,
         scope: Option<&QueuedScope>,
+        require_sandbox: bool,
     ) -> Result<ShellReady, HostError> {
         let desired_cwd = match self.verify_scope(scope) {
             Ok(cwd) => cwd,
             Err(refused) => return Ok(ShellReady::Refused(refused)),
         };
+        if require_sandbox && let ShellBackend::Local(platform) = &self.host {
+            let status = platform.local_sandbox_status().await;
+            if !status.active {
+                let mut refused = ToolResult::error(
+                    "Approved shell command requires sandbox isolation, but process sandbox is currently disabled or unavailable.",
+                );
+                refused.structured_content = Some(
+                    serde_json::json!({ "code": "isolation_unavailable" })
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+                return Ok(ShellReady::Refused(Box::new(refused)));
+            }
+        }
         if self.host.is_local() {
             tokio::fs::create_dir_all(&self.config.output_dir)
                 .await
                 .map_err(|error| HostError::failed(format!("Shell output directory: {error}")))?;
         }
-        let live_confine = self.current_local_confine();
+        let live_confine = if require_sandbox && self.host.is_local() {
+            crate::host_platform::SpawnConfine::RequiredSandbox
+        } else {
+            self.current_local_confine()
+        };
         let live_grants_revision = match live_confine {
-            crate::host_platform::SpawnConfine::Settings => self.current_grants_revision(),
+            crate::host_platform::SpawnConfine::Settings
+            | crate::host_platform::SpawnConfine::RequiredSandbox => self.current_grants_revision(),
             crate::host_platform::SpawnConfine::Unsandboxed
             | crate::host_platform::SpawnConfine::None => 0,
         };
@@ -1052,11 +1081,22 @@ impl ShellSession {
                 .as_ref()
                 .is_some_and(|id| self.host.task_alive(id));
             if alive && inner.cwd.as_ref() == Some(&desired_cwd) {
-                if inner.confine == live_confine && inner.grants_revision == live_grants_revision {
+                let confine_matches = if require_sandbox && self.host.is_local() {
+                    inner.isolated
+                } else {
+                    inner.confine == live_confine
+                        || (live_confine == crate::host_platform::SpawnConfine::Settings
+                            && inner.confine == crate::host_platform::SpawnConfine::RequiredSandbox)
+                };
+                if confine_matches && inner.grants_revision == live_grants_revision {
                     return Ok(ShellReady::Ready(None));
                 }
-                if inner.confine == live_confine
-                    && live_confine == crate::host_platform::SpawnConfine::Settings
+                if confine_matches
+                    && matches!(
+                        live_confine,
+                        crate::host_platform::SpawnConfine::Settings
+                            | crate::host_platform::SpawnConfine::RequiredSandbox
+                    )
                 {
                     drop(inner);
                     let (rev_now, current_grants) = self.local_sandbox_grants().await?;
@@ -1068,9 +1108,17 @@ impl ShellSession {
                         .shell
                         .as_ref()
                         .is_some_and(|id| self.host.task_alive(id));
+                    let still_matches = if require_sandbox && self.host.is_local() {
+                        inner.isolated
+                    } else {
+                        inner.confine == live_confine
+                            || (live_confine == crate::host_platform::SpawnConfine::Settings
+                                && inner.confine
+                                    == crate::host_platform::SpawnConfine::RequiredSandbox)
+                    };
                     if still_alive
                         && inner.cwd.as_ref() == Some(&desired_cwd)
-                        && inner.confine == live_confine
+                        && still_matches
                         && inner.sandbox_grants == current_grants
                     {
                         inner.grants_revision = rev_now;
@@ -1157,7 +1205,8 @@ impl ShellSession {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let (grants_revision, sandbox_grants) = match live_confine {
-            crate::host_platform::SpawnConfine::Settings => match prefetched_grants {
+            crate::host_platform::SpawnConfine::Settings
+            | crate::host_platform::SpawnConfine::RequiredSandbox => match prefetched_grants {
                 Some((rev, grants)) if rev == self.current_grants_revision() => (rev, grants),
                 _ => self.local_sandbox_grants().await?,
             },
@@ -1167,7 +1216,7 @@ impl ShellSession {
         if let Err(refused) = self.verify_scope(scope) {
             return Ok(ShellReady::Refused(refused));
         }
-        let reply = self
+        let reply = match self
             .host
             .shell(ShellRequest {
                 task_id: id.clone(),
@@ -1181,7 +1230,21 @@ impl ShellSession {
                 confine: live_confine,
             })
             .await
-            .map_err(|error| HostError::failed(error.to_string()))?;
+        {
+            Ok(reply) => reply,
+            Err(HostPlatformError::IsolationUnavailable(reason)) => {
+                let mut refused = ToolResult::error(reason);
+                refused.structured_content = Some(
+                    serde_json::json!({ "code": "isolation_unavailable" })
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+                return Ok(ShellReady::Refused(Box::new(refused)));
+            }
+            Err(error) => return Err(HostError::failed(error.to_string())),
+        };
+        let isolated = reply.isolated;
         let task_id = reply.task_id.clone();
         let output_path = reply
             .output_path
@@ -1234,6 +1297,7 @@ impl ShellSession {
             inner.grants_revision = grants_revision;
             inner.sandbox_grants = sandbox_grants.clone();
             inner.confine = live_confine;
+            inner.isolated = isolated;
             inner.shell_exe = Some(PathBuf::from(exe));
             inner.dialect = dialect;
             inner.shell_exit = None;
@@ -2250,7 +2314,11 @@ fn live_cwd_within_boundary(
     roots: &[PathBuf],
     grants: &[crate::host_platform::SandboxGrant],
 ) -> bool {
-    if confine != crate::host_platform::SpawnConfine::Settings {
+    if !matches!(
+        confine,
+        crate::host_platform::SpawnConfine::Settings
+            | crate::host_platform::SpawnConfine::RequiredSandbox
+    ) {
         return live_cwd.is_dir();
     }
     let canonical = std::fs::canonicalize(live_cwd).unwrap_or_else(|_| live_cwd.to_path_buf());

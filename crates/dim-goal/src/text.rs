@@ -102,6 +102,7 @@ pub fn input(blocks: Vec<Block>, mode: InputMode) -> InputMessageData {
         web_search: None,
         handover: None,
         references: Vec::new(),
+        origin: None,
     }
 }
 

@@ -77,8 +77,12 @@ async fn start_decision_server() -> (String, CaptureState, tokio::task::JoinHand
     (url, state, handle)
 }
 
-fn sample_decision_request(provider_id: &str, model_id: &str, with_image: bool) -> DecisionRequest {
-    DecisionRequest {
+fn sample_decision_request(
+    provider_id: &str,
+    model_id: &str,
+    with_image: bool,
+) -> ModelDecisionRequest {
+    ModelDecisionRequest {
         provider_id: provider_id.into(),
         model_id: model_id.into(),
         state: "Tool exec: echo hi".into(),

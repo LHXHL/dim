@@ -798,7 +798,7 @@ pub struct DecisionQuestionSpec {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DecisionRequest {
+pub struct ModelDecisionRequest {
     pub provider_id: String,
     pub model_id: String,
     pub state: String,
@@ -817,7 +817,7 @@ pub struct DecisionChoiceAnswer {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct DecisionReply {
+pub struct ModelDecisionReply {
     pub answers: BTreeMap<String, DecisionChoiceAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
@@ -833,10 +833,10 @@ pub trait ModelDriver: Send + Sync + 'static {
 
     fn decide(
         &self,
-        request: Arc<DecisionRequest>,
+        request: Arc<ModelDecisionRequest>,
         connection: ModelConnection,
         cancel: CancellationToken,
-    ) -> HostFuture<'_, DecisionReply> {
+    ) -> HostFuture<'_, ModelDecisionReply> {
         let _ = (request, connection, cancel);
         Box::pin(async {
             Err(HostError::classified(
@@ -908,6 +908,8 @@ pub struct ToolExecutionContext {
     pub branch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sandbox: bool,
 }
 pub trait ToolDriver: Send + Sync + 'static {
     fn definitions(&self) -> Vec<ToolDefinition> {

@@ -1042,10 +1042,10 @@ impl ModelDriver for AimuxDriver {
 
     fn decide(
         &self,
-        request: Arc<DecisionRequest>,
+        request: Arc<ModelDecisionRequest>,
         connection: ModelConnection,
         cancel: CancellationToken,
-    ) -> HostFuture<'_, DecisionReply> {
+    ) -> HostFuture<'_, ModelDecisionReply> {
         Box::pin(async move {
             let _lease = {
                 if self.generation.is_cancelled() {
@@ -1232,7 +1232,7 @@ impl ModelDriver for AimuxDriver {
                     currency: None,
                 }
             });
-            Ok(DecisionReply { answers, usage })
+            Ok(ModelDecisionReply { answers, usage })
         })
     }
 }

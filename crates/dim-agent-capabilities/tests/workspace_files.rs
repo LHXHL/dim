@@ -4208,6 +4208,7 @@ mod toolhost {
                         request_id: "r".into(),
                         branch_id: "main".into(),
                         env_cwd: None,
+                        require_sandbox: false,
                     },
                 },
                 dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),

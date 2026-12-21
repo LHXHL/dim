@@ -832,6 +832,7 @@ async fn a_direct_shell_call_needs_no_title_and_rejects_an_invalid_one_before_st
         run_in_background: false,
         env: None,
         expected_cwd: None,
+        require_sandbox: false,
     };
     let result = shell
         .run_command(request("printf 'without a title'", None))

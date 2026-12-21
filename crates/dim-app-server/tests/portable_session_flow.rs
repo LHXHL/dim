@@ -1878,6 +1878,7 @@ async fn file_backed_attachments_are_rejected_on_both_export_and_import() {
                 web_search: None,
                 handover: None,
                 references: Vec::new(),
+                origin: None,
             }),
         }],
     };

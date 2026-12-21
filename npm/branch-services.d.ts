@@ -79,7 +79,7 @@ export type ActiveReview = {
 }
 
 export type ReviewProgress = {
-  reviews?: Record<string, ActiveReview>
+  reviews?: ActiveReview[]
 }
 
 export type ApprovalDecision = "allow" | "deny"
@@ -506,6 +506,7 @@ export type ToolExecutionContext = {
   requestId: string
   branchId: string
   envCwd?: string | null
+  requireSandbox?: boolean
 }
 
 export type SchemaType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
@@ -682,7 +683,7 @@ export type SandboxGrant = {
   mode: GrantMode
 }
 
-export type SpawnConfine = "settings" | "unsandboxed" | "none"
+export type SpawnConfine = "settings" | "required_sandbox" | "unsandboxed" | "none"
 
 export type SpawnStdin = "null" | "pipe"
 
@@ -712,6 +713,7 @@ export type SpawnRequest = {
 export type SpawnReply = {
   taskId: string
   outputPath?: string | null
+  isolated?: boolean
 }
 
 export type WaitRequest = {
@@ -948,6 +950,8 @@ export type InputHandover = {
 
 export type InputReference = { kind: "session"; sessionId: string }
 
+export type InputOrigin = "operator"
+
 export type InputMessageData = {
   submission_id?: string | null
   user?: UserInput | null
@@ -956,6 +960,7 @@ export type InputMessageData = {
   web_search?: boolean
   handover?: InputHandover | null
   references?: InputReference[]
+  origin?: InputOrigin | null
 }
 
 export type InputWithdrawData = {
@@ -1652,7 +1657,7 @@ export type DecisionQuestionSpec = {
   options: DecisionOption[]
 }
 
-export type DecisionRequest2 = {
+export type ModelDecisionRequest = {
   providerId: string
   modelId: string
   state: string
@@ -1665,7 +1670,7 @@ export type DecisionChoiceAnswer = {
   probabilities?: Record<string, number> | null
 }
 
-export type DecisionReply2 = {
+export type ModelDecisionReply = {
   answers: Record<string, DecisionChoiceAnswer>
   usage?: import('./plugin.js').ProviderUsage | null
 }
@@ -1771,7 +1776,7 @@ export interface ProviderService {
   /** @throws {ModelPortErrorThrown} */
   invoke(request: InvokeRequest, cancelled: () => void | Promise<void>): Promise<InvokeReply>
   /** @throws {ModelPortErrorThrown} */
-  decide(request: DecisionRequest2, cancelled: () => void | Promise<void>): Promise<DecisionReply2>
+  decide(request: ModelDecisionRequest, cancelled: () => void | Promise<void>): Promise<ModelDecisionReply>
   /** @throws {ModelPortErrorThrown} */
   adoptStartup(request: AdoptStartupRequest, adopt: (arg0: ModelSelection) => AdoptStartupAdopted | Promise<AdoptStartupAdopted>): Promise<AdoptStartupReply>
   /** @throws {ModelPortErrorThrown} */
@@ -1796,6 +1801,7 @@ export type ShellCommandRequest = {
   runInBackground: boolean
   env?: string | null
   expectedCwd?: string | null
+  requireSandbox?: boolean
 }
 
 export type ShellCommandError = {

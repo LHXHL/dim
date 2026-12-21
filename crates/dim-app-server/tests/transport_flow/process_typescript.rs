@@ -809,6 +809,7 @@ async fn node_process_typescript_owner_reload_keeps_native_session_work_running(
                         request_id: "retained".into(),
                         branch_id: "main".into(),
                         env_cwd: None,
+                        require_sandbox: false,
                     },
                 },
                 dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),

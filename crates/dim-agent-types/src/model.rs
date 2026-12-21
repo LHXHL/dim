@@ -1357,7 +1357,70 @@ pub struct UsageTotals {
     pub currency: Option<String>,
 }
 
-impl UsageTotals {
+#[derive(Debug, Clone, Default, PartialEq)]
+enum CostAccumulation {
+    #[default]
+    Empty,
+    Single {
+        amount: f64,
+        currency: Option<String>,
+    },
+    Mixed,
+}
+
+impl CostAccumulation {
+    fn add(&mut self, amount: f64, currency: Option<&str>) {
+        if !amount.is_finite() {
+            return;
+        }
+        match self {
+            Self::Empty => {
+                *self = Self::Single {
+                    amount,
+                    currency: currency.map(str::to_owned),
+                };
+            }
+            Self::Single {
+                amount: existing,
+                currency: existing_currency,
+            } if existing_currency.as_deref() == currency => {
+                *existing += amount;
+            }
+            Self::Single { .. } | Self::Mixed => {
+                *self = Self::Mixed;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        match other {
+            Self::Empty => {}
+            Self::Single { amount, currency } => self.add(*amount, currency.as_deref()),
+            Self::Mixed => *self = Self::Mixed,
+        }
+    }
+
+    fn finish(&self) -> (Option<f64>, Option<String>) {
+        match self {
+            Self::Single { amount, currency } => (Some(*amount), currency.clone()),
+            Self::Empty | Self::Mixed => (None, None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageAccumulator {
+    calls: u64,
+    prompt_tokens: f64,
+    completion_tokens: f64,
+    total_tokens: f64,
+    cache_read_tokens: Option<f64>,
+    cache_write_tokens: Option<f64>,
+    reasoning_tokens: Option<f64>,
+    cost: CostAccumulation,
+}
+
+impl UsageAccumulator {
     pub fn add(&mut self, usage: &Usage) {
         self.calls = self.calls.saturating_add(1);
         if usage.prompt_tokens.is_finite() {
@@ -1375,20 +1438,11 @@ impl UsageTotals {
         if let Some(value) = usage.cache_write_tokens.filter(|value| value.is_finite()) {
             *self.cache_write_tokens.get_or_insert(0.0) += value;
         }
-        if let Some(cost) = usage.cost.filter(|value| value.is_finite()) {
-            match (&self.cost, &self.currency, &usage.currency) {
-                (None, None, currency) => {
-                    self.cost = Some(cost);
-                    self.currency = currency.clone();
-                }
-                (Some(existing), cur_a, cur_b) if cur_a == cur_b => {
-                    self.cost = Some(*existing + cost);
-                }
-                _ => {
-                    self.cost = None;
-                    self.currency = None;
-                }
-            }
+        if let Some(value) = usage.reasoning_tokens.filter(|value| value.is_finite()) {
+            *self.reasoning_tokens.get_or_insert(0.0) += value;
+        }
+        if let Some(cost) = usage.cost {
+            self.cost.add(cost, usage.currency.as_deref());
         }
     }
 
@@ -1406,21 +1460,41 @@ impl UsageTotals {
         if let Some(value) = other.cache_write_tokens {
             *self.cache_write_tokens.get_or_insert(0.0) += value;
         }
-        if let Some(cost) = other.cost {
-            match (&self.cost, &self.currency, &other.currency) {
-                (None, None, currency) => {
-                    self.cost = Some(cost);
-                    self.currency = currency.clone();
-                }
-                (Some(existing), cur_a, cur_b) if cur_a == cur_b => {
-                    self.cost = Some(*existing + cost);
-                }
-                _ => {
-                    self.cost = None;
-                    self.currency = None;
-                }
-            }
+        if let Some(value) = other.reasoning_tokens {
+            *self.reasoning_tokens.get_or_insert(0.0) += value;
         }
+        self.cost.merge(&other.cost);
+    }
+
+    pub fn totals(&self) -> UsageTotals {
+        let (cost, currency) = self.cost.finish();
+        UsageTotals {
+            calls: self.calls,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            total_tokens: self.total_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            cost,
+            currency,
+        }
+    }
+
+    pub fn to_usage(&self) -> Option<Usage> {
+        if self.calls == 0 {
+            return None;
+        }
+        let (cost, currency) = self.cost.finish();
+        Some(Usage {
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            total_tokens: self.total_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            cost,
+            currency,
+        })
     }
 }
 

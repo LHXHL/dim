@@ -267,10 +267,14 @@ async fn usage(
 }
 
 async fn totals(tree: &TimelineTree, cancel: &CancellationToken) -> Result<Value, RpcError> {
-    let mut summary = SessionUsageSummary::default();
+    let mut conversation = UsageAccumulator::default();
+    let mut compaction = UsageAccumulator::default();
+    let mut approval_review = UsageAccumulator::default();
     let branches = tree.directory().lines;
     for entry in branches {
         let branch_id = entry.info.id;
+        let mut branch_requests: std::collections::BTreeMap<(String, String), Usage> =
+            std::collections::BTreeMap::new();
         let mut query = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             include_publishing: false,
@@ -308,7 +312,10 @@ async fn totals(tree: &TimelineTree, cancel: &CancellationToken) -> Result<Value
             for event in events {
                 match &event.event.kind {
                     EventKind::ModelUsage(data) => {
-                        summary.conversation.add(&data.usage);
+                        branch_requests.insert(
+                            (data.turn_id.clone(), data.request_id.clone()),
+                            data.usage.clone(),
+                        );
                     }
                     EventKind::ContextCompaction(data) => {
                         let diagnostics = match &data.outcome {
@@ -324,12 +331,12 @@ async fn totals(tree: &TimelineTree, cancel: &CancellationToken) -> Result<Value
                         if let Some(usage) =
                             diagnostics.and_then(|record| record.model_usage.as_ref())
                         {
-                            summary.compaction.add(usage);
+                            compaction.add(usage);
                         }
                     }
                     EventKind::ApprovalReview(data) => {
                         if let Some(usage) = &data.usage {
-                            summary.approval_review.add(usage);
+                            approval_review.add(usage);
                         }
                     }
                     _ => {}
@@ -340,9 +347,18 @@ async fn totals(tree: &TimelineTree, cancel: &CancellationToken) -> Result<Value
             };
             query.page.as_mut().expect("paged query").after = Some(next);
         }
+        for usage in branch_requests.values() {
+            conversation.add(usage);
+        }
     }
-    summary.total.merge(&summary.conversation);
-    summary.total.merge(&summary.compaction);
-    summary.total.merge(&summary.approval_review);
-    reply(summary)
+    let mut total = UsageAccumulator::default();
+    total.merge(&conversation);
+    total.merge(&compaction);
+    total.merge(&approval_review);
+    reply(SessionUsageSummary {
+        total: total.totals(),
+        conversation: conversation.totals(),
+        compaction: compaction.totals(),
+        approval_review: approval_review.totals(),
+    })
 }

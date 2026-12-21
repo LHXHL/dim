@@ -1629,6 +1629,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
                 request_id: "r1".into(),
                 branch_id: "main".into(),
                 env_cwd: None,
+                require_sandbox: false,
             },
         },
         RunProgram {
@@ -1639,6 +1640,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
                 request_id: "r1".into(),
                 branch_id: "main".into(),
                 env_cwd: None,
+                require_sandbox: false,
             },
         },
         RunProgram {
@@ -1649,6 +1651,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
                 request_id: "r1".into(),
                 branch_id: "main".into(),
                 env_cwd: None,
+                require_sandbox: false,
             },
         },
         RunProgram {
@@ -1659,6 +1662,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
                 request_id: "r1".into(),
                 branch_id: "main".into(),
                 env_cwd: None,
+                require_sandbox: false,
             },
         },
     ];
@@ -1718,6 +1722,7 @@ async fn code_mode_line_direct_routed_and_host_dispatch_parity() {
             request_id: "r1".into(),
             branch_id: "main".into(),
             env_cwd: None,
+            require_sandbox: false,
         },
     };
     let direct_no_batch = face.run(valid.clone()).await.unwrap();
@@ -1841,6 +1846,7 @@ async fn program_slots_bound_concurrency_and_cancel_waiting_callers() {
             request_id: "r1".into(),
             branch_id: "main".into(),
             env_cwd: None,
+            require_sandbox: false,
         },
     };
     let dropped =

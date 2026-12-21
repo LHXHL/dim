@@ -530,6 +530,7 @@ impl SessionStages {
             web_search: None,
             handover: None,
             references: Vec::new(),
+            origin: None,
         };
         match deliver(
             self.sessions.as_ref(),

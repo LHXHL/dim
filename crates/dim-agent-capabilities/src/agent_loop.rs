@@ -2238,6 +2238,7 @@ impl NativeAgentLoop {
                                     request_id: request.id.clone(),
                                     branch_id: self.branch.clone(),
                                     env_cwd: None,
+                                    require_sandbox: false,
                                 },
                             );
                             let event = self.timeline.append(

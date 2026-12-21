@@ -278,6 +278,12 @@ pub struct InputHandover {
     pub request_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputOrigin {
+    Operator,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputMessageData {
@@ -311,6 +317,12 @@ pub struct InputMessageData {
     pub handover: Option<InputHandover>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<InputReference>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub origin: Option<InputOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +434,18 @@ impl InputMessageData {
             mode,
             ..Self::default()
         }
+    }
+
+    pub fn operator_text(text: impl Into<String>, mode: Option<InputMode>) -> Self {
+        let mut data = Self::text(text, mode);
+        if data.user.is_some() {
+            data.origin = Some(InputOrigin::Operator);
+        }
+        data
+    }
+
+    pub fn is_operator(&self) -> bool {
+        self.origin == Some(InputOrigin::Operator)
     }
 
     pub fn effective_mode(&self) -> InputMode {

@@ -17466,17 +17466,14 @@ mod tests {
                 app.handle_input(key(KeyCode::Up));
                 if via_permissions {
                     app.handle_input(key(KeyCode::Up));
+                    app.handle_input(key(KeyCode::Up));
                 }
             } else {
-                for _ in 0..4 {
-                    app.handle_input(key(KeyCode::Down));
-                }
+                app.handle_input(key(KeyCode::End));
             }
             app.handle_input(key(KeyCode::Enter));
             if via_permissions {
-                for _ in 0..4 {
-                    app.handle_input(key(KeyCode::Down));
-                }
+                app.handle_input(key(KeyCode::End));
                 app.handle_input(key(KeyCode::Enter));
             }
             assert!(matches!(sent.borrow().last(), Some(Command::ReadIsolation)));
@@ -17586,6 +17583,8 @@ mod tests {
                     }
                     drawn.key(KeyCode::Tab);
                     action_hint(&render(&mut drawn), "Enter keep mode");
+                    drawn.key(KeyCode::Down);
+                    action_hint(&render(&mut drawn), "Enter use mode");
                     drawn.key(KeyCode::Down);
                     let full = render(&mut drawn);
                     action_hint(&full, "Enter use mode");

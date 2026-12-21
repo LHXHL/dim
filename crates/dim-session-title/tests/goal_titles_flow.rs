@@ -209,6 +209,7 @@ impl Flow {
                 web_search: None,
                 handover: None,
                 references: Vec::new(),
+                origin: None,
             })
             .into(),
         )

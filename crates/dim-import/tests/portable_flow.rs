@@ -790,6 +790,7 @@ fn source_local_file_references_are_rejected_while_inline_base64_images_pass() {
             web_search: None,
             handover: None,
             references: Vec::new(),
+            origin: None,
         }),
     );
     let referenced_ext = event(
@@ -833,6 +834,7 @@ fn source_local_file_references_are_rejected_while_inline_base64_images_pass() {
             web_search: None,
             handover: None,
             references: Vec::new(),
+            origin: None,
         }),
     );
     let blob_ref_events = vec![
@@ -929,6 +931,7 @@ fn source_local_file_references_are_rejected_while_inline_base64_images_pass() {
                 web_search: None,
                 handover: None,
                 references: Vec::new(),
+                origin: None,
             }),
         )],
     };
@@ -1416,6 +1419,7 @@ fn file_reference_boundary_covers_candidates_exec_results_and_compaction_baselin
                     web_search: None,
                     handover: None,
                     references: Vec::new(),
+                    origin: None,
                 }),
             }),
         ),
@@ -1452,6 +1456,7 @@ fn file_reference_boundary_covers_candidates_exec_results_and_compaction_baselin
                     web_search: None,
                     handover: None,
                     references: Vec::new(),
+                    origin: None,
                 }),
             }),
         ),

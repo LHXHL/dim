@@ -933,6 +933,7 @@ async fn large_report_readback_survives_member_close_and_is_branch_local() {
                         request_id: "direct-result-read".into(),
                         branch_id: "main".into(),
                         env_cwd: None,
+                        require_sandbox: false,
                     },
                 },
                 dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
@@ -9730,7 +9731,7 @@ async fn member_routes_are_authorized_only_after_the_owning_branch_consumes_the_
             dim_agent_capabilities::tool_registry::RunCall {
                 adoption,
                 call: ToolCall { id:"before-dispatch".into(), name:"member_approval_allow".into(), input:serde_json::from_value(json!({"approvalId":route})).unwrap() },
-                caller: ToolExecutionContext { turn_id:"before-dispatch".into(), request_id:"before-dispatch".into(), branch_id:"main".into(), env_cwd: None },
+                caller: ToolExecutionContext { turn_id:"before-dispatch".into(), request_id:"before-dispatch".into(), branch_id:"main".into(), env_cwd: None, require_sandbox: false },
             },
             dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
         )).await.expect("an unconsumed source has no route and must not wait for a receipt").unwrap();

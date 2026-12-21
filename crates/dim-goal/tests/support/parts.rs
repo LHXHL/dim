@@ -1363,6 +1363,7 @@ impl Env {
                         request_id: "request".into(),
                         branch_id: branch.into(),
                         env_cwd: None,
+                        require_sandbox: false,
                     },
                 },
                 dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
@@ -1801,6 +1802,7 @@ pub fn input_message(blocks: Vec<InputBlock>, mode: InputMode) -> InputMessageDa
         mode: Some(mode),
         web_search: None,
         references: Vec::new(),
+        origin: None,
     }
 }
 

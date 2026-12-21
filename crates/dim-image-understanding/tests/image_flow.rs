@@ -1484,6 +1484,7 @@ async fn concurrent_image_waiters_cancel_independently_and_last_drop_releases_pr
         request_id: "fixture".into(),
         turn_id: "fixture".into(),
         env_cwd: None,
+        require_sandbox: false,
     };
     let call = || ToolCall {
         id: "fixture".into(),
@@ -1838,6 +1839,7 @@ async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_ima
         request_id: "fixture".into(),
         turn_id: "fixture".into(),
         env_cwd: None,
+        require_sandbox: false,
     };
     let call = || ToolCall {
         id: "fixture".into(),

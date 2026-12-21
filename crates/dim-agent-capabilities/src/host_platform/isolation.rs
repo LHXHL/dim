@@ -323,6 +323,7 @@ impl HostPlatform {
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
         grants: &[SandboxGrant],
+        require_sandbox: bool,
     ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
     {
         let invalid = |reason| ProcessSpecError {
@@ -331,6 +332,12 @@ impl HostPlatform {
         };
         let settings = self.execution_settings().await?;
         if !settings.sandbox {
+            if require_sandbox {
+                return Err(ProcessSpecError {
+                    code: "isolation_unavailable",
+                    reason: "Approved command requires sandbox isolation, but process sandbox is disabled.".into(),
+                });
+            }
             return Ok((spec, None, None));
         }
         if self.strict_boundary {
@@ -340,7 +347,7 @@ impl HostPlatform {
         }
         #[cfg(not(target_os = "macos"))]
         if bubblewrap(&self.env).is_none() {
-            if settings.strict {
+            if require_sandbox || settings.strict {
                 return Err(ProcessSpecError {
                     code: "isolation_unavailable",
                     reason: BWRAP_UNAVAILABLE.into(),

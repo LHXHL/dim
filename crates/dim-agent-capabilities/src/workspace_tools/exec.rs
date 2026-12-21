@@ -132,7 +132,10 @@ pub(super) async fn stop(
     }
 }
 
-fn local_confine(tools: &WorkspaceTools, branch_id: &str) -> SpawnConfine {
+fn local_confine(tools: &WorkspaceTools, branch_id: &str, require_sandbox: bool) -> SpawnConfine {
+    if require_sandbox {
+        return SpawnConfine::RequiredSandbox;
+    }
     if tools.platform.has_strict_boundary() {
         return SpawnConfine::Settings;
     }
@@ -1850,9 +1853,11 @@ pub(super) async fn execute(
         Some(facts) => facts.0.workspace_roots(&cwd, cancel.clone()).await?,
         None => vec![tools.cwd.clone()],
     };
-    let confine = local_confine(tools, &context.branch_id);
+    let confine = local_confine(tools, &context.branch_id, context.require_sandbox);
     let grants = match confine {
-        SpawnConfine::Settings => tools.local_sandbox_grants(cancel.clone()).await?,
+        SpawnConfine::Settings | SpawnConfine::RequiredSandbox => {
+            tools.local_sandbox_grants(cancel.clone()).await?
+        }
         SpawnConfine::Unsandboxed | SpawnConfine::None => Vec::new(),
     };
     let spawn = match platform

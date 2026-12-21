@@ -129,12 +129,16 @@ impl Connection {
                 content: vec![ContentBlock::Text { text }],
             })
         });
+        let origin = user
+            .as_ref()
+            .map(|_| dim_agent_types::InputOrigin::Operator);
         let mut data = InputMessageData {
             submission_id: params.submission_id,
             user,
             mode: params.mode,
             web_search: params.web_search,
             references: params.references,
+            origin,
             ..InputMessageData::default()
         };
         if data

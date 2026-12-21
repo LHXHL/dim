@@ -106,6 +106,15 @@ impl ReviewWatcher {
         let entry = self.cells.entry(branch.clone()).or_default();
         let Some(approval) = current else {
             *entry = None;
+            if self.sent.contains_key(&branch) {
+                return self.report(
+                    connection,
+                    session,
+                    generation,
+                    branch,
+                    &ReviewProgress::default(),
+                );
+            }
             return true;
         };
         if entry
@@ -201,7 +210,7 @@ impl ReviewWatcher {
             Notification::ApprovalReviewProgress(wire::ApprovalReviewProgressNotice {
                 session_id: session.id().to_owned(),
                 branch_id: branch.clone(),
-                reviews: progress.active(),
+                reviews: progress.reviews.clone(),
             }),
         );
         if delivered {

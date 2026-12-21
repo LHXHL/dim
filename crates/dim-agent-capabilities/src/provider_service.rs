@@ -1,5 +1,5 @@
 use crate::host::{
-    CancelledFn, DecisionReply, DecisionRequest, HostError, HostErrorKind, HostFuture,
+    CancelledFn, HostError, HostErrorKind, HostFuture, ModelDecisionReply, ModelDecisionRequest,
     ModelPortError, ModelStopReason, RealtimeDeclaration,
 };
 use dim_agent_types::{
@@ -240,9 +240,9 @@ pub trait ProviderOperations: Send + Sync + 'static {
     ) -> HostFuture<'_, InvokeReply>;
     fn decide(
         &self,
-        request: DecisionRequest,
+        request: ModelDecisionRequest,
         cancel: CancellationToken,
-    ) -> HostFuture<'_, DecisionReply> {
+    ) -> HostFuture<'_, ModelDecisionReply> {
         let _ = (request, cancel);
         Box::pin(async { Err(unsupported("decide")) })
     }
@@ -348,9 +348,9 @@ impl ProviderService {
 
     pub async fn decide(
         &self,
-        request: DecisionRequest,
+        request: ModelDecisionRequest,
         cancelled: CancelledFn,
-    ) -> Result<DecisionReply, ModelPortError> {
+    ) -> Result<ModelDecisionReply, ModelPortError> {
         if request.questions.is_empty() {
             return Err(ModelPortError::from(HostError::classified(
                 HostErrorKind::InvalidRequest,

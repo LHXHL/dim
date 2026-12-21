@@ -590,6 +590,7 @@ impl InputQueue {
                             web_search: original.web_search,
                             handover: None,
                             references: updated_references.clone(),
+                            origin: Some(InputOrigin::Operator),
                         })
                         .into(),
                     );
@@ -608,6 +609,7 @@ impl InputQueue {
                             web_search: original.web_search,
                             handover: None,
                             references: original.references.clone(),
+                            origin: original.origin,
                         })
                         .into(),
                     );
@@ -1473,7 +1475,7 @@ impl DynPlugin for InputMethodsPlugin {
                         if !p.references.is_empty() && p.steer.is_none() {
                             return Err(RpcError::invalid("references require explicit steer"));
                         }
-                        let (user, web_search, references, steer_origin) = match (
+                        let (user, web_search, references, input_origin, steer_origin) = match (
                             p.steer,
                             p.steer_sequence,
                         ) {
@@ -1494,6 +1496,7 @@ impl DynPlugin for InputMethodsPlugin {
                                     original.user,
                                     original.web_search,
                                     original.references,
+                                    original.origin,
                                     SteerOrigin::Promoted,
                                 )
                             }
@@ -1506,7 +1509,13 @@ impl DynPlugin for InputMethodsPlugin {
                                         "client input must not supply runtime <dim-thread> blocks",
                                     ));
                                 }
-                                (user, None, p.references, SteerOrigin::Client)
+                                (
+                                    user,
+                                    None,
+                                    p.references,
+                                    Some(InputOrigin::Operator),
+                                    SteerOrigin::Client,
+                                )
                             }
                         };
                         if let Some(user) = &user {
@@ -1523,6 +1532,7 @@ impl DynPlugin for InputMethodsPlugin {
                             mode: Some(InputMode::Steer),
                             web_search,
                             references,
+                            origin: input_origin,
                             ..Default::default()
                         });
                         let withdraw_data = InputWithdrawData {

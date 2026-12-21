@@ -87,6 +87,7 @@ impl ToolHandler for ShellTool {
                 run_in_background,
                 env,
                 expected_cwd: context.env_cwd,
+                require_sandbox: context.require_sandbox,
             };
             let reply = tokio::select! {
                 reply = self.scope.line_call(LineCall::new(

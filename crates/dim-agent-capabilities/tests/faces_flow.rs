@@ -955,6 +955,7 @@ async fn tool_host_executes_as_the_typed_port_does() {
         request_id: "request-1".into(),
         branch_id: "main".into(),
         env_cwd: None,
+        require_sandbox: false,
     };
 
     let typed = typed_host
@@ -2600,6 +2601,7 @@ async fn registration_faces_match_binding_and_wire_contracts() {
                     request_id: "r".into(),
                     branch_id: "main".into(),
                     env_cwd: None,
+                    require_sandbox: false,
                 },
             },
             cancelled_on(&CancellationToken::new()),
@@ -2727,6 +2729,7 @@ async fn tool_registry_adoptions_and_claims_are_isolated_per_caller_and_cleaned_
                             request_id: "shared-req".into(),
                             branch_id: self.branch.into(),
                             env_cwd: None,
+                            require_sandbox: false,
                         },
                     },
                 )
@@ -2817,6 +2820,7 @@ async fn tool_registry_adoptions_and_claims_are_isolated_per_caller_and_cleaned_
                     request_id: "shared-req".into(),
                     branch_id: "branch-b".into(),
                     env_cwd: None,
+                    require_sandbox: false,
                 },
             },
             cancelled_on(&CancellationToken::new()),

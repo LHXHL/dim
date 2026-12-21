@@ -51,7 +51,7 @@ impl ApprovalsPanel {
                 Item::heading(t("Related settings")),
                 Item::new("rules", t("Command rules"), "›"),
                 Item::new("grants", t("Workspace grants"), "›"),
-                Item::new("auto-review", t("Auto-review model"), "›"),
+                Item::new("auto-review-model", t("Auto-review model"), "›"),
                 Item::new("isolation", t("Process isolation"), "›"),
             ])
             .collect::<Vec<_>>();
@@ -75,7 +75,7 @@ impl ApprovalsPanel {
                 t("Saved path grants for this workspace. Remove entries to revoke access.")
                     .to_owned(),
             ),
-            Some("auto-review") => (
+            Some("auto-review-model") => (
                 t("open"),
                 t("Choose the model used for Auto review.").to_owned(),
             ),
@@ -123,7 +123,9 @@ impl ApprovalsPanel {
                     area: Area::WorkspaceGrants,
                     note: None,
                 },
-                "auto-review" => Effect::Setting(crate::ui::settings_panel::Setting::AutoReview),
+                "auto-review-model" => {
+                    Effect::Setting(crate::ui::settings_panel::Setting::AutoReview)
+                }
                 "isolation" => Effect::Setting(crate::ui::settings_panel::Setting::Isolation),
                 name => match PRESETS
                     .into_iter()

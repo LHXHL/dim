@@ -35,9 +35,9 @@ impl AutoReviewPanel {
 
     fn overview_list() -> ListPanel {
         ListPanel::new(
-            "Auto-review model",
+            t("Auto-review model"),
             t("↑↓ move · Enter select · Esc close"),
-            "Loading auto-review settings…",
+            t("Loading auto-review settings…"),
             "",
             "",
             false,
@@ -162,14 +162,14 @@ impl AutoReviewPanel {
         };
         let (title, clear_label, current, options) = if decision {
             (
-                "Fast approval",
+                t("Fast approval"),
                 t("Off"),
                 snapshot.decision_model.as_ref(),
                 snapshot.decision_models.as_slice(),
             )
         } else {
             (
-                "Auto-review model",
+                t("Auto-review model"),
                 t("Follow session model"),
                 snapshot.model.as_ref(),
                 snapshot.models.as_slice(),

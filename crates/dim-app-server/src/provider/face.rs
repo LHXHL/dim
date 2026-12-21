@@ -3,8 +3,8 @@ use super::{
 };
 use dim_agent_capabilities::auxiliary_model::{self, Collected};
 use dim_agent_capabilities::host::{
-    DecisionReply, DecisionRequest, HostError, HostErrorKind, ModelConnection, ModelFailurePolicy,
-    ModelPortError, ResolveModelConnection, ResolvedModelConnection,
+    HostError, HostErrorKind, ModelConnection, ModelDecisionReply, ModelDecisionRequest,
+    ModelFailurePolicy, ModelPortError, ResolveModelConnection, ResolvedModelConnection,
 };
 use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_capabilities::provider_service::{
@@ -118,9 +118,9 @@ impl ProviderOperations for Face {
 
     fn decide(
         &self,
-        request: DecisionRequest,
+        request: ModelDecisionRequest,
         cancel: CancellationToken,
-    ) -> dim_agent_capabilities::host::HostFuture<'_, DecisionReply> {
+    ) -> dim_agent_capabilities::host::HostFuture<'_, ModelDecisionReply> {
         let owner = self.0.clone();
         Box::pin(async move {
             let operation = owner.stop.child_token();

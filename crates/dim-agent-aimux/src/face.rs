@@ -2,8 +2,8 @@ use crate::AimuxModels;
 use crate::plugin::ConfiguredConnection;
 use dim_agent_capabilities::auxiliary_model::{self, Collected};
 use dim_agent_capabilities::host::{
-    DecisionReply, DecisionRequest, HostError, HostErrorKind, HostFuture, ModelFailurePolicy,
-    ModelHost, ModelPortError, ResolveModelConnection,
+    HostError, HostErrorKind, HostFuture, ModelDecisionReply, ModelDecisionRequest,
+    ModelFailurePolicy, ModelHost, ModelPortError, ResolveModelConnection,
 };
 use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_capabilities::provider_service::{
@@ -171,9 +171,9 @@ impl ProviderOperations for ConfiguredFace {
 
     fn decide(
         &self,
-        request: DecisionRequest,
+        request: ModelDecisionRequest,
         cancel: CancellationToken,
-    ) -> HostFuture<'_, DecisionReply> {
+    ) -> HostFuture<'_, ModelDecisionReply> {
         let models = self.models.clone();
         let connection = self.connection.clone();
         let host = self.host.clone();

@@ -1795,6 +1795,7 @@ async fn local_shell_queue_rejects_cwd_update_and_local_detach() {
                 run_in_background: false,
                 env: Some("local".into()),
                 expected_cwd: None,
+                require_sandbox: false,
             })
             .await
             .unwrap()
@@ -1914,6 +1915,7 @@ async fn local_shell_queue_rejects_cwd_update_and_local_detach() {
                 run_in_background: false,
                 env: Some("local".into()),
                 expected_cwd: None,
+                require_sandbox: false,
             })
             .await
             .unwrap()
