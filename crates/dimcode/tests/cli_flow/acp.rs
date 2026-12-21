@@ -1754,8 +1754,12 @@ impl Peer {
     }
 
     fn frame(&mut self) -> Value {
+        self.frame_before(Instant::now() + HANG_GUARD)
+            .expect("ACP frame timed out")
+    }
+
+    fn frame_before(&mut self, deadline: Instant) -> Option<Value> {
         if self.output.buffer().is_empty() {
-            let deadline = Instant::now() + HANG_GUARD;
             let mut fd = libc::pollfd {
                 fd: self.output.get_ref().as_raw_fd(),
                 events: libc::POLLIN,
@@ -1763,9 +1767,12 @@ impl Peer {
             };
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
                 match unsafe { libc::poll(&mut fd, 1, remaining.as_millis() as i32) } {
                     ready if ready > 0 => break,
-                    0 => panic!("ACP frame timed out"),
+                    0 => return None,
                     _ => {
                         let error = std::io::Error::last_os_error();
                         assert_eq!(
@@ -1789,7 +1796,30 @@ impl Peer {
             panic!("ACP closed before a frame: {stderr}");
         }
         self.received = line;
-        serde_json::from_str(&self.received).expect("stdout must contain only ACP")
+        Some(serde_json::from_str(&self.received).expect("stdout must contain only ACP"))
+    }
+
+    fn wait_update(&mut self, what: &str, predicate: &impl Fn(&Value) -> bool) -> Value {
+        if let Some(frame) = self.updates.iter().find(|frame| predicate(frame)) {
+            return frame.clone();
+        }
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let Some(frame) = self.frame_before(deadline) else {
+                panic!("timed out waiting for {what}; received: {:?}", self.updates);
+            };
+            match frame["method"].as_str() {
+                Some("session/update" | "_lody/subagents/event") => {
+                    let matched = predicate(&frame);
+                    self.updates.push(frame.clone());
+                    if matched {
+                        return frame;
+                    }
+                }
+                Some("$/cancel_request") => {}
+                _ => panic!("unexpected frame while waiting for {what}: {frame}"),
+            }
+        }
     }
 
     fn answer(&mut self, request: &Value, result: Value) {
@@ -4835,16 +4865,15 @@ fn acp_stdio_runs_against_the_production_daemon_and_a_local_model() {
     assert!(peer.command(40, &id, "/goal").contains("No goal on main"));
     assert!(peer.command(41, &id, "/loop").contains("No loop on main"));
     assert!(peer.command(42, &id, "/compact").is_empty());
+    let skipped = |frame: &Value| {
+        let update = &frame["params"]["update"];
+        update["_meta"]["lody"]["activity"]["kind"] == "context_compaction"
+            && update["status"] == "completed"
+            && update.to_string().contains("Skipped:")
+    };
+    peer.wait_update("a native skipped compaction", &skipped);
     assert_eq!(
-        peer.updates
-            .iter()
-            .filter(|frame| {
-                let update = &frame["params"]["update"];
-                update["_meta"]["lody"]["activity"]["kind"] == "context_compaction"
-                    && update["status"] == "completed"
-                    && update.to_string().contains("Skipped:")
-            })
-            .count(),
+        peer.updates.iter().filter(|frame| skipped(frame)).count(),
         1,
         "an empty conversation reports one native skipped compaction"
     );
