@@ -20,12 +20,12 @@ Governed by [Decision 028](documentation-and-governance.md#028-code-is-the-prima
 | [documentation-and-governance.md](documentation-and-governance.md) | Code-primary boundary, orthogonal `docs/`, living decision lifecycle (028) | Accepted |
 | [harness-and-events.md](harness-and-events.md) | Opaque extension events, compaction vs snapshots, standalone core, bounded Timeline reads, additive event format markers (030 Proposed, 031 Accepted) | Accepted (030 Proposed) |
 | [plugin-model-and-routing.md](plugin-model-and-routing.md) | Language-neutral plugin model, PluginManager vs runtime ownership, Session MCP/settings, by-ID cross-scope access | Accepted |
-| [permission-sandbox-and-access.md](permission-sandbox-and-access.md) | Agent-only approval, single-preset permission, default-on write-isolated sandbox, file facts/session+workspace grants/outputs, direct-human grant widening, web-fetch address policy | Accepted |
+| [permission-sandbox-and-access.md](permission-sandbox-and-access.md) | Agent-only approval, single-preset permission, default-on write-isolated sandbox, file facts/session+workspace grants/outputs, direct-human grant widening, web-fetch address policy, tool consolidation (032 Proposed) | Accepted (032 Proposed) |
 | [observability.md](observability.md) | Timeline export + structured process logs, opt-in user-only model request log | Accepted |
 | [context-usage.md](context-usage.md) | Dedicated branch capability for incremental effective context usage | Accepted |
 | [daemon-hot-update.md](daemon-hot-update.md) | Drained daemon shutdown, Unix staged lock split, sequential handover, bounded interactive reconnect, instance-aware recovery (029) | Accepted |
 
-## Decision Ledger (001–031)
+## Decision Ledger (001–032)
 
 One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and Decision `028`. Under `#2670` / `#2673` (2026-12-08), maintainer `@eric8810` explicitly confirmed and promoted all remaining active decisions from formerly `Proposed` ADRs to **Accepted** (retaining prior supersessions).
 
@@ -62,6 +62,7 @@ One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and
 | 029 | Daemon hot update, drained handover, and bounded interactive client reconnect | New | **Accepted** | `@zerob13` | [daemon-hot-update.md](daemon-hot-update.md) (revises non-reconnecting interactive client clause in [clients-and-interaction.md](../requirements/clients-and-interaction.md) §1.4) |
 | 030 | Additive approval-denial reason, store format markers (`SQLite v66` / `PostgreSQL v6`), and pre-upgrade backup restoration | New | **Proposed** | Pending maintainer (`#2995` / PR `#3000`) | [harness-and-events.md](harness-and-events.md) §5 |
 | 031 | Auto-review permission preset and store format markers (`SQLite v68` / `PostgreSQL v8`) | New | **Accepted** | `@eric8810` | [harness-and-events.md](harness-and-events.md) §6 |
+| 032 | Image fallback and separate member approval decisions | New | **Proposed** | Pending maintainer ([#2389](https://github.com/arcships/dim/issues/2389)) | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §6 (complements 003 and 018) |
 
 ## Revision and Supersession Log
 
