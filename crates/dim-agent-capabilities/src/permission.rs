@@ -1512,8 +1512,11 @@ fn decide(
                 _ => false,
             },
         ),
-        PermissionPreset::WorkspaceWrite => (
-            "workspace-write",
+        PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview => (
+            match policy.preset {
+                PermissionPreset::AutoReview => "auto-review",
+                _ => "workspace-write",
+            },
             match risk {
                 PermissionRisk::ReadFilesystem
                 | PermissionRisk::WriteFilesystem

@@ -67,6 +67,14 @@ pub struct ViewRow {
     pub compaction: Option<CompactionView>,
     pub failure: Option<FailureDetail>,
     pub reportable: bool,
+    pub review: Option<ToolReviewBadge>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolReviewBadge {
+    Reviewing { started_at_ms: u64 },
+    AutoApproved,
+    AutoDenied,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +251,9 @@ pub struct ApprovalView {
     pub tool_input: serde_json::Value,
     pub always: Option<String>,
     pub env: Option<String>,
+    pub review: Option<dim_agent_types::ApprovalReviewSummary>,
+    pub review_fallback: Option<String>,
+    pub unsandboxed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -103,6 +103,7 @@ impl HooksRuntime {
         let preset = match self.config.permission_policy.preset {
             PermissionPreset::ReadOnly => "read-only",
             PermissionPreset::WorkspaceWrite => "workspace-write",
+            PermissionPreset::AutoReview => "auto-review",
             PermissionPreset::FullAccess => "full-access",
         };
         json!({
@@ -2880,6 +2881,9 @@ mod tests {
             },
             reason: "needs permission".into(),
             env: None,
+            review: None,
+            review_fallback: None,
+            unsandboxed: false,
         }
     }
 

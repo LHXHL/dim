@@ -122,6 +122,7 @@ pub enum EventContent {
     CompactionStart(ContextCompactionStartData),
     Compaction(ContextCompactionData),
     CompactionSummary(CompactionSummary),
+    ApprovalReview(ApprovalReviewData),
     Other,
 }
 
@@ -253,6 +254,9 @@ impl<'de> Deserialize<'de> for Event {
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
             ("context", "compaction") => EventContent::Compaction(
+                serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
+            ),
+            ("approval", "review") => EventContent::ApprovalReview(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
             _ => EventContent::Other,
@@ -591,6 +595,23 @@ pub struct ApprovalResolved {
     pub decision: ApprovalDecision,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveReview {
+    pub call_id: String,
+    pub tool_name: String,
+    pub started_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalReviewProgress {
+    pub session_id: String,
+    pub branch_id: String,
+    #[serde(default)]
+    pub reviews: Vec<ActiveReview>,
 }
 
 #[derive(Deserialize)]

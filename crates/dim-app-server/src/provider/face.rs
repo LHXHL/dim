@@ -3,8 +3,8 @@ use super::{
 };
 use dim_agent_capabilities::auxiliary_model::{self, Collected};
 use dim_agent_capabilities::host::{
-    HostError, HostErrorKind, ModelConnection, ModelFailurePolicy, ModelPortError,
-    ResolveModelConnection, ResolvedModelConnection,
+    DecisionReply, DecisionRequest, HostError, HostErrorKind, ModelConnection, ModelFailurePolicy,
+    ModelPortError, ResolveModelConnection, ResolvedModelConnection,
 };
 use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_capabilities::provider_service::{
@@ -101,6 +101,48 @@ impl ProviderOperations for Face {
         Box::pin(async move {
             let operation = owner.stop.child_token();
             let call = invoke(owner.clone(), request, operation.clone());
+            tokio::pin!(call);
+            tokio::select! {
+                result = &mut call => result,
+                _ = cancel.cancelled() => {
+                    operation.cancel();
+                    call.await
+                }
+                _ = owner.stop.cancelled() => {
+                    operation.cancel();
+                    call.await
+                }
+            }
+        })
+    }
+
+    fn decide(
+        &self,
+        request: DecisionRequest,
+        cancel: CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<'_, DecisionReply> {
+        let owner = self.0.clone();
+        Box::pin(async move {
+            let operation = owner.stop.child_token();
+            let call = async {
+                let resolution = owner
+                    .resolve_connection(
+                        &request.provider_id,
+                        &request.model_id,
+                        ConnectionUse::Decision,
+                        &operation,
+                    )
+                    .await?;
+                owner
+                    .host
+                    .0
+                    .decide(
+                        Arc::new(request),
+                        resolution.connection.connection,
+                        operation.clone(),
+                    )
+                    .await
+            };
             tokio::pin!(call);
             tokio::select! {
                 result = &mut call => result,

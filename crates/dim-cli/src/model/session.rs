@@ -230,6 +230,7 @@ pub enum Command {
         allow: bool,
         remember: bool,
         grant: Option<GrantRequest>,
+        suggested_rule: Option<dim_agent_types::CommandRule>,
     },
     RetryApproval {
         request_id: String,
@@ -342,6 +343,12 @@ pub enum Command {
         network: bool,
     },
     ResetIsolation(String),
+    ReadAutoReview,
+    SaveAutoReview {
+        expected_revision: String,
+        model: Option<dim_agent_types::ModelId>,
+        decision_model: Option<dim_agent_types::ModelId>,
+    },
     Suggest {
         turn_id: String,
     },
@@ -1025,6 +1032,22 @@ pub fn stored_title(title: Option<&str>) -> Option<&str> {
     (!title.is_empty() && !title.eq_ignore_ascii_case("new session")).then_some(title)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoReviewModelOption {
+    pub id: dim_agent_types::ModelId,
+    pub label: String,
+    pub provider_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoReviewSnapshot {
+    pub revision: String,
+    pub model: Option<dim_agent_types::ModelId>,
+    pub decision_model: Option<dim_agent_types::ModelId>,
+    pub models: Vec<AutoReviewModelOption>,
+    pub decision_models: Vec<AutoReviewModelOption>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchKind {
     New,
@@ -1237,6 +1260,7 @@ pub enum Update {
     ModelPolicy(ModelPolicyUpdate),
     Isolation(Result<ExecutionSnapshot, String>),
     IsolationBackend(Result<SandboxBackend, String>),
+    AutoReview(Result<AutoReviewSnapshot, String>),
     SuggestionMethods(bool),
     SuggestionSetting(Result<SuggestionSetting, String>),
     CompactionRead(Result<CompactionSetting, String>),

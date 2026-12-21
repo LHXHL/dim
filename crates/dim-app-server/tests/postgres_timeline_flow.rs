@@ -860,6 +860,9 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
                 },
                 reason: "confirm".into(),
                 env: None,
+                review: None,
+                review_fallback: None,
+                unsandboxed: false,
             }),
         )
     };

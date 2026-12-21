@@ -264,6 +264,9 @@ async fn restore_cancels_only_unsettled_approvals_across_pages_without_running_t
                     },
                     reason: "needs approval".into(),
                     env: None,
+                    review: None,
+                    review_fallback: None,
+                    unsandboxed: false,
                 })
                 .into(),
             )

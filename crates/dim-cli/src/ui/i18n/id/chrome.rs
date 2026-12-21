@@ -1142,6 +1142,37 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "Tanpa sandbox",
         "Read only" => "Hanya baca",
         "Workspace write" => "Tulis ruang kerja",
+        "Auto review" => "Tinjauan otomatis",
+        "Auto-review model" => "Model tinjauan otomatis",
+        "Choose the model used for Auto review." => {
+            "Pilih model yang digunakan untuk tinjauan otomatis."
+        }
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "Permintaan aman ditinjau otomatis; tindakan berisiko diteruskan kepada Anda beserta ringkasan."
+        }
+        "Loading auto-review settings…" => "Memuat pengaturan tinjauan otomatis…",
+        "Follow session model" => "Ikuti model sesi",
+        "Fast approval" => "Persetujuan cepat",
+        "Optional decision model for faster approval checks." => {
+            "Model keputusan opsional untuk pemeriksaan persetujuan lebih cepat."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "Kembali ke persetujuan manual jika terjadi kesalahan atau waktu habis."
+        }
+        "low risk" => "risiko rendah",
+        "medium risk" => "risiko sedang",
+        "high risk" => "risiko tinggi",
+        "Unsandboxed" => "Tanpa sandbox",
+        "Host sandbox is inactive; this command runs directly on the host." => {
+            "Sandbox host tidak aktif; perintah ini berjalan langsung di host."
+        }
+        "Auto-review unavailable ({reason}); manual approval required." => {
+            "Tinjauan otomatis tidak tersedia ({reason}); persetujuan manual diperlukan."
+        }
+        "Save suggested rule" => "Simpan aturan yang disarankan",
+        "Reviewing…" => "Meninjau…",
+        "auto-approved" => "disetujui otomatis",
+        "auto-denied" => "ditolak otomatis",
         "Agent" => "Agen",
         "agent" => "agen",
         "command" => "perintah",

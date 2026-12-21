@@ -4,7 +4,11 @@
  * throws a ProtocolError here; nothing past this file re-checks shapes.
  */
 import type {
+  ActiveReview,
   ApprovalRequest,
+  ApprovalReviewOutcome,
+  ApprovalReviewRisk,
+  ApprovalReviewSummary,
   AskCall,
   AskQuestion,
   CompactResult,
@@ -33,13 +37,16 @@ import type {
   ProviderPresentation,
   ProviderSummary,
   RawBlock,
+  RuleSuggestion,
   SessionEnvironmentsReply,
   SessionEvent,
   SessionSummary,
   SessionTitle,
+  SessionUsageSummary,
   ToolMode,
   ToolModeState,
   ToolResult,
+  UsageTotals,
   UserInput,
   WithdrawResult,
 } from "./protocol"
@@ -263,6 +270,35 @@ export function readContextUsage(value: unknown): ContextUsage {
   }
 }
 
+function readUsageTotals(value: unknown, at: string): UsageTotals {
+  const source = obj(value, at)
+  const cacheReadTokens = source.cacheReadTokens === undefined || source.cacheReadTokens === null ? undefined : finite(source, "cacheReadTokens", at)
+  const cacheWriteTokens = source.cacheWriteTokens === undefined || source.cacheWriteTokens === null ? undefined : finite(source, "cacheWriteTokens", at)
+  const cost = source.cost === undefined || source.cost === null ? undefined : finite(source, "cost", at)
+  const currency = optStr(source, "currency", at)
+  return {
+    calls: num(source, "calls", at),
+    promptTokens: finite(source, "promptTokens", at),
+    completionTokens: finite(source, "completionTokens", at),
+    totalTokens: finite(source, "totalTokens", at),
+    ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+    ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
+    ...(cost === undefined ? {} : { cost }),
+    ...(currency === undefined ? {} : { currency }),
+  }
+}
+
+export function readSessionUsageTotals(value: unknown): SessionUsageSummary {
+  const at = "session.context.totals"
+  const source = obj(value, at)
+  return {
+    total: readUsageTotals(source.total, `${at}.total`),
+    conversation: readUsageTotals(source.conversation, `${at}.conversation`),
+    compaction: readUsageTotals(source.compaction, `${at}.compaction`),
+    approvalReview: readUsageTotals(source.approvalReview, `${at}.approvalReview`),
+  }
+}
+
 /** `session.fork`: the new Session's id. */
 export function readForkedSessionId(value: unknown): string {
   return str(obj(value, "session.fork"), "sessionId", "session.fork")
@@ -391,7 +427,7 @@ export function readAdoptedConfiguration(value: unknown): AdoptedConfiguration {
 
 /** A permission preset as the server names it; anything else is a protocol error. */
 function readPreset(value: unknown, at: string): PermissionPreset {
-  if (value === "read-only" || value === "workspace-write" || value === "full-access") return value
+  if (value === "read-only" || value === "workspace-write" || value === "auto-review" || value === "full-access") return value
   return fail(at, "a permission preset")
 }
 
@@ -748,6 +784,21 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
       return { kind: "input-consumed", inputId: str(data, "input_id", at) }
     case "permission/changed":
       return { kind: "permission-changed", policy: readPermissionPolicy(data.policy, `${at}.policy`) }
+    case "approval/review": {
+      const outcome = str(data, "outcome", at)
+      if (outcome !== "allow" && outcome !== "deny" && outcome !== "require_user_approval" && outcome !== "fallback") {
+        return fail(`${at}.outcome`, "a review outcome")
+      }
+      const approvalId = optStr(data, "approval_id", at)
+      return {
+        kind: "approval-review",
+        callId: str(data, "call_id", at),
+        toolName: str(data, "tool_name", at),
+        outcome: outcome as ApprovalReviewOutcome,
+        reason: str(data, "reason", at),
+        ...(approvalId === undefined ? {} : { approvalId }),
+      }
+    }
     case "input/deleted":
       return { kind: "input-deleted", inputId: str(data, "input_id", at) }
     case "branch/start":
@@ -949,6 +1000,38 @@ function readEvent(value: unknown, at: string): SessionEvent {
 }
 
 
+function readRuleSuggestion(value: unknown, at: string): RuleSuggestion {
+  const source = obj(value, at)
+  const kind = str(source, "kind", at)
+  if (kind === "workspace_grant") {
+    const grantKind = str(source, "grant_kind", at)
+    if (grantKind !== "file" && grantKind !== "dir") fail(`${at}.grant_kind`, "file or dir")
+    const mode = str(source, "mode", at)
+    if (mode !== "read" && mode !== "write") fail(`${at}.mode`, "read or write")
+    return { kind, path: str(source, "path", at), grantKind, mode }
+  }
+  if (kind === "command_rule") {
+    const match = str(source, "match", at)
+    if (match !== "exact" && match !== "prefix") fail(`${at}.match`, "exact or prefix")
+    return { kind, command: str(source, "command", at), match }
+  }
+  return fail(`${at}.kind`, "workspace_grant or command_rule")
+}
+
+function readReviewSummary(value: unknown, at: string): ApprovalReviewSummary {
+  const source = obj(value, at)
+  const risk = str(source, "risk", at)
+  if (risk !== "low" && risk !== "medium" && risk !== "high") fail(`${at}.risk`, "low, medium or high")
+  const suggested = source.suggested_rule === undefined || source.suggested_rule === null
+    ? undefined
+    : readRuleSuggestion(source.suggested_rule, `${at}.suggested_rule`)
+  return {
+    risk: risk as ApprovalReviewRisk,
+    summary: str(source, "summary", at),
+    ...(suggested === undefined ? {} : { suggestedRule: suggested }),
+  }
+}
+
 function readApproval(params: Json): ApprovalRequest {
   const at = "approval.request"
   const call = obj(params.call, `${at}.call`)
@@ -956,6 +1039,11 @@ function readApproval(params: Json): ApprovalRequest {
   const callId = source.kind === "tool" ? str(source, "call_id", `${at}.source`) : undefined
   const env = optStr(params, "env", at)
   const mcp = readMcp(call.mcp, `${at}.call.mcp`)
+  const review = params.review === undefined || params.review === null
+    ? undefined
+    : readReviewSummary(params.review, `${at}.review`)
+  const reviewFallback = optStr(params, "reviewFallback", at)
+  const unsandboxed = params.unsandboxed === undefined ? undefined : bool(params, "unsandboxed", at)
   return {
     sessionId: str(params, "sessionId", at),
     branchId: str(params, "branchId", at),
@@ -964,6 +1052,9 @@ function readApproval(params: Json): ApprovalRequest {
     call: { name: str(call, "name", `${at}.call`), input: obj(call.input, `${at}.call.input`), ...(mcp === undefined ? {} : { mcp }) },
     reason: str(params, "reason", at),
     ...(env === undefined ? {} : { env }),
+    ...(review === undefined ? {} : { review }),
+    ...(reviewFallback === undefined ? {} : { reviewFallback }),
+    ...(unsandboxed ? { unsandboxed: true } : {}),
   }
 }
 
@@ -1101,6 +1192,20 @@ export function readNotification(method: string, value: unknown): Notification |
     }
     case "approval.request":
       return { method, request: readApproval(params) }
+    case "approval.review_progress":
+      return {
+        method,
+        sessionId: str(params, "sessionId", method),
+        branchId: str(params, "branchId", method),
+        reviews: arr(params.reviews, `${method}.reviews`).map((item, index): ActiveReview => {
+          const entry = obj(item, `${method}.reviews[${index}]`)
+          return {
+            callId: str(entry, "callId", `${method}.reviews[${index}]`),
+            toolName: str(entry, "toolName", `${method}.reviews[${index}]`),
+            startedAt: num(entry, "startedAt", `${method}.reviews[${index}]`),
+          }
+        }),
+      }
     case "approval.resolved":
     case "approval.cancelled":
       return {

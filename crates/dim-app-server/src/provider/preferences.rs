@@ -361,7 +361,7 @@ pub(super) fn restore_reasoning(
                 }
             }
         }
-        ModelProtocol::Bedrock => {}
+        ModelProtocol::Bedrock | ModelProtocol::Jev => {}
     }
 }
 

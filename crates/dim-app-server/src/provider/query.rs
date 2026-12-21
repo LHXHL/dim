@@ -5,6 +5,8 @@ use super::*;
 pub struct ModelQuery {
     #[serde(default)]
     pub selectable_only: bool,
+    #[serde(default)]
+    pub decision_only: bool,
     pub provider_id: Option<String>,
     pub model_id: Option<String>,
     pub query: Option<String>,
@@ -225,6 +227,7 @@ impl ProviderService {
                         if candidates.len() > limit || input.model_id.is_some() { break; }
                     }
                     if !saw_model
+                        && !input.decision_only
                         && input.model_id.is_none()
                         && input.after.as_ref().is_none_or(|a| id > a.provider_id)
                         && (provider_matches
@@ -336,6 +339,9 @@ impl ProviderService {
                             continue;
                         }
                     };
+                    if input.decision_only && catalog.selectable_decision(&model_id).is_none() {
+                        continue;
+                    }
                     if input.selectable_only && catalog.selectable(&model_id).is_none() {
                         continue;
                     }

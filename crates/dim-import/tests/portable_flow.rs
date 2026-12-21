@@ -151,6 +151,9 @@ fn minimal_turn_with_tool_and_approval() -> Vec<AgentEvent> {
                 },
                 reason: "run shell".into(),
                 env: None,
+                review: None,
+                review_fallback: None,
+                unsandboxed: false,
             }),
         ),
         event(
@@ -593,6 +596,9 @@ fn broken_tool_integrity_and_open_execution_are_rejected() {
                 },
                 reason: "confirm".into(),
                 env: None,
+                review: None,
+                review_fallback: None,
+                unsandboxed: false,
             }),
         )],
     };
@@ -2840,6 +2846,9 @@ fn scope_rule_matches_native_recovery_and_retains_nested_tool_histories() {
                 },
                 reason: "confirm".into(),
                 env: None,
+                review: None,
+                review_fallback: None,
+                unsandboxed: false,
             }),
         ),
         scoped(

@@ -15,7 +15,7 @@ registerHooks({
   },
 })
 
-const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog, readSummaries, readTool } = await import("./read.ts")
+const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog, readSessionUsageTotals, readSummaries, readTool } = await import("./read.ts")
 const { readBranchEntry } = await import("./read.ts")
 
 test("model preview reads the model creation would adopt, and an empty pair is no usable model", () => {
@@ -570,4 +570,65 @@ test("approval.request preserves target env and session.notice decodes SessionEn
       version: 3,
     },
   })
+})
+
+test("auto-review protocol readers decode preset, enriched approvals, progress, events, and usage totals", () => {
+  assert.deepEqual(readPermissionState({
+    version: 3,
+    policy: { preset: "auto-review", allowedTools: [], disallowedTools: [] },
+  }), {
+    version: 3,
+    policy: { preset: "auto-review", allowedTools: [], disallowedTools: [] },
+  })
+
+  assert.deepEqual(readNotification("approval.request", {
+    sessionId: "s1",
+    branchId: "main",
+    requestId: "r2",
+    source: { kind: "tool", call_id: "c2" },
+    call: { name: "exec", input: { command: "cargo test" } },
+    reason: "requires confirmation",
+    review: {
+      risk: "medium",
+      summary: "Runs workspace tests",
+      suggested_rule: { kind: "command_rule", command: "cargo test", match: "prefix" },
+    },
+    unsandboxed: true,
+  }), {
+    method: "approval.request",
+    request: {
+      sessionId: "s1",
+      branchId: "main",
+      requestId: "r2",
+      callId: "c2",
+      call: { name: "exec", input: { command: "cargo test" } },
+      reason: "requires confirmation",
+      review: {
+        risk: "medium",
+        summary: "Runs workspace tests",
+        suggestedRule: { kind: "command_rule", command: "cargo test", match: "prefix" },
+      },
+      unsandboxed: true,
+    },
+  })
+
+  assert.deepEqual(readNotification("approval.review_progress", {
+    sessionId: "s1",
+    branchId: "main",
+    reviews: [{ callId: "c2", toolName: "exec", startedAt: 1_700_000_000_000 }],
+  }), {
+    method: "approval.review_progress",
+    sessionId: "s1",
+    branchId: "main",
+    reviews: [{ callId: "c2", toolName: "exec", startedAt: 1_700_000_000_000 }],
+  })
+
+  const totals = readSessionUsageTotals({
+    total: { calls: 3, promptTokens: 200, completionTokens: 50, totalTokens: 250 },
+    conversation: { calls: 1, promptTokens: 100, completionTokens: 25, totalTokens: 125 },
+    compaction: { calls: 1, promptTokens: 60, completionTokens: 15, totalTokens: 75 },
+    approvalReview: { calls: 1, promptTokens: 40, completionTokens: 10, totalTokens: 50 },
+  })
+  assert.equal(totals.total.totalTokens, 250)
+  assert.equal(totals.approvalReview.totalTokens, 50)
 })

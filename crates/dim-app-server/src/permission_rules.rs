@@ -1,11 +1,18 @@
 use crate::{
     methods::ManagementMethods,
     protocol::{Empty, canonical_cwd},
-    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
+    settings::{
+        BusinessDocument, ReadSettings, Settings, SettingsError, SettingsFaceError, SettingsScope,
+        SourceDeclaration, SourceId,
+    },
     storage::SessionStore,
 };
 use dim_agent_capabilities::{
-    host::{HostError, HostFuture},
+    approval_review_settings::{
+        ApprovalReviewConfig, ApprovalReviewSettings, ApprovalReviewSettingsRead,
+        SOURCE as APPROVAL_REVIEW_SOURCE,
+    },
+    host::{HostError, HostFuture, cancelled_on},
     host_platform::{HostPlatform, is_protected_product_home_grant_write},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     permission::{PermissionRules, ReadCommandRules},
@@ -200,6 +207,65 @@ async fn resolve_workspace_grant_target(
         .map_err(RpcError::invalid)
 }
 
+struct ApprovalReviewSettingsOwner {
+    settings: Arc<Settings>,
+    source: SourceId,
+}
+
+impl ApprovalReviewSettingsRead for ApprovalReviewSettingsOwner {
+    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, ApprovalReviewConfig> {
+        Box::pin(async move {
+            let document = self
+                .settings
+                .read(
+                    ReadSettings {
+                        source: self.source.clone(),
+                        scope: SettingsScope::User,
+                    },
+                    cancelled_on(&cancel),
+                )
+                .await
+                .map_err(|error| match error {
+                    SettingsFaceError::Cancelled => HostError::Cancelled(error.to_string()),
+                    error => HostError::failed(error.to_string()),
+                })?;
+            serde_json::from_value(document).map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+}
+
+fn approval_review_declaration() -> SourceDeclaration {
+    let model_id = serde_json::json!({
+        "default": null,
+        "anyOf": [
+            { "type": "null" },
+            {
+                "type": "object",
+                "required": ["providerId", "modelId"],
+                "additionalProperties": false,
+                "properties": {
+                    "providerId": { "type": "string", "minLength": 1 },
+                    "modelId": { "type": "string", "minLength": 1 }
+                }
+            }
+        ]
+    });
+    SourceDeclaration {
+        source: APPROVAL_REVIEW_SOURCE.into(),
+        user_file: "approval-review.json".into(),
+        project_file: None,
+        schema: serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "model": model_id,
+                "decisionModel": model_id
+            }
+        }),
+        user_only: Vec::new(),
+    }
+}
+
 pub struct PermissionRulesPlugin {
     settings: Key<Settings>,
     methods: Key<ManagementMethods>,
@@ -239,6 +305,13 @@ impl DynPlugin for PermissionRulesPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
             crate::settings::register_typed::<PermissionSettings>(&settings, ctx)?;
+            let approval_review_source = settings.register(ctx, approval_review_declaration())?;
+            ctx.provide_as::<ApprovalReviewSettings>(Arc::new(ApprovalReviewSettings::new(
+                Arc::new(ApprovalReviewSettingsOwner {
+                    settings: settings.clone(),
+                    source: approval_review_source,
+                }),
+            )))?;
             ManagementMethods::register_handler(
                 &methods,
                 ctx,

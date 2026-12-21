@@ -402,7 +402,9 @@ function ScheduledEditor({ job, cwd, workspaceOptions, text, disabled, save, can
           <ScheduleSelect<PermissionPreset | "default"> label={text("Requested permission", "声明权限")} value={target.policy ?? "default"} disabled={disabled}
             options={[
               { id: "default", label: text("Undeclared · Read only", "未声明 · 只读") }, { id: "read-only", label: text("Read only", "只读") },
-              { id: "workspace-write", label: text("Workspace write", "工作区读写") }, { id: "full-access", label: text("Full access", "完全访问") },
+              { id: "workspace-write", label: text("Workspace write", "工作区读写") },
+              { id: "auto-review", label: text("Auto review", "智能审批") },
+              { id: "full-access", label: text("Full access", "完全访问") },
             ]} onChange={(policy) => setTarget({ ...target, policy: policy === "default" ? undefined : policy })} />
           <Label className="grid w-full gap-1">{text("Maximum run time in minutes", "最长运行分钟数")}
             <Input fullWidth type="number" min="1" max="4294967295" value={Number.isFinite(target.max_run_minutes) ? target.max_run_minutes : ""}

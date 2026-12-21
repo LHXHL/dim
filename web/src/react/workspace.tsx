@@ -861,6 +861,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   return <><Timeline ref={timeline} sessionId={session.sessionId} lines={session.lines} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
     working={ready && branch?.running && !branch.stopping && !pending}
     loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError} connected={connected} readOnly={sessionReadOnly || readOnly} retry={branch?.retry}
+    activeReviews={session.activeReviews[branchId]}
     actions={{
       taskReference, openLine,
       report: canReport ? setReport : undefined,

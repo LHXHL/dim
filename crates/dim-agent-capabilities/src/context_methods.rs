@@ -48,6 +48,7 @@ impl DynPlugin for ContextMethodsPlugin {
                 vec![
                     MethodDecl::new("session.context.compact", true, Interruption::Report),
                     MethodDecl::new("session.context.usage", false, Interruption::Report),
+                    MethodDecl::new("session.context.totals", false, Interruption::Report),
                 ],
                 Arc::new(move |call, cancel, _| {
                     let MethodCall {
@@ -58,6 +59,9 @@ impl DynPlugin for ContextMethodsPlugin {
                     let tree = tree.clone();
                     let scope = scope.clone();
                     Box::pin(async move {
+                        if method == "session.context.totals" {
+                            return totals(&tree, &cancel).await;
+                        }
                         #[derive(serde::Deserialize)]
                         #[serde(rename_all = "camelCase")]
                         struct Params {
@@ -260,4 +264,85 @@ async fn usage(
         }),
         Err(error) => Err(error.into()),
     }
+}
+
+async fn totals(tree: &TimelineTree, cancel: &CancellationToken) -> Result<Value, RpcError> {
+    let mut summary = SessionUsageSummary::default();
+    let branches = tree.directory().lines;
+    for entry in branches {
+        let branch_id = entry.info.id;
+        let mut query = TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            include_publishing: false,
+            from: None,
+            through: None,
+            query: QuerySpec {
+                filter: Some(QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "kind".into(),
+                    },
+                    values: vec![
+                        "model/usage".into(),
+                        "context/compaction".into(),
+                        "approval/review".into(),
+                    ],
+                }),
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::new(256).expect("positive page size"),
+                after: None,
+            }),
+        };
+        loop {
+            if cancel.is_cancelled() {
+                return Err(RpcError::interrupted());
+            }
+            let page = tree.read(branch_id.clone(), query.clone()).await?;
+            let QueryOutput::Events { events } = page.result else {
+                unreachable!("event selection returns events");
+            };
+            for event in events {
+                match &event.event.kind {
+                    EventKind::ModelUsage(data) => {
+                        summary.conversation.add(&data.usage);
+                    }
+                    EventKind::ContextCompaction(data) => {
+                        let diagnostics = match &data.outcome {
+                            ContextCompactionResult::Completed { diagnostics, .. }
+                            | ContextCompactionResult::Skipped { diagnostics, .. } => {
+                                Some(diagnostics.as_ref())
+                            }
+                            ContextCompactionResult::Failed { diagnostics, .. } => {
+                                diagnostics.as_deref()
+                            }
+                            ContextCompactionResult::Cancelled { .. } => None,
+                        };
+                        if let Some(usage) =
+                            diagnostics.and_then(|record| record.model_usage.as_ref())
+                        {
+                            summary.compaction.add(usage);
+                        }
+                    }
+                    EventKind::ApprovalReview(data) => {
+                        if let Some(usage) = &data.usage {
+                            summary.approval_review.add(usage);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(next) = page.next else {
+                break;
+            };
+            query.page.as_mut().expect("paged query").after = Some(next);
+        }
+    }
+    summary.total.merge(&summary.conversation);
+    summary.total.merge(&summary.compaction);
+    summary.total.merge(&summary.approval_review);
+    reply(summary)
 }

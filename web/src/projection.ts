@@ -30,7 +30,7 @@ export type TimelineRow =
   | { kind: "user"; key: string; text: string; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean; pending?: "submitted" | "applied" }
   | { kind: "assistant"; key: string; text: string; streaming: boolean; at?: number; turnEnd?: number; sourceId?: string }
   | { kind: "thinking"; key: string; text: string; streaming: boolean; elapsedMs?: number }
-  | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; mcp?: McpToolIdentity }
+  | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; mcp?: McpToolIdentity; reviewOutcome?: "allow" | "deny" }
   | { kind: "line"; key: string; branchId: string; title?: string; purpose: string; before?: string; failed?: boolean; failure?: TimelineFailure & { message: string } }
   | { kind: "line-ended"; key: string; issuer: "itself" | "operation" | "ancestor"; ancestor?: string }
   | { kind: "source-message"; key: string; from: string; steer: boolean; final: boolean; body: string }
@@ -393,6 +393,15 @@ export class Projection {
       case "tool-result":
         for (const result of content.results) this.completeTool(result.callId, result.result)
         break
+      case "approval-review": {
+        if (content.outcome !== "allow" && content.outcome !== "deny") break
+        const index = this.tools.get(content.callId)
+        if (index !== undefined) {
+          const row = this.rows[index]
+          if (row?.kind === "tool") this.update(index, { reviewOutcome: content.outcome })
+        }
+        break
+      }
       case "model-end": {
         const thought = this.thoughts.get(content.requestId)
         const replaced = thought !== undefined && thought.written === ""

@@ -1830,6 +1830,7 @@ enum Prompt {
     Env(EnvPanel),
     Settings(Box<SettingsPanel>),
     RemoteAccess(Box<super::remote_access::RemoteAccess>),
+    AutoReview(Box<crate::ui::auto_review_panel::AutoReviewPanel>),
     Isolation(Box<crate::ui::isolation_panel::IsolationPanel>),
     Exit(ExitConfirm),
     Upgrade(UpgradeDialog),
@@ -2338,6 +2339,7 @@ impl App {
                 | Prompt::Env(_)
                 | Prompt::Settings(_)
                 | Prompt::RemoteAccess(_)
+                | Prompt::AutoReview(_)
                 | Prompt::Isolation(_)
                 | Prompt::Effort(_)
         )
@@ -2878,6 +2880,7 @@ impl App {
             | Some(Prompt::RemoteAccess(_))
             | Some(Prompt::Devices(_))
             | Some(Prompt::Settings(_))
+            | Some(Prompt::AutoReview(_))
             | Some(Prompt::Isolation(_))
             | Some(Prompt::Lines(_))
             | Some(Prompt::Timeline(_))
@@ -2905,6 +2908,7 @@ impl App {
                         a.tool_input.clone(),
                         a.always.is_some(),
                     )
+                    .with_review(a.review.clone(), a.review_fallback.clone(), a.unsandboxed)
                     .with_env(
                         a.env.clone(),
                         self.environments_supported || self.session_envs.is_some(),
@@ -2944,6 +2948,16 @@ impl App {
         let mut changed = false;
         if let Some(Prompt::RemoteAccess(panel)) = &mut self.prompt {
             changed = panel.tick();
+        }
+        if self.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.rows.iter().any(|row| {
+                matches!(
+                    row.review,
+                    Some(crate::model::view::ToolReviewBadge::Reviewing { .. })
+                )
+            })
+        }) {
+            changed = true;
         }
         for excerpt in self.excerpts.values_mut() {
             if !excerpt.revealed
@@ -3957,6 +3971,11 @@ impl App {
                     panel.set_backend(result);
                 }
             }
+            Update::AutoReview(result) => {
+                if let Some(Prompt::AutoReview(panel)) = &mut self.prompt {
+                    panel.set_snapshot(result);
+                }
+            }
             Update::SuggestionMethods(offered) => {
                 self.suggestion_methods = offered;
                 if let Some(Prompt::Settings(panel)) = &self.prompt {
@@ -4510,6 +4529,7 @@ impl App {
                     Some(Prompt::Env(panel)) => panel.paste(&text),
                     Some(Prompt::RemoteAccess(panel)) => panel.paste(&text),
                     Some(Prompt::Settings(panel)) => panel.paste(&text),
+                    Some(Prompt::AutoReview(panel)) => panel.paste(&text),
                     Some(Prompt::Isolation(panel)) => panel.paste(&text),
                     Some(Prompt::Management(panel)) => panel.paste(&text),
                     Some(Prompt::Ask(prompt)) => prompt.paste(&text),
@@ -4713,6 +4733,7 @@ impl App {
                 Prompt::Env(p) => p.handle_key(key),
                 Prompt::RemoteAccess(p) => p.handle_key(key),
                 Prompt::Settings(p) => p.handle_key(key),
+                Prompt::AutoReview(p) => p.handle_key(key),
                 Prompt::Isolation(p) => p.handle_key(key),
                 Prompt::Exit(p) => p.handle_key(key),
                 Prompt::Upgrade(p) => p.handle_key(key),
@@ -5860,6 +5881,7 @@ impl App {
                 allow,
                 remember,
                 grant,
+                suggested_rule,
             } => {
                 self.answered
                     .insert((branch_id.clone(), request_id.clone()));
@@ -5869,6 +5891,7 @@ impl App {
                     allow,
                     remember,
                     grant,
+                    suggested_rule,
                 });
                 self.prompt = None;
                 self.sync_prompt();
@@ -6085,7 +6108,7 @@ impl App {
                 self.host.send(Command::EnvDetach { target });
             }
             Effect::Setting(setting) => {
-                let from_permissions = setting == Setting::Isolation
+                let from_permissions = matches!(setting, Setting::Isolation | Setting::AutoReview)
                     && matches!(self.prompt, Some(Prompt::Approvals(_)));
                 if from_permissions && let Some(Prompt::Approvals(panel)) = self.prompt.take() {
                     self.permissions_return = Some(panel);
@@ -6388,6 +6411,16 @@ impl App {
             }),
             Effect::ResetIsolation(revision) => self.host.send(Command::ResetIsolation(revision)),
             Effect::ReadModelPolicy => self.host.send(Command::ReadModelPolicy),
+            Effect::ReadAutoReview => self.host.send(Command::ReadAutoReview),
+            Effect::SaveAutoReview {
+                expected_revision,
+                model,
+                decision_model,
+            } => self.host.send(Command::SaveAutoReview {
+                expected_revision,
+                model,
+                decision_model,
+            }),
             Effect::SetModelPolicy {
                 expected_revision,
                 policy,
@@ -6898,6 +6931,11 @@ impl App {
                 });
                 self.settings_return = None;
                 self.open_settings(setting);
+            }
+            Setting::AutoReview => {
+                let panel = crate::ui::auto_review_panel::AutoReviewPanel::new();
+                self.open_prompt(Prompt::AutoReview(Box::new(panel)));
+                self.host.send(Command::ReadAutoReview);
             }
             Setting::Isolation => {
                 let panel = crate::ui::isolation_panel::IsolationPanel::new();
@@ -8500,6 +8538,7 @@ impl App {
             Some(Prompt::Providers(prompt)) => Some(prompt.cursor(width, height)),
             Some(Prompt::Login(prompt)) => Some(prompt.cursor(width, height)),
             Some(Prompt::Settings(prompt)) => Some(prompt.cursor(width)),
+            Some(Prompt::AutoReview(prompt)) => Some(prompt.cursor(width)),
             Some(Prompt::Env(prompt)) => Some(prompt.cursor(width)),
             _ if command_entry => None,
             Some(Prompt::Ask(prompt)) => Some(prompt.cursor(width, panel_rows)),
@@ -8572,6 +8611,9 @@ impl App {
                         Some(Prompt::Settings(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
+                        Some(Prompt::AutoReview(prompt)) => {
+                            Some(prompt.render(list_width, budget, p))
+                        }
                         Some(Prompt::Isolation(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
@@ -8617,6 +8659,7 @@ impl App {
             Some(Prompt::Env(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::RemoteAccess(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Settings(prompt)) => Some(prompt.render(outer, panel_rows, p)),
+            Some(Prompt::AutoReview(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Isolation(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Exit(prompt)) => Some(prompt.render(outer, p)),
             Some(Prompt::Upgrade(prompt)) => {
@@ -11122,11 +11165,18 @@ impl App {
             Some(policy) => {
                 let color = match policy.preset {
                     PermissionPreset::ReadOnly => &p.permission_read,
-                    PermissionPreset::WorkspaceWrite => &p.permission_write,
+                    PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview => {
+                        &p.permission_write
+                    }
                     PermissionPreset::FullAccess => &p.permission_full,
                 };
                 let base = fg(&format!("⏵⏵ {}", preset_label(policy.preset)), color);
-                if self.sandbox_unavailable && policy.preset == PermissionPreset::WorkspaceWrite {
+                if self.sandbox_unavailable
+                    && matches!(
+                        policy.preset,
+                        PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview
+                    )
+                {
                     format!(
                         "{base} {} {}",
                         fg("·", &p.muted),
@@ -15435,6 +15485,9 @@ mod tests {
                     tool_input: serde_json::Value::Null,
                     env: None,
                     always: None,
+                    review: None,
+                    review_fallback: None,
+                    unsandboxed: false,
                 }],
                 ..ViewSnapshot::default()
             })));
@@ -15505,6 +15558,9 @@ mod tests {
                     tool_input: serde_json::Value::Null,
                     env: None,
                     always: None,
+                    review: None,
+                    review_fallback: None,
+                    unsandboxed: false,
                 }],
                 ..ViewSnapshot::default()
             })));
@@ -15545,6 +15601,9 @@ mod tests {
                     tool_input: serde_json::Value::Null,
                     env: None,
                     always: None,
+                    review: None,
+                    review_fallback: None,
+                    unsandboxed: false,
                 }],
                 ..ViewSnapshot::default()
             })));
@@ -15912,6 +15971,9 @@ mod tests {
                 tool_input: serde_json::json!({"command": "echo hi"}),
                 env: None,
                 always: None,
+                review: None,
+                review_fallback: None,
+                unsandboxed: false,
             }],
             ..ViewSnapshot::default()
         })));
@@ -16003,6 +16065,9 @@ mod tests {
                 tool_input: serde_json::json!({"command": "echo hi"}),
                 env: None,
                 always: None,
+                review: None,
+                review_fallback: None,
+                unsandboxed: false,
             }],
             ..ViewSnapshot::default()
         })));
@@ -17919,6 +17984,7 @@ mod tests {
             std::sync::Arc::new(ViewRow {
                 failure: None,
                 reportable: false,
+                review: None,
                 row_id: text.into(),
                 provisional_id: None,
                 kind,
@@ -18305,6 +18371,7 @@ mod tests {
                     std::sync::Arc::new(ViewRow {
                         failure: None,
                         reportable: false,
+                        review: None,
                         row_id: (*id).into(),
                         provisional_id: None,
                         kind: RowKind::AssistantMessage,
@@ -18945,6 +19012,9 @@ mod tests {
                     tool_input: serde_json::Value::Null,
                     env: None,
                     always: None,
+                    review: None,
+                    review_fallback: None,
+                    unsandboxed: false,
                 }],
                 ..ViewSnapshot::default()
             }))
@@ -19055,6 +19125,9 @@ mod tests {
                     tool_input: serde_json::json!({"path": "src/lib.rs", "edits": edits}),
                     env: None,
                     always: None,
+                    review: None,
+                    review_fallback: None,
+                    unsandboxed: false,
                 }],
                 ..ViewSnapshot::default()
             })));
@@ -19106,6 +19179,7 @@ mod tests {
             rows: vec![std::sync::Arc::new(ViewRow {
                 failure: None,
                 reportable: false,
+                review: None,
                 row_id: "r1".into(),
                 provisional_id: None,
                 kind: RowKind::UserMessage,
@@ -19342,6 +19416,7 @@ mod tests {
                 std::sync::Arc::new(ViewRow {
                     failure: None,
                     reportable: false,
+                    review: None,
                     row_id: format!("u{n}"),
                     provisional_id: None,
                     kind: RowKind::UserMessage,
@@ -19386,6 +19461,7 @@ mod tests {
         std::sync::Arc::new(ViewRow {
             failure: None,
             reportable: false,
+            review: None,
             display: None,
             row_id: "u1".into(),
             provisional_id: None,
@@ -19420,6 +19496,7 @@ mod tests {
         std::sync::Arc::new(ViewRow {
             failure: None,
             reportable: false,
+            review: None,
             display: None,
             row_id: "stopped-1".into(),
             provisional_id: None,
@@ -30835,6 +30912,7 @@ mod tests {
                     compaction: None,
                     failure: None,
                     reportable: false,
+                    review: None,
                 })
             })
             .collect()
@@ -31249,6 +31327,7 @@ mod tests {
                     compaction: None,
                     failure: None,
                     reportable: false,
+                    review: None,
                 }),
                 std::sync::Arc::new(ViewRow {
                     row_id: "u2".into(),
@@ -31280,6 +31359,7 @@ mod tests {
                     compaction: None,
                     failure: None,
                     reportable: false,
+                    review: None,
                 }),
             ],
             lines: vec![

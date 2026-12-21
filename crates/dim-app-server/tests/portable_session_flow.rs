@@ -3784,6 +3784,9 @@ async fn scope_aligned_admission_and_nested_tool_history_flow() {
                 },
                 reason: "confirm".into(),
                 env: None,
+                review: None,
+                review_fallback: None,
+                unsandboxed: false,
             }),
         ),
         scoped(
@@ -4134,6 +4137,9 @@ async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_r
                 },
                 reason: "confirm".into(),
                 env: None,
+                review: None,
+                review_fallback: None,
+                unsandboxed: false,
             }),
         ),
         ev(
@@ -4282,6 +4288,9 @@ async fn settled_respond_then_cancelled_and_accepted_denial_round_trip_without_r
                 },
                 reason: "confirm".into(),
                 env: None,
+                review: None,
+                review_fallback: None,
+                unsandboxed: false,
             }),
         ),
         ev(

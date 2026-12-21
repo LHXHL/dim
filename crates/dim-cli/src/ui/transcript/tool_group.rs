@@ -4,7 +4,7 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::model::view::{
-    MemberCard, MemberConversationState, MemberTarget, RowKind, TaskKind, ViewRow,
+    MemberCard, MemberConversationState, MemberTarget, RowKind, TaskKind, ToolReviewBadge, ViewRow,
 };
 use crate::ui::i18n::{t, tf};
 use crate::ui::text::{DONE_MARK, FAILED_MARK, RUNNING_MARK, SHELL_MARK, display_width};
@@ -190,6 +190,7 @@ struct Call<'a> {
     diff: Option<&'a str>,
     exit_code: Option<i64>,
     member: Option<&'a MemberCard>,
+    review: Option<ToolReviewBadge>,
 }
 
 impl<'a> Call<'a> {
@@ -210,6 +211,7 @@ impl<'a> Call<'a> {
             diff: row.diff.as_deref(),
             exit_code: row.exit_code,
             member: row.member.as_deref(),
+            review: row.review,
         }
     }
 
@@ -817,9 +819,29 @@ fn append_interactive(
             header.body_of = Some(owner.to_owned());
         }
         if call.state == State::Running {
-            header
-                .spans
-                .push(span(format!(" · {}", t("Running…")), Tone::Muted));
+            let label = match call.review {
+                Some(ToolReviewBadge::Reviewing { started_at_ms })
+                    if now_ms().saturating_sub(started_at_ms) >= 200 =>
+                {
+                    t("Reviewing…")
+                }
+                _ => t("Running…"),
+            };
+            header.spans.push(span(format!(" · {label}"), Tone::Muted));
+        } else if let Some(badge) = call.review {
+            match badge {
+                ToolReviewBadge::AutoApproved => {
+                    header
+                        .spans
+                        .push(span(format!(" · {}", t("auto-approved")), Tone::Muted));
+                }
+                ToolReviewBadge::AutoDenied => {
+                    header
+                        .spans
+                        .push(span(format!(" · {}", t("auto-denied")), Tone::Muted));
+                }
+                ToolReviewBadge::Reviewing { .. } => {}
+            }
         }
         lines.push(header);
         if !foldable || !open {

@@ -38,17 +38,48 @@ export type ApprovalCallData = {
   input: import('./plugin.js').BridgeJsonObject
 }
 
+export type ReviewRisk = "low" | "medium" | "high"
+
+export type GrantKind = "file" | "dir"
+
+export type GrantMode = "read" | "write"
+
+export type CommandMatch = "exact" | "prefix"
+
+export type RuleSuggestion =
+  | { kind: "workspace_grant"; path: string; grant_kind: GrantKind; mode: GrantMode }
+  | { kind: "command_rule"; command: string; match: CommandMatch }
+
+export type ApprovalReviewSummary = {
+  risk: ReviewRisk
+  summary: string
+  suggested_rule?: RuleSuggestion | null
+}
+
 export type ApprovalRequestData = {
   approval_id: string
   source: BranchSource
   call: ApprovalCallData
   reason: string
   env?: string | null
+  review?: ApprovalReviewSummary | null
+  review_fallback?: string | null
+  unsandboxed?: boolean
 }
 
 export type PendingRequestSummary = {
   count: number | bigint
   oldestAt?: number | bigint | null
+}
+
+export type ActiveReview = {
+  callId: string
+  toolName: string
+  startedAt: number | bigint
+}
+
+export type ReviewProgress = {
+  reviews?: Record<string, ActiveReview>
 }
 
 export type ApprovalDecision = "allow" | "deny"
@@ -92,6 +123,8 @@ export type PromptRequest = {
 export interface Approval {
   pending(): Promise<ApprovalRequestData[]>
   pendingSummary(): Promise<PendingRequestSummary>
+  reviewProgress(): Promise<ReviewProgress>
+  observeReviewProgress(listener: (arg0: ReviewProgress) => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<void>
   /** @throws {DecideErrorThrown} */
   decide(request: DecideRequest): Promise<void>
   /** @throws {AdmitErrorThrown} */
@@ -643,10 +676,6 @@ export type HostInfo = {
   execShell: ShellStatus
 }
 
-export type GrantKind = "file" | "dir"
-
-export type GrantMode = "read" | "write"
-
 export type SandboxGrant = {
   path: string
   kind: GrantKind
@@ -1141,8 +1170,6 @@ export interface ModelProvider {
   observe(listener: (arg0: ModelProgress) => void | Promise<void>, cancelled: () => void | Promise<void>): Promise<void>
 }
 
-export type CommandMatch = "exact" | "prefix"
-
 export type CommandRuleDecision = "allow" | "deny"
 
 export type CommandRule = {
@@ -1247,6 +1274,7 @@ export type ModelCapabilities = {
   audio: boolean
   reasoning: boolean
   providerWebSearch?: boolean
+  decision?: boolean
   contextWindow: number | bigint
   maxOutputTokens: number | bigint
   providerState?: import('./plugin.js').BridgeJsonObject | null
@@ -1308,6 +1336,7 @@ export type ModelProtocol =
   | "anthropic"
   | "gemini"
   | "bedrock"
+  | "jev"
 
 export type StartupAuth = "anonymous" | "apiKey" | "bearer"
 
@@ -1612,6 +1641,35 @@ export type InvokeReply = {
   usage?: import('./plugin.js').ProviderUsage | null
 }
 
+export type DecisionOption = {
+  id: string
+  description: string
+}
+
+export type DecisionQuestionSpec = {
+  id: string
+  instructions: string
+  options: DecisionOption[]
+}
+
+export type DecisionRequest2 = {
+  providerId: string
+  modelId: string
+  state: string
+  questions: DecisionQuestionSpec[]
+  images?: ImageSource[]
+}
+
+export type DecisionChoiceAnswer = {
+  choice: string
+  probabilities?: Record<string, number> | null
+}
+
+export type DecisionReply2 = {
+  answers: Record<string, DecisionChoiceAnswer>
+  usage?: import('./plugin.js').ProviderUsage | null
+}
+
 export type StartupTarget = {
   provider?: string | null
   modelId?: string | null
@@ -1712,6 +1770,8 @@ export interface ProviderService {
   selectable(request: SelectableRequest): Promise<SelectableReply>
   /** @throws {ModelPortErrorThrown} */
   invoke(request: InvokeRequest, cancelled: () => void | Promise<void>): Promise<InvokeReply>
+  /** @throws {ModelPortErrorThrown} */
+  decide(request: DecisionRequest2, cancelled: () => void | Promise<void>): Promise<DecisionReply2>
   /** @throws {ModelPortErrorThrown} */
   adoptStartup(request: AdoptStartupRequest, adopt: (arg0: ModelSelection) => AdoptStartupAdopted | Promise<AdoptStartupAdopted>): Promise<AdoptStartupReply>
   /** @throws {ModelPortErrorThrown} */
@@ -2729,7 +2789,7 @@ export type EverySchedule = {
 
 export type Schedule = CronSchedule | EverySchedule | { at: string }
 
-export type PermissionPreset = "read-only" | "workspace-write" | "full-access"
+export type PermissionPreset = "read-only" | "workspace-write" | "auto-review" | "full-access"
 
 export type Target =
   | { kind: "session"; session_id: string; branch_id?: string; input_mode?: InputMode }
@@ -2929,6 +2989,7 @@ export type CatalogCapabilities = {
   audio: boolean
   reasoning: boolean
   providerWebSearch?: boolean
+  decision?: boolean
   contextWindow?: number | bigint | null
   maxOutputTokens?: number | bigint | null
   providerState?: import('./plugin.js').BridgeJsonObject | null
@@ -4805,7 +4866,7 @@ export interface Services {
 /** The data faces a line reaches. */
 export type LineFaces = {
   agentLoop: Omit<AgentLoop, 'observe'>
-  approval: Omit<Approval, 'admit' | 'prompt'>
+  approval: Omit<Approval, 'admit' | 'observeReviewProgress' | 'prompt'>
   backgroundExec: BackgroundExec
   branchLine: BranchLine
   codeModeLine: CodeModeLine

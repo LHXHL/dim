@@ -16,8 +16,8 @@ use crate::model::view::{
     ApprovalView, CompactionDetail, CompactionDetailState, CompactionPart, CompactionPartSize,
     CompactionState, CompactionView, Dispatch, FailureDetail, LineCut, LineState, LineView,
     MemberCard, MemberConversationState, MemberTarget, PlanRecovery, QueuedInput, RetryView,
-    RowKind, RowTone, TaskFinish, TaskKind, TaskOutcome, TaskTarget, TaskView, TurnEnd, ViewRow,
-    ViewSnapshot, WorkflowAction, WorkflowView,
+    RowKind, RowTone, TaskFinish, TaskKind, TaskOutcome, TaskTarget, TaskView, ToolReviewBadge,
+    TurnEnd, ViewRow, ViewSnapshot, WorkflowAction, WorkflowView,
 };
 use crate::wire::{
     ActivityState, Event, EventContent, Progress, ReportState, WorkflowEvent, WorkflowEventKind,
@@ -828,6 +828,23 @@ impl Projection {
                     self.row(index).pending = false;
                 }
             }
+            EventContent::ApprovalReview(data) => {
+                if let Some(index) = self
+                    .tool_rows
+                    .iter()
+                    .find_map(|((_, call), index)| (call == &data.call_id).then_some(*index))
+                {
+                    let badge = match data.outcome {
+                        dim_agent_types::ReviewOutcome::Allow => {
+                            Some(ToolReviewBadge::AutoApproved)
+                        }
+                        dim_agent_types::ReviewOutcome::Deny => Some(ToolReviewBadge::AutoDenied),
+                        dim_agent_types::ReviewOutcome::RequireUserApproval
+                        | dim_agent_types::ReviewOutcome::Fallback => None,
+                    };
+                    self.row(index).review = badge;
+                }
+            }
             EventContent::Configuration(_)
             | EventContent::ToolCall(_)
             | EventContent::BranchStart(_)
@@ -978,6 +995,33 @@ impl Projection {
 
     pub fn clear_approvals(&mut self) {
         self.approvals.clear();
+    }
+
+    pub fn set_active_reviews(&mut self, reviews: &[dim_client::wire::ActiveReview]) -> bool {
+        let mut active: HashMap<&str, u64> = HashMap::with_capacity(reviews.len());
+        for review in reviews {
+            active.insert(review.call_id.as_str(), review.started_at);
+        }
+        let mut changed = false;
+        let indices: Vec<(usize, String)> = self
+            .tool_rows
+            .iter()
+            .map(|((_, call_id), index)| (*index, call_id.clone()))
+            .collect();
+        for (index, call_id) in indices {
+            let next = match active.get(call_id.as_str()) {
+                Some(&started_at_ms) => Some(ToolReviewBadge::Reviewing { started_at_ms }),
+                None => match self.rows[index].review {
+                    Some(ToolReviewBadge::Reviewing { .. }) => None,
+                    other => other,
+                },
+            };
+            if self.rows[index].review != next {
+                self.row(index).review = next;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn running(&self) -> bool {
@@ -2258,6 +2302,7 @@ impl Projection {
             compaction: None,
             failure: None,
             reportable: false,
+            review: None,
         }
     }
 

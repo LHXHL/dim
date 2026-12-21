@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { buildIsolationDocument, readExecutionSettings, readWorkspaceGrants } from "../rpc/general-settings"
+import { buildIsolationDocument, readApprovalReviewSettings, readExecutionSettings, readWorkspaceGrants } from "../rpc/general-settings"
 
 describe("permissions settings isolation", () => {
   it("preserves execution.strict and execution.env across save and reset", () => {
@@ -54,5 +54,24 @@ describe("permissions settings isolation", () => {
     })).toEqual([
       { workspaceRoot: "/work/repo", path: "/data/cache", kind: "dir", mode: "write" },
     ])
+  })
+
+  it("reads auto-review model and optional fast approval decision model settings", () => {
+    expect(readApprovalReviewSettings({
+      revision: "rev-0",
+      document: {},
+    })).toEqual({ revision: "rev-0" })
+
+    expect(readApprovalReviewSettings({
+      revision: "rev-1",
+      document: {
+        model: { providerId: "openai", modelId: "gpt-4o-mini" },
+        decisionModel: { providerId: "jev", modelId: "jev-fast" },
+      },
+    })).toEqual({
+      revision: "rev-1",
+      model: { providerId: "openai", modelId: "gpt-4o-mini" },
+      decisionModel: { providerId: "jev", modelId: "jev-fast" },
+    })
   })
 })

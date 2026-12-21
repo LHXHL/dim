@@ -1,5 +1,6 @@
 use crate::host::{
-    CancelledFn, HostError, HostFuture, ModelPortError, ModelStopReason, RealtimeDeclaration,
+    CancelledFn, DecisionReply, DecisionRequest, HostError, HostErrorKind, HostFuture,
+    ModelPortError, ModelStopReason, RealtimeDeclaration,
 };
 use dim_agent_types::{
     ModalityModelSnapshot, ModelCapabilitySnapshot, ModelConfiguration, ModelId,
@@ -237,6 +238,14 @@ pub trait ProviderOperations: Send + Sync + 'static {
         request: InvokeRequest,
         cancel: CancellationToken,
     ) -> HostFuture<'_, InvokeReply>;
+    fn decide(
+        &self,
+        request: DecisionRequest,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, DecisionReply> {
+        let _ = (request, cancel);
+        Box::pin(async { Err(unsupported("decide")) })
+    }
     fn adopt_startup(
         &self,
         request: AdoptStartupRequest,
@@ -333,6 +342,24 @@ impl ProviderService {
         let cancel = CancellationToken::new();
         let _dropped = cancel.clone().drop_guard();
         crate::host::call_until_cancelled(cancelled, cancel.clone(), self.0.invoke(request, cancel))
+            .await
+            .map_err(ModelPortError::from)
+    }
+
+    pub async fn decide(
+        &self,
+        request: DecisionRequest,
+        cancelled: CancelledFn,
+    ) -> Result<DecisionReply, ModelPortError> {
+        if request.questions.is_empty() {
+            return Err(ModelPortError::from(HostError::classified(
+                HostErrorKind::InvalidRequest,
+                "Decision request must include at least one question",
+            )));
+        }
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        crate::host::call_until_cancelled(cancelled, cancel.clone(), self.0.decide(request, cancel))
             .await
             .map_err(ModelPortError::from)
     }

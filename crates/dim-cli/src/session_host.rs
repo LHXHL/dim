@@ -1126,6 +1126,31 @@ struct ClosedNotice {
     session_id: String,
 }
 
+fn describe_session_totals(totals: &dim_agent_types::SessionUsageSummary) -> String {
+    let total = tokens(totals.total.total_tokens);
+    let prompt = tokens(totals.total.prompt_tokens);
+    let completion = tokens(totals.total.completion_tokens);
+    let conversation = tokens(totals.conversation.total_tokens);
+    let compaction = tokens(totals.compaction.total_tokens);
+    let approval_review = tokens(totals.approval_review.total_tokens);
+    let mut line = format!(
+        "Session total: {} tokens ({} in · {} out)",
+        group(total),
+        group(prompt),
+        group(completion),
+    );
+    if compaction > 0 || approval_review > 0 {
+        line.push_str(&format!(" · conversation {}", group(conversation)));
+        if compaction > 0 {
+            line.push_str(&format!(" · compaction {}", group(compaction)));
+        }
+        if approval_review > 0 {
+            line.push_str(&format!(" · auto-review {}", group(approval_review)));
+        }
+    }
+    line
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApprovalNotice {
@@ -1136,6 +1161,12 @@ struct ApprovalNotice {
     reason: String,
     #[serde(default)]
     env: Option<String>,
+    #[serde(default)]
+    review: Option<dim_agent_types::ApprovalReviewSummary>,
+    #[serde(default)]
+    review_fallback: Option<String>,
+    #[serde(default)]
+    unsandboxed: bool,
 }
 
 #[derive(Deserialize)]
@@ -2684,6 +2715,184 @@ impl Worker {
         self.send(Update::Isolation(response.and_then(execution_snapshot)));
     }
 
+    async fn query_auto_review_models(
+        &mut self,
+        decision_only: bool,
+    ) -> Vec<crate::model::session::AutoReviewModelOption> {
+        if !self.client.supports(&["provider.models.query"]) {
+            return Vec::new();
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ModelRowWire {
+            provider_id: String,
+            provider_name: String,
+            disabled: bool,
+            model: ModelInfoWire,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ModelInfoWire {
+            id: String,
+            name: String,
+            #[serde(default)]
+            unavailable_reason: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ModelPageWire {
+            models: Vec<ModelRowWire>,
+            #[serde(default)]
+            next: Option<dim_agent_types::ModelId>,
+        }
+        let mut options = Vec::new();
+        let mut after: Option<dim_agent_types::ModelId> = None;
+        for _ in 0..4 {
+            let mut params = if decision_only {
+                json!({"decisionOnly": true, "limit": 128})
+            } else {
+                json!({"selectableOnly": true, "limit": 128})
+            };
+            if let Some(cursor) = &after {
+                params["after"] = json!(cursor);
+            }
+            let Ok(page) = self
+                .client
+                .typed::<ModelPageWire>("provider.models.query", params)
+                .await
+            else {
+                break;
+            };
+            for row in page.models {
+                if row.disabled || (!decision_only && row.model.unavailable_reason.is_some()) {
+                    continue;
+                }
+                let label = if row.model.name.trim().is_empty() {
+                    row.model.id.clone()
+                } else {
+                    row.model.name
+                };
+                options.push(crate::model::session::AutoReviewModelOption {
+                    id: dim_agent_types::ModelId {
+                        provider_id: row.provider_id,
+                        model_id: row.model.id,
+                    },
+                    label,
+                    provider_name: row.provider_name,
+                });
+            }
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        options
+    }
+
+    async fn read_auto_review(&mut self) {
+        if !self.client.supports(&["settings.read", "settings.update"]) {
+            self.send(Update::AutoReview(Err(
+                "This daemon does not support auto-review settings".into(),
+            )));
+            return;
+        }
+        let response = self
+            .client
+            .typed::<serde_json::Value>(
+                "settings.read",
+                json!({"source": "approval-review", "scope": "user"}),
+            )
+            .await
+            .map_err(|error| error.to_string());
+        let parsed = response.and_then(|value| {
+            let revision = value["revision"]
+                .as_str()
+                .ok_or_else(|| "Invalid auto-review settings reply".to_owned())?
+                .to_owned();
+            let config: dim_agent_capabilities::approval_review_settings::ApprovalReviewConfig =
+                serde_json::from_value(value["document"].clone())
+                    .map_err(|error| format!("Invalid auto-review settings document: {error}"))?;
+            Ok((revision, config))
+        });
+        match parsed {
+            Ok((revision, config)) => {
+                let models = self.query_auto_review_models(false).await;
+                let decision_models = self.query_auto_review_models(true).await;
+                self.send(Update::AutoReview(Ok(
+                    crate::model::session::AutoReviewSnapshot {
+                        revision,
+                        model: config.model,
+                        decision_model: config.decision_model,
+                        models,
+                        decision_models,
+                    },
+                )));
+            }
+            Err(error) => self.send(Update::AutoReview(Err(error))),
+        }
+    }
+
+    async fn save_auto_review(
+        &mut self,
+        expected_revision: String,
+        model: Option<dim_agent_types::ModelId>,
+        decision_model: Option<dim_agent_types::ModelId>,
+    ) {
+        let mut document = serde_json::Map::new();
+        if let Some(model) = model {
+            document.insert("model".into(), json!(model));
+        }
+        if let Some(decision_model) = decision_model {
+            document.insert("decisionModel".into(), json!(decision_model));
+        }
+        let response = self
+            .client
+            .typed::<serde_json::Value>(
+                "settings.update",
+                json!({
+                    "source": "approval-review",
+                    "scope": "user",
+                    "expectedRevision": expected_revision,
+                    "document": document,
+                }),
+            )
+            .await
+            .map_err(|error| error.to_string());
+        match response {
+            Ok(value) => {
+                let parsed = (|| -> Result<_, String> {
+                    let revision = value["revision"]
+                        .as_str()
+                        .ok_or_else(|| "Invalid auto-review settings reply".to_owned())?
+                        .to_owned();
+                    use dim_agent_capabilities::approval_review_settings::ApprovalReviewConfig;
+                    let config: ApprovalReviewConfig =
+                        serde_json::from_value(value["document"].clone()).map_err(|error| {
+                            format!("Invalid auto-review settings document: {error}")
+                        })?;
+                    Ok((revision, config))
+                })();
+                match parsed {
+                    Ok((revision, config)) => {
+                        let models = self.query_auto_review_models(false).await;
+                        let decision_models = self.query_auto_review_models(true).await;
+                        self.send(Update::AutoReview(Ok(
+                            crate::model::session::AutoReviewSnapshot {
+                                revision,
+                                model: config.model,
+                                decision_model: config.decision_model,
+                                models,
+                                decision_models,
+                            },
+                        )));
+                    }
+                    Err(error) => self.send(Update::AutoReview(Err(error))),
+                }
+            }
+            Err(error) => self.send(Update::AutoReview(Err(error))),
+        }
+    }
+
     async fn suggestion_offered(&mut self) -> bool {
         if !self.client.offers("session.methods") {
             return false;
@@ -3202,6 +3411,7 @@ impl Worker {
                 allow,
                 remember,
                 grant,
+                suggested_rule,
             } => {
                 let matching_approval = self.projection.approvals().into_iter().find(|approval| {
                     approval.request_id == request_id && approval.branch_id == branch_id
@@ -3246,11 +3456,12 @@ impl Worker {
                         ));
                     }
                 }
-                if allow && remember {
-                    let rule = self
-                        .projection
-                        .approval_always(&branch_id, &request_id)
-                        .and_then(|command| permission::proposed(&command, ""));
+                if allow && (remember || suggested_rule.is_some()) {
+                    let rule = suggested_rule.or_else(|| {
+                        self.projection
+                            .approval_always(&branch_id, &request_id)
+                            .and_then(|command| permission::proposed(&command, ""))
+                    });
                     let notice = match rule {
                         Some(rule) => {
                             match permission::add_rule(&mut self.client, rule.clone()).await {
@@ -3755,6 +3966,17 @@ impl Worker {
             }
             Command::ResetIsolation(expected_revision) => {
                 self.save_or_reset_isolation(expected_revision, true, true)
+                    .await;
+            }
+            Command::ReadAutoReview => {
+                self.read_auto_review().await;
+            }
+            Command::SaveAutoReview {
+                expected_revision,
+                model,
+                decision_model,
+            } => {
+                self.save_auto_review(expected_revision, model, decision_model)
                     .await;
             }
             Command::Suggest { turn_id } => {
@@ -4972,6 +5194,9 @@ impl Worker {
                             tool_input: Value::Object(notice.call.input),
                             always,
                             env: notice.env,
+                            review: notice.review,
+                            review_fallback: notice.review_fallback,
+                            unsandboxed: notice.unsandboxed,
                         });
                     self.changed();
                     if member {
@@ -4979,6 +5204,16 @@ impl Worker {
                         self.read_member_approval(&branch_id, &request_id, false)
                             .await?;
                     }
+                }
+            }
+            "approval.review_progress" => {
+                let notice: dim_client::wire::ApprovalReviewProgress =
+                    serde_json::from_value(params)?;
+                if notice.session_id == self.session_id
+                    && notice.branch_id == self.focus
+                    && self.projection.set_active_reviews(&notice.reviews)
+                {
+                    self.changed();
                 }
             }
             "approval.resolved" | "approval.cancelled" => {
@@ -6849,6 +7084,18 @@ impl Worker {
                         {
                             line.push_str(" · last request cached ");
                             line.push_str(&cached);
+                        }
+                        if self.methods.contains("session.context.totals")
+                            && let Ok(totals) = self
+                                .client
+                                .typed::<dim_agent_types::SessionUsageSummary>(
+                                    "session.context.totals",
+                                    json!({"sessionId": self.session_id}),
+                                )
+                                .await
+                        {
+                            line.push('\n');
+                            line.push_str(&describe_session_totals(&totals));
                         }
                         self.report(line, false);
                     }
@@ -10322,6 +10569,9 @@ mod tests {
                     tool_input: json!({"path": "/tmp/target.txt"}),
                     always: None,
                     env: env.map(str::to_owned),
+                    review: None,
+                    review_fallback: None,
+                    unsandboxed: false,
                 });
         };
 
@@ -10339,6 +10589,7 @@ mod tests {
                     mode: "write".into(),
                     scope: crate::model::session::GrantScope::Session,
                 }),
+                suggested_rule: None,
             })
             .await
             .unwrap();
@@ -10373,6 +10624,7 @@ mod tests {
                     mode: "write".into(),
                     scope: crate::model::session::GrantScope::Session,
                 }),
+                suggested_rule: None,
             })
             .await
             .unwrap();
@@ -10407,6 +10659,7 @@ mod tests {
                     mode: "write".into(),
                     scope: crate::model::session::GrantScope::Session,
                 }),
+                suggested_rule: None,
             })
             .await
             .unwrap();

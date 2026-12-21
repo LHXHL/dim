@@ -45,6 +45,12 @@ struct Approval {
     reason: String,
     #[serde(default)]
     env: Option<String>,
+    #[serde(default)]
+    review: Option<dim_agent_types::ApprovalReviewSummary>,
+    #[serde(default)]
+    review_fallback: Option<String>,
+    #[serde(default)]
+    unsandboxed: bool,
     #[serde(skip)]
     once: bool,
     #[serde(skip)]
@@ -1145,10 +1151,25 @@ async fn wait_turn(
                 .as_deref()
                 .map(|env| format!(" [{env}]"))
                 .unwrap_or_default();
+            let unsandboxed_tag = if approval.unsandboxed {
+                " [unsandboxed]"
+            } else {
+                ""
+            };
             display.record(&format!(
-                "[approval]{env_tag} {}: {}",
+                "[approval]{env_tag}{unsandboxed_tag} {}: {}",
                 approval.call.name, approval.reason
             ))?;
+            if let Some(review) = &approval.review {
+                let risk = match review.risk {
+                    dim_agent_types::ReviewRisk::Low => "low",
+                    dim_agent_types::ReviewRisk::Medium => "medium",
+                    dim_agent_types::ReviewRisk::High => "high",
+                };
+                display.record(&format!("  review ({risk} risk): {}", review.summary))?;
+            } else if let Some(fallback) = &approval.review_fallback {
+                display.record(&format!("  auto-review unavailable: {fallback}"))?;
+            }
             let keys: &[&str] = match approval.call.name.as_str() {
                 "exec" | "execute" => &["command", "cwd", "description"],
                 _ => &["path", "filePath", "description"],

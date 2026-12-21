@@ -1,25 +1,32 @@
+mod reviewer;
+
+pub use reviewer::{ActiveReview, ReviewProgress};
+
 use crate::{
-    host::{CancelledFn, call_until_cancelled},
-    host_platform::HostPlatform,
+    approval_review_settings::ApprovalReviewSettings,
+    host::{CancelledFn, SessionFiles, call_until_cancelled, observe_cell},
+    host_platform::{HostPlatform, LocalSandboxStatus},
     mcp_names::LegacyAlias,
     permission::{
         AdmitDecisionRequest, Decision, DecisionError, GrantEligibility, Permission,
         PermissionState,
     },
+    provider_service::ProviderService,
     session_broadcast::{AttentionSource, SessionBroadcast, SessionBroadcastEvent},
     session_grants::{BoundGrantTarget, SessionGrantsHost},
     tool_registry::McpBindingOwner,
     workspace_tools::is_human_required_tool,
 };
 use dim_agent_runtime::{
-    AgentError, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, StateCell,
-    Timeline, TimelineQuery, TimelineQueryScope,
+    AgentError, CAPABILITY_RELOADING, CollaborationRole, Dispatcher, Names, QueryComparison,
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
+    QueryValue, SessionScope, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
-    ApprovalRespondData, ApprovalToolMeta, BranchSource, EventDraft, EventKind, McpToolOrigin,
-    McpToolOwner, McpToolSource, PendingRequestSummary, PermissionRisk, TimelinePosition,
+    ApprovalRespondData, ApprovalReviewData, ApprovalReviewSummary, ApprovalToolMeta, BranchSource,
+    EventDraft, EventKind, McpToolOrigin, McpToolOwner, McpToolSource, ModelId,
+    PendingRequestSummary, PermissionPreset, PermissionRisk, ReviewOutcome, TimelinePosition,
     grant::{GrantMode, GrantScope},
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -249,14 +256,23 @@ pub struct Approval {
     ctx: Ctx,
     session_id: String,
     branch_id: String,
+    cwd: String,
+    interactive: bool,
+    member: bool,
+    fallback_model: ModelId,
     attention: AttentionSource,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
     permission: Arc<Permission>,
     policy: Arc<StateCell<PermissionState>>,
     metas: Arc<StateCell<ApprovalToolMetas>>,
+    review_progress: Arc<StateCell<ReviewProgress>>,
+    unloading: CancellationToken,
     grants: Option<Key<SessionGrantsHost>>,
     platform: Option<Key<HostPlatform>>,
+    provider: Option<Key<ProviderService>>,
+    review_settings: Option<Key<ApprovalReviewSettings>>,
+    files: Option<Key<SessionFiles>>,
     inner: Mutex<Inner>,
 }
 #[rutis::service]
@@ -280,6 +296,24 @@ impl Approval {
                 .filter(|request| request.sequence <= published)
                 .map(|request| request.started_at),
         )
+    }
+    pub fn review_progress(&self) -> ReviewProgress {
+        self.review_progress.get()
+    }
+    #[allow(
+        clippy::type_complexity,
+        reason = "rutis::service parses the raw callback type syntax"
+    )]
+    pub async fn observe_review_progress(
+        &self,
+        listener: Arc<
+            dyn Fn(ReviewProgress) -> BoxFuture<'static, std::result::Result<(), rutis::Error>>
+                + Send
+                + Sync,
+        >,
+        cancelled: CancelledFn,
+    ) {
+        observe_cell(&self.review_progress, &self.unloading, listener, cancelled).await
     }
     fn claimable_pending(
         inner: &Inner,
@@ -443,6 +477,9 @@ impl Approval {
                     call,
                     reason,
                     env,
+                    review: None,
+                    review_fallback: None,
+                    unsandboxed: false,
                 })
                 .into(),
             );
@@ -617,7 +654,29 @@ impl Approval {
             });
         }
         let checked = call.clone();
-        let human_required = is_human_required_tool(&call.name);
+        let call_id = source_call_id(&source);
+        let is_local_process = is_local_process_tool(&call, env.as_deref());
+        let (platform_present, sandbox_status) = self.local_sandbox_status().await;
+        let current_preset = self.policy.get().policy.preset;
+        let unsandboxed = is_local_process
+            && platform_present
+            && !sandbox_status.active
+            && (current_preset == PermissionPreset::AutoReview || sandbox_status.sandbox_enabled);
+        let mut human_required = is_human_required_tool(&call.name)
+            || (current_preset == PermissionPreset::AutoReview
+                && is_local_process
+                && platform_present
+                && !sandbox_status.active);
+        if current_preset == PermissionPreset::AutoReview
+            && is_local_process
+            && platform_present
+            && !sandbox_status.active
+            && !self.has_direct_human_channel()
+        {
+            return Err(AdmitError::Denied {
+                reason: "Local command cannot run without sandbox isolation in a non-interactive or subagent session".into(),
+            });
+        }
         let tool = ApprovalToolIdentity {
             meta: ApprovalToolMeta {
                 name: call.name.clone(),
@@ -627,64 +686,90 @@ impl Approval {
             owner: mcp_owner,
         };
         let (response, mut received) = oneshot::channel();
-        let committed = {
-            // Holding the lock across the write keeps the request and its
-            // pending entry together: a response or close sees both or neither.
-            let mut inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Err(AdmitError::Closed);
-            }
-            // The tool identity is in place before the request can publish,
-            // so a projection of the request always finds it.
-            let approval_id = uuid::Uuid::new_v4().to_string();
-            let mut metas = self.metas.get();
-            metas.insert(approval_id.clone(), tool);
-            self.metas.set(metas);
-            let committed = self.timeline.append(
-                EventKind::ApprovalRequest(ApprovalRequestData {
-                    approval_id: approval_id.clone(),
-                    source,
-                    call,
-                    reason,
-                    env,
-                })
-                .into(),
-            );
-            if let Ok(event) = &committed {
-                let EventKind::ApprovalRequest(data) = &event.kind else {
-                    unreachable!("an approval request keeps its kind");
-                };
-                inner.pending.push(Pending {
-                    sequence: event.sequence,
-                    started_at: event.create_at,
-                    request: data.clone(),
+        let (event, pending_human_required) = if current_preset == PermissionPreset::AutoReview
+            && !admission.advisor_approval
+            && let Some(provider) = self.provider.as_ref().and_then(|key| self.ctx.get_at(key))
+        {
+            match self
+                .run_auto_review(
+                    &provider,
+                    &mut policies,
+                    &checked,
+                    &source,
+                    &call_id,
+                    &reason,
+                    risk,
+                    env.as_deref(),
+                    pinned.as_ref(),
                     human_required,
-                    grant: bound_grant,
-                    cancel: cancel.clone(),
+                    is_local_process,
+                    platform_present,
+                    sandbox_status,
+                    bound_grant.clone(),
+                    tool.clone(),
                     response,
-                    responded: false,
-                });
-            } else {
-                let mut metas = self.metas.get();
-                metas.remove(&approval_id);
-                self.metas.set(metas);
+                    cancel,
+                )
+                .await?
+            {
+                AutoReviewFlow::Allowed => return Ok(()),
+                AutoReviewFlow::Denied(deny_reason) => {
+                    return Err(AdmitError::Denied {
+                        reason: deny_reason,
+                    });
+                }
+                AutoReviewFlow::Prompted {
+                    event,
+                    human_required: hr,
+                } => (event, hr),
+                AutoReviewFlow::FallbackPlainHuman {
+                    response: returned_response,
+                    unsandboxed: updated_unsandboxed,
+                    human_required: updated_human_required,
+                } => {
+                    let CommitOutcome::Committed(event) = self.commit_approval_request(
+                        None,
+                        source,
+                        call,
+                        reason,
+                        env,
+                        None,
+                        None,
+                        updated_unsandboxed,
+                        updated_human_required,
+                        bound_grant,
+                        tool,
+                        returned_response,
+                        cancel,
+                    )?
+                    else {
+                        unreachable!("unconditional append never asks for retry");
+                    };
+                    (event, updated_human_required)
+                }
             }
-            committed
+        } else {
+            let CommitOutcome::Committed(event) = self.commit_approval_request(
+                None,
+                source,
+                call,
+                reason,
+                env,
+                None,
+                None,
+                unsandboxed,
+                human_required,
+                bound_grant,
+                tool,
+                response,
+                cancel,
+            )?
+            else {
+                unreachable!("unconditional append never asks for retry");
+            };
+            (event, human_required)
         };
-        let event = match committed {
-            Ok(event) => event,
-            Err(error) => {
-                return Err(match error {
-                    AgentError::Closed(_) => AdmitError::Closed,
-                    AgentError::Cancelled(_) => AdmitError::Cancelled {
-                        reason: error.to_string(),
-                    },
-                    error => AdmitError::Denied {
-                        reason: error.to_string(),
-                    },
-                });
-            }
-        };
+        human_required = pending_human_required;
         let EventKind::ApprovalRequest(data) = &event.kind else {
             unreachable!("an approval request keeps its kind");
         };
@@ -1422,12 +1507,14 @@ impl Approval {
         );
     }
     fn close(&self) {
+        self.unloading.cancel();
         let pending: Vec<_> = {
             let mut inner = self.inner.lock().unwrap();
             inner.closed = true;
             inner.responses.clear();
             inner.settled.clear();
             self.metas.set(ApprovalToolMetas::default());
+            self.review_progress.set(ReviewProgress::default());
             std::mem::take(&mut inner.pending)
         };
         let published = self.timeline.sequence();
@@ -1438,6 +1525,427 @@ impl Approval {
             self.cancelled(&item.request.approval_id, CAPABILITY_RELOADING);
         }
     }
+
+    fn has_direct_human_channel(&self) -> bool {
+        self.interactive && !self.member
+    }
+
+    async fn local_sandbox_status(&self) -> (bool, LocalSandboxStatus) {
+        let Some(platform) = self.platform.as_ref().and_then(|key| self.ctx.get_at(key)) else {
+            return (
+                false,
+                LocalSandboxStatus {
+                    active: true,
+                    sandbox_enabled: true,
+                    network_enabled: true,
+                    strict: false,
+                },
+            );
+        };
+        (true, platform.local_sandbox_status().await)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal atomic request commit helper"
+    )]
+    fn commit_approval_request(
+        &self,
+        audit: Option<(u64, ApprovalReviewData)>,
+        source: BranchSource,
+        call: ApprovalCallData,
+        reason: String,
+        env: Option<String>,
+        review: Option<ApprovalReviewSummary>,
+        review_fallback: Option<String>,
+        unsandboxed: bool,
+        human_required: bool,
+        bound_grant: GrantEligibility,
+        tool: ApprovalToolIdentity,
+        response: oneshot::Sender<Option<ApprovalOutcome>>,
+        cancel: &CancellationToken,
+    ) -> Result<CommitOutcome, AdmitError> {
+        let committed = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(AdmitError::Closed);
+            }
+            let approval_id = uuid::Uuid::new_v4().to_string();
+            let mut metas = self.metas.get();
+            metas.insert(approval_id.clone(), tool);
+            self.metas.set(metas);
+            let request_event = EventKind::ApprovalRequest(ApprovalRequestData {
+                approval_id: approval_id.clone(),
+                source,
+                call,
+                reason,
+                env,
+                review,
+                review_fallback,
+                unsandboxed,
+            })
+            .into();
+            let committed = match audit {
+                Some((through, mut audit_data)) => {
+                    audit_data.approval_id = Some(approval_id.clone());
+                    let drafts = vec![EventKind::ApprovalReview(audit_data).into(), request_event];
+                    match self.timeline.append_at(through, drafts) {
+                        Ok(Some(mut events)) => Ok(events.pop().expect("request event committed")),
+                        Ok(None) => {
+                            let mut metas = self.metas.get();
+                            metas.remove(&approval_id);
+                            self.metas.set(metas);
+                            return Ok(CommitOutcome::Retry(response));
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                None => self.timeline.append(request_event),
+            };
+            if let Ok(event) = &committed {
+                let EventKind::ApprovalRequest(data) = &event.kind else {
+                    unreachable!("an approval request keeps its kind");
+                };
+                inner.pending.push(Pending {
+                    sequence: event.sequence,
+                    started_at: event.create_at,
+                    request: data.clone(),
+                    human_required,
+                    grant: bound_grant,
+                    cancel: cancel.clone(),
+                    response,
+                    responded: false,
+                });
+            } else {
+                let mut metas = self.metas.get();
+                metas.remove(&approval_id);
+                self.metas.set(metas);
+            }
+            committed
+        };
+        match committed {
+            Ok(event) => Ok(CommitOutcome::Committed(event)),
+            Err(error) => Err(match error {
+                AgentError::Closed(_) => AdmitError::Closed,
+                AgentError::Cancelled(_) => AdmitError::Cancelled {
+                    reason: error.to_string(),
+                },
+                error => AdmitError::Denied {
+                    reason: error.to_string(),
+                },
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "internal review state machine")]
+    async fn run_auto_review(
+        &self,
+        provider: &ProviderService,
+        policies: &mut tokio::sync::watch::Receiver<PermissionState>,
+        checked: &ApprovalCallData,
+        source: &BranchSource,
+        call_id: &str,
+        permission_reason: &str,
+        risk: Option<&str>,
+        env: Option<&str>,
+        pinned: Option<&LegacyAlias>,
+        initial_human_required: bool,
+        is_local_process: bool,
+        platform_present: bool,
+        initial_sandbox: LocalSandboxStatus,
+        bound_grant: GrantEligibility,
+        tool: ApprovalToolIdentity,
+        response: oneshot::Sender<Option<ApprovalOutcome>>,
+        cancel: &CancellationToken,
+    ) -> Result<AutoReviewFlow, AdmitError> {
+        let mut response = Some(response);
+        let mut current_human_required = initial_human_required;
+        let mut current_sandbox = initial_sandbox;
+
+        let review_result = loop {
+            let through = self.timeline.committed();
+            let unsandboxed = is_local_process && platform_present && !current_sandbox.active;
+            let _guard = reviewer::ReviewGuard::enter(
+                &self.review_progress,
+                call_id.to_owned(),
+                checked.name.clone(),
+            );
+            let review_cancel = cancel.child_token();
+            let settings = self
+                .review_settings
+                .as_ref()
+                .and_then(|key| self.ctx.get_at(key));
+            let grants = self.grants.as_ref().and_then(|key| self.ctx.get_at(key));
+            let platform = self.platform.as_ref().and_then(|key| self.ctx.get_at(key));
+            let files = self.files.as_ref().and_then(|key| self.ctx.get_at(key));
+            let input = reviewer::ReviewInput {
+                session_id: &self.session_id,
+                cwd: &self.cwd,
+                fallback_model: self.fallback_model.clone(),
+                call: checked,
+                permission_reason,
+                env,
+                human_required: current_human_required,
+                unsandboxed,
+                sandbox: current_sandbox,
+                through,
+            };
+            let evaluate_fut = reviewer::evaluate(
+                reviewer::ReviewServices {
+                    timeline: &self.timeline,
+                    provider,
+                    settings: settings.as_deref(),
+                    grants: grants.as_deref(),
+                    platform: platform.as_deref(),
+                    files: files.as_deref(),
+                },
+                &input,
+                &review_cancel,
+            );
+            tokio::pin!(evaluate_fut);
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    review_cancel.cancel();
+                    return Err(AdmitError::Cancelled { reason: CANCELLED.into() });
+                }
+                changed = policies.changed() => {
+                    review_cancel.cancel();
+                    drop(_guard);
+                    if changed.is_err() {
+                        return Err(AdmitError::Closed);
+                    }
+                    let through = self.timeline.committed();
+                    self.dispatcher
+                        .reached(through)
+                        .await
+                        .map_err(|fault| AdmitError::Denied {
+                            reason: AgentError::from(fault).to_string(),
+                        })?;
+                    let preset = self.policy.get().policy.preset;
+                    match self.permission.judge_call(checked, risk, cancel, pinned).await? {
+                        Decision::Deny { reason } => return Ok(AutoReviewFlow::Denied(reason)),
+                        Decision::Allow if !current_human_required => {
+                            return Ok(AutoReviewFlow::Allowed);
+                        }
+                        Decision::Allow | Decision::Ask { .. }
+                            if preset != PermissionPreset::AutoReview =>
+                        {
+                            let (present, status) = self.local_sandbox_status().await;
+                            let unsandboxed_now = is_local_process
+                                && present
+                                && !status.active
+                                && status.sandbox_enabled;
+                            return Ok(AutoReviewFlow::FallbackPlainHuman {
+                                response: response.take().expect("response"),
+                                unsandboxed: unsandboxed_now,
+                                human_required: is_human_required_tool(&checked.name),
+                            });
+                        }
+                        Decision::Allow | Decision::Ask { .. } => {
+                            let (present, status) = self.local_sandbox_status().await;
+                            current_sandbox = status;
+                            current_human_required = is_human_required_tool(&checked.name)
+                                || (is_local_process && present && !status.active);
+                            if is_local_process
+                                && present
+                                && !status.active
+                                && !self.has_direct_human_channel()
+                            {
+                                return Ok(AutoReviewFlow::Denied(
+                                    "Local command cannot run without sandbox isolation in a non-interactive or subagent session".into(),
+                                ));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                result = &mut evaluate_fut => {
+                    drop(_guard);
+                    result
+                }
+            };
+            match outcome {
+                Ok(review) => break review,
+                Err(crate::host::HostError::Cancelled(_)) => {
+                    return Err(AdmitError::Cancelled {
+                        reason: CANCELLED.into(),
+                    });
+                }
+                Err(error) => {
+                    break reviewer::ReviewResult {
+                        outcome: ReviewOutcome::Fallback,
+                        reason: error.to_string(),
+                        summary: None,
+                        fallback_reason: Some(error.to_string()),
+                        model: None,
+                        decision_model: None,
+                        usage: None,
+                    };
+                }
+            }
+        };
+
+        let mut outcome = review_result.outcome;
+        let summary = review_result.summary.clone();
+        let fallback_reason = review_result.fallback_reason.clone();
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AdmitError::Cancelled {
+                    reason: CANCELLED.into(),
+                });
+            }
+            let through = self.timeline.committed();
+            self.dispatcher
+                .reached(through)
+                .await
+                .map_err(|fault| AdmitError::Denied {
+                    reason: AgentError::from(fault).to_string(),
+                })?;
+            let preset = self.policy.get().policy.preset;
+            let (present, status) = self.local_sandbox_status().await;
+            let unsandboxed_now = is_local_process && present && !status.active;
+            let hr_now = is_human_required_tool(&checked.name)
+                || (preset == PermissionPreset::AutoReview && unsandboxed_now);
+            match self
+                .permission
+                .judge_call(checked, risk, cancel, pinned)
+                .await?
+            {
+                Decision::Deny { reason } => return Ok(AutoReviewFlow::Denied(reason)),
+                Decision::Allow if !hr_now => return Ok(AutoReviewFlow::Allowed),
+                Decision::Allow | Decision::Ask { .. }
+                    if preset != PermissionPreset::AutoReview =>
+                {
+                    return Ok(AutoReviewFlow::FallbackPlainHuman {
+                        response: response.take().expect("response"),
+                        unsandboxed: unsandboxed_now && status.sandbox_enabled,
+                        human_required: is_human_required_tool(&checked.name),
+                    });
+                }
+                Decision::Allow | Decision::Ask { .. } => {}
+            }
+            if unsandboxed_now && !self.has_direct_human_channel() {
+                return Ok(AutoReviewFlow::Denied(
+                    "Local command cannot run without sandbox isolation in a non-interactive or subagent session".into(),
+                ));
+            }
+            if hr_now && outcome == ReviewOutcome::Allow {
+                outcome = ReviewOutcome::RequireUserApproval;
+            }
+
+            let mut audit =
+                review_result.audit_event(call_id.to_owned(), checked.name.clone(), None);
+            audit.outcome = outcome;
+
+            match outcome {
+                ReviewOutcome::Allow => {
+                    match self
+                        .timeline
+                        .append_at(through, vec![EventKind::ApprovalReview(audit).into()])
+                    {
+                        Ok(Some(_)) => return Ok(AutoReviewFlow::Allowed),
+                        Ok(None) => continue,
+                        Err(AgentError::Closed(_)) => return Err(AdmitError::Closed),
+                        Err(AgentError::Cancelled(_)) => {
+                            return Err(AdmitError::Cancelled {
+                                reason: CANCELLED.into(),
+                            });
+                        }
+                        Err(error) => {
+                            return Err(AdmitError::Denied {
+                                reason: error.to_string(),
+                            });
+                        }
+                    }
+                }
+                ReviewOutcome::Deny => {
+                    let deny_reason = audit.reason.clone();
+                    match self
+                        .timeline
+                        .append_at(through, vec![EventKind::ApprovalReview(audit).into()])
+                    {
+                        Ok(Some(_)) => return Ok(AutoReviewFlow::Denied(deny_reason)),
+                        Ok(None) => continue,
+                        Err(AgentError::Closed(_)) => return Err(AdmitError::Closed),
+                        Err(AgentError::Cancelled(_)) => {
+                            return Err(AdmitError::Cancelled {
+                                reason: CANCELLED.into(),
+                            });
+                        }
+                        Err(error) => {
+                            return Err(AdmitError::Denied {
+                                reason: error.to_string(),
+                            });
+                        }
+                    }
+                }
+                ReviewOutcome::RequireUserApproval | ReviewOutcome::Fallback => {
+                    let tx = response.take().expect("response");
+                    match self.commit_approval_request(
+                        Some((through, audit)),
+                        source.clone(),
+                        checked.clone(),
+                        permission_reason.to_owned(),
+                        env.map(str::to_owned),
+                        summary.clone(),
+                        fallback_reason.clone(),
+                        unsandboxed_now,
+                        hr_now,
+                        bound_grant.clone(),
+                        tool.clone(),
+                        tx,
+                        cancel,
+                    )? {
+                        CommitOutcome::Committed(event) => {
+                            return Ok(AutoReviewFlow::Prompted {
+                                event,
+                                human_required: hr_now,
+                            });
+                        }
+                        CommitOutcome::Retry(returned_tx) => {
+                            response = Some(returned_tx);
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum CommitOutcome {
+    Committed(Arc<AgentEvent>),
+    Retry(oneshot::Sender<Option<ApprovalOutcome>>),
+}
+
+enum AutoReviewFlow {
+    Allowed,
+    Denied(String),
+    Prompted {
+        event: Arc<AgentEvent>,
+        human_required: bool,
+    },
+    FallbackPlainHuman {
+        response: oneshot::Sender<Option<ApprovalOutcome>>,
+        unsandboxed: bool,
+        human_required: bool,
+    },
+}
+
+fn source_call_id(source: &BranchSource) -> String {
+    match source {
+        BranchSource::Tool { call_id, .. } => call_id.clone(),
+        BranchSource::User { operation_id } | BranchSource::Host { operation_id } => {
+            operation_id.clone()
+        }
+    }
+}
+
+fn is_local_process_tool(call: &ApprovalCallData, env: Option<&str>) -> bool {
+    matches!(call.name.as_str(), "exec" | "shell")
+        && env.is_none_or(|name| name == crate::environment::LOCAL_TARGET)
 }
 
 struct PendingDrop<'a> {
@@ -1487,6 +1995,7 @@ fn settle(
 
 pub struct ApprovalPlugin {
     identity: Key<dim_agent_runtime::BranchLifecycle>,
+    session_scope: Key<SessionScope>,
     approval: Key<Approval>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
@@ -1495,12 +2004,16 @@ pub struct ApprovalPlugin {
     metas: Key<StateCell<ApprovalToolMetas>>,
     grants: Option<Key<SessionGrantsHost>>,
     platform: Option<Key<HostPlatform>>,
+    provider: Option<Key<ProviderService>>,
+    review_settings: Option<Key<ApprovalReviewSettings>>,
+    files: Option<Key<SessionFiles>>,
 }
 impl ApprovalPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
             approval: names.key()?,
             identity: names.key()?,
+            session_scope: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
             permission: names.key()?,
@@ -1514,6 +2027,18 @@ impl ApprovalPlugin {
                 .registered::<HostPlatform>()
                 .then(|| names.key::<HostPlatform>())
                 .transpose()?,
+            provider: names
+                .registered::<ProviderService>()
+                .then(|| names.key::<ProviderService>())
+                .transpose()?,
+            review_settings: names
+                .registered::<ApprovalReviewSettings>()
+                .then(|| names.key::<ApprovalReviewSettings>())
+                .transpose()?,
+            files: names
+                .registered::<SessionFiles>()
+                .then(|| names.key::<SessionFiles>())
+                .transpose()?,
         })
     }
 }
@@ -1524,6 +2049,7 @@ impl DynPlugin for ApprovalPlugin {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.identity.erase(),
+            self.session_scope.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.permission.erase(),
@@ -1536,20 +2062,37 @@ impl DynPlugin for ApprovalPlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let permission = ctx.require_at(&self.permission)?;
             let policy = ctx.require_at(&self.policy)?;
+            let session_config = ctx
+                .require_at(&self.session_scope)?
+                .describe()
+                .map_err(|error| Error::msg(format!("Session description unavailable: {error}")))?;
             let metas = Arc::new(StateCell::new(ApprovalToolMetas::default()));
+            let review_progress = Arc::new(StateCell::new(ReviewProgress::default()));
             let identity = ctx.require_at(&self.identity)?.identity();
             let service = Arc::new(Approval {
                 ctx: ctx.clone(),
                 attention: AttentionSource::new(ctx, &identity.session_id),
                 session_id: identity.session_id,
                 branch_id: identity.branch_id,
+                cwd: session_config.config.cwd,
+                interactive: session_config.config.interactive,
+                member: session_config.config.collaboration_role == CollaborationRole::Member,
+                fallback_model: ModelId {
+                    provider_id: session_config.config.model.provider_id,
+                    model_id: session_config.config.model.model_id,
+                },
                 timeline,
                 dispatcher: dispatcher.clone(),
                 permission,
                 policy,
                 metas,
+                review_progress,
+                unloading: CancellationToken::new(),
                 grants: self.grants.clone(),
                 platform: self.platform.clone(),
+                provider: self.provider.clone(),
+                review_settings: self.review_settings.clone(),
+                files: self.files.clone(),
                 inner: Mutex::new(Inner::default()),
             });
             let closing = service.clone();

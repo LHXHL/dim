@@ -454,6 +454,14 @@ pub enum SandboxBackend {
     Unavailable { reason: &'static str },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalSandboxStatus {
+    pub active: bool,
+    pub sandbox_enabled: bool,
+    pub network_enabled: bool,
+    pub strict: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Isolation;
 
@@ -1268,6 +1276,18 @@ impl HostPlatform {
             None => SandboxBackend::Unavailable {
                 reason: isolation::BWRAP_UNAVAILABLE,
             },
+        }
+    }
+
+    pub(crate) async fn local_sandbox_status(&self) -> LocalSandboxStatus {
+        let switches = self.execution_settings().await.unwrap_or_default();
+        let active =
+            switches.sandbox && matches!(self.sandbox_backend(), SandboxBackend::Available);
+        LocalSandboxStatus {
+            active,
+            sandbox_enabled: switches.sandbox,
+            network_enabled: switches.network,
+            strict: switches.strict,
         }
     }
 

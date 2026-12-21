@@ -1088,6 +1088,35 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "샌드박스 없음",
         "Read only" => "읽기 전용",
         "Workspace write" => "작업 공간 쓰기",
+        "Auto review" => "자동 검토",
+        "Auto-review model" => "자동 검토 모델",
+        "Choose the model used for Auto review." => "자동 검토에 사용할 모델을 선택합니다.",
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "안전한 요청은 자동 검토되며 위험한 작업은 요약과 함께 확인을 요청합니다."
+        }
+        "Loading auto-review settings…" => "자동 검토 설정을 불러오는 중…",
+        "Follow session model" => "세션 모델 따르기",
+        "Fast approval" => "빠른 승인",
+        "Optional decision model for faster approval checks." => {
+            "승인 판단 속도를 높이기 위한 선택적 결정 모델입니다."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "오류나 시간 초과 시 수동 승인으로 전환됩니다."
+        }
+        "low risk" => "낮은 위험",
+        "medium risk" => "중간 위험",
+        "high risk" => "높은 위험",
+        "Unsandboxed" => "샌드박스 없음",
+        "Host sandbox is inactive; this command runs directly on the host." => {
+            "호스트 샌드박스가 비활성 상태이므로 이 명령이 호스트에서 직접 실행됩니다."
+        }
+        "Auto-review unavailable ({reason}); manual approval required." => {
+            "자동 검토를 사용할 수 없습니다({reason}). 수동 승인이 필요합니다."
+        }
+        "Save suggested rule" => "제안된 규칙 저장",
+        "Reviewing…" => "검토 중…",
+        "auto-approved" => "자동 승인됨",
+        "auto-denied" => "자동 거부됨",
         "Agent" => "에이전트",
         "agent" => "에이전트",
         "command" => "명령",

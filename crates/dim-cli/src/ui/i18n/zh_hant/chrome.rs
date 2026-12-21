@@ -1030,6 +1030,35 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "無沙箱",
         "Read only" => "唯讀",
         "Workspace write" => "工作區寫入",
+        "Auto review" => "智慧審批",
+        "Auto-review model" => "自動審批模型",
+        "Choose the model used for Auto review." => "選擇用於智慧審批的模型。",
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "安全請求會自動審批；有風險的操作會附帶摘要交由你確認。"
+        }
+        "Loading auto-review settings…" => "正在讀取智慧審批設定…",
+        "Follow session model" => "跟隨目前會話模型",
+        "Fast approval" => "加速審批",
+        "Optional decision model for faster approval checks." => {
+            "可選的決策模型，用於加快審批判斷。"
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "自動審批模型出錯或逾時時會退回人工審批。"
+        }
+        "low risk" => "低風險",
+        "medium risk" => "中風險",
+        "high risk" => "高風險",
+        "Unsandboxed" => "無沙箱",
+        "Host sandbox is inactive; this command runs directly on the host." => {
+            "主機沙箱未啟用，此命令將直接在主機上執行。"
+        }
+        "Auto-review unavailable ({reason}); manual approval required." => {
+            "自動審批無法使用（{reason}），請人工確認。"
+        }
+        "Save suggested rule" => "儲存建議規則",
+        "Reviewing…" => "審批中…",
+        "auto-approved" => "自動核准",
+        "auto-denied" => "自動拒絕",
         "Agent" => "智慧代理",
         "agent" => "智慧代理",
         "command" => "指令",

@@ -1,5 +1,10 @@
 use crate::{identity::ModelIdentity, request, stream};
-use aimux_provider::{AbortSignal, AiMuxError, language_model::LanguageModel};
+use aimux_core::decide::{DecideOptions, decide as run_decide};
+use aimux_provider::{
+    AbortSignal, AiMuxError, Provider,
+    decision_model::{DecisionAnswer, DecisionInput, DecisionModel, DecisionQuestion},
+    language_model::LanguageModel,
+};
 use aimux_provider_utils::{
     Fetch, FetchError, FetchFunction, FetchRequest, FetchResponse, HeaderMapOpt, ProxyConfig,
     ReqwestFetch, Resolvable,
@@ -8,6 +13,7 @@ use aimux_providers::{
     anthropic::{AnthropicProviderSettings, create_anthropic},
     bedrock::{AmazonBedrockProviderSettings, create_amazon_bedrock},
     google::{GoogleProviderSettings, create_google},
+    jev::{JevConfig, JevProvider},
     open_responses::{OpenResponsesProviderSettings, create_open_responses},
     openai::{OpenAIProviderSettings, create_openai},
     openai_compatible::{OpenAICompatibleProviderSettings, create_openai_compatible},
@@ -17,7 +23,7 @@ use dim_agent_capabilities::host::*;
 use dim_agent_types::{ModelRequest, deepseek_responses_base_url};
 use futures_util::{Stream, StreamExt};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     pin::Pin,
     sync::{
         Arc, Mutex, Weak,
@@ -523,6 +529,123 @@ fn build_model(
             })?;
             Ok(Arc::new(provider.chat(model_id)))
         }
+        ModelProtocol::Jev => Err(AiMuxError::UnsupportedFunctionality(
+            "Jev only supports decision models".into(),
+        )),
+    }
+}
+
+fn build_decision_model(
+    connection: &ModelConnection,
+    route: BuildRoute<'_>,
+    model_id: &str,
+    identity: &ModelIdentity,
+    fetch: FetchFunction,
+) -> Result<(Arc<dyn DecisionModel>, Option<&'static str>), AiMuxError> {
+    let BuildRoute {
+        base_url,
+        protocol,
+        preset,
+        ..
+    } = route;
+    if matches!(
+        connection,
+        ModelConnection::Local | ModelConnection::Bedrock(_)
+    ) {
+        return Err(AiMuxError::UnsupportedFunctionality(
+            "Decision models require an HTTP provider connection".into(),
+        ));
+    }
+    let impersonated = preset == Some(OPENAI_CODEX_PRESET);
+    let identity_headers = |credential: Option<&str>| {
+        if impersonated {
+            credential.map_or_else(HeaderMapOpt::new, no_credential)
+        } else {
+            provider_headers(identity, credential)
+        }
+    };
+    let base_url = base_url.to_owned();
+    let missing = || {
+        AiMuxError::UnsupportedFunctionality(format!(
+            "Model '{model_id}' does not support decision calls"
+        ))
+    };
+    match protocol {
+        ModelProtocol::Jev => {
+            let mut config = JevConfig::new(String::new()).with_endpoint(base_url);
+            config.headers = identity_headers(None)
+                .into_iter()
+                .filter_map(|(key, value)| value.map(|value| (key, value)))
+                .collect();
+            let provider = JevProvider::new(config);
+            let model = provider.decision_model(model_id).ok_or_else(missing)??;
+            Ok((model, None))
+        }
+        ModelProtocol::OpenaiChat | ModelProtocol::OpenaiResponses => {
+            let provider = create_openai(OpenAIProviderSettings {
+                base_url: Some(base_url),
+                api_key: Some(String::new()),
+                headers: Some(identity_headers(Some("authorization"))),
+                fetch: Some(fetch),
+                ..OpenAIProviderSettings::default()
+            })?;
+            let model = provider.decision_model(model_id).ok_or_else(missing)??;
+            Ok((model, Some("openai")))
+        }
+        ModelProtocol::OpenaiCompatible => {
+            let Some(preset_name) = preset else {
+                return Err(missing());
+            };
+            if aimux_providers::preset::lookup(preset_name).is_none() {
+                return Err(missing());
+            }
+            let provider = aimux_providers::preset::create(
+                preset_name,
+                aimux_providers::PresetSettings {
+                    api_key: Some(Resolvable::Value(String::new())),
+                    base_url: Some(base_url),
+                    headers: Some(identity_headers(Some("authorization"))),
+                    fetch: Some(fetch),
+                    ..aimux_providers::PresetSettings::default()
+                },
+            )?;
+            let model = provider.decision_model(model_id).ok_or_else(missing)??;
+            let image_provider = match preset_name {
+                "ollama" => Some("ollama"),
+                "llamacpp" => Some("llamacpp"),
+                "localai" => Some("localai"),
+                "vllm" => Some("vllm"),
+                "sglang" => Some("sglang"),
+                "cloudflare" => Some("cloudflare"),
+                "cloudflare_workers_ai" => Some("cloudflare_workers_ai"),
+                _ => None,
+            };
+            Ok((model, image_provider))
+        }
+        ModelProtocol::Anthropic => {
+            let provider = create_anthropic(AnthropicProviderSettings {
+                base_url: Some(anthropic_base_url(&base_url)),
+                api_key: Some(String::new()),
+                auth_token: None,
+                headers: Some(identity_headers(Some("x-api-key"))),
+                fetch: Some(fetch),
+                ..AnthropicProviderSettings::default()
+            })?;
+            let model = provider.decision_model(model_id).ok_or_else(missing)??;
+            Ok((model, None))
+        }
+        ModelProtocol::Gemini => {
+            let provider = create_google(GoogleProviderSettings {
+                base_url: Some(base_url),
+                api_key: Some(String::new()),
+                headers: Some(identity_headers(Some("x-goog-api-key"))),
+                fetch: Some(fetch),
+                ..GoogleProviderSettings::default()
+            })?;
+            let model = provider.decision_model(model_id).ok_or_else(missing)??;
+            Ok((model, None))
+        }
+        ModelProtocol::Xai | ModelProtocol::XaiResponses | ModelProtocol::Bedrock => Err(missing()),
     }
 }
 
@@ -914,6 +1037,202 @@ impl ModelDriver for AimuxDriver {
                 stream,
                 ended: false,
             }) as ModelStream)
+        })
+    }
+
+    fn decide(
+        &self,
+        request: Arc<DecisionRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, DecisionReply> {
+        Box::pin(async move {
+            let _lease = {
+                if self.generation.is_cancelled() {
+                    return Err(HostError::classified(
+                        HostErrorKind::OwnerClosed,
+                        "Aimux owner is closed",
+                    ));
+                }
+                self.tasks.token()
+            };
+            if cancel.is_cancelled() {
+                return Err(HostError::Cancelled("Decision invocation cancelled".into()));
+            }
+            let ModelConnection::Http(http) = &connection else {
+                return Err(HostError::classified(
+                    HostErrorKind::Unsupported,
+                    "Decision models require an HTTP provider connection",
+                ));
+            };
+            let protocol = http.protocol;
+            let preset = http.preset.as_deref();
+            let (base_url, query) = split_query(&http.base_url);
+            let inner = if http.network.proxy.is_none()
+                && http.network.timeout_ms.is_none()
+                && query.is_empty()
+            {
+                self.fetch.clone()
+            } else {
+                fetch(&self.transport, &http.network, query)
+            };
+            let transport = BodyLimitedFetch::new(inner, &http.network, None);
+            let _request_permit = tokio::select! {
+                biased;
+                _ = self.generation.cancelled() => return Err(HostError::classified(
+                    HostErrorKind::OwnerClosed,
+                    "Aimux owner is closed",
+                )),
+                _ = cancel.cancelled() => return Err(HostError::Cancelled("Decision invocation cancelled".into())),
+                permit = self.requests.acquire() => permit.map_err(|_| HostError::failed("Model request capacity is closed"))?,
+            };
+            let (model, image_provider) = build_decision_model(
+                &connection,
+                BuildRoute {
+                    base_url: &base_url,
+                    protocol: &protocol,
+                    preset,
+                    official_deepseek: None,
+                },
+                &request.model_id,
+                &self.identity,
+                transport,
+            )
+            .map_err(|error| stream::error(name_redirect_target(error), &cancel))?;
+            let mut headers = HashMap::new();
+            let authorization = if protocol == ModelProtocol::Anthropic {
+                "authorization"
+            } else {
+                "Authorization"
+            };
+            if let Some(bearer) = &http.bearer {
+                headers.insert(authorization.into(), format!("Bearer {bearer}"));
+            }
+            if let Some(key) = &http.api_key {
+                let (name, value) = match protocol {
+                    ModelProtocol::Anthropic => ("x-api-key", key.clone()),
+                    ModelProtocol::Gemini => ("x-goog-api-key", key.clone()),
+                    _ => (authorization, format!("Bearer {key}")),
+                };
+                headers.insert(name.into(), value);
+            }
+            for (name, value) in &http.headers {
+                let name = if name.eq_ignore_ascii_case("authorization") {
+                    authorization.into()
+                } else if name.eq_ignore_ascii_case("content-type") {
+                    "Content-Type".into()
+                } else {
+                    name.to_ascii_lowercase()
+                };
+                headers.insert(name, value.clone());
+            }
+            let questions = request
+                .questions
+                .iter()
+                .map(|question| {
+                    let criteria = question
+                        .options
+                        .iter()
+                        .map(|option| {
+                            (
+                                option.id.clone(),
+                                Some(DecisionInput::Text(option.description.clone())),
+                            )
+                        })
+                        .collect();
+                    (
+                        question.id.clone(),
+                        DecisionQuestion::Choice {
+                            instructions: DecisionInput::Text(question.instructions.clone()),
+                            criteria,
+                        },
+                    )
+                })
+                .collect();
+            let mut options = DecideOptions::new(request.state.clone(), questions);
+            options.max_retries = Some(0);
+            options.headers = Some(headers);
+            let abort = AbortSignal::new();
+            options.abort_signal = Some(abort.clone());
+            if !request.images.is_empty() {
+                let Some(provider_key) = image_provider else {
+                    return Err(HostError::classified(
+                        HostErrorKind::Unsupported,
+                        "Decision model does not support image inputs",
+                    ));
+                };
+                let mut encoded_images = Vec::with_capacity(request.images.len());
+                for source in &request.images {
+                    let Some(data) = &source.data else {
+                        return Err(HostError::classified(
+                            HostErrorKind::Unsupported,
+                            "Decision model requires inline image bytes",
+                        ));
+                    };
+                    encoded_images.push(serde_json::json!({
+                        "data": data,
+                        "mediaType": source.media_type,
+                    }));
+                }
+                let mut entry = serde_json::Map::new();
+                entry.insert("images".into(), serde_json::Value::Array(encoded_images));
+                let mut provider_options = aimux_provider::shared::SharedProviderOptions::new();
+                provider_options.insert(provider_key.to_owned(), entry);
+                options.provider_options = Some(provider_options);
+            }
+            let outcome = tokio::select! {
+                biased;
+                _ = self.generation.cancelled() => {
+                    abort.abort();
+                    return Err(HostError::classified(HostErrorKind::OwnerClosed, "Aimux owner is closed"));
+                }
+                _ = cancel.cancelled() => {
+                    abort.abort();
+                    return Err(HostError::Cancelled("Decision invocation cancelled".into()));
+                }
+                result = run_decide(model.as_ref(), options) => result,
+            };
+            let result =
+                outcome.map_err(|error| stream::error(name_redirect_target(error), &cancel))?;
+            let mut answers = BTreeMap::new();
+            for (id, answer) in result.answers {
+                if let DecisionAnswer::Choice {
+                    choice,
+                    probabilities,
+                } = answer
+                {
+                    answers.insert(
+                        id,
+                        DecisionChoiceAnswer {
+                            choice,
+                            probabilities: probabilities.map(|map| map.into_iter().collect()),
+                        },
+                    );
+                }
+            }
+            let usage = (result.usage.input_tokens.is_some()
+                || result.usage.output_tokens.is_some()
+                || result.usage.total_tokens.is_some())
+            .then(|| {
+                let prompt = f64::from(result.usage.input_tokens.unwrap_or(0));
+                let completion = f64::from(result.usage.output_tokens.unwrap_or(0));
+                let total = result
+                    .usage
+                    .total_tokens
+                    .map(f64::from)
+                    .unwrap_or(prompt + completion);
+                dim_agent_types::Usage {
+                    prompt_tokens: prompt,
+                    completion_tokens: completion,
+                    total_tokens: total,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    cost: None,
+                    currency: None,
+                }
+            });
+            Ok(DecisionReply { answers, usage })
         })
     }
 }

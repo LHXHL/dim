@@ -9,7 +9,7 @@ import { lineDisplayName, type LineView } from "../lines"
 import type { TimelineRow } from "../projection"
 import { failureDetails, retryAnnouncement, retrySeconds, retryStatus } from "../failures"
 import type { AccountUsage } from "../rpc/management"
-import type { ImageBlock, ModelRetryProgress, QueuedInput } from "../rpc/protocol"
+import type { ActiveReview, ImageBlock, ModelRetryProgress, QueuedInput } from "../rpc/protocol"
 import type { HistoryReadFailure } from "../stores/chat"
 import type { CitationOrigin, CitationTarget } from "./citation"
 import { captureCitation, CitationSelection, citationRange } from "./citation-selection"
@@ -130,12 +130,13 @@ type TimelineProps = {
   actions?: MessageActions
   /** The model retry this line is waiting for, when one is due. */
   retry?: ModelRetryProgress
+  activeReviews?: readonly ActiveReview[]
   children: ReactNode
 }
 
 export type TimelineHandle = { revealCitation: (target: CitationTarget) => boolean }
 
-export function Timeline({ ref, sessionId, lines, rows, queued, active, working, earlier, loadingEarlier, historyError, connected, readOnly = false, loadEarlier, actions, retry, children }: TimelineProps) {
+export function Timeline({ ref, sessionId, lines, rows, queued, active, working, earlier, loadingEarlier, historyError, connected, readOnly = false, loadEarlier, actions, retry, activeReviews, children }: TimelineProps) {
   const planUsage = usePlanRecoveryUsage(rows, active && connected && !readOnly)
   const linesById = useMemo(() => new Map((lines ?? []).map((line) => [line.id, line] as const)), [lines])
   const viewport = useRef<HTMLDivElement>(null)
@@ -505,7 +506,7 @@ export function Timeline({ ref, sessionId, lines, rows, queued, active, working,
                     toggle(item.key, !expanded.has(item.key))
                   }} />
                   : item.kind === "execution"
-                  ? <Execution item={item} sessionId={sessionId} expanded={expanded} toggle={toggle} />
+                  ? <Execution item={item} sessionId={sessionId} expanded={expanded} toggle={toggle} activeReviews={activeReviews} />
                   : <TranscriptRow row={item} sessionId={sessionId} linesById={linesById} actions={actions}
                     replyImages={replyImages.get(item.key)} planUsage={planUsage} readOnly={readOnly}
                     expanded={expanded.has(item.key)} toggle={(open) => toggle(item.key, open)} />}
@@ -764,12 +765,34 @@ function CommandDetails({ step, command }: { step: ToolRow; command: string }) {
   </div>
 }
 
-function Execution({ item, sessionId, expanded, toggle }: {
+function Execution({ item, sessionId, expanded, toggle, activeReviews }: {
   item: Extract<TimelineItem, { kind: "execution" }>
   sessionId: string
   expanded: ReadonlySet<string>
   toggle: (key: string, open: boolean) => void
+  activeReviews?: readonly ActiveReview[]
 }) {
+  const [now, setNow] = useState(() => Date.now())
+  const reviewMap = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const review of activeReviews ?? []) map.set(review.callId, review.startedAt)
+    return map
+  }, [activeReviews])
+  useEffect(() => {
+    if (reviewMap.size === 0) return
+    let earliestRemaining = Number.POSITIVE_INFINITY
+    const current = Date.now()
+    for (const startedAt of reviewMap.values()) {
+      const remaining = startedAt + 200 - current
+      if (remaining > 0 && remaining < earliestRemaining) earliestRemaining = remaining
+    }
+    if (!Number.isFinite(earliestRemaining)) {
+      setNow(current)
+      return
+    }
+    const timer = setTimeout(() => setNow(Date.now()), earliestRemaining)
+    return () => clearTimeout(timer)
+  }, [reviewMap])
   const open = expanded.has(item.key)
   const descriptions = item.steps.flatMap((step) => step.kind === "tool" ? [describeTool(step)] : [])
   const thoughts = item.steps.filter((step) => step.kind === "thinking").length
@@ -778,6 +801,11 @@ function Execution({ item, sessionId, expanded, toggle }: {
     return count ? [format(count)] : []
   }).join(", ").replace(/^./, (letter) => letter.toUpperCase())
   const running = item.steps.some((step) => step.kind === "tool" ? step.pending : step.streaming)
+  const reviewingAny = item.steps.some((step) => {
+    if (step.kind !== "tool" || !step.pending) return false
+    const startedAt = reviewMap.get(step.callId)
+    return startedAt !== undefined && now - startedAt >= 200
+  })
   const failed = item.steps.some((step) => step.kind === "tool" && step.result?.isError === true)
   if (item.steps.length === 1 && item.steps[0]?.kind === "thinking") {
     const step = item.steps[0]
@@ -790,12 +818,14 @@ function Execution({ item, sessionId, expanded, toggle }: {
       <GroupIcon size={16} aria-hidden="true" />
       <span className="rw-activity-label" data-shimmer={running && !open || undefined}>{[thoughts > 0 && "Reasoning", summary].filter(Boolean).join(" · ")}</span>
       <ChevronRight className="rw-disclosure-chevron" size={15} aria-hidden="true" />
-      {running ? <small>Running</small> : failed && <small className="rw-error">Failed</small>}
+      {reviewingAny ? <small>{translate("approval.reviewing")}</small> : running ? <small>Running</small> : failed && <small className="rw-error">Failed</small>}
     </Disclosure.Trigger>
     <Disclosure.Content>{open && <ol className="rw-execution-body">
       {item.steps.map((step) => {
         if (step.kind === "thinking") return <li key={step.key}><Reasoning row={step} open={expanded.has(step.key)} onToggle={(open) => toggle(step.key, open)} /></li>
         const { icon: ToolIcon, verb, target, range, command, title, delegation } = describeTool(step)
+        const startedAt = step.pending ? reviewMap.get(step.callId) : undefined
+        const reviewing = startedAt !== undefined && now - startedAt >= 200
         return <li key={step.key}>
         <Disclosure className="rw-tool" isExpanded={expanded.has(step.key)} onExpandedChange={(value) => toggle(step.key, value)}>
           <Disclosure.Trigger>
@@ -805,7 +835,15 @@ function Execution({ item, sessionId, expanded, toggle }: {
               ? <code className="rw-activity-label rw-tool-target" data-shimmer={step.pending || undefined} title={target}>{target}</code>
               : <span className="rw-activity-label rw-tool-target" data-shimmer={step.pending || undefined} title={delegation ? `${verb} ${target}` : target}>{target}</span>)}
             {range && <small>{range}</small>}
-            {step.pending ? <small>Running</small> : step.result?.isError && <small className="rw-error">Failed</small>}
+            {reviewing
+              ? <small>{translate("approval.reviewing")}</small>
+              : step.pending
+              ? <small>Running</small>
+              : <>
+                {step.reviewOutcome === "allow" && <small className="rw-muted">{translate("approval.autoApproved")}</small>}
+                {step.reviewOutcome === "deny" && <small className="rw-muted">{translate("approval.autoDenied")}</small>}
+                {step.result?.isError && <small className="rw-error">Failed</small>}
+              </>}
             <ChevronRight className="rw-disclosure-chevron" size={13} aria-hidden="true" />
           </Disclosure.Trigger>
           <Disclosure.Content>{expanded.has(step.key) && <div className="rw-tool-output">

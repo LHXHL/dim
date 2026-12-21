@@ -1172,6 +1172,39 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "Sans bac à sable",
         "Read only" => "Lecture seule",
         "Workspace write" => "Écriture espace de travail",
+        "Auto review" => "Vérification automatique",
+        "Auto-review model" => "Modèle de vérification automatique",
+        "Choose the model used for Auto review." => {
+            "Choisissez le modèle utilisé pour la vérification automatique."
+        }
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "Les demandes sûres sont validées automatiquement ; les actions risquées vous sont soumises avec un résumé."
+        }
+        "Loading auto-review settings…" => {
+            "Chargement des paramètres de vérification automatique…"
+        }
+        "Follow session model" => "Suivre le modèle de la session",
+        "Fast approval" => "Approbation rapide",
+        "Optional decision model for faster approval checks." => {
+            "Modèle de décision facultatif pour accélérer les vérifications."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "En cas d'erreur ou d'expiration, une approbation manuelle est demandée."
+        }
+        "low risk" => "risque faible",
+        "medium risk" => "risque moyen",
+        "high risk" => "risque élevé",
+        "Unsandboxed" => "Sans bac à sable",
+        "Host sandbox is inactive; this command runs directly on the host." => {
+            "Le bac à sable hôte est inactif ; cette commande s'exécute directement sur l'hôte."
+        }
+        "Auto-review unavailable ({reason}); manual approval required." => {
+            "Vérification automatique indisponible ({reason}) ; approbation manuelle requise."
+        }
+        "Save suggested rule" => "Enregistrer la règle suggérée",
+        "Reviewing…" => "Vérification…",
+        "auto-approved" => "approuvé automatiquement",
+        "auto-denied" => "refusé automatiquement",
         "Agent" => "Agent",
         "agent" => "agent",
         "command" => "commande",
