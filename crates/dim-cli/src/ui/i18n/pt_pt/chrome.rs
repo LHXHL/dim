@@ -835,6 +835,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "Compactação do contexto ignorada",
         "Context compaction failed" => "Falha na compactação do contexto",
         "Context compaction cancelled" => "Compactação do contexto cancelada",
+        "Context" => "Contexto",
+        "Context unavailable until the model answers" => {
+            "Contexto indisponível até o modelo responder"
+        }
+        "Context available after the next model request" => {
+            "Contexto disponível após o próximo pedido ao modelo"
+        }
+        "Context usage unavailable" => "Utilização do contexto indisponível",
         "near the compaction threshold" => "perto do limite de compactação",
         "This daemon does not support context compaction" => {
             "Este daemon não suporta a compactação do contexto"

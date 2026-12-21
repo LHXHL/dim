@@ -791,6 +791,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "コンテキストの圧縮をスキップしました",
         "Context compaction failed" => "コンテキストの圧縮に失敗しました",
         "Context compaction cancelled" => "コンテキストの圧縮をキャンセルしました",
+        "Context" => "コンテキスト",
+        "Context unavailable until the model answers" => {
+            "モデルの応答後にコンテキスト使用量を表示します"
+        }
+        "Context available after the next model request" => {
+            "次のモデルリクエスト後にコンテキスト使用量を表示します"
+        }
+        "Context usage unavailable" => "コンテキスト使用量を取得できません",
         "near the compaction threshold" => "圧縮しきい値に接近",
         "This daemon does not support context compaction" => {
             "このデーモンはコンテキストの圧縮に対応していません"

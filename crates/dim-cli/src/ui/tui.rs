@@ -97,7 +97,6 @@ const TOOL_DETAILS_KEY: &str = "tuiToolDetails";
 const LEGACY_TOOL_DETAILS_KEY: &str = "tuiToolDetailsExpanded";
 const THINKING_DETAILS_KEY: &str = "tuiThinkingDetailsExpanded";
 const DEFAULT_SEND_MODE_KEY: &str = "tuiDefaultSendMode";
-const CONTEXT_WARNING_PERCENT: u64 = 90;
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(100);
 const RESIZE_MAX_DELAY: Duration = Duration::from_millis(500);
 const HISTORY_MAX_BLOCKS: usize = 5_000;
@@ -1474,7 +1473,7 @@ struct App {
     terminal_requests: Vec<TerminalRequest>,
     shell_runs: Vec<ShellRun>,
     output_target: Option<(u64, TaskTarget)>,
-    member_target: Option<(u64, String)>,
+    member_target: Option<(u64, String, TaskTarget)>,
     compaction_targets: Option<(
         u64,
         std::collections::BTreeSet<crate::model::view::CompactionTarget>,
@@ -3448,14 +3447,19 @@ impl App {
             Update::MemberConversation {
                 projection_id,
                 session_id,
+                target,
                 snapshot,
                 state,
                 model,
+                context,
             } => {
                 if let Some(Prompt::Tasks(panel)) = &mut self.prompt
                     && panel.projection_id == projection_id
+                    && panel
+                        .member_target()
+                        .is_some_and(|(_, current)| current == target)
                 {
-                    panel.member(&session_id, snapshot, state, model);
+                    panel.member(&session_id, snapshot, state, model, context);
                 }
             }
             Update::FilesChanged(count) => {
@@ -6461,7 +6465,7 @@ impl App {
         let member = match &self.prompt {
             Some(Prompt::Tasks(panel)) => panel
                 .member_target()
-                .map(|id| (panel.projection_id, id.to_owned())),
+                .map(|(id, target)| (panel.projection_id, id.to_owned(), target)),
             _ => None,
         };
         if member != self.member_target {
@@ -6475,7 +6479,9 @@ impl App {
                 .0;
             self.host.send(Command::WatchMember {
                 projection_id,
-                member_id: member.as_ref().map(|(_, id)| id.clone()),
+                member: member
+                    .as_ref()
+                    .map(|(_, id, task)| (id.clone(), task.clone())),
             });
             self.member_target = member;
         }
@@ -11045,12 +11051,7 @@ impl App {
     }
 
     fn context_near(&self) -> bool {
-        let Some(reading) = self.context else {
-            return false;
-        };
-        reading.threshold > 0
-            && u128::from(reading.input) * 100
-                >= u128::from(reading.threshold) * u128::from(CONTEXT_WARNING_PERCENT)
+        self.context.is_some_and(ContextReading::near_threshold)
     }
 
     fn goal_label(&self) -> Option<&'static str> {
@@ -20227,6 +20228,7 @@ mod tests {
                     ..ViewSnapshot::default()
                 }),
                 crate::model::view::MemberConversationState::Live,
+                None,
                 None,
             );
             drawn.app.prompt = Some(Prompt::Tasks(panel));
@@ -30264,6 +30266,7 @@ mod tests {
                 Box::new(projection.snapshot()),
                 crate::model::view::MemberConversationState::Live,
                 None,
+                None,
             );
             drawn.app.prompt = Some(Prompt::Tasks(panel));
             commands.borrow_mut().clear();
@@ -30448,6 +30451,78 @@ mod tests {
     }
 
     #[test]
+    fn member_context_in_both_task_views_preserves_the_leader_reading() {
+        use crate::model::session::MemberContext;
+        use crate::model::view::{MemberConversationState, MemberTarget};
+        for fullscreen in [false, true] {
+            let mut drawn = attached();
+            drawn.app.fullscreen = fullscreen;
+            show(&mut drawn, Vec::new());
+            drawn.app.apply(Update::Context(Some(ContextReading {
+                input: 10,
+                window: 100,
+                threshold: 90,
+            })));
+            let mut task = background_task("member-task", "Member");
+            task.kind = TaskKind::Member(MemberTarget::Session("member".into()));
+            let mut panel = TasksPanel::new(drawn.app.snapshot.as_ref().unwrap(), None);
+            let projection_id = panel.projection_id;
+            panel.open_card(task);
+            let target = panel.member_target().unwrap().1;
+            drawn.app.prompt = Some(Prompt::Tasks(panel));
+            for (context, expected, warning) in [
+                (MemberContext::Unanswered, "until the model answers", false),
+                (
+                    MemberContext::Waiting,
+                    "after the next model request",
+                    false,
+                ),
+                (
+                    MemberContext::Unavailable,
+                    "Context usage unavailable",
+                    false,
+                ),
+                (
+                    MemberContext::Reading(ContextReading {
+                        input: 72000,
+                        window: 100000,
+                        threshold: 80000,
+                    }),
+                    "Context 72K / 100K (72%)",
+                    true,
+                ),
+                (
+                    MemberContext::Reading(ContextReading {
+                        input: 99999,
+                        window: 100000,
+                        threshold: 0,
+                    }),
+                    "Context 99.9K / 100K (99%)",
+                    false,
+                ),
+            ] {
+                drawn.app.apply(Update::MemberConversation {
+                    projection_id,
+                    session_id: "member".into(),
+                    target: target.clone(),
+                    snapshot: Box::default(),
+                    state: MemberConversationState::Live,
+                    model: None,
+                    context: Some(context),
+                });
+                let live = drawn.app.frame((120, 40)).live.join("\n");
+                assert!(live.contains(expected), "{live}");
+                assert_eq!(
+                    live.contains("near the compaction threshold"),
+                    warning,
+                    "{live}"
+                );
+                assert_eq!(drawn.app.context_label().as_deref(), Some("10 / 100"));
+            }
+        }
+    }
+
+    #[test]
     fn member_plan_links_use_the_known_account_after_a_read_error() {
         use crate::model::view::{
             FailureDetail, MemberConversationState, MemberTarget, PlanRecovery, TaskKind,
@@ -30494,6 +30569,7 @@ mod tests {
                     ..Default::default()
                 }),
                 MemberConversationState::Live,
+                None,
                 None,
             );
             drawn.app.prompt = Some(Prompt::Tasks(panel));
