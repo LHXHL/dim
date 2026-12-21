@@ -352,9 +352,7 @@ impl Permission {
                 });
             }
             let (mut allow, mut ask, mut deny) = (false, None, None);
-            let mut ran_advisors = false;
             for registration in self.advisors.all() {
-                ran_advisors = true;
                 if effective.is_cancelled() {
                     return Err(DecisionError::Cancelled {
                         reason: CANCELLED.into(),
@@ -392,26 +390,26 @@ impl Permission {
                     Some(Ok(AdviceReply::Allow)) => allow = true,
                 }
             }
-            if ran_advisors && deny.is_none() {
-                let live = self
-                    .judge_call(&request.call, request.risk.as_deref(), &effective, pinned)
-                    .await?;
-                if let Decision::Deny { reason } = live {
-                    return Ok(AdmissionEvaluation {
-                        reply: DecisionReply {
-                            decision: Decision::Deny { reason },
-                            advisor_approval: false,
-                        },
-                        grant,
-                    });
-                }
-            }
             let human_required = is_human_required_tool(&request.call.name);
             let advisor_approval = ask.is_some();
             let final_decision = match (deny, ask) {
                 (Some(reason), _) => Decision::Deny { reason },
                 (None, Some(reason)) => Decision::Ask { reason },
-                (None, None) if allow && !human_required => Decision::Allow,
+                (None, None) if allow && !human_required => {
+                    match self
+                        .judge_call_with_grant(
+                            &request.call,
+                            request.risk.as_deref(),
+                            &effective,
+                            pinned,
+                        )
+                        .await?
+                        .0
+                    {
+                        Decision::Deny { reason } => Decision::Deny { reason },
+                        _ => Decision::Allow,
+                    }
+                }
                 (None, None) => decision,
             };
             if matches!(final_decision, Decision::Ask { .. })

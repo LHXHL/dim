@@ -512,19 +512,21 @@ impl AutoReviewer {
 
         let preset_still_auto =
             self.permission.state().policy.preset == PermissionPreset::AutoReview;
-        let live_denied = matches!(
-            self.permission
-                .decide(
-                    DecisionRequest {
-                        call: request.call.clone(),
-                        risk: request.risk.clone(),
-                    },
-                    cancelled_on(&cancel),
-                )
-                .await,
-            Ok(Decision::Deny { .. })
-        );
-        let superseded = !preset_still_auto || live_denied || cancel.is_cancelled();
+        let live_deny = match self
+            .permission
+            .decide(
+                DecisionRequest {
+                    call: request.call.clone(),
+                    risk: request.risk.clone(),
+                },
+                cancelled_on(&cancel),
+            )
+            .await
+        {
+            Ok(Decision::Deny { reason }) => Some(reason),
+            _ => None,
+        };
+        let superseded = !preset_still_auto || live_deny.is_some() || cancel.is_cancelled();
         if superseded {
             let reason = bound_text(
                 &format!(
@@ -543,7 +545,10 @@ impl AutoReviewer {
                 decision_model: evaluated.decision_model,
                 usage: evaluated.usage,
             });
-            return AdviceReply::None;
+            return match live_deny {
+                Some(reason) => AdviceReply::Deny { reason },
+                None => AdviceReply::None,
+            };
         }
         self.record_decision(AutoReviewDecisionRecord {
             call_id: snapshot.call_id,
