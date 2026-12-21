@@ -3457,11 +3457,15 @@ impl Worker {
                     }
                 }
                 if allow && (remember || suggested_rule.is_some()) {
-                    let rule = suggested_rule.or_else(|| {
-                        self.projection
-                            .approval_always(&branch_id, &request_id)
-                            .and_then(|command| permission::proposed(&command, ""))
-                    });
+                    let pending_command = self.projection.approval_always(&branch_id, &request_id);
+                    let rule = match suggested_rule {
+                        Some(candidate) => pending_command.as_deref().and_then(|command| {
+                            permission::validate_suggested_rule(command, &candidate)
+                        }),
+                        None => pending_command
+                            .as_deref()
+                            .and_then(|command| permission::proposed(command, "")),
+                    };
                     let notice = match rule {
                         Some(rule) => {
                             match permission::add_rule(&mut self.client, rule.clone()).await {
@@ -3474,7 +3478,7 @@ impl Worker {
                                 Err(error) => format!("Rule not saved ({error}); allowed once"),
                             }
                         }
-                        None => "No rule for this call; allowed once".to_owned(),
+                        None => "No matching rule for this call; allowed once".to_owned(),
                     };
                     self.send(Update::Notice(notice));
                 }

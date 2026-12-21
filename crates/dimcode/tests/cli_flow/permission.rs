@@ -405,10 +405,12 @@ fn tui_home_remembers_permissions_without_login_and_applies_them_to_the_first_me
             let mark = terminal.transcript.len();
             if initial_setup {
                 terminal.write(b"\x1b[Z");
+                terminal.until("⏵⏵ Auto review");
+                terminal.write(b"\x1b[Z");
             } else {
                 terminal.write(b"/permissions\r");
                 terminal.until("Full access");
-                terminal.write(b"\x1b[B\r");
+                terminal.write(b"\x1b[B\x1b[B\r");
             }
             terminal.until("⏵⏵ Full access");
             let config: Value =
@@ -1808,7 +1810,7 @@ fn open_command_rules(terminal: &mut Terminal) {
     terminal.write(b"/permissions\r");
     terminal.until("Workspace write");
     terminal.until("Command rules");
-    for _ in 0..2 {
+    for _ in 0..3 {
         terminal.raw(b"\x1b[B");
     }
     terminal.raw(b"\r");

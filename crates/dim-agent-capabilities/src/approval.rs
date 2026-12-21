@@ -1788,6 +1788,7 @@ impl Approval {
                         model: None,
                         decision_model: None,
                         usage: None,
+                        human_required: current_gate.human_required,
                     };
                 }
             }
@@ -1827,29 +1828,27 @@ impl Approval {
                 audit.reason = reason.to_owned();
                 audit
             };
-            match self
+            let judge_decision = self
                 .permission
                 .judge_call(admit.checked, admit.risk, cancel, admit.pinned)
-                .await?
-            {
+                .await?;
+            match &judge_decision {
                 Decision::Deny { reason } => {
-                    if review_result.usage.is_some()
-                        && !self.commit_audit_at(
-                            through,
-                            superseded_audit("Superseded by permission policy deny"),
-                        )?
-                    {
+                    if !self.commit_audit_at(
+                        through,
+                        superseded_audit("Superseded by permission policy deny"),
+                    )? {
                         continue;
                     }
-                    return Ok(AutoReviewFlow::Denied(reason));
+                    return Ok(AutoReviewFlow::Denied(reason.clone()));
                 }
-                Decision::Allow if !gate.human_required => {
-                    if review_result.usage.is_some()
-                        && !self.commit_audit_at(
-                            through,
-                            superseded_audit("Superseded by permission policy allow"),
-                        )?
-                    {
+                Decision::Allow
+                    if preset != PermissionPreset::AutoReview && !gate.human_required =>
+                {
+                    if !self.commit_audit_at(
+                        through,
+                        superseded_audit("Superseded by permission preset change"),
+                    )? {
                         continue;
                     }
                     return Ok(AutoReviewFlow::Allowed {
@@ -1859,12 +1858,10 @@ impl Approval {
                 Decision::Allow | Decision::Ask { .. }
                     if preset != PermissionPreset::AutoReview =>
                 {
-                    if review_result.usage.is_some()
-                        && !self.commit_audit_at(
-                            through,
-                            superseded_audit("Superseded by permission preset change"),
-                        )?
-                    {
+                    if !self.commit_audit_at(
+                        through,
+                        superseded_audit("Superseded by permission preset change"),
+                    )? {
                         continue;
                     }
                     return Ok(AutoReviewFlow::FallbackPlainHuman {
@@ -1873,14 +1870,26 @@ impl Approval {
                         human_required: gate.human_required,
                     });
                 }
+                Decision::Allow
+                    if outcome == ReviewOutcome::Fallback
+                        && !gate.human_required
+                        && !review_result.human_required =>
+                {
+                    if !self.commit_audit_at(
+                        through,
+                        superseded_audit("Superseded by permission policy allow"),
+                    )? {
+                        continue;
+                    }
+                    return Ok(AutoReviewFlow::Allowed {
+                        require_sandbox: false,
+                    });
+                }
                 Decision::Allow | Decision::Ask { .. } => {}
             }
             if gate.non_interactive_refused {
-                if review_result.usage.is_some()
-                    && !self.commit_audit_at(
-                        through,
-                        superseded_audit(UNSANDBOXED_NON_INTERACTIVE_DENY),
-                    )?
+                if !self
+                    .commit_audit_at(through, superseded_audit(UNSANDBOXED_NON_INTERACTIVE_DENY))?
                 {
                     continue;
                 }
@@ -1888,7 +1897,8 @@ impl Approval {
                     UNSANDBOXED_NON_INTERACTIVE_DENY.into(),
                 ));
             }
-            if gate.human_required && outcome == ReviewOutcome::Allow {
+            let effective_human_required = gate.human_required || review_result.human_required;
+            if effective_human_required && outcome == ReviewOutcome::Allow {
                 outcome = ReviewOutcome::RequireUserApproval;
                 if summary.is_none() && fallback_reason.is_none() {
                     fallback_reason = Some(if gate.unsandboxed {
@@ -1898,6 +1908,8 @@ impl Approval {
                     });
                 }
             }
+            let prompt_human_required =
+                effective_human_required || matches!(judge_decision, Decision::Allow);
 
             let mut audit = review_result.audit_event(
                 admit.call_id.to_owned(),
@@ -1931,7 +1943,7 @@ impl Approval {
                             review: summary.clone(),
                             review_fallback: fallback_reason.clone(),
                             unsandboxed: gate.unsandboxed,
-                            human_required: gate.human_required,
+                            human_required: prompt_human_required,
                         },
                         tx,
                         cancel,
@@ -1939,7 +1951,7 @@ impl Approval {
                         CommitOutcome::Committed(event) => {
                             return Ok(AutoReviewFlow::Prompted {
                                 event,
-                                human_required: gate.human_required,
+                                human_required: prompt_human_required,
                             });
                         }
                         CommitOutcome::Retry(returned_tx) => {

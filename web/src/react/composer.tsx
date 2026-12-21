@@ -1,7 +1,7 @@
 import { Button, Checkbox, CheckboxGroup, Disclosure, Dropdown, Input, Label, ProgressBar, Radio, RadioGroup } from "@heroui/react"
 import { ArrowUp, ChevronDown, FileText, Image as ImageIcon, ListOrdered, Paperclip, Square, X } from "lucide-react"
 import { useCallback, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type Ref } from "react"
-import { alwaysCommand, fileGrant, isResourceAccessRequest } from "../approvals"
+import { alwaysCommand, fileGrant, isResourceAccessRequest, suggestedCommandRule as validatedSuggestedCommandRule } from "../approvals"
 import { RpcError } from "../rpc/client"
 import { moveImageOffsets, restoreQueuedContent, type RecalledImage } from "../features/chat/recall"
 import { translate } from "./i18n"
@@ -658,8 +658,7 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
   const canSaveRules = connection.supports("permission.rules") && connection.supports("permission.set_rules")
   const permanent = !memberRequest && !resourceAccess && alwaysCommand(request) !== undefined && canSaveRules
   const suggestedCommandRule = !memberRequest && !resourceAccess && canSaveRules
-    && request.review?.suggestedRule?.kind === "command_rule"
-    ? { command: request.review.suggestedRule.command, match: request.review.suggestedRule.match, decision: "allow" as const }
+    ? validatedSuggestedCommandRule(request)
     : undefined
   const localFileGrant = !memberRequest && !resourceAccess && fileGrant(request, { environmentsSupported }) !== undefined
   const sessionGrant = resourceAccess || (localFileGrant && methods.includes("session.grants.add"))
@@ -744,6 +743,13 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
         <p>Original reason: {member.reason}</p>
       </>}
       {reading && <p role="status">Reading member action…</p>}
+      {suggestedCommandRule && <p className="rw-muted">
+        {translate("approval.suggestedRuleDetail", {
+          scope: translate(suggestedCommandRule.match === "prefix" ? "approval.matchScope.prefix" : "approval.matchScope.exact"),
+          match: suggestedCommandRule.match,
+          command: suggestedCommandRule.command,
+        })}
+      </p>}
       {(!memberRequest || member !== undefined) && <pre>{JSON.stringify(call.input, null, 2)}</pre>}
     </div>
     {error && <p className="rw-error" role="alert">{error}</p>}
@@ -764,7 +770,12 @@ function Approval({ request, sessionId, enabled, methods, environmentsSupported,
       {workspaceGrant && <Button size="sm" variant={suggestsWorkspaceGrant ? "primary" : "secondary"} isDisabled={!enabled || busy}
         onPress={() => { void decide("workspace") }}>{translate("prompt.allowWorkspace")}</Button>}
       {suggestedCommandRule && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
-        onPress={() => { void decide("suggested-rule") }}>{translate("approval.saveSuggestedRule")}</Button>}
+        onPress={() => { void decide("suggested-rule") }}>
+        {translate("approval.saveSuggestedRule", {
+          scope: translate(suggestedCommandRule.match === "prefix" ? "approval.matchScope.prefix" : "approval.matchScope.exact"),
+          command: suggestedCommandRule.command,
+        })}
+      </Button>}
       {permanent && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}
         onPress={() => { void decide("always") }}>{translate("prompt.allowAlways")}</Button>}
       {!memberRequest && !resourceAccess && canEnableFullAccess && <Button size="sm" variant="secondary" isDisabled={!enabled || busy}

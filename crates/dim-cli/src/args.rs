@@ -292,9 +292,9 @@ Options:
   --model ID [--provider ID]      Temporary model selection (also on resume)
   --effort LEVEL                  Temporary reasoning effort (also on resume)
   --autocompact auto|TOKENS|N%    Temporary compaction window (k/m suffixes)
-  --permission PRESET             read-only, workspace-write, auto-review or full-access
-                                  for a new session, or for the resumed main
-                                  branch
+  --permission PRESET             read-only, workspace-write, auto-review,
+                                  or full-access for a new session, or for
+                                  the resumed main branch
   --worktree                      Start a new Session in a managed worktree
                                   of the workspace's repository, under the
                                   product home's worktrees directory
@@ -374,8 +374,8 @@ Interaction:
   PATH is relative to the CLI current directory; ~ is literal.
 
   /permissions (aliases /approvals, /approval) selects a permission preset
-    in the terminal UI, with Read only, Workspace write, Auto review and Full access
-    choices, and a Command rules row. Process isolation is in Settings.
+    in the terminal UI (Read only, Workspace write, Auto review, Full access),
+    with a Command rules row. Process isolation is in Settings.
   The line prompt accepts PRESET, allow|deny exact|prefix COMMAND, or remove N.
   Approval accepts only y/yes; empty input denies. For a simple exec command,
     a/always also saves a command rule. Noninteractive approval exits 3.

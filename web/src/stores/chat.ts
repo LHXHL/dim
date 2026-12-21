@@ -1,6 +1,6 @@
 import { shallowReactive } from "@vue/reactivity"
 import { defineStore } from "#workspace-store"
-import { alwaysCommand, alwaysRule, fileGrant, isResourceAccessRequest, sameRule } from "../approvals"
+import { alwaysCommand, alwaysRule, commandRuleMatchesPending, fileGrant, isResourceAccessRequest, sameRule } from "../approvals"
 import { Projection, ThinkingDeltaDecoder, type TimelineRow } from "../projection"
 import { HistoryWindow } from "../history-window"
 import { BRANCH_TITLE_LIMIT, Lines, prepareBranchTitle, type LineView } from "../lines"
@@ -1319,11 +1319,13 @@ function uploadReason(body: string): string {
     if (view !== undefined) removeApproval(view, approval.branchId, approval.requestId)
   }
 
-  /** Allows the approval and saves the given command allow rule first. */
+  /** Allows the approval and saves the given validated command allow rule first. */
   async function allowCommandRule(sessionId: string, approval: ApprovalRequest, rule: CommandRule): Promise<void> {
+    const validated = commandRuleMatchesPending(approval, rule)
+    if (validated === undefined) throw new Error("Suggested command rule does not match the pending command")
     const rules = await client().call("permission.rules", {}, readRules)
-    if (!rules.commandRules.some((existing) => sameRule(existing, rule))) {
-      await client().call("permission.set_rules", { expectedRevision: rules.revision, commandRules: [...rules.commandRules, rule] }, readRevision)
+    if (!rules.commandRules.some((existing) => sameRule(existing, validated))) {
+      await client().call("permission.set_rules", { expectedRevision: rules.revision, commandRules: [...rules.commandRules, validated] }, readRevision)
         .catch((cause: unknown) => {
           if (cause instanceof RpcError && cause.appError === "permission_rules_conflict") {
             throw new Error("Command rules changed elsewhere. The rule was not saved; retry or allow once.")

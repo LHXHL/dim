@@ -563,12 +563,21 @@ impl PermissionPrompt {
         else {
             return None;
         };
-        crate::permission::rule(
-            command,
-            *match_kind,
-            dim_agent_types::CommandRuleDecision::Allow,
-        )
-        .ok()
+        let call = dim_agent_types::ApprovalCallView {
+            name: self.tool_name.clone(),
+            input: self.input.as_object()?.clone(),
+            mcp: None,
+        };
+        crate::permission::suggested_command_rule(&call, command, *match_kind)
+    }
+
+    fn action_label(&self, action: PermissionAction) -> String {
+        if action == PermissionAction::AllowSuggestedRule
+            && let Some(rule) = self.suggested_command_rule()
+        {
+            return format!("{}: {}", action.label(), crate::permission::describe(&rule));
+        }
+        action.label().to_owned()
     }
 
     fn sync_suggested_rule_actions(&mut self) {
@@ -732,7 +741,7 @@ impl PermissionPrompt {
             )
         });
         let rows = self.details();
-        let labels: Vec<String> = self.actions.iter().map(|a| a.label().to_owned()).collect();
+        let labels: Vec<String> = self.actions.iter().map(|a| self.action_label(*a)).collect();
         let decision = choices(&labels, self.selected, p);
         let available = height.saturating_sub(2);
         let fixed = target.len() + 1;
@@ -814,7 +823,7 @@ impl PermissionPrompt {
         hint: &str,
         p: &Palette,
     ) -> Vec<String> {
-        let labels: Vec<String> = self.actions.iter().map(|a| a.label().to_owned()).collect();
+        let labels: Vec<String> = self.actions.iter().map(|a| self.action_label(*a)).collect();
         let decision = choices(&labels, self.selected, p);
         let inner = width.saturating_sub(2).max(1);
         match height {
@@ -1016,6 +1025,13 @@ impl PermissionPrompt {
                 lines.push(format!("# {summary}"));
             }
             lines.push(format!("$ {}", self.command_preview()));
+            if let Some(rule) = self.suggested_command_rule() {
+                lines.push(format!(
+                    "# {}: {}",
+                    t("Save suggested rule"),
+                    crate::permission::describe(&rule)
+                ));
+            }
             return lines;
         }
         if let Some(fallback) = &self.review_fallback {
@@ -3123,6 +3139,7 @@ mod tests {
         );
         assert!(drawn.contains("Host sandbox is inactive"), "{drawn}");
         assert!(drawn.contains("Save suggested rule"), "{drawn}");
+        assert!(drawn.contains("allow prefix `cargo test`"), "{drawn}");
 
         let compact = prompt.render_sized(80, 4, &palette);
         assert_eq!(compact.len(), 4);
@@ -3145,5 +3162,60 @@ mod tests {
             }
             other => panic!("expected suggested rule approval, got {other:?}"),
         }
+
+        let unrelated = PermissionPrompt::new(
+            "req-unrelated".into(),
+            "main".into(),
+            "exec asks".into(),
+            "exec".into(),
+            serde_json::json!({"command": "cargo test --locked"}),
+            true,
+        )
+        .with_review(
+            Some(dim_agent_types::ApprovalReviewSummary {
+                risk: dim_agent_types::ReviewRisk::Medium,
+                summary: "Runs tests".into(),
+                suggested_rule: Some(dim_agent_types::RuleSuggestion::CommandRule {
+                    command: "rm -rf /tmp".into(),
+                    match_kind: dim_agent_types::CommandMatch::Prefix,
+                }),
+            }),
+            None,
+            false,
+        );
+        assert!(
+            !unrelated
+                .actions
+                .contains(&PermissionAction::AllowSuggestedRule),
+            "unrelated suggested command rule must be rejected in TUI prompt"
+        );
+        assert!(unrelated.suggested_command_rule().is_none());
+
+        let non_exec = PermissionPrompt::new(
+            "req-read".into(),
+            "main".into(),
+            "read asks".into(),
+            "read".into(),
+            serde_json::json!({"path": "/etc/hosts"}),
+            false,
+        )
+        .with_review(
+            Some(dim_agent_types::ApprovalReviewSummary {
+                risk: dim_agent_types::ReviewRisk::Low,
+                summary: "Reads hosts".into(),
+                suggested_rule: Some(dim_agent_types::RuleSuggestion::CommandRule {
+                    command: "cat /etc/hosts".into(),
+                    match_kind: dim_agent_types::CommandMatch::Exact,
+                }),
+            }),
+            None,
+            false,
+        );
+        assert!(
+            !non_exec
+                .actions
+                .contains(&PermissionAction::AllowSuggestedRule),
+            "command rule suggestion on non-exec tool must be rejected in TUI prompt"
+        );
     }
 }

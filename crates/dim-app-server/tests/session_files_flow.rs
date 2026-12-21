@@ -939,7 +939,7 @@ async fn restore_upgrades_pre_upgrade_v65_backup_with_history_and_owned_files() 
                                   manifest_version: u32| {
         let db_path = archive.join("database.sqlite");
         let conn = Connection::open(&db_path).unwrap();
-        let grant_downgrade = if (62..STORE_FORMAT).contains(&db_version) {
+        let grant_downgrade = if (62..67).contains(&db_version) {
             "PRAGMA legacy_alter_table=ON;
              DROP TABLE IF EXISTS workspace_grants;
              ALTER TABLE session_grants RENAME TO session_grants_v67;
@@ -1413,6 +1413,252 @@ async fn restore_upgrades_main_v66_backup_keeping_grants_denial_reason_and_indep
         .unwrap();
     assert_eq!(ws_grants.len(), 2);
     drop(reopened_sessions);
+    reopened_store.close().await.unwrap();
+    reopened_db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
+    use dim_agent_runtime::{StoredEvent, TimelineKey, testing::store_events};
+    use dim_agent_types::{
+        AgentEvent, ApprovalCallData, ApprovalRequestData, ApprovalReviewData,
+        ApprovalReviewSummary, BranchSource, CommandMatch, EventKind, InputMessageData, ModelId,
+        PermissionChangedData, PermissionPolicy, PermissionPreset, ReviewOutcome, ReviewRisk,
+        RuleSuggestion,
+    };
+    use dim_app_server::storage::{STORE_FORMAT, SqliteStorage, SqliteTimelineStore};
+    use sha2::{Digest, Sha256};
+
+    let home = Home::new();
+    let store = Store::mount(&home, true).await;
+    store.session("v67-backup").await;
+    let payload = b"\x89PNG\r\n\x1a\nv67-owned-file-payload".to_vec();
+    let stored = store
+        .put("v67-backup", "evidence.png", &payload)
+        .await
+        .unwrap();
+    store.consumer.shutdown().await.unwrap();
+    store.root.shutdown().await.unwrap();
+    drop(store);
+
+    let key = TimelineKey {
+        session_id: "v67-backup".into(),
+        branch_id: "main".into(),
+    };
+    let legacy_input = InputMessageData::text("v67 prompt", None);
+    let db = SqliteStorage::open(home.database()).unwrap();
+    let timeline_store = SqliteTimelineStore::new(db.clone());
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    timeline_store
+        .append(
+            key.clone(),
+            vec![StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "evt-v67-legacy".into(),
+                    sequence: 1,
+                    create_at: 1000,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::InputMessage(legacy_input.clone()),
+                }),
+                batch_end: 1,
+                trace: None,
+            }],
+            Box::new(move |result| {
+                let _ = sender.send(result);
+            }),
+        )
+        .unwrap();
+    receiver.await.unwrap().unwrap();
+    timeline_store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let archive = home.0.join("v67-archive");
+    dim_app_server::storage::backup_store(home.database(), archive.clone()).unwrap();
+    {
+        let db_path = archive.join("database.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 67));
+             INSERT INTO agent_store_format VALUES (67);",
+        )
+        .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&db_path).unwrap();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let manifest_path = archive.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["store_format"] = serde_json::json!(67);
+        manifest["database"]["bytes"] = serde_json::json!(bytes.len() as u64);
+        manifest["database"]["sha256"] = serde_json::json!(sha);
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    let archive_manifest_before = std::fs::read(archive.join("manifest.json")).unwrap();
+    let archive_db_before = std::fs::read(archive.join("database.sqlite")).unwrap();
+
+    let restored_parent = Home::new();
+    let restored_home = Home(restored_parent.0.join("restored-v67"));
+    dim_app_server::storage::restore_store(archive.clone(), restored_home.0.clone()).unwrap();
+    assert_eq!(
+        std::fs::read(archive.join("manifest.json")).unwrap(),
+        archive_manifest_before
+    );
+    assert_eq!(
+        std::fs::read(archive.join("database.sqlite")).unwrap(),
+        archive_db_before
+    );
+
+    let restored = Store::mount(&restored_home, true).await;
+    let upgraded_marker: i64 = Connection::open(restored_home.database())
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(upgraded_marker, i64::from(STORE_FORMAT));
+    let read_file = restored
+        .files
+        .0
+        .read(
+            "v67-backup".into(),
+            stored.file_id.clone(),
+            0,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_file, payload);
+    restored.consumer.shutdown().await.unwrap();
+    restored.root.shutdown().await.unwrap();
+    drop(restored);
+
+    let upgraded_db = SqliteStorage::open(restored_home.database()).unwrap();
+    let upgraded_store = SqliteTimelineStore::new(upgraded_db.clone());
+    let auto_permission = PermissionChangedData {
+        policy: PermissionPolicy {
+            preset: PermissionPreset::AutoReview,
+            ..Default::default()
+        },
+    };
+    let operator_input = InputMessageData::operator_text("run tests", None);
+    let review_event = ApprovalReviewData {
+        call_id: "c1".into(),
+        tool_name: "exec".into(),
+        outcome: ReviewOutcome::RequireUserApproval,
+        reason: "unsandboxed execution".into(),
+        approval_id: Some("ap-v68".into()),
+        model: Some(ModelId {
+            provider_id: "p".into(),
+            model_id: "m".into(),
+        }),
+        decision_model: None,
+        usage: None,
+    };
+    let request_event = ApprovalRequestData {
+        approval_id: "ap-v68".into(),
+        source: BranchSource::Tool {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            call_id: "c1".into(),
+        },
+        call: ApprovalCallData {
+            name: "exec".into(),
+            input: serde_json::json!({"command": "cargo test --locked"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        },
+        reason: "asks".into(),
+        env: Some("local".into()),
+        review: Some(ApprovalReviewSummary {
+            risk: ReviewRisk::Medium,
+            summary: "Runs cargo test".into(),
+            suggested_rule: Some(RuleSuggestion::CommandRule {
+                command: "cargo test --locked".into(),
+                match_kind: CommandMatch::Exact,
+            }),
+        }),
+        review_fallback: None,
+        unsandboxed: true,
+    };
+    let batch = vec![
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "evt-v68-perm".into(),
+                sequence: 2,
+                create_at: 2000,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::PermissionChanged(auto_permission.clone()),
+            }),
+            batch_end: 5,
+            trace: None,
+        },
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "evt-v68-input".into(),
+                sequence: 3,
+                create_at: 2001,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::InputMessage(operator_input.clone()),
+            }),
+            batch_end: 5,
+            trace: None,
+        },
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "evt-v68-review".into(),
+                sequence: 4,
+                create_at: 2002,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::ApprovalReview(review_event.clone()),
+            }),
+            batch_end: 5,
+            trace: None,
+        },
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "evt-v68-req".into(),
+                sequence: 5,
+                create_at: 2003,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::ApprovalRequest(request_event.clone()),
+            }),
+            batch_end: 5,
+            trace: None,
+        },
+    ];
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    upgraded_store
+        .append(
+            key.clone(),
+            batch,
+            Box::new(move |result| {
+                let _ = sender.send(result);
+            }),
+        )
+        .unwrap();
+    receiver.await.unwrap().unwrap();
+    upgraded_store.close().await.unwrap();
+    upgraded_db.close().await.unwrap();
+
+    let reopened_db = SqliteStorage::open(restored_home.database()).unwrap();
+    let reopened_store = SqliteTimelineStore::new(reopened_db.clone());
+    let rows = store_events(reopened_store.as_ref(), &key, 1..=5)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0].kind, EventKind::InputMessage(legacy_input));
+    assert_eq!(rows[1].kind, EventKind::PermissionChanged(auto_permission));
+    assert_eq!(rows[2].kind, EventKind::InputMessage(operator_input));
+    assert_eq!(rows[3].kind, EventKind::ApprovalReview(review_event));
+    assert_eq!(rows[4].kind, EventKind::ApprovalRequest(request_event));
     reopened_store.close().await.unwrap();
     reopened_db.close().await.unwrap();
 }

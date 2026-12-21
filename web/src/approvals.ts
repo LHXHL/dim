@@ -28,6 +28,33 @@ export function sameRule(existing: CommandRule, rule: CommandRule): boolean {
   return existing.decision === rule.decision && existing.match === rule.match && existing.command.split(/\s+/).filter((word) => word !== "").join(" ") === rule.command
 }
 
+/** Validates a command allow rule against the pending approval's simple command. */
+export function commandRuleMatchesPending(request: ApprovalRequest, rule: CommandRule): CommandRule | undefined {
+  const pending = alwaysCommand(request)
+  if (pending === undefined) return undefined
+  if (rule.decision !== "allow" || (rule.match !== "exact" && rule.match !== "prefix")) return undefined
+  if (COMMAND_SEPARATORS.test(rule.command)) return undefined
+  const pendingWords = pending.split(/\s+/).filter((word) => word !== "")
+  const ruleWords = rule.command.split(/\s+/).filter((word) => word !== "")
+  if (pendingWords.length === 0 || ruleWords.length === 0) return undefined
+  const matches = rule.match === "exact"
+    ? pendingWords.length === ruleWords.length && ruleWords.every((word, index) => pendingWords[index] === word)
+    : ruleWords.length <= pendingWords.length && ruleWords.every((word, index) => pendingWords[index] === word)
+  if (!matches) return undefined
+  return { command: ruleWords.join(" "), match: rule.match, decision: "allow" }
+}
+
+/** Validated command rule suggested by auto-review, or `undefined` if absent or unrelated. */
+export function suggestedCommandRule(request: ApprovalRequest): CommandRule | undefined {
+  const suggested = request.review?.suggestedRule
+  if (suggested?.kind !== "command_rule") return undefined
+  return commandRuleMatchesPending(request, {
+    command: suggested.command,
+    match: suggested.match,
+    decision: "allow",
+  })
+}
+
 /** Whether an approval is verified to target the local environment. */
 export function isVerifiedLocalApproval(env: string | undefined, environmentsSupported: boolean): boolean {
   if (env !== undefined) return env === "local"

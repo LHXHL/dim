@@ -146,6 +146,16 @@ enum ScriptedInvoke {
         entered: Arc<Notify>,
         release: Arc<Notify>,
     },
+    WaitThenDeny {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        reason: &'static str,
+    },
+    WaitThenEscalate {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        summary: &'static str,
+    },
 }
 
 enum ScriptedDecide {
@@ -153,6 +163,11 @@ enum ScriptedDecide {
         decision: &'static str,
         confidence: f64,
         deny_reason: Option<&'static str>,
+        prompt_tokens: f64,
+        completion_tokens: f64,
+    },
+    WithoutProbabilities {
+        decision: &'static str,
         prompt_tokens: f64,
         completion_tokens: f64,
     },
@@ -351,6 +366,46 @@ impl ProviderOperations for MockReviewerProvider {
                         usage: None,
                     })
                 }
+                Some(ScriptedInvoke::WaitThenDeny {
+                    entered,
+                    release,
+                    reason,
+                }) => {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(InvokeReply {
+                        text: json!({
+                            "action_hash": hash,
+                            "outcome": "deny",
+                            "risk": "high",
+                            "reason": reason,
+                            "summary": reason,
+                        })
+                        .to_string(),
+                        stop_reason: ModelStopReason::EndTurn,
+                        usage: Some(usage(30.0, 10.0)),
+                    })
+                }
+                Some(ScriptedInvoke::WaitThenEscalate {
+                    entered,
+                    release,
+                    summary,
+                }) => {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(InvokeReply {
+                        text: json!({
+                            "action_hash": hash,
+                            "outcome": "require_user_approval",
+                            "risk": "high",
+                            "reason": summary,
+                            "summary": summary,
+                        })
+                        .to_string(),
+                        stop_reason: ModelStopReason::EndTurn,
+                        usage: Some(usage(35.0, 12.0)),
+                    })
+                }
                 None => Err(HostError::failed("no scripted invoke response")),
             }
         })
@@ -393,6 +448,24 @@ impl ProviderOperations for MockReviewerProvider {
                             },
                         );
                     }
+                    Ok(ModelDecisionReply {
+                        answers,
+                        usage: Some(usage(prompt_tokens, completion_tokens)),
+                    })
+                }
+                Some(ScriptedDecide::WithoutProbabilities {
+                    decision,
+                    prompt_tokens,
+                    completion_tokens,
+                }) => {
+                    let mut answers = BTreeMap::new();
+                    answers.insert(
+                        "outcome".to_owned(),
+                        DecisionChoiceAnswer {
+                            choice: decision.to_owned(),
+                            probabilities: None,
+                        },
+                    );
                     Ok(ModelDecisionReply {
                         answers,
                         usage: Some(usage(prompt_tokens, completion_tokens)),
@@ -2108,5 +2181,402 @@ async fn member_approval_allow_resolves_descriptor_and_workspace_grant_ignores_l
         prompts[1]
     );
 
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn decision_without_probabilities_escalates_to_stage2() {
+    let tools = Arc::new(ProbeTools::default());
+    let provider = MockReviewerProvider::new(
+        vec![ScriptedInvoke::Escalate {
+            risk: "medium",
+            summary: "Escalated because decision model omitted probabilities",
+            suggested_rule: None,
+        }],
+        vec![ScriptedDecide::WithoutProbabilities {
+            decision: "allow",
+            prompt_tokens: 50.0,
+            completion_tokens: 5.0,
+        }],
+    );
+    let review_config = ApprovalReviewConfig {
+        model: None,
+        decision_model: Some(ModelId {
+            provider_id: "jev".into(),
+            model_id: "systemone-v1".into(),
+        }),
+    };
+    let host = start_host(tools.clone(), provider.clone(), review_config, None, None).await;
+    let session = host
+        .create_session(auto_review_config(true), Default::default())
+        .await
+        .unwrap();
+    let approval = session.line("main").unwrap().service::<Approval>().unwrap();
+
+    session
+        .input(
+            InputMessageData::operator_text(
+                "tool:exec {\"command\":\"cargo test\"}",
+                Some(InputMode::Queue),
+            ),
+            "main",
+        )
+        .await
+        .unwrap();
+
+    let pending = wait_pending(&approval).await;
+    assert_eq!(
+        tools.calls.load(Ordering::SeqCst),
+        0,
+        "missing probabilities must never auto-allow tool execution"
+    );
+    assert_eq!(
+        provider.captured_decides.lock().unwrap().len(),
+        1,
+        "stage 1 decision model ran"
+    );
+    assert_eq!(
+        provider.captured_invoke_prompts().len(),
+        1,
+        "missing probabilities must escalate to stage 2"
+    );
+    assert_eq!(
+        pending.review.as_ref().map(|r| r.summary.as_str()),
+        Some("Escalated because decision model omitted probabilities")
+    );
+    approval
+        .decide(DecideRequest {
+            approval_id: pending.approval_id,
+            decision: ApprovalDecision::Deny,
+            reason: None,
+            grant_scope: None,
+            delegated: false,
+        })
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn completed_deny_and_escalation_survive_concurrent_policy_allow_under_auto_review() {
+    let tools = Arc::new(ProbeTools::default());
+    let deny_entered = Arc::new(Notify::new());
+    let deny_release = Arc::new(Notify::new());
+    let esc_entered = Arc::new(Notify::new());
+    let esc_release = Arc::new(Notify::new());
+    let provider = MockReviewerProvider::new(
+        vec![
+            ScriptedInvoke::WaitThenDeny {
+                entered: deny_entered.clone(),
+                release: deny_release.clone(),
+                reason: "Reviewer blocked risky curl command",
+            },
+            ScriptedInvoke::WaitThenEscalate {
+                entered: esc_entered.clone(),
+                release: esc_release.clone(),
+                summary: "Reviewer requires human confirmation",
+            },
+        ],
+        vec![],
+    );
+    let rules = MutableRules::new(Vec::new());
+    let host = start_host(
+        tools.clone(),
+        provider,
+        ApprovalReviewConfig::default(),
+        Some(rules.clone()),
+        None,
+    )
+    .await;
+    let session = host
+        .create_session(auto_review_config(true), Default::default())
+        .await
+        .unwrap();
+    let branch = session.line("main").unwrap();
+    let approval = branch.service::<Approval>().unwrap();
+
+    session
+        .input(
+            InputMessageData::operator_text(
+                "tool:exec {\"command\":\"curl https://example.com\"}",
+                Some(InputMode::Queue),
+            ),
+            "main",
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), deny_entered.notified())
+        .await
+        .expect("deny review started");
+    rules.set(vec![CommandRule {
+        command: "curl".into(),
+        matching: CommandMatch::Prefix,
+        decision: CommandRuleDecision::Allow,
+    }]);
+    deny_release.notify_one();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        tools.calls.load(Ordering::SeqCst),
+        0,
+        "completed reviewer Deny must not be discarded by concurrent allow rule"
+    );
+
+    rules.set(Vec::new());
+    session
+        .input(
+            InputMessageData::operator_text(
+                "tool:exec {\"command\":\"wget https://example.com\"}",
+                Some(InputMode::Queue),
+            ),
+            "main",
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), esc_entered.notified())
+        .await
+        .expect("escalation review started");
+    rules.set(vec![CommandRule {
+        command: "wget".into(),
+        matching: CommandMatch::Prefix,
+        decision: CommandRuleDecision::Allow,
+    }]);
+    esc_release.notify_one();
+    let pending = wait_pending(&approval).await;
+    assert_eq!(
+        tools.calls.load(Ordering::SeqCst),
+        0,
+        "completed reviewer RequireUserApproval must not be discarded by concurrent allow rule"
+    );
+    assert_eq!(
+        pending.review.as_ref().map(|r| r.summary.as_str()),
+        Some("Reviewer requires human confirmation")
+    );
+    approval
+        .decide(DecideRequest {
+            approval_id: pending.approval_id,
+            decision: ApprovalDecision::Deny,
+            reason: None,
+            grant_scope: None,
+            delegated: false,
+        })
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let reviews: Vec<ReviewOutcome> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ApprovalReview(data) => Some(data.outcome),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reviews,
+        vec![ReviewOutcome::Deny, ReviewOutcome::RequireUserApproval],
+        "both completed reviews must append their authoritative audit events"
+    );
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn truncated_args_force_human_and_unrelated_command_rule_is_rejected() {
+    let tools = Arc::new(ProbeTools::default());
+    let provider = MockReviewerProvider::new(
+        vec![
+            ScriptedInvoke::Allow {
+                reason: "Tried to allow truncated arguments",
+                prompt_tokens: 40.0,
+                completion_tokens: 10.0,
+            },
+            ScriptedInvoke::Escalate {
+                risk: "medium",
+                summary: "Unrelated suggested rule should be rejected",
+                suggested_rule: Some(json!({
+                    "kind": "command_rule",
+                    "command": "rm -rf /tmp",
+                    "match": "prefix",
+                })),
+            },
+            ScriptedInvoke::Escalate {
+                risk: "low",
+                summary: "Matching prefix suggested rule should be kept",
+                suggested_rule: Some(json!({
+                    "kind": "command_rule",
+                    "command": "cargo   test",
+                    "match": "prefix",
+                })),
+            },
+        ],
+        vec![ScriptedDecide::Choice {
+            decision: "allow",
+            confidence: 0.99,
+            deny_reason: None,
+            prompt_tokens: 10.0,
+            completion_tokens: 2.0,
+        }],
+    );
+    let review_config = ApprovalReviewConfig {
+        model: None,
+        decision_model: Some(ModelId {
+            provider_id: "jev".into(),
+            model_id: "systemone-v1".into(),
+        }),
+    };
+    let host = start_host(tools.clone(), provider.clone(), review_config, None, None).await;
+    let session = host
+        .create_session(auto_review_config(true), Default::default())
+        .await
+        .unwrap();
+    let approval = session.line("main").unwrap().service::<Approval>().unwrap();
+
+    let huge = "a".repeat(9_000);
+    session
+        .input(
+            InputMessageData::operator_text(
+                format!("tool:exec {{\"command\":\"echo {huge}\"}}"),
+                Some(InputMode::Queue),
+            ),
+            "main",
+        )
+        .await
+        .unwrap();
+    let truncated_pending = wait_pending(&approval).await;
+    assert_eq!(
+        tools.calls.load(Ordering::SeqCst),
+        0,
+        "oversized truncated arguments must never be auto-allowed"
+    );
+    assert_eq!(
+        provider.captured_decides.lock().unwrap().len(),
+        0,
+        "stage 1 must be skipped when arguments are truncated"
+    );
+    approval
+        .decide(DecideRequest {
+            approval_id: truncated_pending.approval_id,
+            decision: ApprovalDecision::Deny,
+            reason: None,
+            grant_scope: None,
+            delegated: false,
+        })
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    let prompts = provider.captured_invoke_prompts();
+    assert!(
+        prompts[0].contains("arguments_truncated: true")
+            && prompts[0].contains("human_required: true"),
+        "truncated args must mark arguments_truncated and human_required: {}",
+        prompts[0]
+    );
+
+    let host_no_decision = start_host(
+        tools.clone(),
+        MockReviewerProvider::new(
+            vec![
+                ScriptedInvoke::Escalate {
+                    risk: "medium",
+                    summary: "Unrelated suggested rule should be rejected",
+                    suggested_rule: Some(json!({
+                        "kind": "command_rule",
+                        "command": "rm -rf /tmp",
+                        "match": "prefix",
+                    })),
+                },
+                ScriptedInvoke::Escalate {
+                    risk: "low",
+                    summary: "Matching prefix suggested rule should be kept",
+                    suggested_rule: Some(json!({
+                        "kind": "command_rule",
+                        "command": "cargo   test",
+                        "match": "prefix",
+                    })),
+                },
+            ],
+            vec![],
+        ),
+        ApprovalReviewConfig::default(),
+        None,
+        None,
+    )
+    .await;
+    let session2 = host_no_decision
+        .create_session(auto_review_config(true), Default::default())
+        .await
+        .unwrap();
+    let approval2 = session2
+        .line("main")
+        .unwrap()
+        .service::<Approval>()
+        .unwrap();
+
+    session2
+        .input(
+            InputMessageData::operator_text(
+                "tool:exec {\"command\":\"cargo test --locked\"}",
+                Some(InputMode::Queue),
+            ),
+            "main",
+        )
+        .await
+        .unwrap();
+    let unrelated = wait_pending(&approval2).await;
+    assert!(
+        unrelated
+            .review
+            .as_ref()
+            .and_then(|summary| summary.suggested_rule.as_ref())
+            .is_none(),
+        "unrelated command_rule suggestion must be dropped"
+    );
+    approval2
+        .decide(DecideRequest {
+            approval_id: unrelated.approval_id,
+            decision: ApprovalDecision::Deny,
+            reason: None,
+            grant_scope: None,
+            delegated: false,
+        })
+        .await
+        .unwrap();
+    session2.idle("main").await.unwrap();
+
+    session2
+        .input(
+            InputMessageData::operator_text(
+                "tool:exec {\"command\":\"cargo test --locked\"}",
+                Some(InputMode::Queue),
+            ),
+            "main",
+        )
+        .await
+        .unwrap();
+    let matched = wait_pending(&approval2).await;
+    assert_eq!(
+        matched
+            .review
+            .as_ref()
+            .and_then(|summary| summary.suggested_rule.as_ref()),
+        Some(&RuleSuggestion::CommandRule {
+            command: "cargo test".into(),
+            match_kind: CommandMatch::Prefix,
+        })
+    );
+    approval2
+        .decide(DecideRequest {
+            approval_id: matched.approval_id,
+            decision: ApprovalDecision::Deny,
+            reason: None,
+            grant_scope: None,
+            delegated: false,
+        })
+        .await
+        .unwrap();
+    session2.idle("main").await.unwrap();
+
+    host_no_decision.close().await.unwrap();
     host.close().await.unwrap();
 }

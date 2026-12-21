@@ -158,6 +158,7 @@ pub(crate) struct ReviewResult {
     pub model: Option<ModelId>,
     pub decision_model: Option<ModelId>,
     pub usage: Option<Usage>,
+    pub human_required: bool,
 }
 
 impl ReviewResult {
@@ -251,6 +252,7 @@ pub(crate) async fn evaluate(
                     None,
                     None,
                     None,
+                    input.human_required,
                 ));
             }
         },
@@ -297,6 +299,7 @@ pub(crate) async fn evaluate(
                 Some(primary_model),
                 recorded_decision,
                 recorded_usage,
+                snapshot.effective_human_required,
             ))
         }
     }
@@ -353,6 +356,7 @@ async fn run_review(
                                 model: None,
                                 decision_model: Some(decision_model.clone()),
                                 usage: usage.lock().unwrap().to_usage(),
+                                human_required: snapshot.effective_human_required,
                             });
                         }
                         Stage1Verdict::Deny(reason) => {
@@ -364,6 +368,7 @@ async fn run_review(
                                 model: None,
                                 decision_model: Some(decision_model.clone()),
                                 usage: usage.lock().unwrap().to_usage(),
+                                human_required: snapshot.effective_human_required,
                             });
                         }
                         Stage1Verdict::Escalate => {
@@ -380,6 +385,7 @@ async fn run_review(
                         None,
                         Some(decision_model.clone()),
                         usage.lock().unwrap().to_usage(),
+                        snapshot.effective_human_required,
                     ));
                 }
             }
@@ -415,6 +421,7 @@ async fn run_review(
                 Some(primary_model.clone()),
                 recorded_decision,
                 usage.lock().unwrap().to_usage(),
+                snapshot.effective_human_required,
             ));
         }
     };
@@ -426,6 +433,7 @@ async fn run_review(
         &reply.text,
         &snapshot.expected_hash,
         snapshot.effective_human_required || stage1_escalated,
+        input.call,
         input.bound_grant,
     ) {
         Ok((outcome, reason, summary)) => Ok(ReviewResult {
@@ -436,12 +444,14 @@ async fn run_review(
             model: Some(primary_model.clone()),
             decision_model: recorded_decision,
             usage: total_usage,
+            human_required: snapshot.effective_human_required,
         }),
         Err(error) => Ok(fallback_result(
             error,
             Some(primary_model.clone()),
             recorded_decision,
             total_usage,
+            snapshot.effective_human_required,
         )),
     }
 }
@@ -465,6 +475,7 @@ fn fallback_result(
     model: Option<ModelId>,
     decision_model: Option<ModelId>,
     usage: Option<Usage>,
+    human_required: bool,
 ) -> ReviewResult {
     let reason = bound_text(&reason, MAX_REASON_BYTES);
     ReviewResult {
@@ -475,6 +486,7 @@ fn fallback_result(
         model,
         decision_model,
         usage,
+        human_required,
     }
 }
 
@@ -544,7 +556,7 @@ fn interpret_decision(
             .probabilities
             .as_ref()
             .and_then(|probs| probs.get(choice))
-            .is_none_or(|prob| *prob >= DECISION_CONFIDENCE_THRESHOLD)
+            .is_some_and(|prob| *prob >= DECISION_CONFIDENCE_THRESHOLD)
     };
     match outcome.choice.as_str() {
         "allow" if confident("allow") => Stage1Verdict::Allow,
@@ -609,6 +621,7 @@ fn parse_llm_review(
     raw: &str,
     expected_hash: &str,
     force_human: bool,
+    call: &ApprovalCallData,
     bound_grant: Option<&BoundGrantTarget>,
 ) -> Result<(ReviewOutcome, String, Option<ApprovalReviewSummary>), String> {
     let trimmed = strip_json_fence(raw);
@@ -639,7 +652,7 @@ fn parse_llm_review(
             .unwrap_or(&reason);
         let suggested_rule = parsed
             .suggested_rule
-            .and_then(|value| sanitize_rule_suggestion(value, bound_grant));
+            .and_then(|value| sanitize_rule_suggestion(value, call, bound_grant));
         Some(ApprovalReviewSummary {
             risk: parsed.risk.unwrap_or(ReviewRisk::Medium),
             summary: bound_text(text, MAX_SUMMARY_BYTES),
@@ -679,6 +692,7 @@ enum RawRuleSuggestion {
 
 fn sanitize_rule_suggestion(
     value: Value,
+    call: &ApprovalCallData,
     bound_grant: Option<&BoundGrantTarget>,
 ) -> Option<RuleSuggestion> {
     if value.is_null() {
@@ -690,6 +704,17 @@ fn sanitize_rule_suggestion(
             command,
             match_kind: match_kind @ (CommandMatch::Exact | CommandMatch::Prefix),
         } => {
+            if !matches!(call.name.as_str(), "exec" | "execute") {
+                return None;
+            }
+            let pending = call.input.get("command").and_then(Value::as_str)?;
+            if pending.contains(COMMAND_SEPARATORS) {
+                return None;
+            }
+            let pending_words: Vec<&str> = pending.split_whitespace().collect();
+            if pending_words.is_empty() {
+                return None;
+            }
             let trimmed = command.trim();
             if trimmed.is_empty()
                 || trimmed.contains(COMMAND_SEPARATORS)
@@ -698,8 +723,19 @@ fn sanitize_rule_suggestion(
             {
                 return None;
             }
+            let rule_words: Vec<&str> = trimmed.split_whitespace().collect();
+            if rule_words.is_empty() {
+                return None;
+            }
+            let matches_pending = match match_kind {
+                CommandMatch::Exact => pending_words == rule_words,
+                CommandMatch::Prefix => pending_words.starts_with(&rule_words),
+            };
+            if !matches_pending {
+                return None;
+            }
             Some(RuleSuggestion::CommandRule {
-                command: trimmed.to_owned(),
+                command: rule_words.join(" "),
                 match_kind,
             })
         }
@@ -991,7 +1027,53 @@ async fn build_snapshot(
     } else {
         None
     };
+
+    let args_json =
+        serde_json::to_string_pretty(&canonical_json(&Value::Object(input.call.input.clone())))
+            .unwrap_or_else(|_| "{}".into());
+    let args_truncated = args_json.len() > MAX_ACTION_ARGS_BYTES;
+    let bounded_args = bound_text(&args_json, MAX_ACTION_ARGS_BYTES);
+
+    let (member_note, member_args_truncated) = if input.call.name == MEMBER_APPROVAL_ALLOW {
+        match member_descriptor {
+            Some(descriptor) => {
+                let member_args = serde_json::to_string_pretty(&canonical_json(&Value::Object(
+                    descriptor.call.input.clone(),
+                )))
+                .unwrap_or_else(|_| "{}".into());
+                let truncated = member_args.len() > MAX_ACTION_ARGS_BYTES;
+                (
+                    format!(
+                        "\nmember_approval_delegation: true\n\
+member_agent: {}\n\
+member_session: {}\n\
+member_branch: {}\n\
+member_tool_name: {}\n\
+member_reason: {}\n\
+member_arguments_truncated: {truncated}\n\
+member_arguments:\n{}",
+                        descriptor.member.agent_id,
+                        descriptor.member.session_id,
+                        descriptor.member.branch_id,
+                        descriptor.call.name,
+                        descriptor.reason,
+                        bound_text(&member_args, MAX_ACTION_ARGS_BYTES),
+                    ),
+                    truncated,
+                )
+            }
+            None => (
+                "\nmember_approval_delegation: unresolved (human_required)".into(),
+                false,
+            ),
+        }
+    } else {
+        (String::new(), false)
+    };
+
     let effective_human_required = input.human_required
+        || args_truncated
+        || member_args_truncated
         || (input.call.name == MEMBER_APPROVAL_ALLOW && member_descriptor.is_none());
 
     let expected_hash = action_hash(
@@ -1015,11 +1097,6 @@ async fn build_snapshot(
         .collect::<Vec<_>>()
         .join("\n");
 
-    let args_json =
-        serde_json::to_string_pretty(&canonical_json(&Value::Object(input.call.input.clone())))
-            .unwrap_or_else(|_| "{}".into());
-    let bounded_args = bound_text(&args_json, MAX_ACTION_ARGS_BYTES);
-
     let bound_grant_note = match input.bound_grant {
         Some(target) => format!(
             "{} ({:?}, {:?})",
@@ -1028,35 +1105,6 @@ async fn build_snapshot(
             target.mode
         ),
         None => "none".into(),
-    };
-
-    let member_note = if input.call.name == MEMBER_APPROVAL_ALLOW {
-        match member_descriptor {
-            Some(descriptor) => {
-                let member_args = serde_json::to_string_pretty(&canonical_json(&Value::Object(
-                    descriptor.call.input.clone(),
-                )))
-                .unwrap_or_else(|_| "{}".into());
-                format!(
-                    "\nmember_approval_delegation: true\n\
-member_agent: {}\n\
-member_session: {}\n\
-member_branch: {}\n\
-member_tool_name: {}\n\
-member_reason: {}\n\
-member_arguments:\n{}",
-                    descriptor.member.agent_id,
-                    descriptor.member.session_id,
-                    descriptor.member.branch_id,
-                    descriptor.call.name,
-                    descriptor.reason,
-                    bound_text(&member_args, MAX_ACTION_ARGS_BYTES),
-                )
-            }
-            None => "\nmember_approval_delegation: unresolved (human_required)".into(),
-        }
-    } else {
-        String::new()
     };
 
     let text = format!(
@@ -1082,6 +1130,7 @@ cwd: {}\n\
 env: {}\n\
 human_required: {effective_human_required}\n\
 unsandboxed: {}\n\
+arguments_truncated: {args_truncated}\n\
 bound_workspace_grant: {bound_grant_note}\n\
 tool_name: {}\n\
 permission_reason: {}\n\
