@@ -10,14 +10,15 @@ async fn command_rules_written_by_the_client_apply_to_the_next_call() {
     use dim_agent_types::{PermissionPolicy, PermissionPreset, ToolContent};
     use std::os::unix::fs::DirBuilderExt;
 
-    let home = std::path::PathBuf::from("/tmp").join(format!("dr-{}", uuid::Uuid::new_v4()));
+    let root = std::path::PathBuf::from("/tmp").join(format!("dr-{}", uuid::Uuid::new_v4()));
+    let home = root.join("dimcode");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&home)
         .unwrap();
     let native = home.join("rust");
-    let work = home.join("work");
+    let work = root.join("work");
     std::fs::create_dir_all(work.join(".dimcode")).unwrap();
     let allow = json!({"command":"printf","match":"prefix","decision":"allow"});
     std::fs::write(
@@ -173,5 +174,5 @@ async fn command_rules_written_by_the_client_apply_to_the_next_call() {
     assert_eq!(requests().await, 1);
     server.shutdown();
     server.join().await.unwrap();
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&root);
 }

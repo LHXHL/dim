@@ -673,6 +673,8 @@ pub struct ApprovalResolved {
     pub branch_id: String,
     pub request_id: String,
     pub decision: ApprovalDecision,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[cfg(test)]

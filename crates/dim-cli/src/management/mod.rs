@@ -8,6 +8,7 @@ pub mod permissions;
 pub mod scheduler;
 pub mod skills;
 pub mod workflow;
+pub mod workspace_grants;
 
 use crate::client::Client;
 use crate::model::session::{
@@ -113,6 +114,15 @@ const PERMISSIONS: Methods = Methods {
     ],
 };
 
+const WORKSPACE_GRANTS: Methods = Methods {
+    catalog: "workspace.grants.list",
+    manages: "workspace grants",
+    kinds: &[
+        (ActionKind::Reload, &["workspace.grants.list"]),
+        (ActionKind::Remove, &["workspace.grants.remove"]),
+    ],
+};
+
 fn methods_of(area: &Area) -> &'static Methods {
     match area {
         Area::Skills => &SKILLS,
@@ -122,6 +132,7 @@ fn methods_of(area: &Area) -> &'static Methods {
         Area::Models { .. } => &MODELS,
         Area::Workflow => &WORKFLOW,
         Area::Permissions => &PERMISSIONS,
+        Area::WorkspaceGrants => &WORKSPACE_GRANTS,
     }
 }
 
@@ -449,6 +460,17 @@ pub async fn apply(
                 })
             }
         },
+        Area::WorkspaceGrants => {
+            match workspace_grants::apply(client, &request.action, named(workspace)).await {
+                Ok(workspace_grants::Answer::Grants { grants, note }) => ManagementResult::View {
+                    view: Box::new(workspace_grants::view(&grants, &actions)),
+                    note,
+                },
+                Err(workspace_grants::Failure::Refused(message)) => {
+                    ManagementResult::Refused(ManagementRefusal::Refused(message))
+                }
+            }
+        }
     };
     Applied {
         result,

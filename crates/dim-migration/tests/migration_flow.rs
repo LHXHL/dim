@@ -1022,6 +1022,7 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
              DROP TABLE timeline_member_origins;
              DROP TABLE timeline_member_terminals;
              DROP TABLE timeline_member_nodes;
+             DROP TABLE IF EXISTS workspace_grants;
              DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 23));
              INSERT INTO agent_store_format VALUES (23);",

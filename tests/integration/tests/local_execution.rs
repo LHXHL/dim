@@ -1151,6 +1151,7 @@ async fn commands_see_the_service_environment_with_forced_variables() {
     facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
         sandbox: false,
         network: false,
+        strict: false,
         env: vec!["DIM_SERVICE_MARK".into()],
     })));
     let harness = Harness::new(facts, Hook::None).await;
@@ -1478,7 +1479,17 @@ async fn sandboxed_background_commands_keep_distinct_temporary_directories_until
         return;
     }
     let harness = Harness::with_platform(test_platform(host), Hook::None, cwd).await;
-    let session = harness.session().await;
+    let mut config = harness.config();
+    config.permission_policy = dim_agent_runtime::PermissionPolicy {
+        preset: dim_agent_runtime::PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec!["exec".into()],
+        ..Default::default()
+    };
+    let session = harness
+        .agent
+        .create_session(config, Default::default())
+        .await
+        .unwrap();
     let start = |id| {
         let command = format!(
             r#"set -e

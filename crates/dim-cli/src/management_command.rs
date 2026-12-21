@@ -30,6 +30,30 @@ pub async fn run(
         Area::Models { provider_id } => run_models(client, provider_id, request).await,
         Area::Workflow => run_workflow(client, options, request).await,
         Area::Permissions => run_permissions(client, request).await,
+        Area::WorkspaceGrants => {
+            let cwd = options.workspace();
+            let applied = management::apply(client, request, Some(cwd.as_str()), None).await;
+            match applied.result {
+                ManagementResult::View { view, note } => {
+                    let mut lines = Vec::new();
+                    if let Some(note) = note {
+                        lines.push(note);
+                    }
+                    for group in &view.groups {
+                        for entry in &group.entries {
+                            lines.push(entry.label.clone());
+                        }
+                    }
+                    if lines.is_empty() {
+                        lines.push(t("No workspace grants.").to_owned());
+                    }
+                    print_report(lines, Vec::new());
+                    Ok(0)
+                }
+                ManagementResult::Refused(refusal) => Err(format!("{refusal:?}").into()),
+                _ => Ok(0),
+            }
+        }
     }
 }
 
@@ -793,6 +817,9 @@ async fn read(
                 .into(),
         ),
         Area::Permissions => Err("A command rule has no document to edit.".to_owned().into()),
+        Area::WorkspaceGrants => Err("A workspace grant has no document to edit."
+            .to_owned()
+            .into()),
     }
 }
 

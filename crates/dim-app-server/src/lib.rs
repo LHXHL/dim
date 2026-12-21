@@ -18,6 +18,7 @@ pub mod endpoint;
 pub mod environment;
 mod exec_shell_settings;
 mod execution_settings;
+pub mod external_agents;
 pub mod grok_oauth;
 pub mod hooks_settings;
 pub mod links;
@@ -35,6 +36,7 @@ pub mod permission_rules;
 mod pipe_client;
 pub mod plugin_files;
 pub mod plugin_manager;
+pub mod portable;
 #[cfg(test)]
 #[path = "../tests/fixtures/postgres_request.rs"]
 mod postgres_request_fixture;
@@ -76,8 +78,8 @@ pub use agents::{
     LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
     SessionRequest, Sessions, SessionsError, SessionsErrorKind,
 };
-pub use collaboration::CollaborationMembers;
 use collaboration::CollaborationPlugin;
+pub use collaboration::{CollaborationMembers, MemberCall, MemberError, MemberReply};
 pub use connection::{CallChannel, CallChannelError, ClosedRequest, NotifyRequest};
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
 #[cfg(feature = "testing")]
@@ -89,6 +91,7 @@ pub use control::{
     ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication, ShutdownError,
     ShutdownReply, ShutdownRequest,
 };
+use dim_agent_capabilities::methods::RpcError;
 use dim_agent_runtime::{
     Agent, AgentBuilder, AgentError, Modules, SessionConfig, StartupProgress, register_part,
     wait_active,
@@ -406,6 +409,18 @@ impl RunningServer {
     pub fn root(&self) -> &Ctx {
         &self.root
     }
+    pub async fn export_session(
+        &self,
+        params: protocol::SessionExport,
+    ) -> std::result::Result<protocol::SessionExportResult, RpcError> {
+        portable::export_session(self, params).await
+    }
+    pub async fn import_session(
+        &self,
+        params: protocol::SessionImport,
+    ) -> std::result::Result<protocol::SessionImportResult, RpcError> {
+        portable::import_session(self, params).await
+    }
     pub fn host_dispatch(
         &self,
         name: &str,
@@ -430,6 +445,18 @@ impl RunningServer {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_unregistered_removal())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_external_driver_unload(&self) -> Option<Arc<UnregisteredRemovalHold>> {
+        self.root
+            .get::<external_agents::ExternalTurnRegistry>()
+            .map(|registry| registry.hold_next_driver_unload())
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_external_driver_publish(&self) -> Option<Arc<UnregisteredRemovalHold>> {
+        self.root
+            .get::<agents::AgentIndex>()
+            .map(|index| index.hold_next_external_publish())
     }
     #[cfg(feature = "testing")]
     pub fn hold_next_worktree_removal(&self) -> Option<Arc<WorktreeCreationHold>> {
@@ -1466,6 +1493,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(prompt_settings::PromptSettingsPlugin::new(names)?))
         })?);
+        let strict_boundary = config.workspace_boundary.is_some();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1480,7 +1508,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                             home: platform_home.clone(),
                         },
                     )?
-                    .with_product_home(product_home.clone()),
+                    .with_product_home(product_home.clone())
+                    .with_strict_boundary(strict_boundary),
                 ))
             },
         )?);
@@ -1514,11 +1543,18 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
-        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(permission_rules::PermissionRulesPlugin::new(
-                names,
-            )?))
-        })?);
+        let has_store = config.database_path.is_some();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(
+                    permission_rules::PermissionRulesPlugin::with_workspace_grants(
+                        names, has_store,
+                    )?,
+                ))
+            },
+        )?);
         let product_home = config.product_home.clone();
         rows.push(register_part(
             &mut builtins,
@@ -1651,6 +1687,16 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     rows.push(register_part(&mut builtins, builder.catalog(), |_| {
         Ok(Box::new(collaboration::CollaborationDirectoryPlugin))
     })?);
+    builder.exclude_part(external_agents::EXTERNAL_PROXY_BRANCH_PART);
+    rows.push(register_part(
+        &mut builtins,
+        builder.catalog(),
+        move |names| {
+            Ok(Box::new(external_agents::ExternalTurnSinkPlugin::new(
+                names,
+            )?))
+        },
+    )?);
     {
         let (assembly, config, root) = (builder.clone(), config.clone(), root.clone());
         rows.push(register_part(
@@ -1663,6 +1709,18 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     config.clone(),
                     root.clone(),
                 )?))
+            },
+        )?);
+    }
+    {
+        let root = root.clone();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(
+                    external_agents::ExternalAgentsSupervisorPlugin::new(names, root.clone())?,
+                ))
             },
         )?);
     }
@@ -1999,6 +2057,9 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         methods::ManagementMethods,
     >());
     register::<environment::ExecutionEnvironments>(catalog, None);
+    register::<external_agents::ExternalTurnRegistry>(catalog, None);
+    register::<external_agents::ExternalTurnSink>(catalog, None);
+    catalog.register_shared(dim_agent_capabilities::external_agent::SERVICE_EXTERNAL_TURN_SINK);
     register::<sandbox_settings::SandboxSettings>(catalog, None);
     register::<e2b_environment::E2bEnvironments>(catalog, None);
     register::<runtime_manager::RuntimeService>(catalog, None);
@@ -2033,6 +2094,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("contextUsage", "hot-path"),
         ("e2bEnvironments", "owner-api"),
         ("executionEnvironments", "owner-api"),
+        ("externalTurnRegistry", "owner-api"),
         ("fileReads", "hot-path"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),

@@ -1113,8 +1113,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "User-wide command rules. Allow skips asks, never denials." => {
             "Regras de comando para todo o usuário. Permitir pula as perguntas, nunca as negações."
         }
-        "Opens Settings; user-wide, for new processes; independent of permission mode." => {
-            "Abre as Configurações; para todo o usuário, para processos novos; independente do modo de permissões."
+        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
+            "Abre Configurações; opções de sandbox do host para modos limitados; não restringe Acesso total."
         }
         "keep mode" => "manter modo",
         "use mode" => "usar modo",
@@ -1127,18 +1127,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "Gravações e comandos negados; leituras externas podem perguntar."
         }
-        "Workspace writes allowed; commands, network and ungranted outside access usually ask." => {
-            "Gravações no espaço de trabalho permitidas; comandos, rede e acesso externo não concedido geralmente perguntam."
+        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
+            "Gravação no espaço de trabalho e caminhos autorizados (aplicada a arquivos e comandos); outros riscos costumam perguntar."
         }
-        "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain." => {
-            "Pula a aprovação da predefinição; chamadas pendentes neste ramo são reavaliadas. Negações explícitas e isolamento continuam."
+        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
+            "Arquivos e comandos sem restrições nem confirmações (sem sandbox local). Negações explícitas continuam valendo."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ mover · Enter selecionar · Esc fechar",
         "Loading process isolation…" => "Carregando o isolamento de processos…",
         "Sandbox is unavailable on this host: {reason}" => {
             "O isolamento não está disponível neste host: {reason}"
         }
-        "Applies to new processes and shells." => "Vale para processos e shells novos.",
+        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
+            "Vale para processos e shells novos em modos de permissão limitados; Acesso total roda sem sandbox."
+        }
         "Off: commands use your OS permissions, not file-tool limits." => {
             "Desligado: os comandos usam as permissões do seu sistema, não os limites das ferramentas de arquivo."
         }
@@ -1159,6 +1161,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Yes (y)" => "Sim (y)",
         "Cancel (n)" => "Cancelar (n)",
         "y confirm · Enter/Esc cancel" => "y confirmar · Enter/Esc cancelar",
+        "No sandbox" => "Sem sandbox",
         "Read only" => "Somente leitura",
         "Workspace write" => "Gravação no espaço de trabalho",
         "Agent" => "Agente",

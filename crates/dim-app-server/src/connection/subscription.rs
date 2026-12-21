@@ -420,6 +420,29 @@ impl Forward {
                     self.acknowledge(*token);
                 }
             }
+            SessionBroadcastEvent::ApprovalResolved { branch_id, data } => {
+                if !self.ended.load(Ordering::Relaxed)
+                    && let Some(connection) = self.connection.upgrade()
+                {
+                    let version = connection.protocol_version();
+                    if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
+                        let _ = self.signals.send(Signal::Branch(branch_id.clone()));
+                    }
+                    if version >= 3 {
+                        connection.notify(
+                            &self.session_id,
+                            self.generation,
+                            Notification::TreeApprovalResolved(wire::ApprovalResolved {
+                                session_id: self.session_id.clone(),
+                                branch_id: branch_id.clone(),
+                                request_id: data.approval_id.clone(),
+                                decision: data.decision,
+                                reason: data.reason.clone(),
+                            }),
+                        );
+                    }
+                }
+            }
             SessionBroadcastEvent::Event { branch_id, event } => {
                 if let Some(connection) = self.connection.upgrade() {
                     let version = connection.protocol_version();
@@ -596,14 +619,7 @@ fn project(
                 reason: data.reason.clone(),
             },
         )),
-        EventKind::ApprovalRespond(data) if version >= 3 => {
-            Some(Notification::TreeApprovalResolved(wire::ApprovalResolved {
-                session_id: session_id.to_owned(),
-                branch_id: branch_id.to_owned(),
-                request_id: data.approval_id.clone(),
-                decision: data.decision,
-            }))
-        }
+        EventKind::ApprovalRespond(_) => None,
         _ if version == 1 => (branch_id == ROOT_BRANCH_ID && event.parent_call_id.is_none())
             .then(|| dim_agent_types::v1::SharedEvent::new(event))
             .flatten()

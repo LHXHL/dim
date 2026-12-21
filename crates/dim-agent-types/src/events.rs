@@ -58,6 +58,32 @@ pub struct ApprovalRequestData {
 pub struct ApprovalRespondData {
     pub approval_id: String,
     pub decision: ApprovalDecision,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub reason: Option<String>,
+}
+impl ApprovalRespondData {
+    pub const MAX_REASON_BYTES: usize = 2048;
+
+    pub fn normalize_reason(
+        decision: ApprovalDecision,
+        reason: Option<String>,
+    ) -> Result<Option<String>, &'static str> {
+        let Some(reason) = reason else {
+            return Ok(None);
+        };
+        let trimmed = reason.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.len() > Self::MAX_REASON_BYTES {
+            return Err("reason exceeds 2 KiB");
+        }
+        Ok((decision == ApprovalDecision::Deny).then(|| trimmed.to_owned()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

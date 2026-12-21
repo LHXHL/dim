@@ -1491,6 +1491,7 @@ struct App {
     suggestion: Option<Suggestion>,
     suggestion_setting: Option<SuggestionSetting>,
     suggestion_methods: bool,
+    sandbox_unavailable: bool,
     suggestion_flip: bool,
     compaction_setting: Option<CompactionSetting>,
     compaction_adopted: Option<crate::wire::Configuration>,
@@ -2027,6 +2028,7 @@ impl App {
             suggestion: None,
             suggestion_setting: None,
             suggestion_methods: false,
+            sandbox_unavailable: false,
             suggestion_flip: false,
             compaction_setting: None,
             compaction_adopted: None,
@@ -3945,6 +3947,12 @@ impl App {
                 }
             }
             Update::IsolationBackend(result) => {
+                if let Ok(backend) = &result {
+                    self.sandbox_unavailable = matches!(
+                        backend,
+                        crate::model::session::SandboxBackend::Unavailable { .. }
+                    );
+                }
                 if let Some(Prompt::Isolation(panel)) = &mut self.prompt {
                     panel.set_backend(result);
                 }
@@ -11117,7 +11125,16 @@ impl App {
                     PermissionPreset::WorkspaceWrite => &p.permission_write,
                     PermissionPreset::FullAccess => &p.permission_full,
                 };
-                fg(&format!("⏵⏵ {}", preset_label(policy.preset)), color)
+                let base = fg(&format!("⏵⏵ {}", preset_label(policy.preset)), color);
+                if self.sandbox_unavailable && policy.preset == PermissionPreset::WorkspaceWrite {
+                    format!(
+                        "{base} {} {}",
+                        fg("·", &p.muted),
+                        fg(t("No sandbox"), &p.warning)
+                    )
+                } else {
+                    base
+                }
             }
             None => fg(&format!("⏵⏵ {}", t("Permission unavailable")), &p.muted),
         };
@@ -17515,7 +17532,7 @@ mod tests {
                     assert!(refreshed.contains("(*) Full access"), "{refreshed}");
                     action_hint(&refreshed, "Enter keep mode");
                     if size.1 >= 24 {
-                        assert!(refreshed.contains("Skips preset approval;"));
+                        assert!(refreshed.contains("Unrestricted files and commands"));
                         assert!(!refreshed.contains("Writes and commands denied;"));
                     }
                     drawn.key(KeyCode::Down);
@@ -17524,7 +17541,7 @@ mod tests {
                     action_hint(&rules, "Enter open");
                     if size.1 >= 24 {
                         assert!(rules.contains("User-wide command rules."));
-                        assert!(!rules.contains("Skips preset approval;"));
+                        assert!(!rules.contains("Unrestricted files and commands"));
                     }
                     drawn.app.apply(Update::Permissions(Ok(PermissionPolicy {
                         preset: PermissionPreset::WorkspaceWrite,
@@ -17562,7 +17579,7 @@ mod tests {
                     action_hint(&isolation, "Enter open");
                     if size.1 >= 24 {
                         assert!(isolation.contains("Opens Settings;"));
-                        assert!(isolation.contains("user-wide,"));
+                        assert!(isolation.contains("bounded modes;"));
                         assert!(!isolation.contains("User-wide command rules."));
                     }
                     drawn.key(KeyCode::Enter);
@@ -17686,6 +17703,14 @@ mod tests {
         let (_, _, footer) = composer_chrome(&mut app, 100);
         assert_eq!(footer.trim(), "⏵⏵ Workspace write");
 
+        app.apply(Update::IsolationBackend(Ok(
+            crate::model::session::SandboxBackend::Unavailable {
+                reason: "bubblewrap not found".into(),
+            },
+        )));
+        let (_, _, footer) = composer_chrome(&mut app, 100);
+        assert_eq!(footer.trim(), "⏵⏵ Workspace write · No sandbox");
+
         app.apply(Update::PermissionSelected(PermissionPreset::FullAccess));
         assert!(app.notice.is_none(), "{:?}", app.notice);
         app.apply(Update::Permissions(Ok(PermissionPolicy {
@@ -17694,6 +17719,10 @@ mod tests {
         })));
         let (_, _, footer) = composer_chrome(&mut app, 100);
         assert_eq!(footer.trim(), "⏵⏵ Full access");
+
+        app.apply(Update::IsolationBackend(Ok(
+            crate::model::session::SandboxBackend::Available,
+        )));
 
         let writable = std::fs::metadata(home.path()).unwrap().permissions();
         std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o500)).unwrap();

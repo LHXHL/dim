@@ -332,6 +332,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The probe ended: {status}." => "プローブが終了しました: {status}。",
 
         "Command rules" => "コマンドルール",
+        "Workspace grants" => "ワークスペース許可パス",
+        "workspace grants" => "ワークスペース許可パス",
+        "workspace" => "ワークスペース",
+        "Saved path grants for this workspace. Remove entries to revoke access." => {
+            "このワークスペースに保存されたパス許可。項目を削除するとアクセスを取り消します。"
+        }
+        "Grant removed: {path}." => "パス許可を削除しました: {path}。",
+        "Path: {path}" => "パス: {path}",
+        "Access: {mode} ({kind})" => "アクセス: {mode} ({kind})",
+        "Applies to all sessions in this workspace." => {
+            "このワークスペースのすべてのセッションに適用されます。"
+        }
+        "No workspace grants." => "ワークスペースのパス許可はありません。",
         "user" => "ユーザー",
         "Matches only this command." => "このコマンドだけに一致します。",
         "Matches commands whose first words are these." => {

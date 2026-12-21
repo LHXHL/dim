@@ -135,7 +135,7 @@ fn fresh_native_startup_uses_workspace_and_ask_without_policy_file() {
     let snapshot: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(
         snapshot["result"]["document"],
-        json!({"sandbox": false, "network": false}),
+        json!({"sandbox": true, "network": true, "strict": false}),
         "{snapshot}"
     );
     assert!(!home.0.join("rust/execution.json").exists());

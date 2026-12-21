@@ -946,12 +946,16 @@ impl Recorded {
     }
 
     fn push(&mut self, kind: EventKind) -> String {
+        self.push_with_tags(kind, None)
+    }
+
+    fn push_with_tags(&mut self, kind: EventKind, tags: Option<Vec<String>>) -> String {
         let id = format!("e{}", self.events.len() + 1);
         self.events.push(Arc::new(AgentEvent {
             id: id.clone(),
             sequence: self.events.len() as u64 + 1,
             create_at: self.time,
-            tags: None,
+            tags,
             parent_call_id: None,
             kind,
         }));
@@ -1469,6 +1473,7 @@ fn every_call_ending_is_folded_onto_its_one_line() {
     recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
         approval_id: "a1".into(),
         decision: ApprovalDecision::Deny,
+        reason: None,
     }));
     recorded.push(model_end("t1", "r1", output_tool_use()));
     recorded.push(results(
@@ -3336,4 +3341,259 @@ async fn a_child_branch_pages_through_its_inherited_prefix() {
     })
     .await
     .expect("the child branch pages flow");
+}
+
+#[test]
+fn approval_denial_reason_keeps_first_authoritative_response_in_recall() {
+    let mut recorded = Recorded::new();
+    recorded.at(14, 3);
+    let input = recorded.push(input_message("go"));
+    let turn = recorded.push(turn_start("t1"));
+    recorded.push(consumed(&input));
+
+    recorded.at(14, 4);
+    recorded.push(model_start("t1", "r1"));
+    let denied = recorded.push(call_start("t1", "r1", "c1", "shell"));
+    recorded.push(call_input(
+        "t1",
+        "r1",
+        "c1",
+        "shell",
+        json!({"command": "npm install"}),
+    ));
+    recorded.push(EventKind::ApprovalRequest(ApprovalRequestData {
+        approval_id: "a1".into(),
+        source: BranchSource::Tool {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            call_id: "c1".into(),
+        },
+        call: ApprovalCallData {
+            name: "shell".into(),
+            input: JsonObject::new(),
+        },
+        reason: "starts a process".into(),
+        env: None,
+    }));
+    recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
+        approval_id: "a1".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("use pnpm instead of npm".into()),
+    }));
+    recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
+        approval_id: "a1".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("losing duplicate reason".into()),
+    }));
+    recorded.push(model_end("t1", "r1", output_tool_use()));
+    recorded.push(results(
+        "t1",
+        "r1",
+        Some("dispatch"),
+        &[(
+            "c1",
+            "Tool execution denied by user: use pnpm instead of npm",
+            true,
+        )],
+    ));
+    recorded.push(turn_ends("t1", completed_turn()));
+
+    let (page, error) = recorded.answer("t9", json!({"open": turn}));
+    assert!(!error, "{page}");
+    assert!(
+        page.contains(&format!(
+            "14:04 {denied} you called shell command=\"npm install\" → denied by the user: \"use pnpm instead of npm\""
+        )),
+        "{page}"
+    );
+    assert!(
+        !page.contains("losing duplicate reason"),
+        "a trailing duplicate response must never overwrite the accepted denial reason: {page}"
+    );
+}
+
+#[test]
+fn recall_omits_unaccepted_denials_after_stop_or_reload_while_keeping_accepted_denials() {
+    let mut recorded = Recorded::new();
+
+    recorded.at(14, 3);
+    let input1 = recorded.push(input_message("first"));
+    let stopped_turn = recorded.push(turn_start("t1"));
+    recorded.push(consumed(&input1));
+    recorded.push(model_start("t1", "r1"));
+    let stopped_call = recorded.push(call_start("t1", "r1", "c1", "shell"));
+    recorded.push(call_input(
+        "t1",
+        "r1",
+        "c1",
+        "shell",
+        json!({"command": "rm -rf build"}),
+    ));
+    recorded.push(EventKind::ApprovalRequest(ApprovalRequestData {
+        approval_id: "a1".into(),
+        source: BranchSource::Tool {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            call_id: "c1".into(),
+        },
+        call: ApprovalCallData {
+            name: "shell".into(),
+            input: JsonObject::new(),
+        },
+        reason: "starts a process".into(),
+        env: None,
+    }));
+    recorded.push(EventKind::StopInterrupt(StopInterruptData {
+        reason: "user stopped".into(),
+        scope: InterruptScope::Turn,
+    }));
+    recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
+        approval_id: "a1".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("rejected after stop".into()),
+    }));
+    recorded.push(model_end("t1", "r1", output_tool_use()));
+    recorded.push_with_tags(
+        results(
+            "t1",
+            "r1",
+            Some("dispatch-1"),
+            &[("c1", "Tool was not executed: Capability reloading", true)],
+        ),
+        Some(vec!["settlement:reload:c1".into()]),
+    );
+    recorded.push(turn_ends(
+        "t1",
+        TurnOutcome::Cancelled {
+            reason: "user stopped".into(),
+        },
+    ));
+
+    recorded.at(14, 4);
+    let input2 = recorded.push(input_message("second"));
+    let reloaded_turn = recorded.push(turn_start("t2"));
+    recorded.push(consumed(&input2));
+    recorded.push(model_start("t2", "r2"));
+    let reloaded_call = recorded.push(call_start("t2", "r2", "c2", "shell"));
+    recorded.push(call_input(
+        "t2",
+        "r2",
+        "c2",
+        "shell",
+        json!({"command": "deploy prod"}),
+    ));
+    recorded.push(EventKind::ApprovalRequest(ApprovalRequestData {
+        approval_id: "a2".into(),
+        source: BranchSource::Tool {
+            turn_id: "t2".into(),
+            request_id: "r2".into(),
+            call_id: "c2".into(),
+        },
+        call: ApprovalCallData {
+            name: "shell".into(),
+            input: JsonObject::new(),
+        },
+        reason: "starts a process".into(),
+        env: None,
+    }));
+    recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
+        approval_id: "a2".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("unsettled before reload".into()),
+    }));
+    recorded.push(model_end("t2", "r2", output_tool_use()));
+    recorded.push_with_tags(
+        results(
+            "t2",
+            "r2",
+            Some("dispatch-2"),
+            &[("c2", "Tool was not executed: Capability reloading", true)],
+        ),
+        Some(vec!["settlement:reload:c2".into()]),
+    );
+    recorded.push(turn_ends(
+        "t2",
+        TurnOutcome::Failed {
+            error: "capability reloading".into(),
+        },
+    ));
+
+    recorded.at(14, 5);
+    let input3 = recorded.push(input_message("third"));
+    let accepted_turn = recorded.push(turn_start("t3"));
+    recorded.push(consumed(&input3));
+    recorded.push(model_start("t3", "r3"));
+    let accepted_call = recorded.push(call_start("t3", "r3", "c3", "shell"));
+    recorded.push(call_input(
+        "t3",
+        "r3",
+        "c3",
+        "shell",
+        json!({"command": "npm install"}),
+    ));
+    recorded.push(EventKind::ApprovalRequest(ApprovalRequestData {
+        approval_id: "a3".into(),
+        source: BranchSource::Tool {
+            turn_id: "t3".into(),
+            request_id: "r3".into(),
+            call_id: "c3".into(),
+        },
+        call: ApprovalCallData {
+            name: "shell".into(),
+            input: JsonObject::new(),
+        },
+        reason: "starts a process".into(),
+        env: None,
+    }));
+    recorded.push(EventKind::ApprovalRespond(ApprovalRespondData {
+        approval_id: "a3".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("use pnpm before later stop".into()),
+    }));
+    recorded.push(model_end("t3", "r3", output_tool_use()));
+    recorded.push(results(
+        "t3",
+        "r3",
+        Some("dispatch-3"),
+        &[(
+            "c3",
+            "Tool execution denied by user: use pnpm before later stop",
+            true,
+        )],
+    ));
+    recorded.push(EventKind::StopInterrupt(StopInterruptData {
+        reason: "stopped later in turn".into(),
+        scope: InterruptScope::Turn,
+    }));
+    recorded.push(turn_ends(
+        "t3",
+        TurnOutcome::Cancelled {
+            reason: "stopped later in turn".into(),
+        },
+    ));
+
+    let (page, error) = recorded.answer("t9", json!({"open": stopped_turn}));
+    assert!(!error, "{page}");
+    assert!(page.contains(&stopped_call), "{page}");
+    assert!(
+        !page.contains("rejected after stop") && !page.contains("denied by the user"),
+        "stopped response must not be attributed as a user denial: {page}"
+    );
+
+    let (page, error) = recorded.answer("t9", json!({"open": reloaded_turn}));
+    assert!(!error, "{page}");
+    assert!(page.contains(&reloaded_call), "{page}");
+    assert!(
+        !page.contains("unsettled before reload") && !page.contains("denied by the user"),
+        "reload-settled call must not attribute unsettled denial text to the user: {page}"
+    );
+
+    let (page, error) = recorded.answer("t9", json!({"open": accepted_turn}));
+    assert!(!error, "{page}");
+    assert!(
+        page.contains(&format!(
+            "14:05 {accepted_call} you called shell command=\"npm install\" → denied by the user: \"use pnpm before later stop\""
+        )),
+        "{page}"
+    );
 }

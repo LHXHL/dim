@@ -134,7 +134,9 @@ impl BroadcastProbe {
             SessionBroadcastEvent::Fence { recipient, token } if recipient == "c4-spike" => {
                 json!({"kind":"fence","token":token})
             }
-            SessionBroadcastEvent::Notice(_) | SessionBroadcastEvent::Fence { .. } => {
+            SessionBroadcastEvent::ApprovalResolved { .. }
+            | SessionBroadcastEvent::Notice(_)
+            | SessionBroadcastEvent::Fence { .. } => {
                 return Ok(None);
             }
             SessionBroadcastEvent::Closed => json!({"kind":"closed"}),

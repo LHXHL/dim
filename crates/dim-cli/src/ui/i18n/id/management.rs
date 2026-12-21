@@ -320,6 +320,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The probe ended: {status}." => "Probe berakhir: {status}.",
 
         "Command rules" => "Aturan perintah",
+        "Workspace grants" => "Izin jalur ruang kerja",
+        "workspace grants" => "izin jalur ruang kerja",
+        "workspace" => "ruang kerja",
+        "Saved path grants for this workspace. Remove entries to revoke access." => {
+            "Izin jalur tersimpan untuk ruang kerja ini. Hapus entri untuk mencabut akses."
+        }
+        "Grant removed: {path}." => "Izin dihapus: {path}.",
+        "Path: {path}" => "Jalur: {path}",
+        "Access: {mode} ({kind})" => "Akses: {mode} ({kind})",
+        "Applies to all sessions in this workspace." => {
+            "Berlaku untuk semua sesi di ruang kerja ini."
+        }
+        "No workspace grants." => "Tidak ada izin ruang kerja.",
         "user" => "pengguna",
         "Matches only this command." => "Hanya cocok dengan perintah ini.",
         "Matches commands whose first words are these." => {

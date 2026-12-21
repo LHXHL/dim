@@ -52,6 +52,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow once" => "Einmal erlauben",
         "Allow always" => "Immer erlauben",
         "Allow for this session" => "Für diese Sitzung erlauben",
+        "Allow for workspace" => "Für Arbeitsbereich erlauben",
+        "y session · n reject · ←→/Tab move · Enter confirm" => {
+            "y Sitzung · n ablehnen · ←→/Tab bewegen · Enter bestätigen"
+        }
         "Reject" => "Ablehnen",
         "Approve for me" => "Für mich freigeben",
         "Full access" => "Vollzugriff",

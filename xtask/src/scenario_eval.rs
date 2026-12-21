@@ -125,6 +125,7 @@ const RUN_TOOLS: &[&str] = &[
     "grep",
     "exec",
     "exec_stop",
+    "request_resource_access",
     "execute",
     "agent",
     "ask_user",

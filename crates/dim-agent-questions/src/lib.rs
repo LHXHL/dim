@@ -1,5 +1,6 @@
 use dim_agent_capabilities::{
-    host::{HostError, HostFuture, ToolExecutionContext},
+    external_agent::{QuestionAnswer, QuestionItem},
+    host::{CancelledFn, HostError, HostFuture, ToolExecutionContext, call_until_cancelled},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
     session_broadcast::AttentionSource,
     timeline_tree::TimelineTree,
@@ -322,6 +323,47 @@ pub struct Questions {
 
 impl dim_agent_runtime::PublicService for Questions {}
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AskQuestionsRequest {
+    pub branch_id: String,
+    pub request_id: String,
+    pub call_id: String,
+    pub questions: Vec<QuestionItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AskQuestionsReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Vec<QuestionAnswer>>,
+    #[serde(default)]
+    pub declined: bool,
+    pub result_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AskQuestionsError {
+    InvalidInput { message: String },
+    NonInteractive { message: String },
+    Cancelled { message: String },
+    Closed { message: String },
+}
+
+impl std::fmt::Display for AskQuestionsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidInput { message }
+            | Self::NonInteractive { message }
+            | Self::Cancelled { message }
+            | Self::Closed { message } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for AskQuestionsError {}
+
 #[rutis::service]
 impl Questions {
     pub fn pending_summary(&self) -> PendingRequestSummary {
@@ -336,6 +378,183 @@ impl Questions {
             branches.entry(branch.to_owned()).or_default().include(time);
         }
         branches
+    }
+
+    pub async fn ask_interactive(
+        &self,
+        request: AskQuestionsRequest,
+        cancelled: CancelledFn,
+    ) -> Result<AskQuestionsReply, AskQuestionsError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.ask_interactive_inner(request, &cancel),
+        )
+        .await
+    }
+}
+
+pub struct InteractiveQuestionWaiter {
+    attention: AttentionSource,
+    waiters: Arc<Mutex<Waiters>>,
+    key: (String, String, String),
+    questions: Arc<[Question]>,
+    answer: Option<oneshot::Receiver<Answered>>,
+}
+
+impl InteractiveQuestionWaiter {
+    pub fn notify_published(&self) {
+        self.attention.changed();
+    }
+
+    pub async fn wait(
+        mut self,
+        cancel: &CancellationToken,
+    ) -> Result<AskQuestionsReply, AskQuestionsError> {
+        let mut answer = self.answer.take().expect("waiter awaited once");
+        let answered = tokio::select! {
+            biased;
+            answered = &mut answer => answered,
+            _ = cancel.cancelled() => {
+                if self.waiters.lock().unwrap().table.remove(&self.key).is_some() {
+                    self.attention.changed();
+                    return Err(AskQuestionsError::Cancelled {
+                        message: CANCELLED.into(),
+                    });
+                }
+                answer.await
+            }
+        };
+        let answered = answered.map_err(|_| AskQuestionsError::Closed {
+            message: CAPABILITY_RELOADING.into(),
+        })?;
+        let declined = answered.declined;
+        let mapped_answers = (!declined).then(|| {
+            answered
+                .answers
+                .iter()
+                .map(|item| QuestionAnswer {
+                    question_id: item.question_id.clone(),
+                    selected: item.selected.clone(),
+                    custom: item.custom.clone(),
+                })
+                .collect()
+        });
+        let rendered = result(&self.questions, answered);
+        let result_text = match rendered.content {
+            dim_agent_types::ToolContent::Text(text) => text,
+            dim_agent_types::ToolContent::Blocks(blocks) => blocks
+                .into_iter()
+                .filter_map(|block| match block {
+                    dim_agent_types::ToolContentBlock::Text { text } => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        Ok(AskQuestionsReply {
+            answers: mapped_answers,
+            declined,
+            result_text,
+        })
+    }
+}
+
+impl Drop for InteractiveQuestionWaiter {
+    fn drop(&mut self) {
+        if self.answer.is_some()
+            && self
+                .waiters
+                .lock()
+                .unwrap()
+                .table
+                .remove(&self.key)
+                .is_some()
+        {
+            self.attention.changed();
+        }
+    }
+}
+
+pub fn register_interactive_question(
+    questions: &Questions,
+    request: AskQuestionsRequest,
+) -> Result<InteractiveQuestionWaiter, AskQuestionsError> {
+    questions.register_interactive(request)
+}
+
+impl Questions {
+    fn register_interactive(
+        &self,
+        request: AskQuestionsRequest,
+    ) -> Result<InteractiveQuestionWaiter, AskQuestionsError> {
+        let Value::Object(input) = serde_json::to_value(json!({ "questions": request.questions }))
+            .map_err(|error| AskQuestionsError::InvalidInput {
+                message: error.to_string(),
+            })?
+        else {
+            return Err(AskQuestionsError::InvalidInput {
+                message: "questions input must be an object".into(),
+            });
+        };
+        let questions: Arc<[Question]> = parse(input)
+            .map_err(|reason| AskQuestionsError::InvalidInput {
+                message: format!("Invalid ask_user input: {reason}"),
+            })?
+            .into();
+        if !self.config.interactive {
+            return Err(AskQuestionsError::NonInteractive {
+                message: NON_INTERACTIVE.into(),
+            });
+        }
+        let key = (request.branch_id, request.request_id, request.call_id);
+        let (sender, answer) = oneshot::channel();
+        {
+            let mut waiters = self.waiters.lock().unwrap();
+            if waiters.closed {
+                return Err(AskQuestionsError::Closed {
+                    message: CAPABILITY_RELOADING.into(),
+                });
+            }
+            if waiters.table.contains_key(&key) {
+                return Err(AskQuestionsError::InvalidInput {
+                    message: format!("Invalid ask_user input: duplicate call id {}", key.2),
+                });
+            }
+            waiters.table.insert(
+                key.clone(),
+                Waiter {
+                    started_at: dim_agent_runtime::core::unix_millis(),
+                    publication: None,
+                    questions: questions.clone(),
+                    sender,
+                },
+            );
+        }
+        Ok(InteractiveQuestionWaiter {
+            attention: self.attention.clone(),
+            waiters: self.waiters.clone(),
+            key,
+            questions,
+            answer: Some(answer),
+        })
+    }
+
+    async fn ask_interactive_inner(
+        &self,
+        request: AskQuestionsRequest,
+        cancel: &CancellationToken,
+    ) -> Result<AskQuestionsReply, AskQuestionsError> {
+        if cancel.is_cancelled() {
+            return Err(AskQuestionsError::Cancelled {
+                message: CANCELLED.into(),
+            });
+        }
+        let waiter = self.register_interactive(request)?;
+        waiter.notify_published();
+        waiter.wait(cancel).await
     }
 }
 

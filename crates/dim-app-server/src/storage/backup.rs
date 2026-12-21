@@ -108,8 +108,7 @@ fn owned(connection: &Connection) -> Result<BTreeSet<String>> {
     }
     Ok(result)
 }
-fn validate(connection: &Connection) -> Result<()> {
-    super::sqlite::validate_backup_schema(connection)?;
+fn validate_integrity(connection: &Connection) -> Result<()> {
     let integrity: String = connection
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(error)?;
@@ -131,6 +130,14 @@ fn validate(connection: &Connection) -> Result<()> {
         ));
     }
     Ok(())
+}
+fn validate_backup(connection: &Connection) -> Result<()> {
+    super::sqlite::validate_backup_schema(connection)?;
+    validate_integrity(connection)
+}
+fn validate_restore(connection: &Connection, expected_format: u32) -> Result<()> {
+    super::sqlite::validate_restore_schema(connection, expected_format)?;
+    validate_integrity(connection)
 }
 fn stage(target: &Path) -> Result<tempfile::TempDir> {
     if target.exists() {
@@ -194,7 +201,7 @@ pub fn backup_store(database: PathBuf, destination: PathBuf) -> Result<()> {
     }
     super::binding::needs_binding(&database, None)?;
     let connection = Connection::open(&database).map_err(error)?;
-    validate(&connection)?;
+    validate_backup(&connection)?;
     let staging = stage(&destination)?;
     let snapshot = staging.path().join("snapshot.sqlite");
     connection
@@ -249,6 +256,7 @@ pub fn backup_store(database: PathBuf, destination: PathBuf) -> Result<()> {
     let mut file = fs::File::create(staging.path().join("manifest.json")).map_err(error)?;
     serde_json::to_writer(&mut file, &manifest).map_err(error)?;
     file.sync_all().map_err(error)?;
+    drop(file);
     publish(staging, &destination)
 }
 
@@ -256,7 +264,7 @@ pub fn restore_store(archive: PathBuf, destination: PathBuf) -> Result<()> {
     let manifest: Manifest =
         serde_json::from_reader(open(&archive.join("manifest.json"))?.take(16 * 1024 * 1024))
             .map_err(error)?;
-    if manifest.version != 1 || manifest.store_format != STORE_FORMAT {
+    if manifest.version != 1 || !super::sqlite::is_restorable_backup_format(manifest.store_format) {
         return Err(error("Unsupported file backup format"));
     }
     let staging = stage(&destination)?;
@@ -266,7 +274,7 @@ pub fn restore_store(archive: PathBuf, destination: PathBuf) -> Result<()> {
     }
     let connection =
         Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(error)?;
-    validate(&connection)?;
+    validate_restore(&connection, manifest.store_format)?;
     let mut remaining = owned(&connection)?;
     for entry in manifest.files {
         if !remaining.remove(&entry.id) || !super::files::valid_name(&entry.name) {

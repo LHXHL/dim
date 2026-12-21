@@ -1,24 +1,31 @@
 use crate::{
     host::{CancelledFn, call_until_cancelled},
+    host_platform::HostPlatform,
     mcp_names::LegacyAlias,
-    permission::{AdmitDecisionRequest, Decision, DecisionError, Permission, PermissionState},
-    session_broadcast::AttentionSource,
+    permission::{
+        AdmitDecisionRequest, Decision, DecisionError, GrantEligibility, Permission,
+        PermissionState,
+    },
+    session_broadcast::{AttentionSource, SessionBroadcast, SessionBroadcastEvent},
+    session_grants::{BoundGrantTarget, SessionGrantsHost},
     tool_registry::McpBindingOwner,
+    workspace_tools::is_human_required_tool,
 };
 use dim_agent_runtime::{
     AgentError, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue, StateCell, Timeline,
-    TimelineQuery, TimelineQueryScope,
+    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, StateCell,
+    Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, ApprovalCancelledData, ApprovalDecision, ApprovalRequestData,
     ApprovalRespondData, ApprovalToolMeta, BranchSource, EventDraft, EventKind, McpToolOrigin,
-    McpToolOwner, McpToolSource, PendingRequestSummary, PermissionRisk,
+    McpToolOwner, McpToolSource, PendingRequestSummary, PermissionRisk, TimelinePosition,
+    grant::{GrantMode, GrantScope},
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     num::NonZeroU64,
     sync::{Arc, Mutex},
 };
@@ -26,6 +33,19 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 const CANCELLED: &str = "Tool execution cancelled";
+const DENIED_BY_USER: &str = "Tool execution denied by user";
+
+fn denied_by_user_message(reason: Option<&str>) -> String {
+    let Some(reason) = reason.map(str::trim).filter(|reason| !reason.is_empty()) else {
+        return DENIED_BY_USER.into();
+    };
+    let end = reason.floor_char_boundary(ApprovalRespondData::MAX_REASON_BYTES);
+    let bounded = reason[..end].trim_end();
+    if bounded.is_empty() {
+        return DENIED_BY_USER.into();
+    }
+    format!("{DENIED_BY_USER}: {bounded}")
+}
 
 const SETTLED_TOOL_META: usize = 64;
 
@@ -34,6 +54,18 @@ const SETTLED_TOOL_META: usize = 64;
 pub struct AdmitRequest {
     pub call: ApprovalCallData,
     pub source: BranchSource,
+    pub risk: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptRequest {
+    pub call: ApprovalCallData,
+    pub source: BranchSource,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env: Option<String>,
@@ -109,6 +141,12 @@ pub enum AdmitError {
 pub struct DecideRequest {
     pub approval_id: String,
     pub decision: ApprovalDecision,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_scope: Option<GrantScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl DecideRequest {
@@ -116,7 +154,30 @@ impl DecideRequest {
         Self {
             approval_id: approval_id.into(),
             decision,
+            delegated: false,
+            grant_scope: None,
+            reason: None,
         }
+    }
+
+    pub fn delegated(approval_id: impl Into<String>, decision: ApprovalDecision) -> Self {
+        Self {
+            approval_id: approval_id.into(),
+            decision,
+            delegated: true,
+            grant_scope: None,
+            reason: None,
+        }
+    }
+
+    pub fn with_grant_scope(mut self, scope: GrantScope) -> Self {
+        self.grant_scope = Some(scope);
+        self
+    }
+
+    pub fn with_reason(mut self, reason: Option<String>) -> Self {
+        self.reason = reason;
+        self
     }
 }
 
@@ -127,8 +188,16 @@ pub enum DecideError {
     Unknown,
     #[error("Approval was cancelled")]
     Cancelled,
+    #[error("Approval requires a direct human decision")]
+    HumanRequired,
+    #[error("{reason}")]
+    InvalidGrant { reason: String },
+    #[error("{reason}")]
+    GrantFailed { reason: String },
     #[error("branch is closed")]
     Closed,
+    #[error("{reason}")]
+    Invalid { reason: String },
 }
 
 impl From<crate::permission::DecisionError> for AdmitError {
@@ -140,29 +209,54 @@ impl From<crate::permission::DecisionError> for AdmitError {
     }
 }
 
+struct PendingGrantCommit {
+    scope: GrantScope,
+    target: BoundGrantTarget,
+    reply: oneshot::Sender<Result<(), DecideError>>,
+}
+
+struct ApprovalOutcome {
+    decision: ApprovalDecision,
+    reason: Option<String>,
+    grant: Option<PendingGrantCommit>,
+}
+
+struct PendingResponse {
+    waiter: oneshot::Sender<Result<(), DecideError>>,
+    grant_scope: Option<GrantScope>,
+}
+
 struct Pending {
     sequence: u64,
     started_at: u64,
     request: ApprovalRequestData,
+    human_required: bool,
+    grant: GrantEligibility,
     cancel: CancellationToken,
-    response: oneshot::Sender<Option<ApprovalDecision>>,
+    response: oneshot::Sender<Option<ApprovalOutcome>>,
+    responded: bool,
 }
 
 #[derive(Default)]
 struct Inner {
     closed: bool,
     pending: Vec<Pending>,
-    responses: HashMap<String, oneshot::Sender<Result<(), DecideError>>>,
+    responses: HashMap<String, PendingResponse>,
     settled: VecDeque<String>,
 }
 
 pub struct Approval {
+    ctx: Ctx,
+    session_id: String,
+    branch_id: String,
     attention: AttentionSource,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
     permission: Arc<Permission>,
     policy: Arc<StateCell<PermissionState>>,
     metas: Arc<StateCell<ApprovalToolMetas>>,
+    grants: Option<Key<SessionGrantsHost>>,
+    platform: Option<Key<HostPlatform>>,
     inner: Mutex<Inner>,
 }
 #[rutis::service]
@@ -187,39 +281,88 @@ impl Approval {
                 .map(|request| request.started_at),
         )
     }
-    pub async fn decide(&self, request: DecideRequest) -> std::result::Result<(), DecideError> {
-        {
-            let inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Err(DecideError::Closed);
-            }
-            if !inner
-                .pending
-                .iter()
-                .any(|item| item.request.approval_id == request.approval_id)
-            {
-                return Err(DecideError::Unknown);
-            }
+    fn claimable_pending(
+        inner: &Inner,
+        approval_id: &str,
+    ) -> std::result::Result<usize, DecideError> {
+        if inner.closed {
+            return Err(DecideError::Closed);
         }
+        let Some(index) = inner
+            .pending
+            .iter()
+            .position(|item| item.request.approval_id == approval_id)
+        else {
+            return Err(DecideError::Unknown);
+        };
+        if inner.pending[index].cancel.is_cancelled() {
+            return Err(DecideError::Cancelled);
+        }
+        if inner.pending[index].responded {
+            return Err(DecideError::Unknown);
+        }
+        Ok(index)
+    }
+    pub async fn decide(&self, request: DecideRequest) -> std::result::Result<(), DecideError> {
+        let reason = ApprovalRespondData::normalize_reason(request.decision, request.reason)
+            .map_err(|reason| DecideError::Invalid {
+                reason: reason.into(),
+            })?;
         let (waiter, result) = oneshot::channel();
         let id = uuid::Uuid::now_v7().to_string();
         {
-            // The response is consumed only after it is published, so the
-            // waiter registered here, under the same lock, is in place first.
             let mut inner = self.inner.lock().unwrap();
-            if inner.closed {
-                return Err(DecideError::Closed);
+            let pending_index = Self::claimable_pending(&inner, &request.approval_id)?;
+            {
+                let item = &inner.pending[pending_index];
+                if item.human_required && request.delegated {
+                    return Err(DecideError::HumanRequired);
+                }
+                if request.grant_scope.is_some() {
+                    if request.decision != ApprovalDecision::Allow {
+                        return Err(DecideError::InvalidGrant {
+                            reason: "grantScope is only valid when decision is allow".into(),
+                        });
+                    }
+                    if request.delegated {
+                        return Err(DecideError::HumanRequired);
+                    }
+                    if let GrantEligibility::Unsupported(reason) = &item.grant {
+                        return Err(DecideError::InvalidGrant {
+                            reason: (*reason).into(),
+                        });
+                    }
+                    if self
+                        .grants
+                        .as_ref()
+                        .and_then(|key| self.ctx.get_at(key))
+                        .is_none()
+                    {
+                        return Err(DecideError::GrantFailed {
+                            reason: "Session grants storage is unavailable".into(),
+                        });
+                    }
+                }
             }
-            inner.responses.insert(id.clone(), waiter);
+            inner.pending[pending_index].responded = true;
+            inner.responses.insert(
+                id.clone(),
+                PendingResponse {
+                    waiter,
+                    grant_scope: request.grant_scope,
+                },
+            );
             let committed = self.timeline.append(
                 EventDraft::from(EventKind::ApprovalRespond(ApprovalRespondData {
                     approval_id: request.approval_id,
                     decision: request.decision,
+                    reason,
                 }))
                 .with_id(id.clone()),
             );
             if committed.is_err() {
                 inner.responses.remove(&id);
+                inner.pending[pending_index].responded = false;
                 return Err(DecideError::Closed);
             }
         }
@@ -238,6 +381,179 @@ impl Approval {
             self.admit_inner(request, None, None, None, &cancel),
         )
         .await
+    }
+
+    pub async fn prompt(
+        &self,
+        request: PromptRequest,
+        cancelled: CancelledFn,
+    ) -> Result<(), AdmitError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(
+            cancelled,
+            cancel.clone(),
+            self.prompt_inner(request, &cancel),
+        )
+        .await
+    }
+
+    async fn prompt_inner(
+        &self,
+        request: PromptRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(), AdmitError> {
+        if self.inner.lock().unwrap().closed {
+            return Err(AdmitError::Closed);
+        }
+        if cancel.is_cancelled() {
+            return Err(AdmitError::Cancelled {
+                reason: CANCELLED.into(),
+            });
+        }
+        let PromptRequest {
+            call,
+            source,
+            reason,
+            risk,
+            env,
+        } = request;
+        let tool = ApprovalToolIdentity {
+            meta: ApprovalToolMeta {
+                name: call.name.clone(),
+                risk: Some(PermissionRisk::of(risk.as_deref())),
+                mcp: None,
+            },
+            owner: None,
+        };
+        let (response, mut received) = oneshot::channel();
+        let committed = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.closed {
+                return Err(AdmitError::Closed);
+            }
+            let approval_id = uuid::Uuid::new_v4().to_string();
+            let mut metas = self.metas.get();
+            metas.insert(approval_id.clone(), tool);
+            self.metas.set(metas);
+            let committed = self.timeline.append(
+                EventKind::ApprovalRequest(ApprovalRequestData {
+                    approval_id: approval_id.clone(),
+                    source,
+                    call,
+                    reason,
+                    env,
+                })
+                .into(),
+            );
+            if let Ok(event) = &committed {
+                let EventKind::ApprovalRequest(data) = &event.kind else {
+                    unreachable!("an approval request keeps its kind");
+                };
+                inner.pending.push(Pending {
+                    sequence: event.sequence,
+                    started_at: event.create_at,
+                    request: data.clone(),
+                    human_required: false,
+                    grant: GrantEligibility::Unsupported(
+                        "grantScope is not supported for this approval",
+                    ),
+                    cancel: cancel.clone(),
+                    response,
+                    responded: false,
+                });
+            } else {
+                let mut metas = self.metas.get();
+                metas.remove(&approval_id);
+                self.metas.set(metas);
+            }
+            committed
+        };
+        let event = match committed {
+            Ok(event) => event,
+            Err(error) => {
+                return Err(match error {
+                    AgentError::Closed(_) => AdmitError::Closed,
+                    AgentError::Cancelled(_) => AdmitError::Cancelled {
+                        reason: error.to_string(),
+                    },
+                    error => AdmitError::Denied {
+                        reason: error.to_string(),
+                    },
+                });
+            }
+        };
+        let EventKind::ApprovalRequest(data) = &event.kind else {
+            unreachable!("an approval request keeps its kind");
+        };
+        let response = async {
+            tokio::select! {
+                answer = &mut received => return answer,
+                published = self.timeline.published(event.sequence) => {
+                    if published.is_ok() {
+                        self.attention.changed();
+                    }
+                }
+            }
+            received.await
+        };
+        tokio::pin!(response);
+        let approval_id = &data.approval_id;
+        let mut pending = PendingDrop {
+            approval: self,
+            approval_id: approval_id.clone(),
+            armed: true,
+        };
+        let decision = tokio::select! {
+            biased;
+            decision = &mut response => decision,
+            _ = cancel.cancelled() => {
+                self.cancel_pending(approval_id);
+                return Err(AdmitError::Cancelled {
+                    reason: CANCELLED.into(),
+                });
+            }
+        };
+        pending.disarm();
+        match decision {
+            Err(_) => Err(AdmitError::Closed),
+            Ok(None) => Err(AdmitError::Cancelled {
+                reason: CANCELLED.into(),
+            }),
+            Ok(Some(ApprovalOutcome {
+                decision: ApprovalDecision::Deny,
+                reason,
+                grant,
+            })) => {
+                if let Some(commit) = grant {
+                    let _ = commit.reply.send(Err(DecideError::InvalidGrant {
+                        reason: "grantScope is only valid when decision is allow".into(),
+                    }));
+                }
+                Err(AdmitError::Denied {
+                    reason: denied_by_user_message(reason.as_deref()),
+                })
+            }
+            Ok(Some(ApprovalOutcome {
+                decision: ApprovalDecision::Allow,
+                grant,
+                ..
+            })) => {
+                if let Some(commit) = grant {
+                    let _ = commit.reply.send(Err(DecideError::InvalidGrant {
+                        reason: "grantScope is not supported for this approval".into(),
+                    }));
+                }
+                if cancel.is_cancelled() {
+                    self.cancelled(approval_id, CANCELLED);
+                    Err(AdmitError::Cancelled {
+                        reason: CANCELLED.into(),
+                    })
+                } else {
+                    Ok(())
+                }
+            }
+        }
     }
 
     pub(crate) async fn admit_pinned(
@@ -271,9 +587,9 @@ impl Approval {
         } = request;
         let risk = risk.as_deref();
         let mut policies = self.policy.subscribe();
-        let admission = self
+        let evaluation = self
             .permission
-            .judge_admission(
+            .evaluate_admission(
                 &AdmitDecisionRequest {
                     call: call.clone(),
                     risk: risk.map(str::to_owned),
@@ -283,6 +599,8 @@ impl Approval {
                 pinned.as_ref(),
             )
             .await?;
+        let admission = evaluation.reply;
+        let bound_grant = evaluation.grant;
         let reason = match admission.decision {
             Decision::Allow if cancel.is_cancelled() => {
                 return Err(AdmitError::Cancelled {
@@ -299,6 +617,7 @@ impl Approval {
             });
         }
         let checked = call.clone();
+        let human_required = is_human_required_tool(&call.name);
         let tool = ApprovalToolIdentity {
             meta: ApprovalToolMeta {
                 name: call.name.clone(),
@@ -339,8 +658,11 @@ impl Approval {
                     sequence: event.sequence,
                     started_at: event.create_at,
                     request: data.clone(),
+                    human_required,
+                    grant: bound_grant,
                     cancel: cancel.clone(),
                     response,
+                    responded: false,
                 });
             } else {
                 let mut metas = self.metas.get();
@@ -416,7 +738,7 @@ impl Approval {
                         _ if cancel.is_cancelled() => Err(AdmitError::Cancelled {
                             reason: CANCELLED.into(),
                         }),
-                        Decision::Allow if !admission.advisor_approval => Ok(()),
+                        Decision::Allow if !admission.advisor_approval && !human_required => Ok(()),
                         Decision::Allow | Decision::Ask { .. } => continue,
                         Decision::Deny { reason } => Err(AdmitError::Denied { reason }),
                     };
@@ -508,31 +830,79 @@ impl Approval {
             Ok(None) => Err(AdmitError::Cancelled {
                 reason: CANCELLED.into(),
             }),
-            Ok(Some(ApprovalDecision::Deny)) => Err(AdmitError::Denied {
-                reason: "Tool execution denied by user".into(),
-            }),
-            Ok(Some(ApprovalDecision::Allow)) => {
+            Ok(Some(ApprovalOutcome {
+                decision: ApprovalDecision::Deny,
+                reason,
+                grant,
+            })) => {
+                if let Some(commit) = grant {
+                    let _ = commit.reply.send(Err(DecideError::InvalidGrant {
+                        reason: "grantScope is only valid when decision is allow".into(),
+                    }));
+                }
+                Err(AdmitError::Denied {
+                    reason: denied_by_user_message(reason.as_deref()),
+                })
+            }
+            Ok(Some(ApprovalOutcome {
+                decision: ApprovalDecision::Allow,
+                grant,
+                ..
+            })) => {
                 match self
                     .permission
                     .judge_call(&checked, risk, cancel, pinned.as_ref())
                     .await
                 {
                     Ok(Decision::Deny { reason }) => {
+                        if let Some(commit) = grant {
+                            let _ = commit.reply.send(Err(DecideError::Cancelled));
+                        }
                         self.cancelled(approval_id, &reason);
                         Err(AdmitError::Denied { reason })
                     }
                     Ok(_) if cancel.is_cancelled() => {
+                        if let Some(commit) = grant {
+                            let _ = commit.reply.send(Err(DecideError::Cancelled));
+                        }
                         self.cancelled(approval_id, CANCELLED);
                         Err(AdmitError::Cancelled {
                             reason: CANCELLED.into(),
                         })
                     }
-                    Ok(_) => Ok(()),
+                    Ok(_) => {
+                        if let Some(commit) = grant {
+                            match self.persist_bound_grant(commit.scope, commit.target).await {
+                                Ok(()) => {
+                                    let _ = commit.reply.send(Ok(()));
+                                }
+                                Err(error) => {
+                                    let reason = error.to_string();
+                                    let _ = commit.reply.send(Err(error));
+                                    self.cancelled(approval_id, &reason);
+                                    return Err(AdmitError::Denied { reason });
+                                }
+                            }
+                        }
+                        if cancel.is_cancelled() {
+                            self.cancelled(approval_id, CANCELLED);
+                            return Err(AdmitError::Cancelled {
+                                reason: CANCELLED.into(),
+                            });
+                        }
+                        Ok(())
+                    }
                     Err(DecisionError::Closed) => {
+                        if let Some(commit) = grant {
+                            let _ = commit.reply.send(Err(DecideError::Closed));
+                        }
                         self.cancelled(approval_id, CAPABILITY_RELOADING);
                         Err(AdmitError::Closed)
                     }
                     Err(error) => {
+                        if let Some(commit) = grant {
+                            let _ = commit.reply.send(Err(DecideError::Cancelled));
+                        }
                         self.cancelled(approval_id, CANCELLED);
                         Err(error.into())
                     }
@@ -540,8 +910,39 @@ impl Approval {
             }
         }
     }
+
+    async fn persist_bound_grant(
+        &self,
+        scope: GrantScope,
+        target: BoundGrantTarget,
+    ) -> Result<(), DecideError> {
+        if target.mode == GrantMode::Write
+            && let Some(platform) = self.platform.as_ref().and_then(|key| self.ctx.get_at(key))
+            && crate::host_platform::is_platform_protected_product_home_grant_write(
+                &platform,
+                &target.path,
+            )
+        {
+            return Err(DecideError::InvalidGrant {
+                reason: "Write grants cannot target Dim's product home directory".into(),
+            });
+        }
+        let Some(grants) = self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) else {
+            return Err(DecideError::GrantFailed {
+                reason: "Session grants storage is unavailable".into(),
+            });
+        };
+        grants
+            .0
+            .persist_grant(scope, target)
+            .await
+            .map_err(|error| DecideError::GrantFailed {
+                reason: error.to_string(),
+            })
+    }
     async fn rebuild(&self) -> dim_agent_runtime::Result<u64> {
         let through = self.timeline.committed();
+        let mut cancelled_ids = HashSet::new();
         let mut request = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: None,
@@ -614,6 +1015,7 @@ impl Approval {
                         "an approval request has no approval identity",
                     ));
                 };
+                cancelled_ids.insert(approval_id.clone());
                 self.timeline.append(
                     EventKind::ApprovalCancelled(ApprovalCancelledData {
                         approval_id,
@@ -631,31 +1033,369 @@ impl Approval {
                 .expect("identity queries are paged")
                 .after = Some(next);
         }
+        for approval_id in self
+            .unsettled_open_tool_approvals(through, &cancelled_ids)
+            .await?
+        {
+            self.timeline.append(
+                EventKind::ApprovalCancelled(ApprovalCancelledData {
+                    approval_id,
+                    reason: "Approval cancelled: execution did not survive recovery".into(),
+                })
+                .into(),
+            )?;
+        }
         Ok(through)
+    }
+    async fn unsettled_open_tool_approvals(
+        &self,
+        through: u64,
+        already_cancelled: &HashSet<String>,
+    ) -> dim_agent_runtime::Result<Vec<String>> {
+        let mut batches = TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: Some(through),
+            include_publishing: true,
+            query: QuerySpec {
+                filter: Some(QueryFilter::And {
+                    conditions: vec![
+                        QueryFilter::Compare {
+                            left: QueryOperand::Field {
+                                path: "kind".into(),
+                            },
+                            comparison: QueryComparison::Eq,
+                            right: QueryOperand::Value {
+                                value: "step/tool-call".into(),
+                            },
+                        },
+                        QueryFilter::Not {
+                            condition: Box::new(QueryFilter::Exists {
+                                condition: Box::new(QueryFilter::And {
+                                    conditions: vec![
+                                        QueryFilter::Compare {
+                                            left: QueryOperand::Field {
+                                                path: "kind".into(),
+                                            },
+                                            comparison: QueryComparison::Eq,
+                                            right: QueryOperand::Value {
+                                                value: "step/tool-result".into(),
+                                            },
+                                        },
+                                        QueryFilter::Compare {
+                                            left: QueryOperand::Field {
+                                                path: "data.call_event_id".into(),
+                                            },
+                                            comparison: QueryComparison::Eq,
+                                            right: QueryOperand::Outer { path: "id".into() },
+                                        },
+                                    ],
+                                }),
+                            }),
+                        },
+                    ],
+                }),
+                select: QuerySelect::Fields {
+                    fields: vec![
+                        "position.sequence".into(),
+                        "data.request_id".into(),
+                        "data.calls[].id".into(),
+                    ],
+                },
+                group_by: Vec::new(),
+                pick: None,
+                order_by: Vec::new(),
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::new(256).expect("a page contains operations"),
+                after: None,
+            }),
+        };
+        let mut open_calls: HashSet<(String, String)> = HashSet::new();
+        let mut min_seq: Option<u64> = None;
+        loop {
+            let reply = self.timeline.query(batches.clone()).await?;
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("open tool batch query selects fields")
+            };
+            for row in rows {
+                let Ok(
+                    [
+                        QueryValue::Value { value: sequence },
+                        QueryValue::Value {
+                            value: serde_json::Value::String(request_id),
+                        },
+                        QueryValue::Elements { values: calls },
+                    ],
+                ) = <[_; 3]>::try_from(row.values)
+                else {
+                    return Err(AgentError::fault(
+                        "Approval",
+                        "an open tool batch has invalid operation identities",
+                    ));
+                };
+                let Some(sequence) = sequence.as_u64() else {
+                    return Err(AgentError::fault(
+                        "Approval",
+                        "an open tool batch has an invalid sequence",
+                    ));
+                };
+                min_seq = Some(min_seq.map_or(sequence, |current| current.min(sequence)));
+                for call in calls {
+                    let QueryValue::Value {
+                        value: serde_json::Value::String(call_id),
+                    } = call
+                    else {
+                        return Err(AgentError::fault(
+                            "Approval",
+                            "an open tool call has no identity",
+                        ));
+                    };
+                    open_calls.insert((request_id.clone(), call_id));
+                }
+            }
+            let Some(next) = reply.next else {
+                break;
+            };
+            batches
+                .page
+                .as_mut()
+                .expect("open tool batch queries are paged")
+                .after = Some(next);
+        }
+        let Some(min_seq) = min_seq else {
+            return Ok(Vec::new());
+        };
+        let boundary = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: Some(min_seq),
+                include_publishing: true,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        values: vec!["turn/start".into(), "turn/end".into()],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["position.sequence".into()],
+                    },
+                    group_by: Vec::new(),
+                    pick: Some(QueryPick::Last),
+                    order_by: Vec::new(),
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = boundary.result else {
+            unreachable!("turn boundary query selects sequence")
+        };
+        let from = match rows.into_iter().next() {
+            Some(row) => {
+                let Some(QueryValue::Value { value }) = row.values.into_iter().next() else {
+                    return Err(AgentError::fault(
+                        "Approval",
+                        "a turn boundary has no sequence",
+                    ));
+                };
+                let Some(sequence) = value.as_u64() else {
+                    return Err(AgentError::fault(
+                        "Approval",
+                        "a turn boundary has an invalid sequence",
+                    ));
+                };
+                Some(TimelinePosition {
+                    branch_id: self.branch_id.clone(),
+                    sequence,
+                })
+            }
+            None => None,
+        };
+        let mut events = TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from,
+            through: Some(through),
+            include_publishing: true,
+            query: QuerySpec {
+                filter: Some(QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "kind".into(),
+                    },
+                    values: vec![
+                        "turn/start".into(),
+                        "turn/end".into(),
+                        "stop/interrupt".into(),
+                        "approval/request".into(),
+                        "approval/respond".into(),
+                        "approval/cancelled".into(),
+                    ],
+                }),
+                select: QuerySelect::Events,
+                group_by: Vec::new(),
+                pick: None,
+                order_by: Vec::new(),
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::new(256).expect("a page contains events"),
+                after: None,
+            }),
+        };
+        let mut turn_interrupted = false;
+        let mut pending_order = Vec::new();
+        let mut pending = HashSet::new();
+        let mut responded = HashSet::new();
+        loop {
+            let reply = self.timeline.query(events.clone()).await?;
+            let QueryOutput::Events { events: rows } = reply.result else {
+                unreachable!("open approval scan selects events")
+            };
+            for row in rows {
+                match &row.event.kind {
+                    EventKind::TurnStart(_) | EventKind::TurnEnd(_) => {
+                        turn_interrupted = false;
+                    }
+                    EventKind::StopInterrupt(_) => {
+                        turn_interrupted = true;
+                    }
+                    EventKind::ApprovalRequest(data) => {
+                        if let BranchSource::Tool {
+                            request_id,
+                            call_id,
+                            ..
+                        } = &data.source
+                            && open_calls.contains(&(request_id.clone(), call_id.clone()))
+                            && !already_cancelled.contains(&data.approval_id)
+                            && pending.insert(data.approval_id.clone())
+                        {
+                            pending_order.push(data.approval_id.clone());
+                        }
+                    }
+                    EventKind::ApprovalRespond(data) => {
+                        if pending.contains(&data.approval_id)
+                            && responded.insert(data.approval_id.clone())
+                            && data.decision == ApprovalDecision::Allow
+                            && !turn_interrupted
+                        {
+                            pending.remove(&data.approval_id);
+                        }
+                    }
+                    EventKind::ApprovalCancelled(data) => {
+                        pending.remove(&data.approval_id);
+                    }
+                    _ => {}
+                }
+            }
+            let Some(next) = reply.next else {
+                break;
+            };
+            events
+                .page
+                .as_mut()
+                .expect("open approval scan is paged")
+                .after = Some(next);
+        }
+        Ok(pending_order
+            .into_iter()
+            .filter(|approval_id| pending.contains(approval_id))
+            .collect())
     }
     fn consume(&self, event: &AgentEvent) {
         let EventKind::ApprovalRespond(data) = &event.kind else {
             return;
         };
         let mut inner = self.inner.lock().unwrap();
+        let mut pending_response = inner.responses.remove(&event.id);
         let mut cancelled = false;
-        let result = match settle(&mut inner, &self.metas, &data.approval_id) {
-            Some(item) if item.cancel.is_cancelled() => {
+        let mut changed = true;
+        let mut accepted = false;
+        let mut outcome_tx: Option<(
+            oneshot::Sender<Option<ApprovalOutcome>>,
+            Option<PendingGrantCommit>,
+        )> = None;
+        let reply_now = match settle(&mut inner, &self.metas, &data.approval_id) {
+            Some(item) if item.cancel.is_cancelled() || item.response.is_closed() => {
                 let _ = item.response.send(None);
                 cancelled = true;
-                Err(DecideError::Cancelled)
+                Some(Err(DecideError::Cancelled))
             }
             Some(item) => {
-                let _ = item.response.send(Some(data.decision));
-                Ok(())
+                let requested_scope = pending_response.as_ref().and_then(|resp| resp.grant_scope);
+                match (requested_scope, data.decision, item.grant) {
+                    (Some(scope), ApprovalDecision::Allow, GrantEligibility::Eligible(target)) => {
+                        accepted = true;
+                        if let Some(resp) = pending_response.take() {
+                            outcome_tx = Some((
+                                item.response,
+                                Some(PendingGrantCommit {
+                                    scope,
+                                    target,
+                                    reply: resp.waiter,
+                                }),
+                            ));
+                            None
+                        } else {
+                            outcome_tx = Some((item.response, None));
+                            Some(Ok(()))
+                        }
+                    }
+                    (Some(_), ApprovalDecision::Deny, _) => {
+                        accepted = true;
+                        outcome_tx = Some((item.response, None));
+                        Some(Err(DecideError::InvalidGrant {
+                            reason: "grantScope is only valid when decision is allow".into(),
+                        }))
+                    }
+                    (Some(_), ApprovalDecision::Allow, GrantEligibility::Unsupported(reason)) => {
+                        let _ = item.response.send(None);
+                        cancelled = true;
+                        Some(Err(DecideError::InvalidGrant {
+                            reason: reason.into(),
+                        }))
+                    }
+                    (None, _, _) => {
+                        accepted = true;
+                        outcome_tx = Some((item.response, None));
+                        Some(Ok(()))
+                    }
+                }
             }
-            None => Err(DecideError::Unknown),
+            None => {
+                changed = false;
+                Some(Err(DecideError::Unknown))
+            }
         };
-        let changed = result != Err(DecideError::Unknown);
-        if let Some(waiter) = inner.responses.remove(&event.id) {
-            let _ = waiter.send(result);
-        }
         drop(inner);
+        if accepted {
+            let _ = self.ctx.emit(SessionBroadcast::new(
+                &self.session_id,
+                SessionBroadcastEvent::ApprovalResolved {
+                    branch_id: self.branch_id.clone(),
+                    data: data.clone(),
+                },
+            ));
+        }
+        if let Some((response, grant)) = outcome_tx
+            && let Err(Some(ApprovalOutcome {
+                grant: Some(commit),
+                ..
+            })) = response.send(Some(ApprovalOutcome {
+                decision: data.decision,
+                reason: data.reason.clone(),
+                grant,
+            }))
+        {
+            let _ = commit.reply.send(Err(DecideError::Cancelled));
+            cancelled = true;
+        }
+        if let (Some(resp), Some(result)) = (pending_response, reply_now) {
+            let _ = resp.waiter.send(result);
+        }
         if changed {
             self.attention.changed();
         }
@@ -753,6 +1493,8 @@ pub struct ApprovalPlugin {
     permission: Key<Permission>,
     policy: Key<StateCell<PermissionState>>,
     metas: Key<StateCell<ApprovalToolMetas>>,
+    grants: Option<Key<SessionGrantsHost>>,
+    platform: Option<Key<HostPlatform>>,
 }
 impl ApprovalPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -764,6 +1506,14 @@ impl ApprovalPlugin {
             permission: names.key()?,
             policy: names.state_cell()?,
             metas: names.state_cell()?,
+            grants: names
+                .registered::<SessionGrantsHost>()
+                .then(|| names.key::<SessionGrantsHost>())
+                .transpose()?,
+            platform: names
+                .registered::<HostPlatform>()
+                .then(|| names.key::<HostPlatform>())
+                .transpose()?,
         })
     }
 }
@@ -787,16 +1537,19 @@ impl DynPlugin for ApprovalPlugin {
             let permission = ctx.require_at(&self.permission)?;
             let policy = ctx.require_at(&self.policy)?;
             let metas = Arc::new(StateCell::new(ApprovalToolMetas::default()));
+            let identity = ctx.require_at(&self.identity)?.identity();
             let service = Arc::new(Approval {
-                attention: AttentionSource::new(
-                    ctx,
-                    &ctx.require_at(&self.identity)?.identity().session_id,
-                ),
+                ctx: ctx.clone(),
+                attention: AttentionSource::new(ctx, &identity.session_id),
+                session_id: identity.session_id,
+                branch_id: identity.branch_id,
                 timeline,
                 dispatcher: dispatcher.clone(),
                 permission,
                 policy,
                 metas,
+                grants: self.grants.clone(),
+                platform: self.platform.clone(),
                 inner: Mutex::new(Inner::default()),
             });
             let closing = service.clone();
@@ -825,5 +1578,62 @@ impl DynPlugin for ApprovalPlugin {
             ctx.provide_at(self.approval.clone(), service)?;
             Ok(Effect::Done)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decide_request_serde_preserves_backward_compatibility() {
+        let without = serde_json::json!({
+            "approvalId": "a1",
+            "decision": "deny"
+        });
+        let decoded: DecideRequest = serde_json::from_value(without.clone()).unwrap();
+        assert_eq!(decoded, DecideRequest::new("a1", ApprovalDecision::Deny));
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), without);
+
+        let with_null: DecideRequest = serde_json::from_value(serde_json::json!({
+            "approvalId": "a1",
+            "decision": "deny",
+            "reason": null
+        }))
+        .unwrap();
+        assert_eq!(with_null.reason, None);
+
+        let with_reason = serde_json::json!({
+            "approvalId": "a2",
+            "decision": "deny",
+            "reason": "use pnpm instead"
+        });
+        let decoded: DecideRequest = serde_json::from_value(with_reason.clone()).unwrap();
+        assert_eq!(
+            decoded,
+            DecideRequest::new("a2", ApprovalDecision::Deny)
+                .with_reason(Some("use pnpm instead".into()))
+        );
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), with_reason);
+    }
+
+    #[test]
+    fn denied_by_user_message_preserves_verbatim_default_and_caps_utf8_reason() {
+        assert_eq!(denied_by_user_message(None), DENIED_BY_USER);
+        assert_eq!(denied_by_user_message(Some("")), DENIED_BY_USER);
+        assert_eq!(denied_by_user_message(Some("  \n\t ")), DENIED_BY_USER);
+        assert_eq!(
+            denied_by_user_message(Some("  use `pnpm` instead  ")),
+            "Tool execution denied by user: use `pnpm` instead"
+        );
+
+        let long_utf8 = "禁".repeat(ApprovalRespondData::MAX_REASON_BYTES);
+        let message = denied_by_user_message(Some(&long_utf8));
+        let prefix = "Tool execution denied by user: ";
+        assert!(message.starts_with(prefix), "{message}");
+        let body = &message[prefix.len()..];
+        assert!(!body.is_empty());
+        assert!(body.len() <= ApprovalRespondData::MAX_REASON_BYTES);
+        assert!(body.chars().all(|ch| ch == '禁'));
     }
 }

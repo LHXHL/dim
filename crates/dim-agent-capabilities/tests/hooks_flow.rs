@@ -803,7 +803,7 @@ impl Env {
         .unwrap();
         facts.home = dir.join("home");
         let execution = dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(
-            Default::default(),
+            dim_agent_capabilities::execution_settings::Switches::unsandboxed(),
         );
         facts.execution = Some(Arc::new(execution));
         let platform = testing::platform_with(facts);

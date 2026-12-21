@@ -12,6 +12,7 @@ use crate::{
 use axum::extract::ws::{Message, WebSocket};
 use dim_agent_capabilities::{
     environment_clients::{ClientChannel, DeclaredClientKind},
+    external_agent::FEATURE_AGENT_DRIVERS_V1,
     host::{HostError, HostErrorKind, ModelPortError},
     methods::{Accepted, CallSite, CallerConnection, Callers, ErrorData, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
@@ -856,6 +857,7 @@ impl Connection {
                                                 "session.input_lookup",
                                                 "session.create",
                                                 "session.delete",
+                                                "session.export",
                                                 "session.model.progress",
                                                 dim_agent_types::SESSION_LAGGED_FEATURE,
                                                 "session.methods",
@@ -869,6 +871,7 @@ impl Connection {
                                                 "session.create.toolMode",
                                                 "session.attach.expectedCwd",
                                                 "session.attach.expectedConfig",
+                                                FEATURE_AGENT_DRIVERS_V1,
                                             ]);
                                             if self.hub.config().database_path.is_some() {
                                                 features.push("session.create.launchId");
@@ -920,6 +923,7 @@ impl Connection {
                                             if self.hub.config().database_path.is_some() {
                                                 features.push("session.fork");
                                                 features.push("session.fork.expectedConfig");
+                                                features.push("session.import");
                                                 features.push("session.history.latestTurn");
                                                 if params.protocol_version >= 3 {
                                                     features
@@ -1369,6 +1373,9 @@ impl Connection {
                                 || WEB_MANAGEMENT_METHODS.contains(&method.as_str())
                         }
                     }
+                    call if call.driver_management_method().is_some() => call
+                        .driver_management_method()
+                        .is_some_and(|method| WEB_MANAGEMENT_METHODS.contains(&method)),
                     call => !call.is_web_entry() && !call.is_ui_host(),
                 };
                 if allowed {
@@ -1381,6 +1388,11 @@ impl Connection {
                     ))
                 }
             }
+            Entry::Bare if call.driver_management_method().is_some() => Err(RpcError::app(
+                -32000,
+                "local_transport_required",
+                "Driver management requires a protected local connection",
+            )),
             Entry::Bare
                 if rpc.config.protected_profile()
                     && !matches!(call, Call::Hello(_) | Call::Ping) =>
@@ -1468,7 +1480,9 @@ impl Connection {
                 call,
                 Call::Create(_)
                     | Call::Fork(_)
+                    | Call::Import(_)
                     | Call::AgentCreate(_)
+                    | Call::AgentDriverConfigPatch(_)
                     | Call::Attach(_)
                     | Call::Submit(..)
                     | Call::BranchCreate(_)
@@ -1529,6 +1543,8 @@ impl Connection {
                     | Call::CatalogCancel(_)
                     | Call::WorkspaceSummaries(_)
                     | Call::AgentList
+                    | Call::AgentDriverProbe(_)
+                    | Call::AgentDriverConfigList(_)
             )
         {
             return Err(integration_pending());
@@ -1566,6 +1582,8 @@ impl Connection {
                     | Call::AccountExpiration(_)
                     | Call::Delete(_)
                     | Call::Fork(_)
+                    | Call::Export(_)
+                    | Call::Import(_)
                     | Call::BranchEnd(_)
                     | Call::BranchSetDefault(_)
             )
@@ -1715,6 +1733,22 @@ impl Connection {
                 }
                 (Some(&p.session_id), None)
             }
+            Call::Export(p) => {
+                if p.branch_id.as_deref().is_some_and(str::is_empty) {
+                    return Err(RpcError::invalid("branchId must not be empty"));
+                }
+                (Some(&p.session_id), None)
+            }
+            Call::Import(_) => {
+                if !rpc.index.has_session_store() {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Method requires native storage",
+                    ));
+                }
+                (None, None)
+            }
             Call::ForkPoint(p) => {
                 if rpc.config.database_path.is_none()
                     || self.protocol_version() != 4
@@ -1733,13 +1767,30 @@ impl Connection {
                 }
                 (Some(&p.session_id), None)
             }
-            Call::AgentCreate(_) | Call::AgentList | Call::AgentClose(_) => {
+            Call::AgentCreate(_)
+            | Call::AgentList
+            | Call::AgentClose(_)
+            | Call::AgentDriverProbe(_)
+            | Call::AgentDriverConfigList(_)
+            | Call::AgentDriverConfigPatch(_) => {
                 if self.protocol_version() < 3 {
                     return Err(RpcError::app(
                         -32601,
                         "unknown_method",
                         "Method requires protocol v3",
                     ));
+                }
+                match call {
+                    Call::AgentDriverProbe(p) if p.agent_id.trim().is_empty() => {
+                        return Err(RpcError::invalid("agentId must not be empty"));
+                    }
+                    Call::AgentDriverConfigList(p) if p.agent_id.trim().is_empty() => {
+                        return Err(RpcError::invalid("agentId must not be empty"));
+                    }
+                    Call::AgentDriverConfigPatch(p) if p.agent_id.trim().is_empty() => {
+                        return Err(RpcError::invalid("agentId must not be empty"));
+                    }
+                    _ => {}
                 }
                 (None, None)
             }
@@ -2035,6 +2086,70 @@ impl Connection {
                     Some(branch) => branch,
                     None => self.unnamed_branch(session).map_err(RpcError::from)?,
                 };
+                if let Some(driver) = usage.host.driver.as_ref() {
+                    if p.startup.is_some() || p.expected_model.is_some() || p.require_expired_route
+                    {
+                        return Err(RpcError::invalid(
+                            "External driver sessions only accept direct modelId and reasoning updates",
+                        ));
+                    }
+                    let mut next = session
+                        .line(&branch)?
+                        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                        .and_then(|state| state.configuration)
+                        .map_or_else(
+                            || session.config().model.clone(),
+                            |model| dim_agent_types::ModelSelection {
+                                provider_id: model.provider_id,
+                                model_id: model.model_id,
+                                capability_snapshot: model.capability_snapshot,
+                                config: model.config,
+                                metadata: model.metadata,
+                            },
+                        );
+                    match (p.provider_id, p.model_id) {
+                        (provider_id, Some(model_id)) => {
+                            if model_id.trim().is_empty() {
+                                return Err(RpcError::invalid("modelId must not be empty"));
+                            }
+                            next.provider_id =
+                                provider_id.unwrap_or_else(|| driver.driver_id.clone());
+                            next.model_id = model_id;
+                        }
+                        (Some(_), None) => {
+                            return Err(RpcError::invalid(
+                                "providerId requires modelId for external driver updates",
+                            ));
+                        }
+                        (None, None) if p.model_preferences.is_empty() => {
+                            return Err(RpcError::invalid(
+                                "Supply modelId or at least one model preference",
+                            ));
+                        }
+                        (None, None) => {}
+                    }
+                    apply_external_reasoning_preference(&mut next, &p.model_preferences);
+                    let id = dim_agent_types::ModelId {
+                        provider_id: next.provider_id.clone(),
+                        model_id: next.model_id.clone(),
+                    };
+                    let outcome = crate::agents::configure_prompt(
+                        rpc.index.as_ref(),
+                        session.id(),
+                        &branch,
+                        dim_agent_capabilities::prompt::PromptConfigure {
+                            model: Some(next),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    let outcome = configuration_outcome(outcome)?;
+                    return Ok(Reply::ModelUpdate(ModelUpdateResult {
+                        model: id,
+                        outcome,
+                        auto_compact_window_elevation: None,
+                    }));
+                }
                 let route_owner = rpc.ctx.get::<crate::provider::ProviderService>();
                 let _update = rpc.index.model_update(session.id()).await;
                 let current = if let Some(expected) = &p.expected_model {
@@ -2531,9 +2646,109 @@ impl Connection {
         if let Some(mode) = params.tool_mode {
             config.tool_mode = mode;
         }
-        let (session, worktree, auto_compact_window_elevation, owned_envs) = if let Some(startup) =
-            params.startup
+        let (session, worktree, auto_compact_window_elevation, owned_envs) = if let Some(driver) =
+            host.driver.as_ref()
         {
+            if params.startup.is_some() || params.model_from_session.is_some() {
+                return Err(RpcError::invalid(
+                    "External driver sessions manage their own models",
+                ));
+            }
+            config.model = dim_agent_types::ModelSelection {
+                provider_id: params
+                    .model
+                    .as_ref()
+                    .and_then(|model| model.provider.clone())
+                    .unwrap_or_else(|| driver.driver_id.clone()),
+                model_id: params
+                    .model
+                    .as_ref()
+                    .and_then(|model| model.model_id.clone())
+                    .unwrap_or_default(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            };
+            if let Some(preferences) = &params.model_preferences {
+                apply_external_reasoning_preference(&mut config.model, preferences);
+            }
+            let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
+                CreateLaunchReservation::None => None,
+                CreateLaunchReservation::Reserved(input) => Some(input),
+                CreateLaunchReservation::Replay(result) => {
+                    return Ok(Reply::Create(*result));
+                }
+            };
+            let release_key = launch_input.clone();
+            let (cwd, environments, owned_envs, provision_guard) =
+                match provision_create_environments(envs_plan, &rpc.unloading).await {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        if let Some(input) = &release_key {
+                            let _ = rpc
+                                .index
+                                .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
+                                .await;
+                        }
+                        return Err(error);
+                    }
+                };
+            config.cwd = cwd;
+            config.environments = environments;
+            let provision_slot = Arc::new(Mutex::new(provision_guard));
+            let finish_provision = provision_slot.clone();
+            let finish = move |session: Session| -> BoxFuture<
+                'static,
+                Result<(), crate::agents::CreateSessionError>,
+            > {
+                Box::pin(async move {
+                    creation
+                        .record(&session)
+                        .await
+                        .map_err(crate::agents::CreateSessionError::Agent)?;
+                    if let Some(guard) = finish_provision.lock().unwrap().take()
+                        && !guard.commit_owner(session.id())
+                    {
+                        return Err(crate::agents::CreateSessionError::Rpc(RpcError::reloading()));
+                    }
+                    Ok(())
+                })
+            };
+            let created = rpc
+                .index
+                .create_with_worktree(
+                    &host,
+                    config,
+                    self.protocol_version(),
+                    origin,
+                    params.worktree,
+                    launch_input,
+                    finish,
+                )
+                .await;
+            let (session, worktree) = match created {
+                Ok(created) => created,
+                Err(error) => {
+                    let guard = provision_slot.lock().unwrap().take();
+                    if let Some(guard) = guard {
+                        guard.rollback().await;
+                    }
+                    if let Some(input) = &release_key
+                        && !matches!(
+                            &error,
+                            crate::agents::CreateSessionError::Agent(AgentError::Reloading(_))
+                        )
+                    {
+                        let _ = rpc
+                            .index
+                            .release_launch_key(input.launch_id.clone(), input.reserved_at_ms)
+                            .await;
+                    }
+                    return Err(error.into());
+                }
+            };
+            (session, worktree, None, owned_envs)
+        } else if let Some(startup) = params.startup {
             let preferences = params.model_preferences.unwrap_or_default();
             if !rpc.index.selects_models() && !preferences.is_empty() {
                 return Err(RpcError::invalid(
@@ -3228,6 +3443,27 @@ pub(crate) fn configuration_outcome(
     }
 }
 
+fn apply_external_reasoning_preference(
+    model: &mut dim_agent_types::ModelSelection,
+    preferences: &ModelPreferenceUpdate,
+) {
+    match &preferences.reasoning_effort {
+        Some(PreferenceUpdate::Value(effort)) => {
+            let config = model.config.get_or_insert_with(Default::default);
+            let reasoning = config.reasoning.get_or_insert_with(Default::default);
+            reasoning.effort = Some(effort.clone());
+        }
+        Some(PreferenceUpdate::Clear(_)) => {
+            if let Some(config) = model.config.as_mut()
+                && let Some(reasoning) = config.reasoning.as_mut()
+            {
+                reasoning.effort = None;
+            }
+        }
+        None => {}
+    }
+}
+
 fn integration_pending() -> RpcError {
     RpcError::app(
         -32000,
@@ -3898,7 +4134,7 @@ impl DynPlugin for ConnectionPlugin {
 }
 
 pub(crate) struct RpcService {
-    index: Arc<AgentIndex>,
+    pub(crate) index: Arc<AgentIndex>,
     ctx: Ctx,
     pub(crate) management: Arc<crate::methods::ManagementMethods>,
     pub(crate) loader: rutis_loader::Loader,
@@ -4073,7 +4309,8 @@ impl RpcService {
             | Call::SessionMethods(_)
             | Call::History(_)
             | Call::HistoryDisplay(..)
-            | Call::HistoryDetail(_) => error.for_failed_read(),
+            | Call::HistoryDetail(_)
+            | Call::Export(_) => error.for_failed_read(),
             _ => error,
         };
         if let Err(error) = connection.validate_call(self, &call) {
@@ -4700,6 +4937,17 @@ impl RpcService {
                 .resolve_fork_point(&params.session_id, params.anchor.as_ref())
                 .await
                 .map(|at| Reply::ForkPoint(ForkPointResult { at })),
+            Call::Export(params) => crate::portable::rpc_export(self, params)
+                .await
+                .map(Reply::Export),
+            Call::Import(params) => crate::portable::rpc_import(
+                self,
+                connection.protocol_version(),
+                Some(&connection.id),
+                *params,
+            )
+            .await
+            .map(Reply::Import),
             Call::ApprovalRespond(params) => {
                 let branch = params
                     .branch_id
@@ -4711,6 +4959,8 @@ impl RpcService {
                     &branch,
                     &params.request_id,
                     params.decision,
+                    params.grant_scope,
+                    params.reason,
                 )
                 .await
                 .map(|_| Reply::empty());
@@ -4762,6 +5012,17 @@ impl RpcService {
                 }
                 if self
                     .index
+                    .host(Some(&params.agent_id))
+                    .is_some_and(|host| host.driver.is_some())
+                {
+                    return Some(Err(RpcError::app(
+                        -32000,
+                        "agent_driver_managed",
+                        "External driver agents are managed by their plugin",
+                    )));
+                }
+                if self
+                    .index
                     .owner(&params.agent_id)
                     .is_some_and(|owner| owner.is_some())
                 {
@@ -4778,6 +5039,64 @@ impl RpcService {
                     }
                     Err(error) => Err(RpcError::from(error)),
                 }
+            }
+            Call::AgentDriverProbe(params) => {
+                let host = match self.index.host(Some(&params.agent_id)) {
+                    Some(host) => host,
+                    None => return Some(Err(agent_unknown())),
+                };
+                let registry = match self
+                    .ctx
+                    .get::<crate::external_agents::ExternalTurnRegistry>()
+                {
+                    Some(registry) => registry,
+                    None => return Some(Err(RpcError::reloading())),
+                };
+                crate::external_agents::rpc::driver_probe(&registry, &host, &self.unloading)
+                    .await
+                    .map(Reply::AgentDriverProbe)
+            }
+            Call::AgentDriverConfigList(params) => {
+                let host = match self.index.host(Some(&params.agent_id)) {
+                    Some(host) => host,
+                    None => return Some(Err(agent_unknown())),
+                };
+                let registry = match self
+                    .ctx
+                    .get::<crate::external_agents::ExternalTurnRegistry>()
+                {
+                    Some(registry) => registry,
+                    None => return Some(Err(RpcError::reloading())),
+                };
+                crate::external_agents::rpc::driver_config_list(
+                    &registry,
+                    &host,
+                    params,
+                    &self.unloading,
+                )
+                .await
+                .map(Reply::AgentDriverConfigList)
+            }
+            Call::AgentDriverConfigPatch(params) => {
+                let host = match self.index.host(Some(&params.agent_id)) {
+                    Some(host) => host,
+                    None => return Some(Err(agent_unknown())),
+                };
+                let registry = match self
+                    .ctx
+                    .get::<crate::external_agents::ExternalTurnRegistry>()
+                {
+                    Some(registry) => registry,
+                    None => return Some(Err(RpcError::reloading())),
+                };
+                crate::external_agents::rpc::driver_config_patch(
+                    &registry,
+                    &host,
+                    params,
+                    &self.unloading,
+                )
+                .await
+                .map(Reply::AgentDriverConfigPatch)
             }
             _ => unreachable!("contributed methods are dispatched before session operations"),
         })
@@ -4817,7 +5136,7 @@ impl RpcService {
         }))
     }
 
-    async fn session_model(
+    pub(crate) async fn session_model(
         &self,
         config: &mut dim_agent_runtime::SessionConfig,
         profile: &crate::agents::AgentProfile,

@@ -1,12 +1,12 @@
-use super::{PostgresStorage, agents, catalog, db_error, fork_timeline, insert_root};
+use super::{PostgresStorage, agents, append_batch, catalog, db_error, fork_timeline, insert_root};
 use crate::protocol::SessionOrigin;
 use crate::storage::sqlite::LaunchKeyInput;
 use crate::storage::timeline::{output_root_destinations, shares_output_directory};
 use crate::storage::{WorktreeDirectory, WorktreeDirectoryRecord, WorktreeOrigin, WorktreeUsage};
-use dim_agent_runtime::{AgentError, Result, SessionConfig};
+use dim_agent_runtime::{AgentError, Result, SessionConfig, StoredEvent, TimelineKey};
 use dim_agent_types::{
     ROOT_BRANCH_ID,
-    grant::{GrantKind, GrantMode, SessionGrant},
+    grant::{GrantKind, GrantMode, SessionGrant, WorkspaceGrant},
 };
 use std::{
     path::{Path, PathBuf},
@@ -207,6 +207,63 @@ impl PostgresStorage {
         tx.commit().await.map_err(db_error)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the imported Session fields commit in one atomic transaction"
+    )]
+    pub(in crate::storage) async fn import_session(
+        &self,
+        session: &str,
+        config: &SessionConfig,
+        agent: &str,
+        protocol: u32,
+        origin: SessionOrigin,
+        title: Option<&str>,
+        records: &[StoredEvent],
+        launch: Option<&LaunchKeyInput>,
+    ) -> Result<()> {
+        let config =
+            serde_json::to_string(config).map_err(|e| AgentError::Storage(e.to_string()))?;
+        let protocol =
+            i32::try_from(protocol).map_err(|e| AgentError::InvalidInput(e.to_string()))?;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(db_error)?;
+        insert_session(self, &tx, session, &config, None, origin).await?;
+        tx.execute(
+            "INSERT INTO session_owners(session_id,agent_id,protocol_version) VALUES($1,$2,$3)",
+            &[&session, &agent, &protocol],
+        )
+        .await
+        .map_err(db_error)?;
+        if !records.is_empty() {
+            let key = TimelineKey {
+                session_id: session.to_owned(),
+                branch_id: ROOT_BRANCH_ID.to_owned(),
+            };
+            append_batch(&tx, &key, records).await?;
+        }
+        catalog::refresh(&tx, session, ROOT_BRANCH_ID).await?;
+        if let Some(title) = title {
+            let bytes = title.as_bytes();
+            tx.execute(
+                "INSERT INTO session_metadata(session_id, revision, title, title_source) VALUES ($1, 1, $2, 'manual')",
+                &[&session, &bytes],
+            )
+            .await
+            .map_err(db_error)?;
+        }
+        if let Some(launch) = launch {
+            agents::record_launch_key(&tx, session, launch).await?;
+            tx.execute(
+                "UPDATE session_launch_keys SET published=TRUE WHERE launch_id=$1 AND session_id=$2",
+                &[&launch.launch_id, &session],
+            )
+            .await
+            .map_err(db_error)?;
+        }
+        tx.commit().await.map_err(db_error)
+    }
+
     pub(in crate::storage) async fn fork_session(
         &self,
         source: &str,
@@ -269,7 +326,7 @@ impl PostgresStorage {
             .await?
             .execute(
                 "INSERT INTO session_grants(session_id, path, kind, mode) VALUES ($1,$2,$3,$4)
-             ON CONFLICT(session_id, path) DO UPDATE SET kind=excluded.kind,
+             ON CONFLICT(session_id, path, kind) DO UPDATE SET
              mode=CASE WHEN session_grants.mode='write' THEN 'write' ELSE excluded.mode END",
                 &[&id, &path, &kind, &mode],
             )
@@ -295,7 +352,7 @@ impl PostgresStorage {
             .client()
             .await?
             .query(
-                "SELECT path,kind,mode FROM session_grants WHERE session_id=$1 ORDER BY path",
+                "SELECT path,kind,mode FROM session_grants WHERE session_id=$1 ORDER BY path,kind",
                 &[&id],
             )
             .await
@@ -309,6 +366,83 @@ impl PostgresStorage {
                     GrantKind::Dir
                 },
                 mode: if r.get::<_, &str>(2) == "write" {
+                    GrantMode::Write
+                } else {
+                    GrantMode::Read
+                },
+            })
+            .collect())
+    }
+
+    pub(in crate::storage) async fn add_workspace_grant(
+        &self,
+        workspace_root: &str,
+        path: &str,
+        kind: &str,
+        mode: &str,
+    ) -> Result<()> {
+        let now = now_ms()?;
+        self.client()
+            .await?
+            .execute(
+                "INSERT INTO workspace_grants(workspace_root, path, kind, mode, created_at_ms) VALUES ($1,$2,$3,$4,$5)
+             ON CONFLICT(workspace_root, path, kind) DO UPDATE SET
+             mode=CASE WHEN workspace_grants.mode='write' THEN 'write' ELSE excluded.mode END",
+                &[&workspace_root, &path, &kind, &mode, &now],
+            )
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(in crate::storage) async fn remove_workspace_grant(
+        &self,
+        workspace_root: &str,
+        path: &str,
+    ) -> Result<()> {
+        self.client()
+            .await?
+            .execute(
+                "DELETE FROM workspace_grants WHERE workspace_root=$1 AND path=$2",
+                &[&workspace_root, &path],
+            )
+            .await
+            .map_err(db_error)?;
+        Ok(())
+    }
+
+    pub(in crate::storage) async fn workspace_grants(
+        &self,
+        workspace_root: Option<&str>,
+    ) -> Result<Vec<WorkspaceGrant>> {
+        let client = self.client().await?;
+        let rows = match workspace_root {
+            Some(root) => client
+                .query(
+                    "SELECT workspace_root,path,kind,mode FROM workspace_grants WHERE workspace_root=$1 ORDER BY workspace_root,path,kind",
+                    &[&root],
+                )
+                .await
+                .map_err(db_error)?,
+            None => client
+                .query(
+                    "SELECT workspace_root,path,kind,mode FROM workspace_grants ORDER BY workspace_root,path,kind",
+                    &[],
+                )
+                .await
+                .map_err(db_error)?,
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| WorkspaceGrant {
+                workspace_root: PathBuf::from(r.get::<_, String>(0)),
+                path: PathBuf::from(r.get::<_, String>(1)),
+                kind: if r.get::<_, &str>(2) == "file" {
+                    GrantKind::File
+                } else {
+                    GrantKind::Dir
+                },
+                mode: if r.get::<_, &str>(3) == "write" {
                     GrantMode::Write
                 } else {
                     GrantMode::Read

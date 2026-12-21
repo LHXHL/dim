@@ -699,6 +699,13 @@ fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
              DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
              DROP INDEX IF EXISTS timeline_history_anchors;
              DROP INDEX IF EXISTS timeline_events_by_kind;
              DROP INDEX IF EXISTS timeline_policy_turns;
@@ -962,15 +969,18 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
     );
     timeline.shutdown().await.unwrap();
     let client = reopened.client().await.unwrap();
+    let unsupported = crate::storage::postgres::FORMAT + 1;
     client
-        .batch_execute("UPDATE dim_store_format SET version=6")
+        .batch_execute(&format!(
+            "UPDATE dim_store_format SET version={unsupported}"
+        ))
         .await
         .unwrap();
     let error = PostgresStorage::open(&url)
         .await
         .err()
-        .expect("format 6 must be refused");
-    assert!(error.to_string().contains("v6"));
+        .expect("future format must be refused");
+    assert!(error.to_string().contains(&format!("v{unsupported}")));
     assert!(error.to_string().contains("supported formats"));
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -1107,7 +1117,10 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
         assert_eq!(directory_title(&lines, line).as_deref(), Some(title));
     }
     let client = upgraded.client().await.unwrap();
-    assert_eq!(store_format_version(&client).await, 5);
+    assert_eq!(
+        store_format_version(&client).await,
+        crate::storage::postgres::FORMAT
+    );
     assert_eq!(title_column_count(&client).await, 1);
     let check: String = client
         .query_one(
@@ -1161,22 +1174,25 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
     timeline.shutdown().await.unwrap();
     drop(timeline);
     let client = reopened.client().await.unwrap();
+    let unsupported = crate::storage::postgres::FORMAT + 1;
     client
-        .batch_execute("UPDATE dim_store_format SET version=6")
+        .batch_execute(&format!(
+            "UPDATE dim_store_format SET version={unsupported}"
+        ))
         .await
         .unwrap();
     let error = PostgresStorage::open(&url)
         .await
         .err()
-        .expect("format 6 must be refused");
+        .expect("future format must be refused");
     assert!(
         matches!(&error, dim_agent_runtime::AgentError::Storage(_)),
         "{error:?}"
     );
     assert!(
-        error
-            .to_string()
-            .contains("unsupported PostgreSQL Session store format v6"),
+        error.to_string().contains(&format!(
+            "unsupported PostgreSQL Session store format v{unsupported}"
+        )),
         "{error}"
     );
     client
@@ -1322,7 +1338,10 @@ async fn postgres_upgrades_a_format_three_store_written_by_main_and_keeps_reques
         Some("另一个名字")
     );
     let client = upgraded.client().await.unwrap();
-    assert_eq!(store_format_version(&client).await, 5);
+    assert_eq!(
+        store_format_version(&client).await,
+        crate::storage::postgres::FORMAT
+    );
     assert_eq!(title_column_count(&client).await, 1);
     let check: String = client
         .query_one(

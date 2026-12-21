@@ -181,7 +181,7 @@ async fn switch(
         return print_state(display, &seen);
     }
     if preset == PermissionPreset::FullAccess {
-        display.record("Full access removes path limits and skips tool questions. Explicit denies and process isolation still apply.")?;
+        display.record("Full access removes path limits, skips tool questions, and runs local commands without the local sandbox. Explicit denies still apply.")?;
         input.prompt("Switch to full-access? [y/N] ")?;
         let line = tokio::select! {
             biased;

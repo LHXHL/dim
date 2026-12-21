@@ -674,6 +674,7 @@ fn title(area: &Area) -> &'static str {
         Area::Models { .. } => "Models",
         Area::Workflow => "Workflow",
         Area::Permissions => "Command rules",
+        Area::WorkspaceGrants => "Workspace grants",
     }
 }
 

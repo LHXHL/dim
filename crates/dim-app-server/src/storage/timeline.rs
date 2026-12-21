@@ -23,7 +23,7 @@ use dim_agent_runtime::{
 use dim_agent_types::{
     AgentEvent, BranchCreateAt, EventKind, ModelRequest, ROOT_BRANCH_ID, RecoverySnapshot,
     SessionForkedData,
-    grant::{GrantKind, GrantMode, SessionGrant},
+    grant::{GrantKind, GrantMode, SessionGrant, WorkspaceGrant},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rutis::Ctx;
@@ -35,7 +35,11 @@ use std::{
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, Weak, mpsc},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -1317,6 +1321,7 @@ pub struct SessionStore {
     pub(super) titles: Titles,
     ownership: Arc<tokio::sync::Mutex<OwnershipLock>>,
     deleting: Arc<Mutex<HashSet<PathBuf>>>,
+    grants_revision: Arc<AtomicU64>,
 }
 
 struct Deleting {
@@ -1370,6 +1375,12 @@ pub struct WorktreeOrigin {
     pub source: PathBuf,
 }
 
+fn utf8_path(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| AgentError::InvalidInput("path must be valid UTF-8".into()))
+}
+
 #[rutis::service(name = "store")]
 impl SessionStore {
     #[rutis::service(skip)]
@@ -1405,7 +1416,11 @@ impl SessionStore {
             titles,
             ownership: Arc::new(tokio::sync::Mutex::new(OwnershipLock)),
             deleting: Arc::new(Mutex::new(HashSet::new())),
+            grants_revision: Arc::new(AtomicU64::new(1)),
         }
+    }
+    pub fn grants_revision(&self) -> u64 {
+        self.grants_revision.load(Ordering::Acquire)
     }
     #[rutis::service(skip)]
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
@@ -1445,41 +1460,198 @@ impl SessionStore {
             GrantMode::Read => "read",
             GrantMode::Write => "write",
         };
-        let sqlite = match &self.backend {
-            SessionBackend::Postgres(t) => return t.db.add_grant(&id, &path, kind, mode).await,
-            SessionBackend::Sqlite(t) => &t.db,
-        };
-        sqlite.run(move |connection| {
-                connection
-                    .execute(
-                        "INSERT INTO session_grants (session_id, path, kind, mode) VALUES (?1, ?2, ?3, ?4) \
-                         ON CONFLICT(session_id, path) DO UPDATE SET kind=excluded.kind, \
-                         mode=CASE WHEN session_grants.mode='write' THEN 'write' ELSE excluded.mode END",
-                        params![id, path, kind, mode],
-                    )
-                    .map_err(error)?;
-                Ok(())
-            })
-            .await
+        match &self.backend {
+            SessionBackend::Postgres(t) => t.db.add_grant(&id, &path, kind, mode).await?,
+            SessionBackend::Sqlite(t) => {
+                t.db.run(move |connection| {
+                    connection
+                        .execute(
+                            "INSERT INTO session_grants (session_id, path, kind, mode) VALUES (?1, ?2, ?3, ?4) \
+                             ON CONFLICT(session_id, path, kind) DO UPDATE SET \
+                             mode=CASE WHEN session_grants.mode='write' THEN 'write' ELSE excluded.mode END",
+                            params![id, path, kind, mode],
+                        )
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        self.grants_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
     pub async fn remove_grant(&self, session_id: &str, path: PathBuf) -> Result<()> {
         let id = session_id.to_owned();
         let path = path.to_string_lossy().into_owned();
+        match &self.backend {
+            SessionBackend::Postgres(t) => t.db.remove_grant(&id, &path).await?,
+            SessionBackend::Sqlite(t) => {
+                t.db.run(move |connection| {
+                    connection
+                        .execute(
+                            "DELETE FROM session_grants WHERE session_id=?1 AND path=?2",
+                            params![id, path],
+                        )
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        self.grants_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+    pub async fn add_workspace_grant(
+        &self,
+        workspace_root: PathBuf,
+        path: PathBuf,
+        kind: GrantKind,
+        mode: GrantMode,
+    ) -> Result<()> {
+        let root = utf8_path(&workspace_root)?;
+        let path = utf8_path(&path)?;
+        let kind = match kind {
+            GrantKind::File => "file",
+            GrantKind::Dir => "dir",
+        };
+        let mode = match mode {
+            GrantMode::Read => "read",
+            GrantMode::Write => "write",
+        };
+        let now = i64::try_from(dim_agent_runtime::core::unix_millis())
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        match &self.backend {
+            SessionBackend::Postgres(t) => {
+                t.db.add_workspace_grant(&root, &path, kind, mode).await?;
+            }
+            SessionBackend::Sqlite(t) => {
+                t.db.run(move |connection| {
+                    connection
+                        .execute(
+                            "INSERT INTO workspace_grants (workspace_root, path, kind, mode, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+                             ON CONFLICT(workspace_root, path, kind) DO UPDATE SET \
+                             mode=CASE WHEN workspace_grants.mode='write' THEN 'write' ELSE excluded.mode END",
+                            params![root, path, kind, mode, now],
+                        )
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        self.grants_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+    pub async fn remove_workspace_grant(
+        &self,
+        workspace_root: PathBuf,
+        path: PathBuf,
+    ) -> Result<()> {
+        let root = utf8_path(&workspace_root)?;
+        let path = utf8_path(&path)?;
+        match &self.backend {
+            SessionBackend::Postgres(t) => t.db.remove_workspace_grant(&root, &path).await?,
+            SessionBackend::Sqlite(t) => {
+                t.db.run(move |connection| {
+                    connection
+                        .execute(
+                            "DELETE FROM workspace_grants WHERE workspace_root=?1 AND path=?2",
+                            params![root, path],
+                        )
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        self.grants_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+    pub async fn workspace_grants(
+        &self,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Vec<WorkspaceGrant>> {
+        let root = workspace_root.as_deref().map(utf8_path).transpose()?;
         let sqlite = match &self.backend {
-            SessionBackend::Postgres(t) => return t.db.remove_grant(&id, &path).await,
+            SessionBackend::Postgres(t) => return t.db.workspace_grants(root.as_deref()).await,
             SessionBackend::Sqlite(t) => &t.db,
         };
         sqlite
-            .run(move |connection| {
-                connection
-                    .execute(
-                        "DELETE FROM session_grants WHERE session_id=?1 AND path=?2",
-                        params![id, path],
-                    )
-                    .map_err(error)?;
-                Ok(())
+            .run_read(move |connection| {
+                let mut grants = Vec::new();
+                if let Some(root) = root {
+                    let mut query = connection
+                        .prepare("SELECT workspace_root, path, kind, mode FROM workspace_grants WHERE workspace_root=?1 ORDER BY workspace_root, path, kind")
+                        .map_err(error)?;
+                    let rows = query
+                        .query_map([root], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                            ))
+                        })
+                        .map_err(error)?;
+                    for row in rows {
+                        let (workspace_root, path, kind, mode) = row.map_err(error)?;
+                        grants.push(WorkspaceGrant {
+                            workspace_root: PathBuf::from(workspace_root),
+                            path: PathBuf::from(path),
+                            kind: if kind == "file" { GrantKind::File } else { GrantKind::Dir },
+                            mode: if mode == "write" { GrantMode::Write } else { GrantMode::Read },
+                        });
+                    }
+                } else {
+                    let mut query = connection
+                        .prepare("SELECT workspace_root, path, kind, mode FROM workspace_grants ORDER BY workspace_root, path, kind")
+                        .map_err(error)?;
+                    let rows = query
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                            ))
+                        })
+                        .map_err(error)?;
+                    for row in rows {
+                        let (workspace_root, path, kind, mode) = row.map_err(error)?;
+                        grants.push(WorkspaceGrant {
+                            workspace_root: PathBuf::from(workspace_root),
+                            path: PathBuf::from(path),
+                            kind: if kind == "file" { GrantKind::File } else { GrantKind::Dir },
+                            mode: if mode == "write" { GrantMode::Write } else { GrantMode::Read },
+                        });
+                    }
+                }
+                Ok(grants)
             })
             .await
+    }
+    pub async fn effective_grants(
+        &self,
+        session_id: &str,
+        workspace_root: PathBuf,
+    ) -> Result<Vec<SessionGrant>> {
+        let session = self.grants(session_id).await?;
+        let workspace = self.workspace_grants(Some(workspace_root)).await?;
+        let mut merged: BTreeMap<(PathBuf, GrantKind), SessionGrant> = BTreeMap::new();
+        for grant in session
+            .into_iter()
+            .chain(workspace.into_iter().map(|grant| grant.as_session_grant()))
+        {
+            merged
+                .entry((grant.path.clone(), grant.kind))
+                .and_modify(|existing| {
+                    if grant.mode == GrantMode::Write {
+                        existing.mode = GrantMode::Write;
+                    }
+                })
+                .or_insert(grant);
+        }
+        Ok(merged.into_values().collect())
     }
     #[rutis::service(skip)]
     pub async fn set_session_tool_mode(
@@ -1620,7 +1792,7 @@ impl SessionStore {
         };
         sqlite.run_read(move |connection| {
                 let mut query = connection
-                    .prepare("SELECT path, kind, mode FROM session_grants WHERE session_id=?1 ORDER BY path")
+                    .prepare("SELECT path, kind, mode FROM session_grants WHERE session_id=?1 ORDER BY path, kind")
                     .map_err(error)?;
                 let rows = query
                     .query_map([id], |row| {
@@ -1956,6 +2128,135 @@ impl SessionStore {
                     launch.reserved_at_ms,
                     sql_sequence(dim_agent_runtime::core::unix_millis())?,
                 )?;
+            }
+            Ok(false)
+        })
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the imported Session fields commit in one atomic transaction"
+    )]
+    pub(crate) async fn import_session(
+        &self,
+        session_id: &str,
+        config: &SessionConfig,
+        agent_id: &str,
+        protocol_version: u32,
+        origin: SessionOrigin,
+        title: Option<String>,
+        records: Vec<StoredEvent>,
+        launch: Option<LaunchKeyInput>,
+    ) -> Result<()> {
+        dim_agent_runtime::check_session_id(session_id)?;
+        dim_agent_runtime::check_new_session_id(session_id)?;
+        let session = session_id.to_owned();
+        let config = config.clone();
+        let agent = agent_id.to_owned();
+        let ownership = self.ownership.lock().await;
+        self.reject_deletion(Path::new(&config.cwd), &ownership)
+            .await?;
+        if !tokio::fs::metadata(&config.cwd)
+            .await
+            .map(|metadata| metadata.is_dir())
+            .unwrap_or(false)
+        {
+            return Err(AgentError::InvalidInput(format!(
+                "the Session workspace {} no longer exists",
+                config.cwd
+            )));
+        }
+        let sqlite = match &self.backend {
+            SessionBackend::Postgres(t) => {
+                return t
+                    .db
+                    .import_session(
+                        &session,
+                        &config,
+                        &agent,
+                        protocol_version,
+                        origin,
+                        title.as_deref(),
+                        &records,
+                        launch.as_ref(),
+                    )
+                    .await;
+            }
+            SessionBackend::Sqlite(t) => &t.db,
+        };
+        let prepared = prepare_import_events(&records)?;
+        let batch = TimelineBatch {
+            key: TimelineKey {
+                session_id: session.clone(),
+                branch_id: ROOT_BRANCH_ID.into(),
+            },
+            events: records,
+            #[cfg(test)]
+            fault: None,
+        };
+        write_with_output_root(sqlite, move |connection, output_root| {
+            if create_session(connection, output_root, &session, &config, None, origin)? {
+                return Ok(true);
+            }
+            connection
+                .execute(
+                    "INSERT INTO session_owners VALUES (?1, ?2, ?3)",
+                    params![session, agent, protocol_version],
+                )
+                .map_err(error)?;
+            if !batch.events.is_empty() {
+                for row in &prepared.content {
+                    codec::insert_content(
+                        connection,
+                        &session,
+                        &row.hash,
+                        row.kind,
+                        &row.body,
+                        true,
+                    )?;
+                }
+                let mut outputs = BTreeMap::new();
+                let mut non_output_branches = BTreeSet::new();
+                write_batch(
+                    connection,
+                    &batch,
+                    &prepared.lists,
+                    ROOT_BRANCH_ID,
+                    &mut outputs,
+                    &mut non_output_branches,
+                )?;
+                for (branch, output) in &mut outputs {
+                    flush_output(connection, &session, branch, output)?;
+                }
+            }
+            super::catalog::refresh(connection, &session, ROOT_BRANCH_ID)?;
+            super::text::initialize_session_text_index(connection, &session)?;
+            if let Some(title) = &title {
+                connection
+                    .execute(
+                        "INSERT INTO session_metadata (session_id, revision, title, title_source) VALUES (?1, 1, ?2, 'manual')",
+                        params![session, title],
+                    )
+                    .map_err(error)?;
+            }
+            if let Some(launch) = &launch {
+                record_launch_key(
+                    connection,
+                    &launch.launch_id,
+                    &launch.fingerprint,
+                    &session,
+                    &launch.policy,
+                    launch.worktree.as_deref(),
+                    launch.reserved_at_ms,
+                    sql_sequence(dim_agent_runtime::core::unix_millis())?,
+                )?;
+                connection
+                    .execute(
+                        "UPDATE session_launch_keys SET published = 1 WHERE launch_id = ?1 AND session_id = ?2",
+                        params![launch.launch_id, session],
+                    )
+                    .map_err(error)?;
             }
             Ok(false)
         })
@@ -3189,6 +3490,97 @@ pub(super) fn insert_timeline_event_row(
         ])
         .map_err(error)?;
     Ok(())
+}
+
+struct PreparedImport {
+    lists: Vec<Vec<Option<ListReferences>>>,
+    content: Vec<ContentRow>,
+}
+
+fn prepare_import_events(records: &[StoredEvent]) -> Result<PreparedImport> {
+    let mut lists = Vec::with_capacity(records.len());
+    let mut content = Vec::new();
+    let mut fresh: HashMap<String, Option<String>> = HashMap::new();
+    let mut previous: Option<Previous> = None;
+    for record in records {
+        let Some(request) = codec::request(&record.event.kind) else {
+            lists.push(Vec::new());
+            continue;
+        };
+        let keep = previous
+            .as_ref()
+            .map_or(0, |prev| codec::prefix(prev, request));
+        let parent = match &previous {
+            Some(prev) if keep > 0 => {
+                let mut address = prev
+                    .refs
+                    .list
+                    .clone()
+                    .ok_or_else(|| error("request list length mismatch"))?;
+                let mut steps = prev.refs.length - keep;
+                while steps > 0 {
+                    address = fresh
+                        .get(&address)
+                        .and_then(|parent| parent.clone())
+                        .ok_or_else(|| error("request list length mismatch"))?;
+                    steps -= 1;
+                }
+                Some(address)
+            }
+            _ => None,
+        };
+        let refs = codec::encode_list_sqlite(
+            request,
+            keep,
+            parent,
+            previous.as_ref(),
+            &mut content,
+            &mut fresh,
+        )?;
+        let current = Previous {
+            sequence: record.event.sequence,
+            values: Values::Written(request.clone()),
+            refs: refs.clone(),
+        };
+        let mut record_lists = vec![Some(refs)];
+        for draft in codec::drafts(&record.trace) {
+            let list = codec::request(&draft.kind)
+                .map(|draft_req| {
+                    let keep = codec::prefix(&current, draft_req);
+                    let parent = if keep > 0 {
+                        let mut address = current
+                            .refs
+                            .list
+                            .clone()
+                            .ok_or_else(|| error("request list length mismatch"))?;
+                        let mut steps = current.refs.length - keep;
+                        while steps > 0 {
+                            address = fresh
+                                .get(&address)
+                                .and_then(|parent| parent.clone())
+                                .ok_or_else(|| error("request list length mismatch"))?;
+                            steps -= 1;
+                        }
+                        Some(address)
+                    } else {
+                        None
+                    };
+                    codec::encode_list_sqlite(
+                        draft_req,
+                        keep,
+                        parent,
+                        Some(&current),
+                        &mut content,
+                        &mut fresh,
+                    )
+                })
+                .transpose()?;
+            record_lists.push(list);
+        }
+        lists.push(record_lists);
+        previous = Some(current);
+    }
+    Ok(PreparedImport { lists, content })
 }
 
 pub fn insert_imported_event(

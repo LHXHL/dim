@@ -53,16 +53,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Work {
+    root: PathBuf,
     home: PathBuf,
+    ws: PathBuf,
     repo: PathBuf,
 }
 impl Work {
     fn new() -> Self {
-        let home = PathBuf::from("/tmp").join(format!("dim-wt-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(home.join("repo/packages/a")).unwrap();
-        std::fs::create_dir_all(home.join("repo/packages/b")).unwrap();
-        let home = home.canonicalize().unwrap();
-        let repo = home.join("repo");
+        let root = PathBuf::from("/tmp").join(format!("dim-wt-{}", uuid::Uuid::new_v4()));
+        let home = root.join("dimhome");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(ws.join("repo/packages/a")).unwrap();
+        std::fs::create_dir_all(ws.join("repo/packages/b")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let home = root.join("dimhome");
+        let ws = root.join("ws");
+        let repo = ws.join("repo");
         git(&repo, &["init", "-q"]);
         std::fs::write(repo.join("packages/a/seed.txt"), "seed").unwrap();
         std::fs::write(repo.join("packages/b/seed.txt"), "seed").unwrap();
@@ -79,10 +86,15 @@ impl Work {
                 "initial",
             ],
         );
-        Self { home, repo }
+        Self {
+            root,
+            home,
+            ws,
+            repo,
+        }
     }
     fn tree(&self, name: &str) -> PathBuf {
-        let path = self.home.join(name);
+        let path = self.ws.join(name);
         git(
             &self.repo,
             &[
@@ -99,7 +111,7 @@ impl Work {
 }
 impl Drop for Work {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.home);
+        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 async fn record_session_under_worktree(
@@ -303,8 +315,29 @@ fn succeeded(result: ToolResult) {
 async fn ordinary_exec_worktrees_admit_files_and_share_current_branch_policy() {
     let work = Work::new();
     let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let current = client
+        .rpc(
+            "settings.read",
+            json!({"source":"execution","scope":"user"}),
+        )
+        .await;
+    assert_ok(&current);
+    assert_ok(
+        &client
+            .rpc(
+                "settings.update",
+                json!({
+                    "source": "execution",
+                    "scope": "user",
+                    "expectedRevision": current["result"]["revision"],
+                    "document": {"sandbox": false, "network": false}
+                }),
+            )
+            .await,
+    );
     let session = session(&server, &work.repo).await;
-    let tree = work.home.join("linked");
+    let tree = work.ws.join("linked");
     succeeded(
         run(
             &session,
@@ -465,9 +498,9 @@ async fn worktree_subtrees_symlinks_replacements_and_unrelated_repositories_keep
         verdict(&session, &tree.join("packages/a/restored.txt"), true).await,
         Decision::Allow
     );
-    let clone = work.home.join("clone");
+    let clone = work.ws.join("clone");
     git(
-        &work.home,
+        &work.ws,
         &[
             "clone",
             "-q",
@@ -479,7 +512,7 @@ async fn worktree_subtrees_symlinks_replacements_and_unrelated_repositories_keep
         verdict(&session, &clone.join("packages/a/file.txt"), true).await,
         Decision::Ask { .. }
     ));
-    let spoof = work.home.join("spoof");
+    let spoof = work.ws.join("spoof");
     std::fs::create_dir_all(&spoof).unwrap();
     std::fs::write(
         spoof.join(".git"),
@@ -490,14 +523,14 @@ async fn worktree_subtrees_symlinks_replacements_and_unrelated_repositories_keep
         verdict(&session, &spoof.join("packages/a/file.txt"), true).await,
         Decision::Ask { .. }
     ));
-    let alias = work.home.join("gitfile-alias");
+    let alias = work.ws.join("gitfile-alias");
     std::fs::create_dir_all(&alias).unwrap();
     std::os::unix::fs::symlink(tree.join(".git"), alias.join(".git")).unwrap();
     assert!(matches!(
         verdict(&session, &alias.join("packages/a/file.txt"), true).await,
         Decision::Ask { .. }
     ));
-    let later = work.home.join("later");
+    let later = work.ws.join("later");
     std::fs::create_dir_all(&later).unwrap();
     assert!(matches!(
         verdict(&session, &later.join("packages/a/file.txt"), true).await,
@@ -519,7 +552,7 @@ async fn worktree_subtrees_symlinks_replacements_and_unrelated_repositories_keep
         verdict(&session, &later.join("packages/a/file.txt"), true).await,
         Decision::Allow
     );
-    std::fs::rename(&tree, work.home.join("moved")).unwrap();
+    std::fs::rename(&tree, work.ws.join("moved")).unwrap();
     std::fs::create_dir_all(&tree).unwrap();
     git(&tree, &["init", "-q"]);
     assert!(matches!(
@@ -1753,11 +1786,13 @@ async fn dropping_the_caller_keeps_the_removal_until_the_deletion_finishes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss() {
     const CHILD_HOME: &str = "DIM_TEST_EXEC_RECOVERY_HOME";
-    if let Some(home) = std::env::var_os(CHILD_HOME) {
-        let home = PathBuf::from(home);
+    if let Some(root) = std::env::var_os(CHILD_HOME) {
+        let root = PathBuf::from(root);
         let work = Work {
-            repo: home.join("repo"),
-            home,
+            home: root.join("dimhome"),
+            ws: root.join("ws"),
+            repo: root.join("ws/repo"),
+            root,
         };
         let server = host(&work).await;
         let session = session(&server, &work.repo).await;
@@ -1807,7 +1842,7 @@ async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss(
             "worktrees::committed_shell_completion_recovers_after_notice_failure_and_host_loss",
             "--nocapture",
         ])
-        .env(CHILD_HOME, &work.home)
+        .env(CHILD_HOME, &work.root)
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .kill_on_drop(true)
@@ -3464,7 +3499,9 @@ async fn a_separate_git_directory_worktree_reports_the_real_source_workspace() {
     assert_eq!(git_dir.file_name().and_then(OsStr::to_str), Some(".git"));
     assert_ne!(git_dir.parent(), Some(repo.as_path()));
     let work = Work {
+        root: home.clone(),
         home: home.clone(),
+        ws: home.clone(),
         repo: repo.clone(),
     };
     let server = host(&work).await;

@@ -1,5 +1,8 @@
 use dim_agent_capabilities::methods::{RpcError, params};
 use dim_agent_runtime::{ModelId, PermissionPolicy};
+pub use dim_agent_types::portable::{
+    MAX_PORTABLE_ARCHIVE_BYTES, PORTABLE_ARCHIVE_VERSION, PortableSessionArchive,
+};
 pub use dim_agent_types::{ClearPreference, ModelPreferenceUpdate, PreferenceUpdate};
 use dim_agent_types::{InputMode, JS_MAX_SAFE_INTEGER, JsonObject, UserInput, v1};
 use serde::{Deserialize, Serialize};
@@ -119,6 +122,8 @@ pub enum Call {
     Delete(Delete),
     Fork(Fork),
     ForkPoint(ForkPoint),
+    Export(SessionExport),
+    Import(Box<SessionImport>),
     ApprovalRespond(ApprovalRespond),
     BranchCreate(BranchCreate),
     BranchEnd(BranchEnd),
@@ -128,6 +133,9 @@ pub enum Call {
     AgentCreate(AgentCreate),
     AgentList,
     AgentClose(AgentClose),
+    AgentDriverProbe(AgentDriverProbe),
+    AgentDriverConfigList(AgentDriverConfigList),
+    AgentDriverConfigPatch(AgentDriverConfigPatch),
     HostConfigGet(SessionId),
     HostConfigUpdate(UpdateHostConfig),
     PermissionGet(BranchRequest),
@@ -191,6 +199,14 @@ impl Call {
                 | Self::UiShutdown(_)
                 | Self::UiReplace(_)
         )
+    }
+    pub(crate) fn driver_management_method(&self) -> Option<&'static str> {
+        match self {
+            Self::AgentDriverProbe(_) => Some("agent.driver.probe"),
+            Self::AgentDriverConfigList(_) => Some("agent.driver.config.list"),
+            Self::AgentDriverConfigPatch(_) => Some("agent.driver.config.patch"),
+            _ => None,
+        }
     }
 }
 
@@ -268,6 +284,9 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "skills.installations",
     "permission.rules",
     "permission.set_rules",
+    "workspace.grants.list",
+    "workspace.grants.add",
+    "workspace.grants.remove",
     "collaboration.model_policy",
     "collaboration.set_model_policy",
     "modality.capabilities",
@@ -557,12 +576,20 @@ pub struct Shutdown {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub drain_timeout_ms: Option<u64>,
 }
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelSelection {
-    #[serde(default, deserialize_with = "optional_non_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
     pub provider: Option<String>,
-    #[serde(default, deserialize_with = "optional_non_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
     pub model_id: Option<String>,
 }
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -662,6 +689,30 @@ pub struct AgentCreate {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentClose {
     pub agent_id: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDriverProbe {
+    pub agent_id: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDriverConfigList {
+    pub agent_id: String,
+    pub domain: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cwd: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDriverConfigPatch {
+    pub agent_id: String,
+    pub domain: String,
+    pub scope: dim_agent_capabilities::external_agent::ConfigScope,
+    pub entry_id: String,
+    pub patch: Value,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub expected_revision: Option<String>,
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -878,6 +929,101 @@ pub enum ForkAnchor {
     Assistant { id: String },
     Result { id: String },
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionExport {
+    pub session_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub branch_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_cursor"
+    )]
+    pub through_seq: Option<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionImport {
+    pub cwd: String,
+    pub archive: PortableSessionArchive,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub model: Option<ModelSelection>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub system_prompt: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub tools: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub permission_policy: Option<PermissionPolicy>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub agent_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub interactive: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub origin: Option<SessionOrigin>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub language: Option<dim_agent_runtime::ReplyLanguage>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub tool_mode: Option<dim_agent_runtime::ToolMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub title: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub import_key: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub launch_key: Option<String>,
+}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attach {
@@ -998,14 +1144,31 @@ pub struct Idle {
     pub branch_id: Option<String>,
 }
 pub use dim_agent_types::ApprovalDecision;
-#[derive(Debug, Deserialize)]
+pub use dim_agent_types::grant::GrantScope as ApprovalGrantScope;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalRespond {
     pub session_id: String,
-    #[serde(default, deserialize_with = "optional_non_null")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
     pub branch_id: Option<String>,
     pub request_id: String,
     pub decision: ApprovalDecision,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub grant_scope: Option<ApprovalGrantScope>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_non_null"
+    )]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1048,7 +1211,7 @@ pub struct BranchCreate {
     pub title: Option<String>,
 }
 
-const BUILTIN_METHODS: [&str; 49] = [
+const BUILTIN_METHODS: [&str; 54] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1088,6 +1251,8 @@ const BUILTIN_METHODS: [&str; 49] = [
     "session.delete",
     "session.fork",
     "session.fork.resolve",
+    "session.export",
+    "session.import",
     "approval.respond",
     "session.branch_create",
     "session.branch_end",
@@ -1097,6 +1262,9 @@ const BUILTIN_METHODS: [&str; 49] = [
     "agent.create",
     "agent.list",
     "agent.close",
+    "agent.driver.probe",
+    "agent.driver.config.list",
+    "agent.driver.config.patch",
     "session.methods",
 ];
 
@@ -1230,6 +1398,8 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.delete" => Call::Delete(params(raw_params)?),
             "session.fork" => Call::Fork(params(raw_params)?),
             "session.fork.resolve" => Call::ForkPoint(params(raw_params)?),
+            "session.export" => Call::Export(params(raw_params)?),
+            "session.import" => Call::Import(Box::new(params(raw_params)?)),
             "approval.respond" => Call::ApprovalRespond(params(raw_params)?),
             "session.branch_create" => Call::BranchCreate(params(raw_params)?),
             "session.branch_end" => Call::BranchEnd(params(raw_params)?),
@@ -1242,6 +1412,9 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                 Call::AgentList
             }
             "agent.close" => Call::AgentClose(params(raw_params)?),
+            "agent.driver.probe" => Call::AgentDriverProbe(params(raw_params)?),
+            "agent.driver.config.list" => Call::AgentDriverConfigList(params(raw_params)?),
+            "agent.driver.config.patch" => Call::AgentDriverConfigPatch(params(raw_params)?),
             "session.host_config.get" => Call::HostConfigGet(params(raw_params)?),
             "session.host_config.update" => Call::HostConfigUpdate(params(raw_params)?),
             "session.permission.get" => Call::PermissionGet(params(raw_params)?),
@@ -1484,6 +1657,21 @@ pub struct ForkResult {
 pub struct ForkPointResult {
     pub at: u64,
 }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionExportResult {
+    pub archive: PortableSessionArchive,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionImportResult {
+    pub session_id: String,
+    pub model: ModelId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_preferences: Option<dim_agent_types::ModelPreferences>,
+    pub imported_events: u64,
+    pub sequence: u64,
+}
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeleteResult {
@@ -1693,6 +1881,8 @@ pub struct AgentInfo {
     pub name: String,
     pub description: String,
     pub sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
 }
 #[derive(Debug, Serialize)]
 pub struct SubmitResult {
@@ -1724,6 +1914,8 @@ pub enum Reply {
     AccountExpiration(AccountExpiration),
     Fork(ForkResult),
     ForkPoint(ForkPointResult),
+    Export(SessionExportResult),
+    Import(SessionImportResult),
     Deleted(DeleteResult),
     Attach(AttachResult),
     Summaries(Vec<SessionSummary>),
@@ -1745,6 +1937,9 @@ pub enum Reply {
     Barrier(crate::tree_protocol::BarrierResult),
     AgentCreated(AgentCreated),
     Agents(Vec<AgentInfo>),
+    AgentDriverProbe(dim_agent_capabilities::external_agent::ProbeReply),
+    AgentDriverConfigList(dim_agent_capabilities::external_agent::ConfigListReply),
+    AgentDriverConfigPatch(dim_agent_capabilities::external_agent::ConfigPatchReply),
     HostConfig(HostConfigResult),
     Permission(PermissionResult),
     ExecEnded(dim_agent_types::ExecEndedData),
@@ -1994,4 +2189,90 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_respond_decodes_with_and_without_reason() {
+        let without = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "approval.respond",
+            "params": {
+                "sessionId": "s1",
+                "requestId": "req-1",
+                "decision": "deny"
+            }
+        });
+        let Request {
+            call: Call::ApprovalRespond(parsed),
+            ..
+        } = decode(&serde_json::to_vec(&without).unwrap()).unwrap()
+        else {
+            panic!("expected ApprovalRespond");
+        };
+        assert_eq!(parsed.branch_id, None);
+        assert_eq!(parsed.decision, ApprovalDecision::Deny);
+        assert_eq!(parsed.reason, None);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), without["params"]);
+
+        let with = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "approval.respond",
+            "params": {
+                "sessionId": "s1",
+                "branchId": "main",
+                "requestId": "req-2",
+                "decision": "deny",
+                "reason": "do not edit migration files"
+            }
+        });
+        let Request {
+            call: Call::ApprovalRespond(parsed),
+            ..
+        } = decode(&serde_json::to_vec(&with).unwrap()).unwrap()
+        else {
+            panic!("expected ApprovalRespond");
+        };
+        assert_eq!(parsed.branch_id.as_deref(), Some("main"));
+        assert_eq!(
+            parsed.reason.as_deref(),
+            Some("do not edit migration files")
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), with["params"]);
+
+        for invalid in [
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "approval.respond",
+                "params": {
+                    "sessionId": "s1",
+                    "requestId": "req-3",
+                    "decision": "deny",
+                    "reason": null
+                }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "approval.respond",
+                "params": {
+                    "sessionId": "s1",
+                    "requestId": "req-4",
+                    "decision": "deny",
+                    "extra": true
+                }
+            }),
+        ] {
+            assert!(
+                decode(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+                "accepted {invalid}"
+            );
+        }
+    }
 }

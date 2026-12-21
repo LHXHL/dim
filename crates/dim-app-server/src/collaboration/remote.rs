@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
     MountTarget, parse_env_service_name, provide_targeted_marked_service,
 };
 use dim_agent_capabilities::narrative::{self, Person};
-use dim_agent_capabilities::provider_service::ResolveRequest;
+use dim_agent_capabilities::provider_service::{
+    ProviderService, ResolveRequest, RetainStartupRequest,
+};
 use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{AgentError, CollaborationRole, Names};
 use dim_agent_types::{CollaborationMessageMode, InputMode, InputWithdrawData, ToolContent};
@@ -17,7 +19,7 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberView, K
 use rutis_bridge::session::{HostDispatch, call_service, host_key};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::{AgentIndex, Sessions};
+use crate::agents::{AgentIndex, SessionUse, Sessions};
 use crate::protocol::{PROTOCOL_VERSION, SessionOrigin};
 
 use super::members::{
@@ -25,30 +27,70 @@ use super::members::{
     MemberParticipant, MemberReply, MemberStatus, SERVICE_COLLABORATION_MEMBER,
 };
 use super::{
-    InputFate, format_agent_message, input_fate, line_call, line_input, line_read, line_status,
-    outcome, stop_member_turn,
+    CollaborationDirectory, InputFate, format_agent_message, input_fate, line_call, line_input,
+    line_read, line_status, outcome, stop_member_turn,
 };
-
-struct PeerBinding {
-    agent_id: String,
-    session_id: String,
-}
 
 pub struct PeerMemberService {
     index: Arc<AgentIndex>,
     sessions: Arc<Sessions>,
-    bindings: Mutex<BTreeMap<(String, String), PeerBinding>>,
+    directory: Arc<CollaborationDirectory>,
     closing: CancellationToken,
 }
 
 impl PeerMemberService {
-    fn new(index: Arc<AgentIndex>, sessions: Arc<Sessions>, closing: CancellationToken) -> Self {
+    fn new(
+        index: Arc<AgentIndex>,
+        sessions: Arc<Sessions>,
+        directory: Arc<CollaborationDirectory>,
+        closing: CancellationToken,
+    ) -> Self {
         Self {
             index,
             sessions,
-            bindings: Mutex::default(),
+            directory,
             closing,
         }
+    }
+
+    async fn acquire_member(
+        &self,
+        leader_session_id: &str,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<SessionUse, MemberError> {
+        let Some(bound_agent_id) = self
+            .directory
+            .peer_member_agent(leader_session_id, session_id)
+        else {
+            return Err(MemberError::MemberNotFound {
+                message: format!("remote session {session_id} is not a member of this leader"),
+            });
+        };
+        if bound_agent_id != agent_id {
+            return Err(MemberError::MemberNotFound {
+                message: format!("remote session {session_id} does not belong to agent {agent_id}"),
+            });
+        }
+        let usage =
+            self.index
+                .acquire(session_id)
+                .await
+                .map_err(|_| MemberError::MemberClosed {
+                    message: format!("remote session {session_id} is closed"),
+                })?;
+        if usage.host.agent_id != agent_id {
+            return Err(MemberError::MemberNotFound {
+                message: format!("remote session {session_id} does not belong to agent {agent_id}"),
+            });
+        }
+        let config = usage.session.config();
+        if config.collaboration_role != CollaborationRole::Member || config.interactive {
+            return Err(MemberError::MemberNotFound {
+                message: format!("remote session {session_id} is not a collaboration member"),
+            });
+        }
+        Ok(usage)
     }
 
     async fn handle_catalog(&self) -> Result<MemberReply, MemberError> {
@@ -68,14 +110,7 @@ impl PeerMemberService {
     }
 
     async fn handle_members(&self, leader_session_id: &str) -> Result<MemberReply, MemberError> {
-        let entries: Vec<(String, String)> = self
-            .bindings
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((leader, _), _)| leader == leader_session_id)
-            .map(|(_, binding)| (binding.agent_id.clone(), binding.session_id.clone()))
-            .collect();
+        let entries = self.directory.peer_members_for_leader(leader_session_id);
         let mut members = Vec::with_capacity(entries.len());
         for (agent_id, session_id) in entries {
             let (name, status) = match self.index.session(&session_id) {
@@ -132,22 +167,11 @@ impl PeerMemberService {
         sender_name: String,
         prompt: String,
     ) -> Result<MemberReply, MemberError> {
-        let (usage, resolved_agent_id) = match existing_session_id {
+        let (usage, resolved_agent_id, created_new) = match existing_session_id {
             Some(sid) => {
-                let usage =
-                    self.index
-                        .acquire(&sid)
-                        .await
-                        .map_err(|_| MemberError::MemberClosed {
-                            message: format!("remote session {sid} is closed"),
-                        })?;
-                if usage.host.agent_id != agent_id {
-                    return Err(MemberError::MemberNotFound {
-                        message: format!(
-                            "remote session {sid} does not belong to agent {agent_id}"
-                        ),
-                    });
-                }
+                let usage = self
+                    .acquire_member(&leader_session_id, &agent_id, &sid)
+                    .await?;
                 let line = crate::session_tree::default_line(&usage.session).map_err(|_| {
                     MemberError::MemberClosed {
                         message: format!("remote session {sid} has no active branch"),
@@ -161,15 +185,8 @@ impl PeerMemberService {
                         message: "remote member is already running a task".into(),
                     });
                 }
-                self.bindings.lock().unwrap().insert(
-                    (leader_session_id.clone(), sid.clone()),
-                    PeerBinding {
-                        agent_id: usage.host.agent_id.clone(),
-                        session_id: sid,
-                    },
-                );
                 let resolved = usage.host.agent_id.clone();
-                (usage, resolved)
+                (usage, resolved, false)
             }
             None => {
                 let host = self
@@ -221,28 +238,45 @@ impl PeerMemberService {
                         message: error.to_string(),
                     })?;
                 let sid = session.id().to_owned();
-                let usage =
-                    self.index
-                        .acquire(&sid)
-                        .await
-                        .map_err(|_| MemberError::MemberClosed {
+                if session
+                    .config()
+                    .model
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref())
+                    .is_some_and(|startup| startup.connection.is_some())
+                {
+                    let retained = match host.ctx.get::<ProviderService>() {
+                        Some(provider) => provider
+                            .retain_startup(RetainStartupRequest {
+                                session_id: sid.clone(),
+                                generation: session.instance().ok().map(|id| id.to_string()),
+                                model: session.config().model.clone(),
+                            })
+                            .await
+                            .map_err(|error| error.to_string()),
+                        None => Err("startup connection provider is unavailable".to_owned()),
+                    };
+                    if let Err(message) = retained {
+                        drop(session);
+                        let _ = self.index.delete(&sid).await;
+                        return Err(MemberError::Failed { message });
+                    }
+                }
+                drop(session);
+                let usage = match self.index.acquire(&sid).await {
+                    Ok(usage) => usage,
+                    Err(_) => {
+                        let _ = self.index.delete(&sid).await;
+                        return Err(MemberError::MemberClosed {
                             message: format!("remote session {sid} closed during startup"),
-                        })?;
-                self.bindings.lock().unwrap().insert(
-                    (leader_session_id.clone(), sid),
-                    PeerBinding {
-                        agent_id: host.agent_id.clone(),
-                        session_id: usage.session.id().to_owned(),
-                    },
-                );
-                (usage, host.agent_id.clone())
+                        });
+                    }
+                };
+                (usage, host.agent_id.clone(), true)
             }
         };
-        let line = crate::session_tree::default_line(&usage.session).map_err(|_| {
-            MemberError::MemberClosed {
-                message: "remote session branch is unavailable".into(),
-            }
-        })?;
+        let sid = usage.session.id().to_owned();
         let mut input = format_agent_message(
             &sender_agent_id,
             &leader_session_id,
@@ -252,30 +286,50 @@ impl PeerMemberService {
             InputMode::Queue,
         );
         input.submission_id = Some(request_id);
-        let written = line_input(self.sessions.as_ref(), &usage.session, &line, input)
-            .await
-            .map_err(|error| MemberError::Failed {
-                message: error.to_string(),
-            })?;
+        let written = match crate::session_tree::default_line(&usage.session) {
+            Ok(line) => line_input(self.sessions.as_ref(), &usage.session, &line, input)
+                .await
+                .map_err(|error| MemberError::Failed {
+                    message: error.to_string(),
+                }),
+            Err(_) => Err(MemberError::MemberClosed {
+                message: "remote session branch is unavailable".into(),
+            }),
+        };
+        let written = match written {
+            Ok(written) => written,
+            Err(error) => {
+                drop(usage);
+                if created_new {
+                    let _ = self.index.delete(&sid).await;
+                }
+                return Err(error);
+            }
+        };
+        if created_new {
+            self.directory.record_peer_member(
+                leader_session_id,
+                sid.clone(),
+                resolved_agent_id.clone(),
+            );
+        }
         Ok(MemberReply::Started {
             agent_id: resolved_agent_id,
-            session_id: usage.session.id().to_owned(),
+            session_id: sid,
             input_id: written.id.clone(),
         })
     }
 
     async fn handle_wait(
         &self,
+        leader_session_id: String,
+        agent_id: String,
         session_id: String,
         input_id: String,
     ) -> Result<MemberReply, MemberError> {
-        let usage =
-            self.index
-                .acquire(&session_id)
-                .await
-                .map_err(|_| MemberError::MemberClosed {
-                    message: format!("remote session {session_id} is closed"),
-                })?;
+        let usage = self
+            .acquire_member(&leader_session_id, &agent_id, &session_id)
+            .await?;
         let line = crate::session_tree::default_line(&usage.session).map_err(|_| {
             MemberError::MemberClosed {
                 message: format!("remote session {session_id} branch is closed"),
@@ -336,29 +390,36 @@ impl PeerMemberService {
 
     async fn handle_cancel(
         &self,
+        leader_session_id: String,
+        agent_id: String,
         session_id: String,
         input_id: Option<String>,
         reason: String,
     ) -> Result<MemberReply, MemberError> {
-        let Ok(usage) = self.index.acquire(&session_id).await else {
-            return Ok(MemberReply::Ack);
-        };
-        let Ok(line) = crate::session_tree::default_line(&usage.session) else {
-            return Ok(MemberReply::Ack);
-        };
+        let usage = self
+            .acquire_member(&leader_session_id, &agent_id, &session_id)
+            .await?;
+        let line = crate::session_tree::default_line(&usage.session).map_err(|_| {
+            MemberError::MemberClosed {
+                message: format!("remote session {session_id} branch is closed"),
+            }
+        })?;
         if let Some(input_id) = input_id {
             let mut after = 0;
             let mut open = None;
-            if let Ok(fate) = input_fate(
-                self.sessions.as_ref(),
-                &usage.session,
-                &line,
-                &input_id,
-                &mut after,
-                &mut open,
-            )
-            .await
-            {
+            for attempt in 0..2 {
+                let Ok(fate) = input_fate(
+                    self.sessions.as_ref(),
+                    &usage.session,
+                    &line,
+                    &input_id,
+                    &mut after,
+                    &mut open,
+                )
+                .await
+                else {
+                    break;
+                };
                 match fate {
                     InputFate::Consumed(Some(turn)) => {
                         let _ = stop_member_turn(
@@ -372,22 +433,27 @@ impl PeerMemberService {
                         return Ok(MemberReply::Ack);
                     }
                     InputFate::Consumed(None) | InputFate::Deleted => return Ok(MemberReply::Ack),
-                    InputFate::Pending => {
+                    InputFate::Pending if attempt == 0 => {
                         if let Ok(owner) = usage.session.line(&line)
                             && let Ok(queue) =
                                 owner.service::<dim_agent_capabilities::input_queue::InputQueue>()
-                            && queue
+                            && let Ok(withdrawn) = queue
                                 .withdraw(InputWithdrawData {
-                                    input_id,
+                                    input_id: input_id.clone(),
                                     reason: Some(reason.clone()),
                                     steer: None,
                                 })
                                 .await
-                                .is_ok()
+                            && matches!(
+                                withdrawn.withdrawal,
+                                dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. }
+                            )
                         {
                             return Ok(MemberReply::Ack);
                         }
+                        tokio::task::yield_now().await;
                     }
+                    InputFate::Pending => break,
                 }
             }
         }
@@ -418,18 +484,9 @@ impl PeerMemberService {
         content: String,
         mode: CollaborationMessageMode,
     ) -> Result<MemberReply, MemberError> {
-        let usage =
-            self.index
-                .acquire(&session_id)
-                .await
-                .map_err(|_| MemberError::MemberClosed {
-                    message: format!("remote session {session_id} is closed"),
-                })?;
-        if usage.host.agent_id != agent_id {
-            return Err(MemberError::MemberNotFound {
-                message: format!("remote session {session_id} does not belong to agent {agent_id}"),
-            });
-        }
+        let usage = self
+            .acquire_member(&leader_session_id, &agent_id, &session_id)
+            .await?;
         let line = crate::session_tree::default_line(&usage.session).map_err(|_| {
             MemberError::MemberClosed {
                 message: format!("remote session {session_id} branch is closed"),
@@ -459,22 +516,14 @@ impl PeerMemberService {
 
     async fn handle_read(
         &self,
+        leader_session_id: String,
         agent_id: String,
         session_id: String,
         query: super::members::MemberReadQuery,
     ) -> Result<MemberReply, MemberError> {
-        let usage =
-            self.index
-                .acquire(&session_id)
-                .await
-                .map_err(|_| MemberError::MemberClosed {
-                    message: format!("remote session {session_id} is closed"),
-                })?;
-        if usage.host.agent_id != agent_id {
-            return Err(MemberError::MemberNotFound {
-                message: format!("remote session {session_id} does not belong to agent {agent_id}"),
-            });
-        }
+        let usage = self
+            .acquire_member(&leader_session_id, &agent_id, &session_id)
+            .await?;
         let parsed = query
             .to_narrative_query()
             .map_err(|message| MemberError::InvalidInput { message })?;
@@ -518,30 +567,29 @@ impl PeerMemberService {
         agent_id: String,
         session_id: String,
     ) -> Result<MemberReply, MemberError> {
-        if let Ok(usage) = self.index.acquire(&session_id).await {
-            if usage.host.agent_id != agent_id {
-                return Err(MemberError::MemberNotFound {
-                    message: format!(
-                        "remote session {session_id} does not belong to agent {agent_id}"
-                    ),
-                });
+        match self
+            .acquire_member(&leader_session_id, &agent_id, &session_id)
+            .await
+        {
+            Ok(usage) => {
+                if let Ok(line) = crate::session_tree::default_line(&usage.session) {
+                    let _ = line_call(
+                        self.sessions.as_ref(),
+                        &usage.session,
+                        &line,
+                        "timelineContext",
+                        "stop",
+                        vec![serde_json::json!("closed by leader")],
+                    )
+                    .await;
+                }
+                drop(usage);
             }
-            if let Ok(line) = crate::session_tree::default_line(&usage.session) {
-                let _ = line_call(
-                    self.sessions.as_ref(),
-                    &usage.session,
-                    &line,
-                    "timelineContext",
-                    "stop",
-                    vec![serde_json::json!("closed by leader")],
-                )
-                .await;
-            }
+            Err(MemberError::MemberClosed { .. }) => {}
+            Err(error) => return Err(error),
         }
-        self.bindings
-            .lock()
-            .unwrap()
-            .remove(&(leader_session_id, session_id.clone()));
+        self.directory
+            .remove_peer_member(&leader_session_id, &session_id);
         let _ = self.index.close_session(&session_id).await;
         Ok(MemberReply::Ack)
     }
@@ -583,16 +631,24 @@ impl PeerMemberService {
                 .await
             }
             MemberCall::Wait {
+                leader_session_id,
+                agent_id,
                 session_id,
                 input_id,
-                ..
-            } => self.handle_wait(session_id, input_id).await,
+            } => {
+                self.handle_wait(leader_session_id, agent_id, session_id, input_id)
+                    .await
+            }
             MemberCall::Cancel {
+                leader_session_id,
+                agent_id,
                 session_id,
                 input_id,
                 reason,
-                ..
-            } => self.handle_cancel(session_id, input_id, reason).await,
+            } => {
+                self.handle_cancel(leader_session_id, agent_id, session_id, input_id, reason)
+                    .await
+            }
             MemberCall::Message {
                 leader_session_id,
                 sender_agent_id,
@@ -616,11 +672,14 @@ impl PeerMemberService {
                 .await
             }
             MemberCall::Read {
+                leader_session_id,
                 agent_id,
                 session_id,
                 query,
-                ..
-            } => self.handle_read(agent_id, session_id, query).await,
+            } => {
+                self.handle_read(leader_session_id, agent_id, session_id, query)
+                    .await
+            }
             MemberCall::Close {
                 leader_session_id,
                 agent_id,
@@ -638,6 +697,7 @@ pub(crate) struct PeerMemberPlugin {
     plugin_name: String,
     index: Key<AgentIndex>,
     sessions: Key<Sessions>,
+    directory: Key<CollaborationDirectory>,
 }
 
 impl PeerMemberPlugin {
@@ -645,6 +705,7 @@ impl PeerMemberPlugin {
         target: MountTarget,
         index: Key<AgentIndex>,
         sessions: Key<Sessions>,
+        directory: Key<CollaborationDirectory>,
     ) -> Self {
         let plugin_name = target.plugin_name("PeerMember");
         Self {
@@ -652,6 +713,7 @@ impl PeerMemberPlugin {
             plugin_name,
             index,
             sessions,
+            directory,
         }
     }
 }
@@ -662,7 +724,11 @@ impl DynPlugin for PeerMemberPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.index.erase(), self.sessions.erase()]
+        vec![
+            self.index.erase(),
+            self.sessions.erase(),
+            self.directory.erase(),
+        ]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -670,8 +736,14 @@ impl DynPlugin for PeerMemberPlugin {
         Box::pin(async move {
             let index = ctx.require_at(&self.index)?;
             let sessions = ctx.require_at(&self.sessions)?;
+            let directory = ctx.require_at(&self.directory)?;
             let closing = CancellationToken::new();
-            let service = Arc::new(PeerMemberService::new(index, sessions, closing.clone()));
+            let service = Arc::new(PeerMemberService::new(
+                index,
+                sessions,
+                directory,
+                closing.clone(),
+            ));
             provide_targeted_marked_service(ctx, &target, SERVICE_COLLABORATION_MEMBER, service)?;
             ctx.effect(move || async move {
                 closing.cancel();

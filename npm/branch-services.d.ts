@@ -53,12 +53,24 @@ export type PendingRequestSummary = {
 
 export type ApprovalDecision = "allow" | "deny"
 
+export type GrantScope = "session" | "workspace"
+
 export type DecideRequest = {
   approvalId: string
   decision: ApprovalDecision
+  delegated?: boolean
+  grantScope?: GrantScope | null
+  reason?: string | null
 }
 
-export type DecideError = "unknown" | "cancelled" | "closed"
+export type DecideError =
+  | "unknown"
+  | "cancelled"
+  | "humanRequired"
+  | { invalidGrant: { reason: string } }
+  | { grantFailed: { reason: string } }
+  | "closed"
+  | { invalid: { reason: string } }
 
 export type AdmitRequest = {
   call: ApprovalCallData
@@ -69,6 +81,14 @@ export type AdmitRequest = {
 
 export type AdmitError = { denied: { reason: string } } | { cancelled: { reason: string } } | "closed"
 
+export type PromptRequest = {
+  call: ApprovalCallData
+  source: BranchSource
+  reason: string
+  risk?: string | null
+  env?: string | null
+}
+
 export interface Approval {
   pending(): Promise<ApprovalRequestData[]>
   pendingSummary(): Promise<PendingRequestSummary>
@@ -76,6 +96,8 @@ export interface Approval {
   decide(request: DecideRequest): Promise<void>
   /** @throws {AdmitErrorThrown} */
   admit(request: AdmitRequest, cancelled: () => void | Promise<void>): Promise<void>
+  /** @throws {AdmitErrorThrown} */
+  prompt(request: PromptRequest, cancelled: () => void | Promise<void>): Promise<void>
 }
 
 export type BaselineSource = "provider_baseline" | "full_estimate"
@@ -165,8 +187,9 @@ export interface Connection {
 }
 
 export type Switches = {
-  sandbox: boolean
-  network: boolean
+  sandbox?: boolean
+  network?: boolean
+  strict?: boolean
   env?: string[]
 }
 
@@ -615,11 +638,22 @@ export type HostInfo = {
   timezone?: string | null
   execRoot: string
   platformRoots: string[]
+  protectedProductHomes?: string[]
   backend: SandboxBackend
   execShell: ShellStatus
 }
 
-export type SpawnConfine = "settings" | "none"
+export type GrantKind = "file" | "dir"
+
+export type GrantMode = "read" | "write"
+
+export type SandboxGrant = {
+  path: string
+  kind: GrantKind
+  mode: GrantMode
+}
+
+export type SpawnConfine = "settings" | "unsandboxed" | "none"
 
 export type SpawnStdin = "null" | "pipe"
 
@@ -635,6 +669,7 @@ export type SpawnRequest = {
   cwd: string
   workspace: string
   roots: string[]
+  grants?: SandboxGrant[]
   outputDir: string
   timeoutMs?: number | bigint | null
   confine?: SpawnConfine
@@ -691,9 +726,11 @@ export type ShellRequest = {
   cwd: string
   workspace: string
   roots: string[]
+  grants?: SandboxGrant[]
   outputDir: string
   cols: number
   rows: number
+  confine?: SpawnConfine
 }
 
 export type ShellCommandStart = {
@@ -1125,6 +1162,11 @@ export interface PermissionRules {
   rules(cancelled: () => void | Promise<void>): Promise<PermissionRulesReply>
 }
 
+export type PermissionState = {
+  version: number | bigint
+  policy: import('./plugin.js').PermissionPolicy
+}
+
 export type DecisionRequest = {
   call: ApprovalCallData
   risk?: string | null
@@ -1164,6 +1206,7 @@ export type AdviceReply =
 export type PermissionUpdateError = { conflict: { current: number | bigint } } | "closed" | { failed: string }
 
 export interface Permission {
+  state(): Promise<PermissionState>
   /** @throws {DecisionErrorThrown} */
   decide(request: DecisionRequest, cancelled: () => void | Promise<void>): Promise<Decision>
   /** @throws {DecisionErrorThrown} */
@@ -2238,9 +2281,50 @@ export interface SessionFiles {
   ownedPaths(request: SessionFileSession): Promise<SessionFilePaths>
 }
 
+export type QuestionOption = {
+  label: string
+  description?: string | null
+}
+
+export type QuestionItem = {
+  id?: string | null
+  header?: string | null
+  question: string
+  options: QuestionOption[]
+  multiSelect?: boolean
+  allowCustom?: boolean
+}
+
+export type AskQuestionsRequest = {
+  branchId: string
+  requestId: string
+  callId: string
+  questions: QuestionItem[]
+}
+
+export type QuestionAnswer = {
+  questionId: string
+  selected: string[]
+  custom?: string | null
+}
+
+export type AskQuestionsReply = {
+  answers?: QuestionAnswer[] | null
+  declined?: boolean
+  resultText: string
+}
+
+export type AskQuestionsError =
+  | { code: "invalid_input"; message: string }
+  | { code: "non_interactive"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "closed"; message: string }
+
 export interface Questions {
   pendingSummary(): Promise<PendingRequestSummary>
   pendingByBranch(): Promise<Record<string, PendingRequestSummary>>
+  /** @throws {AskQuestionsErrorThrown} */
+  askInteractive(request: AskQuestionsRequest, cancelled: () => void | Promise<void>): Promise<AskQuestionsReply>
 }
 
 export type BranchPhase = "loading" | "active" | "closing" | "closed"
@@ -2996,11 +3080,6 @@ export type SessionRef = {
   branchId: string
 }
 
-export type PermissionState = {
-  version: number | bigint
-  policy: import('./plugin.js').PermissionPolicy
-}
-
 export type SessionsError =
   | { code: "rejected"; message: string }
   | { code: "no_session"; message: string }
@@ -3293,6 +3372,88 @@ export interface ProcessActivity {
   /** @throws {ShutdownErrorThrown} */
   shutdown(request: ShutdownRequest): Promise<ShutdownReply>
   fault(fault: ProcessFault): Promise<void>
+}
+
+export type ProgressKind = "text" | "thinking" | "tool_output"
+
+export type EmitProgressRequest = {
+  turnId: string
+  kind: ProgressKind
+  partId: string
+  callId?: string | null
+  delta: string
+}
+
+export type EmitProgressReply = {
+}
+
+export type ExternalAgentError =
+  | { code: "not_installed"; message: string }
+  | { code: "auth_required"; message: string }
+  | { code: "invalid_input"; message: string }
+  | { code: "unsupported"; message: string }
+  | { code: "already_running"; message: string }
+  | { code: "turn_inactive"; message: string }
+  | { code: "revision_conflict"; message: string }
+  | { code: "process_failed"; message: string }
+  | { code: "cleanup_timeout"; message: string }
+  | { code: "unavailable"; message: string }
+
+export type ExternalToolCallResult = {
+  callId: string
+  result: import('./plugin.js').ToolResult
+}
+
+export type ExternalStepFact =
+  | { kind: "thinking"; delta: string }
+  | { kind: "text"; delta: string }
+  | { kind: "tool_use_start"; callId: string; name: string }
+  | { kind: "tool_call"; calls: { id: string; name: string; input: { [key: string]: unknown } }[] }
+  | { kind: "tool_completed"; callId: string; result: import('./plugin.js').ToolResult }
+  | { kind: "tool_result"; results: ExternalToolCallResult[] }
+  | { kind: "model_usage"; usage: import('./plugin.js').ProviderUsage }
+
+export type CommitBatchRequest = {
+  turnId: string
+  events: ExternalStepFact[]
+}
+
+export type CommitBatchReply = {
+}
+
+export type RequestApprovalRequest = {
+  turnId: string
+  call: ApprovalCallData
+  reason: string
+  env?: string | null
+}
+
+export type ExternalApprovalDecision = "allow" | "deny"
+
+export type RequestApprovalReply = {
+  decision: ExternalApprovalDecision
+  reason?: string | null
+}
+
+export type RequestQuestionRequest = {
+  turnId: string
+  questions: QuestionItem[]
+}
+
+export type RequestQuestionReply = {
+  answers?: QuestionAnswer[] | null
+  declined?: boolean
+}
+
+export interface ExternalTurnSink {
+  /** @throws {ExternalAgentErrorThrown} */
+  emitProgress(request: EmitProgressRequest): Promise<EmitProgressReply>
+  /** @throws {ExternalAgentErrorThrown} */
+  commitBatch(request: CommitBatchRequest): Promise<CommitBatchReply>
+  /** @throws {ExternalAgentErrorThrown} */
+  requestApproval(request: RequestApprovalRequest): Promise<RequestApprovalReply>
+  /** @throws {ExternalAgentErrorThrown} */
+  requestQuestion(request: RequestQuestionRequest): Promise<RequestQuestionReply>
 }
 
 export type RegisterHooksPlugin = {
@@ -3625,9 +3786,12 @@ export type SessionMetadata = {
 
 export type MetadataError = "conflict" | "not_found" | { storage: string }
 
-export type GrantKind = "file" | "dir"
-
-export type GrantMode = "read" | "write"
+export type WorkspaceGrant = {
+  workspaceRoot: string
+  path: string
+  kind: GrantKind
+  mode: GrantMode
+}
 
 export type SessionGrant = {
   path: string
@@ -3676,10 +3840,19 @@ export interface SessionStore {
   metadata(sessionId: string): Promise<SessionMetadata>
   /** @throws {MetadataErrorThrown} */
   setTitle(sessionId: string, expectedRevision: number | bigint, title?: Title | null): Promise<number | bigint>
+  grantsRevision(): Promise<number | bigint>
   /** @throws {AgentErrorThrown} */
   addGrant(sessionId: string, path: string, kind: GrantKind, mode: GrantMode): Promise<void>
   /** @throws {AgentErrorThrown} */
   removeGrant(sessionId: string, path: string): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  addWorkspaceGrant(workspaceRoot: string, path: string, kind: GrantKind, mode: GrantMode): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  removeWorkspaceGrant(workspaceRoot: string, path: string): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  workspaceGrants(workspaceRoot?: string | null): Promise<WorkspaceGrant[]>
+  /** @throws {AgentErrorThrown} */
+  effectiveGrants(sessionId: string, workspaceRoot: string): Promise<SessionGrant[]>
   /** @throws {AgentErrorThrown} */
   setSessionLanguage(sessionId: string, language?: ReplyLanguage | null): Promise<void>
   /** @throws {AgentErrorThrown} */
@@ -4355,6 +4528,9 @@ export type AdoptErrorThrown = RustError<"AdoptError", "closing" | "timeline", A
 /** What a method returning `Err(AgentError)` throws. */
 export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
+/** What a method returning `Err(AskQuestionsError)` throws. */
+export type AskQuestionsErrorThrown = RustError<"AskQuestionsError", "invalid_input" | "non_interactive" | "cancelled" | "closed", AskQuestionsError>
+
 /** What a method returning `Err(CallChannelError)` throws. */
 export type CallChannelErrorThrown = RustError<"CallChannelError", "undeclared" | "gone" | "too_large", CallChannelError>
 
@@ -4368,7 +4544,7 @@ export type CodeModeSlotsErrorThrown = RustError<"CodeModeSlotsError", "closed" 
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
 
 /** What a method returning `Err(DecideError)` throws. */
-export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "closed", DecideError>
+export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "humanRequired" | "invalidGrant" | "grantFailed" | "closed" | "invalid", DecideError>
 
 /** What a method returning `Err(DecisionError)` throws. */
 export type DecisionErrorThrown = RustError<"DecisionError", "cancelled" | "closed", DecisionError>
@@ -4384,6 +4560,9 @@ export type ExecShellSettingsErrorThrown = RustError<"ExecShellSettingsError", "
 
 /** What a method returning `Err(ExecutionSettingsError)` throws. */
 export type ExecutionSettingsErrorThrown = RustError<"ExecutionSettingsError", "failed" | "cancelled", ExecutionSettingsError>
+
+/** What a method returning `Err(ExternalAgentError)` throws. */
+export type ExternalAgentErrorThrown = RustError<"ExternalAgentError", "not_installed" | "auth_required" | "invalid_input" | "unsupported" | "already_running" | "turn_inactive" | "revision_conflict" | "process_failed" | "cleanup_timeout" | "unavailable", ExternalAgentError>
 
 /** What a method returning `Err(FileError)` throws. */
 export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
@@ -4603,6 +4782,7 @@ export interface Services {
   collaborationMember: PeerMemberService
   callChannel: CallChannel
   processActivity: ProcessActivity
+  externalTurnSink: ExternalTurnSink
   hooksService: HooksService
   mcpService: McpService
   mcpSession: McpSession
@@ -4625,7 +4805,7 @@ export interface Services {
 /** The data faces a line reaches. */
 export type LineFaces = {
   agentLoop: Omit<AgentLoop, 'observe'>
-  approval: Omit<Approval, 'admit'>
+  approval: Omit<Approval, 'admit' | 'prompt'>
   backgroundExec: BackgroundExec
   branchLine: BranchLine
   codeModeLine: CodeModeLine
@@ -4650,7 +4830,7 @@ export type SessionFaces = {
   mcpSession: McpSession
   permissionRules: Omit<PermissionRules, 'rules'>
   promptSources: Omit<PromptSources, 'load' | 'register'>
-  questions: Questions
+  questions: Omit<Questions, 'askInteractive'>
   sessionEnvironments: SessionEnvironments
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader

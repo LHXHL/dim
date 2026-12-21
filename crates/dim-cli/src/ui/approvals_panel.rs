@@ -50,6 +50,7 @@ impl ApprovalsPanel {
             .chain([
                 Item::heading(t("Related settings")),
                 Item::new("rules", t("Command rules"), "›"),
+                Item::new("grants", t("Workspace grants"), "›"),
                 Item::new("isolation", t("Process isolation"), "›"),
             ])
             .collect::<Vec<_>>();
@@ -68,9 +69,14 @@ impl ApprovalsPanel {
                 t("open"),
                 t("User-wide command rules. Allow skips asks, never denials.").to_owned(),
             ),
+            Some("grants") => (
+                t("open"),
+                t("Saved path grants for this workspace. Remove entries to revoke access.")
+                    .to_owned(),
+            ),
             Some("isolation") => (
                 t("open"),
-                t("Opens Settings; user-wide, for new processes; independent of permission mode.")
+                t("Opens Settings; host sandbox options for bounded modes; does not restrict Full access.")
                     .to_owned(),
             ),
             name => {
@@ -108,6 +114,10 @@ impl ApprovalsPanel {
                     area: Area::Permissions,
                     note: None,
                 },
+                "grants" => Effect::OpenArea {
+                    area: Area::WorkspaceGrants,
+                    note: None,
+                },
                 "isolation" => Effect::Setting(crate::ui::settings_panel::Setting::Isolation),
                 name => match PRESETS
                     .into_iter()
@@ -142,10 +152,10 @@ fn consequence(preset: PermissionPreset) -> &'static str {
     t(match preset {
         PermissionPreset::ReadOnly => "Writes and commands denied; external reads may ask.",
         PermissionPreset::WorkspaceWrite => {
-            "Workspace writes allowed; commands, network and ungranted outside access usually ask."
+            "Workspace and granted paths writable (enforced for files and commands); other risks usually ask."
         }
         PermissionPreset::FullAccess => {
-            "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain."
+            "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain."
         }
     })
 }
