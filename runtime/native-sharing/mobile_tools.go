@@ -13,6 +13,7 @@ type v4MobileCall struct {
 }
 
 type v4MobileToolResult struct {
+	fields     *mobileResultFields
 	CallID     string          `json:"callId"`
 	Content    json.RawMessage `json:"content"`
 	Structured json.RawMessage `json:"structuredContent"`
@@ -26,41 +27,6 @@ func (call *v4MobileCall) UnmarshalJSON(data []byte) error {
 	}
 	if call.Name == "" {
 		call.Name = "tool"
-	}
-	return nil
-}
-
-func (result *v4MobileToolResult) UnmarshalJSON(data []byte) error {
-	type wire v4MobileToolResult
-	if err := json.Unmarshal(data, (*wire)(result)); err != nil {
-		return err
-	}
-	if string(result.Content) == "null" {
-		var details struct {
-			Diff     string                   `json:"diff"`
-			ExitCode *int64                   `json:"exitCode"`
-			Answers  []v4MobileQuestionAnswer `json:"answers"`
-			Declined *bool                    `json:"declined"`
-		}
-		if len(result.Structured) != 0 {
-			if err := json.Unmarshal(result.Structured, &details); err != nil {
-				return err
-			}
-		}
-		text := "Additional tool output is available on the host."
-		if details.Diff != "" {
-			text = details.Diff
-		} else if details.ExitCode != nil {
-			text = "Exit code: " + strconv.FormatInt(*details.ExitCode, 10)
-		}
-		if details.Declined != nil && details.Answers != nil {
-			if *details.Declined && len(details.Answers) == 0 {
-				text = "User declined to answer. Proceed without these answers."
-			} else if !*details.Declined && len(details.Answers) != 0 {
-				text = mobileAnswerSummary(details.Answers)
-			}
-		}
-		result.Content, _ = json.Marshal(text)
 	}
 	return nil
 }
@@ -88,6 +54,7 @@ type mobileToolKey struct {
 	dispatchID string
 	requestID  string
 	callID     string
+	turnID     string
 }
 
 type mobileToolProgress struct {
@@ -154,10 +121,10 @@ func (active *mobileSubscription) toolFacts(event v4MobileFact, send func(mobile
 			if active.toolBytes > mobileHistoryBytes {
 				return errMobileHistoryIncomplete
 			}
-			active.tools[mobileToolKey{event.ID, event.RequestID, call.ID}] = mobileToolProgress{call: call}
+			active.tools[mobileToolKey{event.ID, event.RequestID, call.ID, event.TurnID}] = mobileToolProgress{call: call}
 		}
 	case "tool_start":
-		key := mobileToolKey{event.CallEventID, event.RequestID, event.CallID}
+		key := mobileToolKey{event.CallEventID, event.RequestID, event.CallID, event.TurnID}
 		state, known := active.tools[key]
 		if !known {
 			return errMobileHistoryIncomplete
@@ -189,8 +156,9 @@ func (active *mobileSubscription) toolFacts(event v4MobileFact, send func(mobile
 			return errMobileHistoryIncomplete
 		}
 		for _, result := range results {
-			key := mobileToolKey{event.CallEventID, event.RequestID, result.CallID}
+			key := mobileToolKey{event.CallEventID, event.RequestID, result.CallID, event.TurnID}
 			state, known := active.tools[key]
+			result.summarize(state.call.Name)
 			if !known || !result.valid() {
 				return errMobileHistoryIncomplete
 			}

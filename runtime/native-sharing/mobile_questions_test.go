@@ -75,7 +75,7 @@ func TestMobileQuestionsResumeAtTheirOwnCutoffAndAnswerTheOriginalCall(t *testin
 	buffer := func(event string) {
 		t.Helper()
 		params := json.RawMessage(`{"sessionId":"s","branchId":"real-branch","event":` + event + `}`)
-		if err := b.bufferNotice(mobileBackendMessage{Method: "session.transcript.event", Params: params}); err != nil {
+		if err := b.bufferNotice(mobileBackendMessage{Method: "session.event", Params: params}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -85,7 +85,7 @@ func TestMobileQuestionsResumeAtTheirOwnCutoffAndAnswerTheOriginalCall(t *testin
 			t.Fatal(err)
 		}
 	}
-	buffer(`{"id":"old-end","sequence":31,"createAt":120,"kind":"tool_results","requestId":"r1","callEventId":"old","results":[{"callId":"c1","content":"done"}]}`)
+	buffer(`{"id":"old-end","sequence":31,"create_at":120,"type":"step","name":"tool-result","data":{"request_id":"r1","call_event_id":"old","results":[{"call_id":"c1","result":{"content":"done"}}]}}`)
 	if err := b.active.reconcileQuestions(b.notices); err != nil || len(state.cards) != 1 {
 		t.Fatalf("initial session summary could show a settled question: %+v, %v", state, err)
 	}
@@ -128,13 +128,13 @@ func TestMobileQuestionsResumeAtTheirOwnCutoffAndAnswerTheOriginalCall(t *testin
 	if lostRace := answer("s", id, valid); lostRace.Result != nil || lostRace.Error == nil || len(received) != 1 || len(state.cards) != 1 || responses.Load() != 1 {
 		t.Fatalf("a lost reply race falsely settled the card: %+v", lostRace)
 	}
-	buffer(`{"id":"tool-returned","sequence":32,"createAt":121,"kind":"tool_completed","requestId":"r2","callEventId":"open","result":{"callId":"c1","content":"done"}}`)
+	buffer(`{"id":"tool-returned","sequence":32,"create_at":121,"type":"step","name":"tool-completed","data":{"request_id":"r2","call_event_id":"open","result":{"content":"done"},"call_id":"c1"}}`)
 	flush()
 	if len(received) != 1 || len(state.cards) != 1 {
 		t.Fatalf("a per-tool completion retired the question before its batch result: %+v", received)
 	}
-	buffer(`{"id":"open-end","sequence":33,"createAt":122,"kind":"tool_results","requestId":"r2","callEventId":"open","results":[{"callId":"c1","content":"done"}]}`)
-	buffer(`{"id":"later","sequence":34,"createAt":123,"kind":"tool_calls","requestId":"r3","dispatched":true,"calls":[` + tool + `]}`)
+	buffer(`{"id":"open-end","sequence":33,"create_at":122,"type":"step","name":"tool-result","data":{"request_id":"r2","call_event_id":"open","results":[{"call_id":"c1","result":{"content":"done"}}]}}`)
+	buffer(`{"id":"later","sequence":34,"create_at":123,"type":"step","name":"tool-call","data":{"request_id":"r3","calls":[` + tool + `]}}`)
 	flush()
 	if len(received) != 3 || received[1].Method != "event/ask:cancelled" || received[1].Params != (mobileAskRef{"s", id}) || received[2].Method != "event/ask:requested" {
 		t.Fatalf("terminal crossed its batch or reused call id: %+v", received)
@@ -179,11 +179,11 @@ func TestMobileChildQuestionNoticesShareTheInventoryWithoutEnteringChat(t *testi
 	const tool = `{"id":"same-call","name":"ask_user","input":` + input + `}`
 	push := func(params string) {
 		t.Helper()
-		if err := b.bufferNotice(mobileBackendMessage{Method: "session.question.changed", Params: json.RawMessage(params)}); err != nil {
+		if err := b.bufferNotice(mobileBackendMessage{Method: "session.event", Params: json.RawMessage(params)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	const settled = `{"sessionId":"session","branchId":"branch","sequence":31,"kind":"settled","eventId":"child-end","requestId":"old-request","callEventId":"child-old"}`
+	const settled = `{"sessionId":"session","branchId":"branch","event":{"id":"child-end","sequence":31,"create_at":1,"type":"step","name":"tool-result","data":{"request_id":"old-request","call_event_id":"child-old"},"parent_call_id":"parent"}}`
 	push(settled)
 	if len(b.notices) != 0 {
 		t.Fatal("a legacy connection buffered a private question notice")
@@ -192,8 +192,18 @@ func TestMobileChildQuestionNoticesShareTheInventoryWithoutEnteringChat(t *testi
 	if err := active.questions.add(target, "child-old", "old-request", v4MobileCall{"same-call", "ask_user", json.RawMessage(input)}); err != nil {
 		t.Fatal(err)
 	}
+	push(`{"sessionId":"session","branchId":"branch","event":{"id":"unrelated","sequence":30,"create_at":1,"type":"step","name":"tool-call","data":{"calls":[{"id":"read","name":"read","input":{}}]},"parent_call_id":"parent"}}`)
+	if len(b.notices) != 0 {
+		t.Fatal("unrelated nested calls consumed the question buffer")
+	}
+	for i := 0; i <= mobileNoticeLimit; i++ {
+		push(fmt.Sprintf(`{"sessionId":"session","branchId":"branch","event":{"id":"unrelated-%d","sequence":%d,"create_at":1,"type":"step","name":"tool-result","data":{"request_id":"other","call_event_id":"ordinary-%d"},"parent_call_id":"parent"}}`, i, i+1, i))
+	}
+	if len(b.notices) != 0 {
+		t.Fatal("ordinary child results consumed the question buffer")
+	}
 	push(settled)
-	push(`{"sessionId":"session","branchId":"branch","sequence":32,"kind":"requested","eventId":"child-new","requestId":"new-request","calls":[` + tool + `]}`)
+	push(`{"sessionId":"session","branchId":"branch","event":{"id":"child-new","sequence":32,"create_at":1,"type":"step","name":"tool-call","data":{"request_id":"new-request","calls":[` + tool + `]},"parent_call_id":"parent"}}`)
 	if err := active.reconcileQuestions(b.notices); err != nil {
 		t.Fatal(err)
 	}
@@ -208,13 +218,13 @@ func TestMobileChildQuestionNoticesShareTheInventoryWithoutEnteringChat(t *testi
 	if len(phone) != 1 || phone[0].Method != "event/ask:requested" || len(active.questions.cards) != 1 || active.questions.cards[0].id != next {
 		t.Fatalf("child batch handoff re-opened %s or suppressed %s: %+v", old, next, phone)
 	}
-	push(`{"sessionId":"session","branchId":"other","sequence":40,"kind":"settled","eventId":"other-end","requestId":"new-request","callEventId":"child-new"}`)
-	push(`{"sessionId":"session","branchId":"branch","sequence":33,"kind":"settled","eventId":"child-end-2","requestId":"old-request","callEventId":"child-old"}`)
+	push(`{"sessionId":"session","branchId":"other","event":{"id":"other-end","sequence":40,"create_at":1,"type":"step","name":"tool-result","data":{"request_id":"new-request","call_event_id":"child-new"},"parent_call_id":"parent"}}`)
+	push(`{"sessionId":"session","branchId":"branch","event":{"id":"child-end-2","sequence":33,"create_at":1,"type":"step","name":"tool-result","data":{"request_id":"old-request","call_event_id":"child-old"},"parent_call_id":"parent"}}`)
 	flush()
 	if len(phone) != 1 || len(active.questions.cards) != 1 {
 		t.Fatalf("a mismatched terminal settled the new question: %+v", phone)
 	}
-	push(`{"sessionId":"session","branchId":"branch","sequence":34,"kind":"settled","eventId":"child-end-3","requestId":"new-request","callEventId":"child-new"}`)
+	push(`{"sessionId":"session","branchId":"branch","event":{"id":"child-end-3","sequence":34,"create_at":1,"type":"step","name":"tool-result","data":{"request_id":"new-request","call_event_id":"child-new"},"parent_call_id":"parent"}}`)
 	flush()
 	if len(phone) != 2 || phone[1].Method != "event/ask:cancelled" || phone[1].Params != (mobileAskRef{"session", next}) || len(active.questions.cards) != 0 ||
 		active.lastSequence != chatHead || len(active.tools) != 0 || active.questions.through != 34 {
@@ -230,16 +240,14 @@ func TestMobileQuestionResultsMatchHistoryAndLegacyLiveNotifications(t *testing.
 		{"withheld", `{}`, "Additional tool output is available on the host."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := `{"callId":"call","isError":false,"content":null,"structuredContent":` + tc.structured + `}`
-			wire := `[
-                {"id":"dispatch","kind":"tool_calls","dispatched":true,"requestId":"request","sequence":1,"createAt":1,"calls":[{"id":"call","name":"ask_user","input":{"questions":[{"id":"db","question":"Choose a database","options":[{"label":"SQLite"},{"label":"PostgreSQL"}],"allowCustom":true,"multiSelect":true}]}}]},
-                {"id":"started","kind":"tool_start","requestId":"request","callEventId":"dispatch","callId":"call","sequence":2,"createAt":2},
-                {"id":"finished","kind":"tool_completed","requestId":"request","callEventId":"dispatch","result":` + result + `,"sequence":3,"createAt":3},
-                {"id":"batch","kind":"tool_results","requestId":"request","callEventId":"dispatch","results":[` + result + `],"sequence":4,"createAt":4}
-            ]`
-			var facts []v4MobileFact
-			if err := json.Unmarshal([]byte(wire), &facts); err != nil {
-				t.Fatal(err)
+			result := productResult{Structured: json.RawMessage(tc.structured)}.pending("call")
+			created := uint64(1)
+			call := v4MobileCall{"call", "ask_user", json.RawMessage(`{"questions":[{"id":"db","question":"Choose a database","options":[{"label":"SQLite"},{"label":"PostgreSQL"}]}]}`)}
+			facts := []v4MobileFact{
+				{ID: "dispatch", Created: &created, Sequence: 1, Kind: "tool_calls", Dispatched: true, RequestID: "request", Calls: []v4MobileCall{call}},
+				{ID: "started", Created: &created, Sequence: 2, Kind: "tool_start", RequestID: "request", CallEventID: "dispatch", CallID: "call"},
+				{ID: "finished", Created: &created, Sequence: 3, Kind: "tool_completed", RequestID: "request", CallEventID: "dispatch", ToolResult: &result},
+				{ID: "batch", Created: &created, Sequence: 4, Kind: "tool_results", RequestID: "request", CallEventID: "dispatch", Results: []v4MobileToolResult{result}},
 			}
 			rows, err := mobileHistoryRows(target, facts)
 			if err != nil || len(rows) != 2 || rows[1].Role != "tool_result" || len(rows[1].Parts) != 1 {
@@ -265,5 +273,46 @@ func TestMobileQuestionResultsMatchHistoryAndLegacyLiveNotifications(t *testing.
 				t.Fatalf("live completion: %v %v", results, err)
 			}
 		})
+	}
+}
+
+func TestMobileChildResultDuringQuestionSnapshot(t *testing.T) {
+	var reads atomic.Int32
+	b := inputTestBusiness(t, newMobileInputStore(t.TempDir(), accountTicket{Generation: "test"}), func(req mobileInputTestRequest) string {
+		switch req.Method {
+		case "session.methods":
+			return `{"methods":[{"name":"session.question.pending","mutating":false},{"name":"session.question.respond","mutating":true}]}`
+		case "session.question.pending":
+			reads.Add(1)
+			return `{"branchId":"real-branch","through":600,"batches":[],"next":null}`
+		}
+		t.Errorf("unexpected request %s", req.Method)
+		return ""
+	})
+	target := b.active.v4MobileTarget
+	b.attaching = target
+	b.controls = append(b.controls, mobileQuestionCapability)
+	push := func(id string, seq int, kind, data string) {
+		t.Helper()
+		params := fmt.Sprintf(`{"sessionId":"s","branchId":"real-branch","event":{"id":%q,"sequence":%d,"create_at":1,"type":"step","name":%q,"data":%s,"parent_call_id":"parent"}}`, id, seq, kind, data)
+		if err := b.bufferNotice(mobileBackendMessage{Method: "session.event", Params: json.RawMessage(params)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= mobileNoticeLimit+1; i++ {
+		push(fmt.Sprint(i), i, "tool-result", fmt.Sprintf(`{"request_id":"other","call_event_id":"ordinary-%d"}`, i))
+	}
+	push("settled", 600, "tool-result", `{"request_id":"r","call_event_id":"open"}`)
+	if len(b.notices) != 0 {
+		t.Fatal("unmatched results filled the attach buffer")
+	}
+	candidate := &mobileSubscription{v4MobileTarget: target, questions: &mobileQuestionState{through: 599, cards: []mobileQuestionCard{{batchID: "open", requestID: "r"}}}}
+	if err := b.reconcileAttachedQuestions(t.Context(), candidate); err != nil || reads.Load() != 1 || len(candidate.questions.cards) != 0 {
+		t.Fatalf("stale question snapshot: %v, reads=%d", err, reads.Load())
+	}
+	push("batch", 601, "tool-call", `{"request_id":"request","calls":[{"name":"ask_user","id":"c","input":{"questions":[{"question":"Continue?","options":[{"label":"Yes"},{"label":"No"}]}]}}]}`)
+	push("done", 602, "tool-result", `{"request_id":"request","call_event_id":"batch"}`)
+	if err := b.reconcileAttachedQuestions(t.Context(), candidate); err != nil || reads.Load() != 1 || len(candidate.questions.cards) != 0 || candidate.questions.through != 602 {
+		t.Fatalf("buffered question missed settlement: %v, reads=%d", err, reads.Load())
 	}
 }

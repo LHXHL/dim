@@ -72,35 +72,6 @@ type v4MobileQuestionBatch struct {
 	Calls     []v4MobileCall `json:"calls"`
 }
 
-func readMobileQuestionNotice(raw json.RawMessage) (v4MobileNotice, error) {
-	var update struct {
-		v4MobileTarget
-		v4MobileQuestionBatch
-		Kind        string `json:"kind"`
-		CallEventID string `json:"callEventId"`
-	}
-	if json.Unmarshal(raw, &update) != nil || update.SessionID == "" || update.BranchID == "" ||
-		update.EventID == "" || update.RequestID == "" || update.Sequence == 0 || update.Sequence > 9007199254740991 {
-		return v4MobileNotice{}, errMobileQuestionInventory
-	}
-	fact := v4MobileFact{ID: update.EventID, Sequence: update.Sequence, RequestID: update.RequestID}
-	switch update.Kind {
-	case "requested":
-		if len(update.Calls) == 0 || update.CallEventID != "" {
-			return v4MobileNotice{}, errMobileQuestionInventory
-		}
-		fact.Kind, fact.Dispatched, fact.Calls = "tool_calls", true, update.Calls
-	case "settled":
-		if update.CallEventID == "" || len(update.Calls) != 0 {
-			return v4MobileNotice{}, errMobileQuestionInventory
-		}
-		fact.Kind, fact.CallEventID = "tool_results", update.CallEventID
-	default:
-		return v4MobileNotice{}, errMobileQuestionInventory
-	}
-	return v4MobileNotice{v4MobileTarget: update.v4MobileTarget, Fact: fact, questionOnly: true}, nil
-}
-
 func (b *mobileBusiness) readQuestions(ctx context.Context, target v4MobileTarget, earliest uint64) (*mobileQuestionState, error) {
 	var api struct {
 		Methods []struct {
@@ -209,6 +180,33 @@ func (state *mobileQuestionState) add(target v4MobileTarget, batchID, requestID 
 	state.cards = append(state.cards, card)
 	state.bytes += card.bytes
 	return nil
+}
+
+func (b *mobileBusiness) hasQuestionBatch(target v4MobileTarget, result v4MobileFact) bool {
+	if b.active != nil && b.active.v4MobileTarget == target && b.active.questions != nil {
+		for _, card := range b.active.questions.cards {
+			if card.batchID == result.CallEventID && card.requestID == result.RequestID {
+				return true
+			}
+		}
+	}
+	return slices.ContainsFunc(b.notices, func(n v4MobileNotice) bool {
+		return n.questionOnly && n.v4MobileTarget == target && n.Fact.Kind == "tool_calls" && n.Fact.ID == result.CallEventID && n.Fact.RequestID == result.RequestID
+	})
+}
+
+func (b *mobileBusiness) reconcileAttachedQuestions(ctx context.Context, candidate *mobileSubscription) error {
+	for reads := 0; len(candidate.questions.cards) > 0 && candidate.questions.through < b.questionThrough; reads++ {
+		if reads >= mobileHistoryReads {
+			return errMobileQuestionInventory
+		}
+		state, err := b.readQuestions(ctx, candidate.v4MobileTarget, b.questionThrough)
+		if err != nil || state == nil {
+			return errMobileQuestionInventory
+		}
+		candidate.questions = state
+	}
+	return candidate.reconcileQuestions(b.notices)
 }
 
 func (active *mobileSubscription) reconcileQuestions(notices []v4MobileNotice) error {

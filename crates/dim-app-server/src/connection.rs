@@ -946,14 +946,7 @@ impl Connection {
                                                         "session.submit.authorization",
                                                         authorized_submit,
                                                     ),
-                                                    ("session.history.display.portable", stored),
-                                                    (
-                                                        "session.history.display.portable.forward",
-                                                        stored,
-                                                    ),
                                                     ("session.fork.resolve", stored),
-                                                    ("session.attach.approvalReplay", true),
-                                                    ("session.attach.questions", true),
                                                 ] {
                                                     if available
                                                         && params
@@ -1623,21 +1616,6 @@ impl Connection {
             )
         {
             return Err(integration_pending());
-        }
-        if matches!(
-            call,
-            Call::HistoryDisplay(
-                _,
-                crate::protocol::DisplayOptions {
-                    portable_bytes: Some(_),
-                    ..
-                }
-            ) | Call::Attach(Attach { portable: true, .. })
-        ) && (self.protocol_version() != 4 || self.entry != Entry::Local)
-        {
-            return Err(RpcError::invalid(
-                "Portable transcripts require a local v4 connection",
-            ));
         }
         if self.protocol_version() < 3
             && matches!(

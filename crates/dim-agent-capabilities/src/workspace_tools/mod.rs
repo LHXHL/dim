@@ -4,7 +4,6 @@ pub mod file_reads;
 pub mod files;
 pub mod mentions;
 mod pending;
-pub mod portable;
 pub mod repository;
 pub mod resource_request;
 pub use pending::call_positions;

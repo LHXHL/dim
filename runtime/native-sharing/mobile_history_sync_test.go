@@ -24,8 +24,8 @@ func TestMobileHistoryCheckpointSurvivesReconnectDuringEmptyPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstTokens := newMobileHistoryTokens(secret, ticket)
-	const startText = `{"id":"start","sequence":5,"createAt":1720000000000,"kind":"text","requestId":"turn-request","delta":"First part"}`
-	const endText = `{"id":"end","sequence":149,"createAt":1720000000001,"kind":"text","requestId":"turn-request","delta":" and continuation"}`
+	const startText = `{"id":"start","sequence":5,"create_at":1720000000000,"type":"step","name":"text","data":{"request_id":"turn-request","delta":"First part"}}`
+	const endText = `{"id":"end","sequence":149,"create_at":1720000000001,"type":"step","name":"text","data":{"request_id":"turn-request","delta":" and continuation"}}`
 	target := v4MobileTarget{"s", "real-branch"}
 
 	initial := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
@@ -34,7 +34,7 @@ func TestMobileHistoryCheckpointSurvivesReconnectDuringEmptyPage(t *testing.T) {
 			return fmt.Sprintf(`{"sessions":[{"sessionId":"s","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":true,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
 		case "session.attach":
 			return fmt.Sprintf(`{"sessionId":"s","cwd":%q,"defaultBranch":{"branchId":"real-branch","sequence":100}}`, workspace)
-		case "session.history.display":
+		case "session.history":
 			var params v4MobileHistoryParams
 			if err := json.Unmarshal(request.Params, &params); err != nil || params.v4MobileTarget != target {
 				t.Errorf("history used another target: %s", request.Params)
@@ -42,11 +42,11 @@ func TestMobileHistoryCheckpointSurvivesReconnectDuringEmptyPage(t *testing.T) {
 			}
 			switch {
 			case params.After == nil && params.Through == nil:
-				return `{"items":[` + startText + `],"through":100,"nextAfter":100,"done":true,"historySource":"live_owner","execution":"running"}`
+				return `{"events":[` + startText + `],"through":100,"nextAfter":100,"done":true}`
 			case params.After != nil && *params.After == 100 && params.Through == nil:
-				return `{"items":[],"through":148,"nextAfter":124,"done":false,"historySource":"live_owner"}`
+				return `{"events":[],"through":148,"nextAfter":124,"done":false}`
 			case params.After != nil && *params.After == 124 && params.Through != nil && *params.Through == 148:
-				return `{"items":[],"through":148,"nextAfter":148,"done":true,"historySource":"live_owner"}`
+				return `{"events":[],"through":148,"nextAfter":148,"done":true}`
 			}
 		}
 		t.Errorf("unexpected initial backend call: %s %s", request.Method, request.Params)
@@ -91,16 +91,16 @@ func TestMobileHistoryCheckpointSurvivesReconnectDuringEmptyPage(t *testing.T) {
 
 	reopened := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
 		var params v4MobileHistoryParams
-		if err := json.Unmarshal(request.Params, &params); err == nil && request.Method == "session.history.display" && params.v4MobileTarget == target {
+		if err := json.Unmarshal(request.Params, &params); err == nil && request.Method == "session.history" && params.v4MobileTarget == target {
 			switch {
 			case params.After != nil && *params.After == 124 && params.Through == nil:
-				return `{"items":[` + endText + `],"through":149,"nextAfter":149,"done":true,"historySource":"live_owner"}`
+				return `{"events":[` + endText + `],"through":149,"nextAfter":149,"done":true}`
 			case params.After == nil && params.Through != nil && *params.Through == 149:
-				return `{"items":[` + startText + "," + endText + `],"through":149,"nextAfter":149,"done":true,"historySource":"live_owner"}`
+				return `{"events":[` + startText + "," + endText + `],"through":149,"nextAfter":149,"done":true}`
 			case params.After != nil && *params.After == 149 && params.Through == nil:
-				return `{"items":[{"id":"user","sequence":150,"createAt":1720000000002,"kind":"user","content":[{"type":"text","text":"Next input"}]}],"through":150,"nextAfter":150,"done":true,"historySource":"live_owner"}`
+				return `{"through":150,"nextAfter":150,"done":true,"events":[{"id":"user","sequence":150,"create_at":1720000000002,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"Next input"}]}}}]}`
 			case params.After != nil && *params.After == 150 && params.Through == nil:
-				return `{"items":[{"id":"delete","sequence":151,"createAt":1720000000003,"kind":"input_removed","inputId":"user"},{"id":"replacement","sequence":152,"createAt":1720000000004,"kind":"user","content":[{"type":"text","text":"Edited input"}]}],"through":152,"nextAfter":152,"done":true,"historySource":"live_owner"}`
+				return `{"through":152,"nextAfter":152,"done":true,"events":[{"id":"delete","sequence":151,"create_at":1720000000003,"type":"input","name":"deleted","data":{"input_id":"user"}},{"id":"replacement","sequence":152,"create_at":1720000000004,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"Edited input"}]}}}]}`
 			}
 		}
 		t.Errorf("unexpected reconnect backend call: %s %s", request.Method, request.Params)
@@ -186,7 +186,7 @@ func TestMobileAttachedHistoryFindsLaterReceiptsWithoutResubmitting(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			const event = `{"kind":"user","id":"saved","sequence":2,"createAt":8,"content":[{"type":"text","text":"continue"}]}`
+			const event = `{"id":"saved","sequence":2,"create_at":8,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"continue"}]}}}`
 			original := fmt.Sprintf(`"event":{"id":"saved","type":"input","name":"message","data":{"submission_id":%q}}`, native.String())
 			var submissions, lookups atomic.Int32
 			backend := func(r mobileInputTestRequest) string {
@@ -208,8 +208,8 @@ func TestMobileAttachedHistoryFindsLaterReceiptsWithoutResubmitting(t *testing.T
 						return `{"status":"accepted",` + original + `}`
 					}
 					return `{"status":"accepted","executionAuthorized":true,` + original + `}`
-				case "session.history.display":
-					return `{"items":[` + event + `],"through":2,"nextAfter":2,"done":true,"historySource":"live_owner"}`
+				case "session.history":
+					return `{"events":[` + event + `],"through":2,"nextAfter":2,"done":true}`
 				default:
 					t.Errorf("unexpected request: %s", r.Method)
 					return ""
@@ -256,8 +256,12 @@ func TestMobileAttachedHistoryFindsLaterReceiptsWithoutResubmitting(t *testing.T
 				row := delta.Changes[0].Message
 				gotID, gotClient = row.ID, row.ClientMessageID
 			case strings.HasSuffix(scenario, "-older"):
-				var fact v4MobileFact
-				if err := json.Unmarshal([]byte(event), &fact); err != nil {
+				var nativeEvent productEvent
+				if err := json.Unmarshal([]byte(event), &nativeEvent); err != nil {
+					t.Fatal(err)
+				}
+				fact, err := nativeEvent.fact()
+				if err != nil {
 					t.Fatal(err)
 				}
 				rows, err := mobileHistoryRows(target, []v4MobileFact{fact})
@@ -274,10 +278,11 @@ func TestMobileAttachedHistoryFindsLaterReceiptsWithoutResubmitting(t *testing.T
 			default:
 				fact := event
 				if scenario == "peer-insertion" {
-					fact = `{"kind":"steer_inserted","inputId":"saved","id":"consumed","sequence":3,"createAt":9}`
+					attached.active.steers = map[string]bool{"saved": true}
+					fact = `{"id":"consumed","sequence":3,"create_at":9,"type":"input","name":"consumed","data":{"input_id":"saved"}}`
 				}
 				wire := `{"sessionId":"s","branchId":"real-branch","event":` + fact + `}`
-				if err := attached.bufferNotice(mobileBackendMessage{Method: "session.transcript.event", Params: json.RawMessage(wire)}); err != nil {
+				if err := attached.bufferNotice(mobileBackendMessage{Method: "session.event", Params: json.RawMessage(wire)}); err != nil {
 					t.Fatal(err)
 				}
 				err := attached.flushNotices(t.Context(), func(notice mobileNotification) error {

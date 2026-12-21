@@ -348,8 +348,8 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 				return ""
 			}
 			return fmt.Sprintf(`{"sessionId":"new","cwd":%q,"defaultBranch":{"branchId":"main","sequence":0}}`, child)
-		case "session.history.display":
-			return `{"items":[],"through":0,"nextAfter":0,"done":true,"historySource":"live_owner","execution":"idle"}`
+		case "session.history":
+			return `{"events":[],"through":0,"nextAfter":0,"done":true}`
 		case "session.input_lookup":
 			if interruption != "session.submit" || submitted.Load() != 0 {
 				t.Errorf("unexpected lookup: %s", request.Params)

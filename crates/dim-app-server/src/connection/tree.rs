@@ -433,14 +433,7 @@ impl Connection {
             tail,
             transcript,
             entries,
-            portable_bytes,
         } = options;
-        let portable_bytes =
-            portable_bytes.map(|bytes| (bytes.get() as usize).min(HISTORY_TURN_BYTES));
-        let portable = portable_bytes.is_some();
-        let portable_forward = portable && params.after.is_some();
-        let transcript = transcript || (portable && params.after.is_none());
-        let tail = tail || (portable && params.after.is_none());
         if let Some(entries) = entries {
             if !tail || !transcript {
                 return Err(RpcError::invalid("entries requires tail and transcript"));
@@ -454,9 +447,7 @@ impl Connection {
         if transcript && !tail {
             return Err(RpcError::invalid("transcript requires tail"));
         }
-        if (transcript || portable_forward)
-            && params.limit.is_some_and(|limit| limit > HISTORY_PAGE_LIMIT)
-        {
+        if transcript && params.limit.is_some_and(|limit| limit > HISTORY_PAGE_LIMIT) {
             return Err(RpcError::invalid(format!(
                 "transcript limit must be between 1 and {HISTORY_PAGE_LIMIT}"
             )));
@@ -492,7 +483,7 @@ impl Connection {
             params.limit.unwrap_or(HISTORY_PAGE_LIMIT)
         };
         let window = tail || params.latest_turn || params.before.is_some();
-        if (window || portable_forward) && !rpc.index.has_session_store() {
+        if window && !rpc.index.has_session_store() {
             return Err(RpcError::invalid(
                 "history windows require the native Session store",
             ));
@@ -592,18 +583,8 @@ impl Connection {
                     self.thread_ref_input(),
                 ),
             };
-            let mut persisted = open.is_none();
             let reply = if transcript {
-                display_transcript(
-                    &read,
-                    branch,
-                    before,
-                    limit,
-                    through,
-                    entries,
-                    portable_bytes,
-                )
-                .await
+                display_transcript(&read, branch, before, limit, through, entries).await
             } else if tail {
                 display_tail(&read, branch, before, limit, through).await
             } else {
@@ -616,7 +597,6 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
                 {
-                    persisted = true;
                     let ended = HistoryRead::Ended(
                         &tree,
                         self.protocol_version(),
@@ -625,16 +605,7 @@ impl Connection {
                         self.thread_ref_input(),
                     );
                     if transcript {
-                        display_transcript(
-                            &ended,
-                            branch,
-                            before,
-                            limit,
-                            through,
-                            entries,
-                            portable_bytes,
-                        )
-                        .await
+                        display_transcript(&ended, branch, before, limit, through, entries).await
                     } else if tail {
                         display_tail(&ended, branch, before, limit, through).await
                     } else {
@@ -644,34 +615,6 @@ impl Connection {
                 other => other,
             };
             let page = reply?;
-            if portable {
-                use crate::transcript::{HistorySource, PortableHistory};
-                let execution = if params.through.is_none() && params.before.is_none() {
-                    let state_read = if persisted {
-                        HistoryRead::Ended(
-                            &tree,
-                            self.protocol_version(),
-                            self.mcp_identity(),
-                            self.web_search_input(),
-                            self.thread_ref_input(),
-                        )
-                    } else {
-                        read
-                    };
-                    Some(portable_execution_at(&state_read, branch, through).await?)
-                } else {
-                    None
-                };
-                return Ok(Reply::HistoryPortable(PortableHistory {
-                    page: page.into(),
-                    execution,
-                    history_source: if persisted {
-                        HistorySource::Persisted
-                    } else {
-                        HistorySource::LiveOwner
-                    },
-                }));
-            }
             return Ok(if display {
                 Reply::HistoryDisplay(page.into())
             } else {
@@ -704,14 +647,11 @@ impl Connection {
                 self.thread_ref_input(),
             ),
         };
-        let projection = if let Some(bytes) = portable_bytes {
-            HistoryProjection::Portable(bytes)
-        } else if display {
+        let projection = if display {
             HistoryProjection::Display
         } else {
             HistoryProjection::Native
         };
-        let mut persisted = open.is_none();
         let reply = forward_page(&read, branch, after, limit, through, projection).await;
         let reply = match reply {
             Err(error)
@@ -720,7 +660,6 @@ impl Connection {
                     .as_ref()
                     .is_some_and(|data| data.app_error == "branch_ended") =>
             {
-                persisted = true;
                 forward_page(
                     &HistoryRead::Ended(
                         &tree,
@@ -740,18 +679,7 @@ impl Connection {
             other => other,
         };
         reply.map(|page| {
-            if portable_forward {
-                use crate::transcript::{HistorySource, PortableHistory};
-                Reply::HistoryPortable(PortableHistory {
-                    page: page.into(),
-                    execution: None,
-                    history_source: if persisted {
-                        HistorySource::Persisted
-                    } else {
-                        HistorySource::LiveOwner
-                    },
-                })
-            } else if display {
+            if display {
                 Reply::HistoryDisplay(page.into())
             } else {
                 Reply::History(page)
@@ -1774,130 +1702,6 @@ async fn window_at(
     history_window(read, branch, events, through, turn).await
 }
 
-async fn portable_execution_at(
-    read: &HistoryRead<'_>,
-    branch: &str,
-    through: u64,
-) -> Result<crate::transcript::Execution, RpcError> {
-    use crate::transcript::Execution;
-    let page = read
-        .read(
-            branch,
-            TimelineQuery {
-                scope: TimelineQueryScope::Branch,
-                from: None,
-                through: Some(through),
-                include_publishing: false,
-                query: QuerySpec {
-                    filter: Some(QueryFilter::And {
-                        conditions: vec![
-                            QueryFilter::In {
-                                value: QueryOperand::Field {
-                                    path: "kind".into(),
-                                },
-                                values: vec!["turn/start".into(), "turn/end".into()],
-                            },
-                            QueryFilter::Not {
-                                condition: Box::new(QueryFilter::Present {
-                                    value: QueryOperand::Field {
-                                        path: "parent_call_id".into(),
-                                    },
-                                }),
-                            },
-                        ],
-                    }),
-                    select: QuerySelect::Fields {
-                        fields: vec!["kind".into()],
-                    },
-                    group_by: vec![],
-                    pick: Some(QueryPick::Last),
-                    order_by: vec![],
-                },
-                page: Some(QueryPage {
-                    limit: std::num::NonZeroU64::MIN,
-                    after: None,
-                }),
-            },
-        )
-        .await
-        .map_err(history_error)?;
-    let QueryOutput::Rows { rows } = page.result else {
-        unreachable!("root turn state selects fields")
-    };
-    match rows.first().map(|row| row.values.as_slice()) {
-        Some([QueryValue::Value { value }]) if value == "turn/start" => Ok(Execution::Running),
-        Some([QueryValue::Value { value }]) if value == "turn/end" => Ok(Execution::Idle),
-        None => Ok(Execution::Idle),
-        _ => Err(RpcError::wire(
-            -32603,
-            "Could not read the root turn at the history position",
-        )),
-    }
-}
-
-fn portable_history_filter(snapshot_top: Option<u64>) -> QueryFilter {
-    let kinds = |values: &[&str]| QueryFilter::In {
-        value: QueryOperand::Field {
-            path: "kind".into(),
-        },
-        values: values.iter().map(|value| (*value).into()).collect(),
-    };
-    let mut user = vec![kinds(&["input/message"])];
-    if snapshot_top.is_some() {
-        user.push(QueryFilter::Not {
-            condition: Box::new(QueryFilter::Exists {
-                condition: Box::new(QueryFilter::And {
-                    conditions: vec![
-                        kinds(&["input/deleted"]),
-                        QueryFilter::Compare {
-                            left: QueryOperand::Field {
-                                path: "data.input_id".into(),
-                            },
-                            comparison: QueryComparison::Eq,
-                            right: QueryOperand::Outer { path: "id".into() },
-                        },
-                    ],
-                }),
-            }),
-        });
-    }
-    let mut conditions = vec![
-        kinds(&[
-            "step/text",
-            "step/thinking",
-            "step/model-content",
-            "step/tool-use",
-            "step/tool-call",
-            "step/tool-start",
-            "step/tool-completed",
-            "step/tool-result",
-            "turn/start",
-            "turn/end",
-        ]),
-        QueryFilter::And { conditions: user },
-    ];
-    if snapshot_top.is_none() {
-        conditions.push(kinds(&["input/deleted"]));
-    }
-    let events = QueryFilter::Or { conditions };
-    if let Some(top) = snapshot_top {
-        QueryFilter::And {
-            conditions: vec![
-                events,
-                QueryFilter::Compare {
-                    left: QueryOperand::Field {
-                        path: "position.sequence".into(),
-                    },
-                    comparison: QueryComparison::Le,
-                    right: QueryOperand::Value { value: top.into() },
-                },
-            ],
-        }
-    } else {
-        events
-    }
-}
-
 async fn display_transcript(
     read: &HistoryRead<'_>,
     branch: &str,
@@ -1905,7 +1709,6 @@ async fn display_transcript(
     limit: usize,
     through: u64,
     entries: Option<u32>,
-    portable_bytes: Option<usize>,
 ) -> Result<wire::HistoryResult, RpcError> {
     let top = before.saturating_sub(1).min(through);
     if top == 0 {
@@ -2011,15 +1814,9 @@ async fn display_transcript(
         ),
         (true, kinds(&["context/compaction"])),
     ];
-    let portable = portable_bytes.is_some();
-    let portable_only = [(false, portable_history_filter(Some(top)))];
-    let filters: &[_] = if portable { &portable_only } else { &standard };
     let mut candidates = std::collections::BTreeMap::new();
-    for (compaction, filter) in filters {
+    for (compaction, filter) in &standard {
         let mut query = template.clone();
-        if portable {
-            query.through = Some(through);
-        }
         query.query.filter = Some(filter.clone());
         let page = read.read(branch, query).await.map_err(history_error)?;
         more |= page.next.is_some();
@@ -2050,8 +1847,8 @@ async fn display_transcript(
     let version = match read {
         HistoryRead::Open(_, v, _, _, _) | HistoryRead::Ended(_, v, _, _, _) => *v,
     };
-    let byte_limit = portable_bytes.unwrap_or(HISTORY_TURN_BYTES);
-    let frame_limit = portable_bytes.unwrap_or(REPLY_FRAME_BYTES);
+    let byte_limit = HISTORY_TURN_BYTES;
+    let frame_limit = REPLY_FRAME_BYTES;
     let mut kept = Vec::new();
     let mut bytes = 0;
     let mut resolver = IdentityResolver::new(*oldest);
@@ -2076,22 +1873,16 @@ async fn display_transcript(
             let QueryOutput::Events { events } = page.result else {
                 unreachable!("selected transcript events")
             };
-            if portable {
-                for row in events {
-                    items.push(HistoryItem::portable(&row.event, read, branch).await?);
-                }
-            } else {
-                let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
-                let identities = resolver.resolve(read, branch, &events, version).await?;
-                items.extend(history_items(
-                    events,
-                    version,
-                    &identities,
-                    read.mcp_identity(),
-                    read.web_search_input(),
-                    read.thread_ref_input(),
-                )?);
-            }
+            let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
+            let identities = resolver.resolve(read, branch, &events, version).await?;
+            items.extend(history_items(
+                events,
+                version,
+                &identities,
+                read.mcp_identity(),
+                read.web_search_input(),
+                read.thread_ref_input(),
+            )?);
         }
         let summaries: Vec<_> = batch
             .iter()
@@ -2279,7 +2070,6 @@ async fn batch_start(
 enum HistoryProjection {
     Native,
     Display,
-    Portable(usize),
 }
 
 async fn window_items(
@@ -2310,7 +2100,6 @@ async fn window_items(
                 },
             ],
         },
-        HistoryProjection::Portable(_) => portable_history_filter(None),
         HistoryProjection::Native => wire::ProductEvent::query_filter(),
     };
     let reply = read
@@ -2347,13 +2136,7 @@ async fn window_items(
             *version
         }
     };
-    let mut visible = if let HistoryProjection::Portable(_) = projection {
-        let mut items = Vec::with_capacity(events.len());
-        for row in events {
-            items.push(HistoryItem::portable(&row.event, read, branch).await?);
-        }
-        items
-    } else {
+    let mut visible = {
         let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
         let identities = resolver.resolve(read, branch, &events, version).await?;
         history_items(
@@ -2560,28 +2343,6 @@ struct HistoryItem {
     sequence: u64,
     bytes: usize,
     event: Option<Box<serde_json::value::RawValue>>,
-}
-
-impl HistoryItem {
-    async fn portable(
-        event: &AgentEvent,
-        read: &HistoryRead<'_>,
-        branch: &str,
-    ) -> Result<Self, RpcError> {
-        let sequence = event.sequence;
-        let event =
-            crate::transcript::PortableEvent::project(event, |query| read.read(branch, query))
-                .await
-                .map_err(history_error)?
-                .map(|item| serde_json::value::to_raw_value(&item))
-                .transpose()
-                .map_err(|error| RpcError::wire(-32603, error.to_string()))?;
-        Ok(Self {
-            sequence,
-            bytes: event.as_ref().map_or(0, |raw| raw.get().len()),
-            event,
-        })
-    }
 }
 
 fn history_items(
@@ -3034,11 +2795,7 @@ async fn forward_page(
     } else {
         Vec::new()
     };
-    let (byte_limit, frame_limit) = if let HistoryProjection::Portable(bytes) = projection {
-        (bytes, bytes)
-    } else {
-        (HISTORY_TURN_BYTES, REPLY_FRAME_BYTES)
-    };
+    let (byte_limit, frame_limit) = (HISTORY_TURN_BYTES, REPLY_FRAME_BYTES);
     let keep = bounded_batches(read, branch, &items, false, byte_limit, frame_limit).await?;
     let next_after = keep
         .end

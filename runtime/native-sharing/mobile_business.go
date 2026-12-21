@@ -47,11 +47,12 @@ type mobileBusiness struct {
 	eligibility      *accountIOSEligibility
 	endpointID       string
 	active           *mobileSubscription
-	attaching        string
-	approvalsReady   bool
-	notices          []v4MobileNotice
-	noticeBytes      int
-	noticeErr        error
+	attaching        v4MobileTarget
+	questionThrough  uint64
+
+	notices     []v4MobileNotice
+	noticeBytes int
+	noticeErr   error
 }
 
 var (

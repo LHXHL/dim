@@ -255,20 +255,6 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
     let server = launch_questions(&store).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let sid = session(&mut client, true).await;
-    let mut mobile =
-        Client::new_version_offering(&server, false, 4, &["session.attach.questions"]).await;
-    assert!(
-        mobile
-            .features
-            .as_array()
-            .unwrap()
-            .contains(&json!("session.attach.questions"))
-    );
-    assert_ok(
-        &mobile
-            .rpc("session.attach", json!({"sessionId":sid,"portable":true}))
-            .await,
-    );
     let methods = client
         .rpc("session.methods", json!({"sessionId":sid}))
         .await;
@@ -302,18 +288,6 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
     let call_id = call["id"].as_str().unwrap().to_owned();
     let request_id = request(&asked);
     let call_sequence = asked["event"]["sequence"].as_u64().unwrap();
-    loop {
-        let notice = mobile.notice("session.transcript.event").await;
-        let event = &notice["params"]["event"];
-        assert_ne!(event["kind"], "incomplete", "{event}");
-        if event["sequence"] == call_sequence {
-            assert_eq!(event["kind"], "tool_calls");
-            assert_eq!(event["dispatched"], true);
-            assert_eq!(&event["calls"][0], call);
-            break;
-        }
-        assert!(event["sequence"].as_u64().unwrap() < call_sequence);
-    }
     waiting(&mut client, &sid, &request_id, &call_id).await;
 
     let pending = client
@@ -487,42 +461,10 @@ async fn a_client_answers_a_waiting_question_through_rpc() {
             "structuredContent": {"answers":[{"questionId":"1","selected":["SQLite"]}],"declined":false}
         })
     );
-    loop {
-        let notice = mobile.notice("session.transcript.event").await;
-        let event = &notice["params"]["event"];
-        assert_ne!(event["kind"], "incomplete", "{event}");
-        if event["kind"] == "tool_results" {
-            assert_eq!(event["callEventId"], asked["event"]["id"]);
-            assert_eq!(event["results"][0]["callId"], call_id);
-            assert_eq!(
-                event["results"][0]["structuredContent"],
-                data["results"][0]["result"]["structuredContent"]
-            );
-            break;
-        }
-    }
     assert_ok(
         &client
             .rpc("session.idle", json!({"sessionId":sid,"branchId":"main"}))
             .await,
-    );
-    let history = mobile
-        .rpc(
-            "session.history.display",
-            json!({"sessionId":sid,"branchId":"main","portableBytes":524288}),
-        )
-        .await;
-    assert_ok(&history);
-    assert!(
-        history["result"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["kind"] == "tool_results"
-                && item["callEventId"] == asked["event"]["id"]
-                && item["results"][0]["structuredContent"]
-                    == data["results"][0]["result"]["structuredContent"]),
-        "{history}"
     );
     let ended = client
         .rpc(
@@ -718,7 +660,7 @@ async fn a_late_answer_from_another_client_never_reaches_a_reused_call_id() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
+async fn child_questions_replay_and_settle_on_the_original_batch() {
     let store = Store::new();
     let (server, _) = launch_with(Arc::new(MockTools), store.config(), |builder| {
         dim_agent_questions::install(builder);
@@ -733,7 +675,7 @@ async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap();
     let mut mobile = Client::new_version(&server, false, 4).await;
-    let attach = json!({"sessionId":sid,"portable":true});
+    let attach = json!({"sessionId":sid});
     assert_ok(&mobile.rpc("session.attach", attach.clone()).await);
     let code = r#"const answer = await tools.call("ask_user", {questions:[{question:"Pick a label",options:[{label:"A"},{label:"B"}]}]}); return answer.structuredContent.answers[0].selected[0];"#;
     submit(
@@ -743,11 +685,15 @@ async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
     )
     .await;
 
-    let requested = mobile.notice("session.question.changed").await;
-    let asked = &requested["params"];
-    assert_eq!(asked["kind"], "requested");
-    assert_eq!(asked["sessionId"], sid);
-    assert_eq!(asked["branchId"], "main");
+    let requested = loop {
+        let n = mobile.notice("session.event").await;
+        let e = &n["params"]["event"];
+        if e["name"] == "tool-call" && e["parent_call_id"].is_string() {
+            break n;
+        }
+    };
+    let event = &requested["params"]["event"];
+    let asked = &event["data"];
     assert_eq!(asked["calls"].as_array().unwrap().len(), 1);
     assert_eq!(asked["calls"][0]["name"], "ask_user");
 
@@ -761,8 +707,8 @@ async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
     assert_eq!(
         pending["result"]["batches"],
         json!([{
-            "eventId":asked["eventId"], "sequence":asked["sequence"],
-            "requestId":asked["requestId"], "calls":asked["calls"]
+            "eventId":event["id"], "sequence":event["sequence"],
+            "requestId":asked["request_id"], "calls":asked["calls"]
         }])
     );
 
@@ -771,7 +717,7 @@ async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
             "session.question.respond",
             respond(
                 sid,
-                asked["requestId"].as_str().unwrap(),
+                asked["request_id"].as_str().unwrap(),
                 asked["calls"][0]["id"].as_str().unwrap(),
                 json!([{"questionId":"1","selected":["B"]}]),
             ),
@@ -779,39 +725,20 @@ async fn mobile_child_questions_replay_and_settle_on_the_original_batch() {
         .await;
     assert_ok(&answered);
     for client in [&mut mobile, &mut reconnected] {
-        let ended = client.notice("session.question.changed").await;
-        let terminal = &ended["params"];
-        assert_eq!(terminal["kind"], "settled");
-        assert_eq!(terminal["sessionId"], sid);
-        assert_eq!(terminal["branchId"], "main");
-        assert_eq!(terminal["requestId"], asked["requestId"]);
-        assert_eq!(terminal["callEventId"], asked["eventId"]);
-        assert!(terminal.get("calls").is_none());
-        assert!(terminal.get("results").is_none());
+        loop {
+            let ended = client.notice("session.event").await;
+            let e = &ended["params"]["event"];
+            if e["name"] == "tool-result" && e["data"]["call_event_id"] == event["id"] {
+                assert_eq!(e["data"]["request_id"], asked["request_id"]);
+                break;
+            }
+        }
     }
     let pending = reconnected
         .rpc("session.question.pending", pending_params.clone())
         .await;
     assert_eq!(pending["result"]["batches"], json!([]));
     assert_ok(&desktop.rpc("session.idle", pending_params.clone()).await);
-    let history = reconnected
-        .rpc(
-            "session.history.display",
-            json!({"portableBytes":524288,"sessionId":sid,"branchId":"main"}),
-        )
-        .await;
-    assert_ok(&history);
-    let items = history["result"]["items"].as_array().unwrap();
-    assert!(
-        items
-            .iter()
-            .any(|event| event["calls"][0]["name"] == "codemode")
-    );
-    assert!(
-        items
-            .iter()
-            .all(|event| event["kind"] != "incomplete" && event["calls"][0]["name"] != "ask_user")
-    );
     server.shutdown();
     server.join().await.unwrap();
 }

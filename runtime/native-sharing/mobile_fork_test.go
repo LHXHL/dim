@@ -36,12 +36,12 @@ func TestMobileForkPinsTheOriginalRootAndOpensOnlyTheReturnedSession(t *testing.
 			return fmt.Sprintf(`{"sessions":[{"sessionId":"copy","cwd":%q,"title":"Actual copy title","createdAt":1720000000000,"updatedAt":1720000000001,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
 		case "session.attach":
 			var params v4MobileAttach
-			if json.Unmarshal(request.Params, &params) != nil || params.SessionID != "copy" || params.Cwd != workspace || !params.Portable {
+			if json.Unmarshal(request.Params, &params) != nil || params.SessionID != "copy" || params.Cwd != workspace {
 				t.Errorf("the explicit load did not attach the actual new workspace: %s", request.Params)
 			}
 			return fmt.Sprintf(`{"sessionId":"copy","cwd":%q,"defaultBranch":{"branchId":"main","sequence":20}}`, workspace)
-		case "session.history.display":
-			return `{"items":[],"through":20,"nextAfter":20,"done":true,"execution":"idle","historySource":"live_owner"}`
+		case "session.history":
+			return `{"events":[],"through":20,"nextAfter":20,"done":true}`
 		case "session.detach":
 			if string(request.Params) != `{"sessionId":"s"}` {
 				t.Errorf("the new load detached another conversation: %s", request.Params)

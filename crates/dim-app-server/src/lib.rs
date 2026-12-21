@@ -60,7 +60,6 @@ mod skills_management;
 pub mod storage;
 mod storage_methods;
 mod threads;
-mod transcript;
 mod transport;
 mod tree_protocol;
 pub mod ui_extensions;

@@ -354,7 +354,6 @@ struct Forward {
     session_id: String,
     generation: u64,
     display: bool,
-    portable: bool,
     ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
@@ -449,47 +448,7 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
-                    if self.portable
-                        && let Some(question) = crate::transcript::PortableQuestionNotice::new(
-                            &self.session_id,
-                            branch_id,
-                            event,
-                        )
-                    {
-                        connection.notify(
-                            &self.session_id,
-                            self.generation,
-                            Notification::PortableQuestion(question),
-                        );
-                        return;
-                    }
-                    let portable_history = self.portable
-                        && !matches!(
-                            &event.kind,
-                            EventKind::ApprovalRequest(_)
-                                | EventKind::ApprovalCancelled(_)
-                                | EventKind::ApprovalRespond(_)
-                        );
-                    let notice = if portable_history {
-                        crate::transcript::PortableEvent::project(event, |query| async {
-                            let line = connection
-                                .hub
-                                .with_rpc(|rpc| rpc.index.line(&self.session_id, branch_id))?
-                                .map_err(RpcError::from)?;
-                            line.query(query).await.map_err(RpcError::from)
-                        })
-                        .await
-                        .unwrap_or_else(|_| {
-                            Some(crate::transcript::PortableEvent::incomplete(event))
-                        })
-                        .map(|event| {
-                            Notification::PortableEvent(crate::transcript::PortableNotice {
-                                session_id: self.session_id.clone(),
-                                branch_id: branch_id.clone(),
-                                event,
-                            })
-                        })
-                    } else {
+                    let notice = {
                         let identities = (version >= 3
                             && connection.mcp_identity()
                             && names_identity(&event.kind))
@@ -518,7 +477,6 @@ impl Forward {
                             branch_id,
                             event.clone(),
                             Projection {
-                                portable: self.portable,
                                 identities,
                                 mcp_identity: connection.mcp_identity(),
                                 web_search: connection.web_search_input(),
@@ -559,7 +517,6 @@ impl Forward {
 }
 
 struct Projection {
-    portable: bool,
     identities: Option<Arc<ToolIdentities>>,
     mcp_identity: bool,
     web_search: bool,
@@ -575,7 +532,6 @@ fn project(
     projection: Projection,
 ) -> Option<Notification> {
     let Projection {
-        portable,
         identities,
         mcp_identity,
         web_search,
@@ -592,7 +548,6 @@ fn project(
     match &event.kind {
         EventKind::ApprovalRequest(data) => Some(approval_request(
             version,
-            portable,
             session_id,
             branch_id.to_owned(),
             data.clone(),
@@ -611,11 +566,7 @@ fn project(
                 session_id: session_id.to_owned(),
                 branch_id: branch_id.to_owned(),
                 request_id: data.approval_id.clone(),
-                reason: if portable {
-                    String::new()
-                } else {
-                    data.reason.clone()
-                },
+                reason: data.reason.clone(),
             },
         )),
         EventKind::ApprovalRespond(_) => None,
@@ -648,10 +599,9 @@ fn project(
 
 fn approval_request(
     version: u32,
-    portable: bool,
     session_id: &str,
     branch_id: String,
-    mut request: dim_agent_types::ApprovalRequestData,
+    request: dim_agent_types::ApprovalRequestData,
     identities: Option<&Arc<ToolIdentities>>,
     approval_tool: Option<ApprovalToolMeta>,
 ) -> Notification {
@@ -666,10 +616,7 @@ fn approval_request(
             reason: request.reason,
         })
     } else {
-        if portable {
-            crate::approval::portable_summary(&mut request);
-        }
-        let mcp = if version >= 3 && !portable {
+        let mcp = if version >= 3 {
             identities.and_then(|identities| identities.get(&request.call.name).cloned())
         } else {
             None
@@ -686,7 +633,7 @@ fn approval_request(
             },
             reason: request.reason,
             env: request.env,
-            tool: if portable { None } else { approval_tool },
+            tool: approval_tool,
         })
     }
 }
@@ -932,7 +879,6 @@ impl Connection {
             session_id: session_id.clone(),
             generation,
             display: params.display,
-            portable: params.portable,
             ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,
@@ -996,7 +942,6 @@ impl Connection {
                 .flatten();
             pending_notices.push(approval_request(
                 version,
-                params.portable,
                 &session_id,
                 branch_id,
                 request,
@@ -1108,7 +1053,6 @@ impl Connection {
                 ..record_info
             };
             let reply = AttachResult {
-                approval_replay: params.portable,
                 session: record,
                 default_branch: record_default,
                 turn_id,
@@ -1137,15 +1081,6 @@ impl Connection {
         drop(admitted);
         drop(scoped_admission);
         forward.release(pending_notices, &pending_ids).await;
-        if params.portable {
-            self.notify(
-                &session_id,
-                generation,
-                Notification::ApprovalReplayComplete {
-                    session_id: session_id.clone(),
-                },
-            );
-        }
         if let Some(previous) = previous {
             previous.retire().await;
         }

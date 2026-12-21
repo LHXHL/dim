@@ -139,10 +139,11 @@ func TestMobileSteerRecoversTheAcceptedInputOnTheOriginalBranch(t *testing.T) {
 
 			head := uint64(7)
 			reopened.active.history.through = &head
+			reopened.active.steers = map[string]bool{"input-event": true}
 			var notices []mobileNotification
 			for _, branch := range []string{"other", "real-branch", "real-branch"} {
-				wire := fmt.Sprintf(`{"sessionId":"s","branchId":%q,"event":{"kind":"steer_inserted","id":"consumed","inputId":"input-event","sequence":8,"createAt":9}}`, branch)
-				if err := reopened.bufferNotice(mobileBackendMessage{Method: "session.transcript.event", Params: json.RawMessage(wire)}); err != nil {
+				wire := fmt.Sprintf(`{"sessionId":"s","branchId":%q,"event":{"id":"consumed","sequence":8,"create_at":9,"type":"input","name":"consumed","data":{"input_id":"input-event"}}}`, branch)
+				if err := reopened.bufferNotice(mobileBackendMessage{Method: "session.event", Params: json.RawMessage(wire)}); err != nil {
 					t.Fatal(err)
 				}
 				if err := reopened.flushNotices(t.Context(), func(notice mobileNotification) error {
@@ -168,7 +169,7 @@ func TestMobileSteerHistoryRecoversOnlyForTheSubmittingGrant(t *testing.T) {
 	repaired := owner
 	repaired.Generation = "2"
 	const clientID = "steer-before-restart"
-	const event = `{"kind":"user","id":"input-event","sequence":7,"createAt":8,"content":[{"type":"text","text":"continue"}]}`
+	const event = `{"id":"input-event","sequence":7,"create_at":8,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"continue"}]},"mode":"steer"}}`
 	target := v4MobileTarget{"s", "real-branch"}
 	messageID := mobileMessageID(target, "user", "input-event")
 	first, native := inputTestConnection(t, newMobileInputStore(dir, owner))
@@ -200,7 +201,7 @@ func TestMobileSteerHistoryRecoversOnlyForTheSubmittingGrant(t *testing.T) {
 	nativeID := input.UUID
 	notification := func(fact string) mobileBackendMessage {
 		wire := fmt.Sprintf(`{"sessionId":"s","branchId":"real-branch","event":%s}`, fact)
-		return mobileBackendMessage{Version: "2.0", Method: "session.transcript.event", Params: json.RawMessage(wire)}
+		return mobileBackendMessage{Version: "2.0", Method: "session.event", Params: json.RawMessage(wire)}
 	}
 	if err := json.NewEncoder(native).Encode(notification(event)); err != nil {
 		t.Fatal(err)
@@ -233,8 +234,8 @@ func TestMobileSteerHistoryRecoversOnlyForTheSubmittingGrant(t *testing.T) {
 				return fmt.Sprintf(`{"sessions":[{"sessionId":"s","cwd":%q,"createdAt":1,"updatedAt":2,"closed":false,"running":true,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, dir)
 			case "session.attach":
 				return fmt.Sprintf(`{"sessionId":"s","cwd":%q,"defaultBranch":{"branchId":"real-branch","sequence":7}}`, dir)
-			case "session.history.display":
-				return `{"items":[` + event + `],"through":7,"nextAfter":7,"done":true,"historySource":"live_owner","execution":"running"}`
+			case "session.history":
+				return `{"events":[` + event + `],"through":7,"nextAfter":7,"done":true}`
 			case "session.input_lookup":
 				var lookup v4MobileInputLookup
 				if expected == "" || lookups.Add(1) != 1 || json.Unmarshal(request.Params, &lookup) != nil || lookup.UUID != nativeID || lookup.v4MobileTarget != target {
@@ -256,7 +257,7 @@ func TestMobileSteerHistoryRecoversOnlyForTheSubmittingGrant(t *testing.T) {
 	}
 	other := reconnect(peer, "")
 	sender := reconnect(owner, clientID)
-	const inserted = `{"kind":"steer_inserted","inputId":"input-event","id":"consumed","sequence":8,"createAt":9}`
+	const inserted = `{"id":"consumed","sequence":8,"create_at":9,"type":"input","name":"consumed","data":{"input_id":"input-event"}}`
 	for b, expected := range map[*mobileBusiness]string{sender: clientID, other: ""} {
 		if err := b.bufferNotice(notification(inserted)); err != nil {
 			t.Fatal(err)

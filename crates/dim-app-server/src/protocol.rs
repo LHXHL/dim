@@ -132,13 +132,10 @@ impl BoundAccess {
             | "session.catalog.sessionIds"
             | "session.catalog.includeClosed"
             | "session.attach.expectedCwd"
-            | "session.history.display.portable"
-            | "session.history.display.portable.forward"
+            | "session.history.latestTurn"
             | "session.submit.authorization.binding"
             | dim_agent_types::SESSION_LAGGED_FEATURE => Self::Read,
-            "session.create.launchId"
-            | "session.submit.authorization"
-            | "session.attach.approvalReplay" => Self::Write,
+            "session.create.launchId" | "session.submit.authorization" => Self::Write,
             _ => Self::method(name),
         }
     }
@@ -1091,8 +1088,6 @@ pub struct SessionImport {
 pub struct Attach {
     pub session_id: String,
     #[serde(default)]
-    pub portable: bool,
-    #[serde(default)]
     pub display: bool,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub expected_cwd: Option<String>,
@@ -1149,7 +1144,6 @@ pub struct History {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DisplayOptions {
-    pub portable_bytes: Option<std::num::NonZeroU32>,
     pub tail: bool,
     pub transcript: bool,
     pub entries: Option<u32>,
@@ -1399,11 +1393,6 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.history" => Call::History(params(raw_params)?),
             "session.history.display" => {
                 let mut value = raw_params;
-                let portable_bytes = value
-                    .as_object_mut()
-                    .and_then(|object| object.remove("portableBytes"))
-                    .map(params::<std::num::NonZeroU32>)
-                    .transpose()?;
                 let tail = value
                     .as_object_mut()
                     .and_then(|object| object.remove("tail"))
@@ -1421,15 +1410,9 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                     .and_then(|object| object.remove("entries"))
                     .map(params::<u32>)
                     .transpose()?;
-                if portable_bytes.is_some() && (tail || transcript || entries.is_some()) {
-                    return Err(RpcError::invalid(
-                        "portableBytes selects its own transcript window",
-                    ));
-                }
                 Call::HistoryDisplay(
                     params(value)?,
                     DisplayOptions {
-                        portable_bytes,
                         tail,
                         transcript,
                         entries,
@@ -1787,8 +1770,6 @@ pub struct SessionRecord {
 }
 #[derive(Debug, Serialize)]
 pub struct AttachResult {
-    #[serde(rename = "approvalReplay", skip_serializing_if = "std::ops::Not::not")]
-    pub approval_replay: bool,
     #[serde(flatten)]
     pub session: SessionInfo,
     #[serde(rename = "defaultBranch")]
@@ -1971,7 +1952,6 @@ pub enum Reply {
     InputLookup(InputLookupResult),
     History(crate::tree_protocol::HistoryResult),
     HistoryDisplay(crate::tree_protocol::DisplayResult),
-    HistoryPortable(crate::transcript::PortableHistory),
     HistoryDetail(Box<serde_json::value::RawValue>),
     Branches(crate::tree_protocol::BranchesResult),
     BranchGet(crate::tree_protocol::BranchDirectoryView),
@@ -2091,10 +2071,6 @@ notifications! {
     Lagged(LaggedNotice) = "session.lagged",
     TreeEvent(crate::tree_protocol::EventNotice) = "session.event",
     Display(crate::tree_protocol::DisplayNotice) = "session.display",
-    PortableEvent(crate::transcript::PortableNotice) = "session.transcript.event",
-    PortableQuestion(crate::transcript::PortableQuestionNotice) = "session.question.changed",
-    #[serde(rename_all = "camelCase")]
-    ApprovalReplayComplete { session_id: String } = "session.approval.replay_complete",
     BranchState(crate::tree_protocol::StateNotice) = "session.state",
     TreeApprovalRequest(crate::tree_protocol::ApprovalRequest) = "approval.request",
     TreeApprovalCancelled(crate::tree_protocol::ApprovalCancelled) = "approval.cancelled",

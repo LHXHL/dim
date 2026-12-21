@@ -532,8 +532,8 @@ func checkMobileRestrictedCreation(t *testing.T, policy string) {
 			return "{}"
 		case "session.attach":
 			return fmt.Sprintf(`{"sessionId":"created","cwd":%q,"defaultBranch":{"branchId":"created-branch","sequence":0}}`, workspace)
-		case "session.history.display":
-			return `{"items":[],"through":0,"nextAfter":0,"done":true,"historySource":"live_owner","execution":"idle"}`
+		case "session.history":
+			return `{"events":[],"through":0,"nextAfter":0,"done":true}`
 		case "session.submit":
 			var params v4MobileSubmit
 			if json.Unmarshal(request.Params, &params) != nil ||

@@ -107,15 +107,14 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 	hello.Params.Version, hello.Params.ClientKind, hello.Params.ClientName = mobileBackendVersion, "other", "DimRemote"
 	hello.Params.Authorization = authorization
 	hello.Params.Features = []string{
-		"session.history.display.portable", mobileHistoryForwardFeature, mobileForkResolve,
-		"session.attach.approvalReplay", "session.attach.questions",
+		mobileForkResolve,
 		"session.model.update.expectedModel", mobileBindingFeature, mobileAuthorizedSubmitFeature,
 	}
 	if err := json.NewEncoder(conn).Encode(hello); err != nil {
 		return nil, err
 	}
 	reader := bufio.NewScanner(conn)
-	reader.Buffer(make([]byte, 4<<10), mobileFrameLimit)
+	reader.Buffer(make([]byte, 4<<10), (16<<20)+1)
 	if !reader.Scan() {
 		return nil, errors.New("App Server hello did not reply")
 	}
@@ -156,7 +155,7 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 
 func mobileBackendCanRead(features []string) bool {
 	for _, feature := range []string{
-		"session.history.display.portable", "session.catalog", "session.catalog.sessionIds",
+		"session.history", "session.history.latestTurn", "session.catalog", "session.catalog.sessionIds",
 		"session.workspace.summaries", "session.attach.expectedCwd",
 	} {
 		if !slices.Contains(features, feature) {

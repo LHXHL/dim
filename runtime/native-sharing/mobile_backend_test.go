@@ -19,7 +19,7 @@ type mobileHelloFixture struct {
 func (f *mobileHelloFixture) Read(p []byte) (int, error) { return f.ReadCloser.Read(p) }
 
 func TestMobileRestrictedLinkBindsOnItsOnlyHello(t *testing.T) {
-	const ordinary = `"session.history.display.portable","session.catalog","session.catalog.sessionIds","session.workspace.summaries","session.attach.expectedCwd","session.create","session.submit","session.input_lookup","session.methods","native.uploadSessionFile"`
+	const ordinary = `"session.history","session.history.latestTurn","session.catalog","session.catalog.sessionIds","session.workspace.summaries","session.attach.expectedCwd","session.create","session.submit","session.input_lookup","session.methods","native.uploadSessionFile"`
 	const bound = ordinary + `,"session.submit.authorization.binding"`
 	const writable = bound + `,"session.submit.authorization"`
 	for _, tc := range []struct {

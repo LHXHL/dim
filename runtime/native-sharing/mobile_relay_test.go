@@ -457,7 +457,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 	duringHello()
 	reply := `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"local","features":["provider.models.query"]}}`
 	if knownIOSPolicy(name) {
-		reply = strings.Replace(reply, `["provider.models.query"]`, `["session.submit.authorization.binding","provider.models.query","session.history.display.portable","session.catalog","session.catalog.sessionIds","session.workspace.summaries","session.attach.expectedCwd"]`, 1)
+		reply = strings.Replace(reply, `["provider.models.query"]`, `["session.submit.authorization.binding","provider.models.query","session.history","session.history.latestTurn","session.catalog","session.catalog.sessionIds","session.workspace.summaries","session.attach.expectedCwd"]`, 1)
 	}
 	if name == iosStorePolicy {
 		reply = strings.Replace(reply, `"session.attach.expectedCwd"]`, `"session.attach.expectedCwd","session.create","session.submit","session.input_lookup"]`, 1)
@@ -514,7 +514,7 @@ func mobileFixtureBackend(t *testing.T, conn net.Conn, name string, closed chan<
 }
 
 func TestMobileReadCapabilitiesRequireTheFullNativeReadContract(t *testing.T) {
-	features := []string{"session.history.display.portable", "session.catalog", "session.catalog.sessionIds", "session.workspace.summaries", "session.attach.expectedCwd"}
+	features := []string{"session.history", "session.history.latestTurn", "session.catalog", "session.catalog.sessionIds", "session.workspace.summaries", "session.attach.expectedCwd"}
 	for i, missing := range features {
 		t.Run(missing, func(t *testing.T) {
 			partial := append(append([]string{}, features[:i]...), features[i+1:]...)

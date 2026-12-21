@@ -1866,11 +1866,7 @@ async fn mobile_fork_resolves_message_boundaries_without_creating_a_session() {
         )
         .await;
     assert_eq!(error(&unattached).0, "invalid_params");
-    assert_ok(
-        &client
-            .rpc("session.attach", json!({"sessionId":sid,"portable":true}))
-            .await,
-    );
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
     assert!(
         client
             .features
@@ -1954,13 +1950,13 @@ async fn mobile_fork_resolves_message_boundaries_without_creating_a_session() {
     assert_eq!(found["result"]["sessions"][0]["sessionId"], copy);
     assert_ok(
         &client
-            .rpc("session.attach", json!({"sessionId":copy,"portable":true}))
+            .rpc("session.attach", json!({"sessionId":copy}))
             .await,
     );
     let read = client
         .rpc(
-            "session.history.display",
-            json!({"portableBytes":524288,"sessionId":copy,"branchId":"main"}),
+            "session.history",
+            json!({"sessionId":copy,"branchId":"main"}),
         )
         .await;
     assert_ok(&read);
@@ -1979,11 +1975,7 @@ async fn mobile_fork_distinguishes_image_only_user_input_from_injected_blocks() 
     let mut client =
         Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
     let sid = session(&mut client).await;
-    assert_ok(
-        &client
-            .rpc("session.attach", json!({"sessionId":sid,"portable":true}))
-            .await,
-    );
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
     turn(&mut client, &sid, "before both inputs").await;
     let source = agent.get_session(&sid).unwrap();
     let root = json!({"sessionId":sid,"branchId":"main"});
@@ -2070,7 +2062,7 @@ async fn mobile_fork_rejects_withdrawn_and_replaced_message_ids_after_reconnect(
     requests.recv().await.unwrap();
     let mut phone =
         Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
-    let attach = json!({"sessionId":sid,"portable":true});
+    let attach = json!({"sessionId":sid});
     assert_ok(&phone.rpc("session.attach", attach.clone()).await);
     let mut originals = vec![];
     for text in ["edit me", "withdraw me"] {
@@ -2120,19 +2112,22 @@ async fn mobile_fork_rejects_withdrawn_and_replaced_message_ids_after_reconnect(
     assert_eq!(error(&missing).0, "session_invalid_input");
     let page = phone
         .rpc(
-            "session.history.display",
-            json!({"sessionId": sid,"branchId": "main","portableBytes": 524288}),
+            "session.history",
+            json!({"sessionId": sid,"branchId": "main"}),
         )
         .await;
     assert_ok(&page);
-    let rows = page["result"]["items"].as_array().unwrap();
+    let rows = page["result"]["events"].as_array().unwrap();
     assert!(
         rows.iter()
             .any(|row| row["id"] == edited["result"]["inputId"])
     );
     let before = count(&store, "SELECT count(*) FROM session_catalog", []);
     for (submission, id) in originals {
-        assert!(rows.iter().all(|row| row["id"] != id));
+        assert!(
+            rows.iter()
+                .any(|row| row["name"] == "deleted" && row["data"]["input_id"] == id)
+        );
         let stale = phone.rpc("session.fork.resolve", anchor(&id)).await;
         assert_eq!(error(&stale), error(&missing), "{stale}");
         let receipt = phone

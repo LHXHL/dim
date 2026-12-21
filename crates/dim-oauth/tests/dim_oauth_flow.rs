@@ -418,7 +418,7 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     let select = |name: &str| json!({"sessionId": id,"branchId":"main","providerId":PROVIDER,"modelId":name});
     let branch = json!({"sessionId": id,"branchId":"main"});
     let forward_history = |after: u64, through: Option<u64>| {
-        let mut params = json!({"portableBytes":524288,"sessionId": id, "branchId": "main", "after": after, "limit": 128});
+        let mut params = json!({"sessionId": id, "branchId": "main", "after": after, "limit": 128});
         if let Some(through) = through {
             params["through"] = json!(through);
         }
@@ -765,20 +765,19 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     let mut accepted_count = 0;
     loop {
         let visible = reconnected
-            .rpc("session.history.display", forward_history(after, through))
+            .rpc("session.history", forward_history(after, through))
             .await
             .unwrap();
-        for item in visible["items"].as_array().unwrap() {
+        for item in visible["events"].as_array().unwrap() {
             let text = item.to_string();
             assert!(!text.contains("invalid restricted input"));
             assert!(!text.contains("guarded input after switch"));
             assert!(!text.contains("guarded input denied at execution"));
-            if item["kind"] == "user"
-                && item["content"]
+            if item["name"] == "message"
+                && item["data"]["user"]["content"]
                     == json!([{"type":"text","text":"guarded input on the original branch"}])
             {
                 assert_eq!(item["id"], original["event"]["id"]);
-                assert!(item.get("submissionId").is_none());
                 accepted_count += 1;
             }
         }

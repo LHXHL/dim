@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -39,13 +40,13 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const requested = `{"sessionId":"s","branchId":"real-branch","requestId":"same","call":{"name":"write","input":{ "path": "notes.txt" }},"reason":""}`
+	const requested = `{"sessionId":"s","branchId":"real-branch","requestId":"same","call":{"name":"write","input":{ "path": "/private/project/notes.txt", "content":"private draft","nested":{"revision":7} }},"reason":"private policy"}`
 	push("approval.request", requested)
 	if reply := answer("s", mainID, ""); len(received) != 0 || reply.Error == nil || reply.Error.Code != -32601 {
 		t.Fatalf("unnegotiated approval: %+v, notices=%+v", reply, received)
 	}
 	offer := []string{mobileApprovalCapability, mobileAttachmentCapability}
-	features := []string{"session.attach.approvalReplay", mobileNativeUploadMethod}
+	features := []string{"session.history", mobileNativeUploadMethod}
 	storePolicy := &accountIOSPolicy{Name: iosStorePolicy}
 	if got := negotiateMobileControls(offer, features, storePolicy, false); len(got) != 0 {
 		t.Fatalf("read-only Store link obtained controls: %v", got)
@@ -67,7 +68,7 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 	if got := negotiateMobileControls(offer, current, storePolicy, false); len(got) != 0 {
 		t.Fatalf("read-only Store link obtained attachment controls: %v", got)
 	}
-	push("approval.request", requested)
+	push("approval.request", strings.Replace(requested, "private draft", strings.Repeat("x", mobileHistoryBytes), 1))
 	push("approval.request", requested)
 	push("approval.request", `{"sessionId":"other","branchId":"child","requestId":"same","call":{"name":"echo","input":{}}}`)
 	push("approval.request", `{"sessionId":"s","branchId":"child","requestId":"same","call":{"name":"echo","input":{}}}`)
@@ -87,7 +88,7 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 		return fields
 	}
 	first := assertNotice(0, "event/permission:requested", mainID)
-	if string(first["toolInput"]) != `"{\"path\":\"notes.txt\"}"` || string(first["options"]) != `[{"id":"allow","kind":"allow_once"},{"id":"deny","kind":"reject_once"}]` {
+	if string(first["reason"]) != `""` || string(first["toolInput"]) != `"{\"path\":\"notes.txt\"}"` || string(first["options"]) != `[{"id":"allow","kind":"allow_once"},{"id":"deny","kind":"reject_once"}]` {
 		t.Fatalf("incorrect card content: %+v", first)
 	}
 	assertNotice(1, "event/permission:requested", childID)

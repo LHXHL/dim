@@ -1417,7 +1417,7 @@ test('account device lifecycle isolates two active computers', {
   }
 });
 
-async function exerciseStandaloneMobilePlugin(t, product) {
+async function exerciseStandaloneMobilePlugin(t, product, history = false) {
   const { temp, start } = await environment(t);
   const bin = path.dirname(helper);
   const appSocket = path.join(temp, 'app.sock');
@@ -1425,7 +1425,29 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const workspace = path.join(temp, 'project');
   const ledger = path.join(temp, 'receipts');
   await Promise.all([home, workspace, ledger].map(dir => mkdir(dir, { mode: 0o700 })));
-  const profile = product ? ['--product-home', home] : ['--model-config', model];
+  let modelPath = model;
+  let started, release;
+  if (history) {
+    const { startModelFixture, modelConfig } = await import('./tui-tmux/model.mjs');
+    const running = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    started = running.promise;
+    release = gate.resolve;
+    const fixture = await startModelFixture({ respond: async (request, { index }) => {
+      if (index === 0) {
+        running.resolve();
+        await gate.promise;
+        return { toolCalls: [{ name: 'read', arguments: { path: 'host-only/notes.txt' } }] };
+      }
+      return { text: index === 1 ? 'REPLY-A' : 'REPLY-B', chunkSize: 1 };
+    } });
+    t.after(() => { release(); return fixture.close(); });
+    modelPath = path.join(temp, 'model.json');
+    await writeFile(modelPath, JSON.stringify(modelConfig(fixture.url)));
+    await mkdir(path.join(workspace, 'host-only'));
+    await writeFile(path.join(workspace, 'host-only', 'notes.txt'), 'PRIVATE-FILE-BODY');
+  }
+  const profile = product ? ['--product-home', home] : ['--model-config', modelPath];
   async function startAppServer() {
     const child = start([...profile, '--unix', appSocket, '--home', home, '--no-ws'],
       process.env.DIM_TEST_MOBILE_APP_SERVER);
@@ -1435,7 +1457,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
     const readyBy = Date.now() + 15_000;
     while (!client && Date.now() < readyBy && child.exitCode === null && child.signalCode === null) {
       try {
-        client = await rpc(appSocket, ['session.submit.authorization.binding', 'session.submit.authorization', 'session.attach.approvalReplay']);
+        client = await rpc(appSocket, ['session.submit.authorization.binding', 'session.submit.authorization']);
       } catch {
         await delay(30);
       }
@@ -1579,7 +1601,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   assert.equal(firstLink.ping.capabilities.includes('worktree_group_read_v1'),
     ['worktree.list', 'session.catalog.workspaces'].every(feature => native.hello.features.includes(feature)));
   assert.equal(firstLink.ping.capabilities.includes('approval_withdraw_v1'),
-    native.hello.features.includes('session.attach.approvalReplay'));
+    native.hello.features.includes('session.history'));
   assert.ok(firstLink.ping.capabilities.includes('history_resume_v1'));
   assert.ok(firstLink.ping.capabilities.includes('question_replay_v1'));
   assert.ok(firstLink.ping.capabilities.includes('session_fork_v1'));
@@ -1595,6 +1617,93 @@ async function exerciseStandaloneMobilePlugin(t, product) {
     await receive(first, firstLink.connectionId, 'session.load', { sessionId, includeTarget: true, includeCheckpoint: true }));
   assert.equal(firstLoad.branchId, actualBranch);
   assert.ok(firstLoad.checkpoint);
+  if (history) {
+    const target = { sessionId, branchId: actualBranch };
+    const call = async (method, params) => {
+      const response = await native.call(method, { ...target, ...params });
+      assert.ifError(response.error);
+      return response.result;
+    };
+    const mobile = async (method, params) => reply(first, firstLink.connectionId,
+      await receive(first, firstLink.connectionId, method, params));
+    const submissionId = randomUUID();
+    await call('session.submit', { mode: 'queue', text: 'CHECK-A', submissionId });
+    await started;
+    const old = await call('session.submit', { mode: 'queue', text: 'EDIT-ME' });
+    const edit = await call('session.input.update', {
+      inputId: old.event.id, user: { content: [{ type: 'text', text: 'EDITED-B' }] },
+    });
+    assert.equal(edit.status, 'updated');
+    const drop = await call('session.submit', { mode: 'queue', text: 'WITHDRAW-ME' });
+    const withdrawn = await call('session.input.withdraw', { inputId: drop.event.id });
+    assert.notEqual(withdrawn.status, 'notHeld');
+    release();
+    const frames = [];
+    let ended = 0;
+    while (ended < 2 && frames.length < 128) {
+      const { frame } = await first.call('next', { connectionId: firstLink.connectionId });
+      frames.push(frame);
+      if (frame.method === 'event/run:ended') ended++;
+    }
+    assert.equal(ended, 2);
+    const users = frames.filter(f => f.method === 'event/message:user').map(f => f.params.message);
+    for (const text of ['EDIT-ME', 'WITHDRAW-ME']) {
+      const row = users.find(m => m.parts.some(part => part.text === text));
+      assert.ok(row);
+      assert.equal(frames.filter(f => f.method === 'event/message:removed' &&
+        f.params.messageId === row.messageId).length, 1);
+    }
+    const raw = await call('session.history', { after: 0, limit: 128 });
+    for (const value of [submissionId, 'host-only/notes.txt', 'PRIVATE-FILE-BODY', 'WITHDRAW-ME']) {
+      assert.ok(JSON.stringify(raw.events).includes(value), value);
+    }
+    const clean = payload => {
+      for (const value of [submissionId, 'host-only', 'PRIVATE-FILE-BODY', '<dim-state']) {
+        assert.ok(!JSON.stringify(payload).includes(value), value);
+      }
+    };
+    clean(frames);
+    assert.equal(frames.filter(f => f.method === 'event/tool:completed').length, 1);
+    const replay = await mobile('session.load', { sessionId });
+    clean(replay);
+    const output = JSON.stringify(replay.messages);
+    for (const value of ['CHECK-A', 'EDITED-B', 'REPLY-A', 'REPLY-B', 'notes.txt']) {
+      assert.ok(output.includes(value), value);
+    }
+    for (const value of ['EDIT-ME', 'WITHDRAW-ME']) assert.ok(!output.includes(value));
+    for (const row of replay.messages.filter(m => m.role === 'assistant')) {
+      const live = frames.filter(f => f.method === 'event/text:delta' && f.params.messageId === row.messageId);
+      assert.equal(live.map(f => f.params.delta).join(''), row.parts.filter(p => p.type === 'text').map(p => p.text).join(''));
+    }
+    let page = await mobile('session.load', { sessionId, limit: 1 });
+    const rows = [...page.messages];
+    while (page.hasMore) {
+      page = await mobile('session.messages.load_older', { sessionId, beforeMessageId: page.beforeMessageId, limit: 1 });
+      rows.unshift(...page.messages);
+    }
+    assert.deepEqual(rows, replay.messages);
+    const merged = new Map();
+    let checkpoint = firstLoad.checkpoint, continuation, removals = 0;
+    do {
+      const delta = await mobile('session.history.sync', { ...target, checkpoint, page: continuation });
+      assert.equal(delta.kind, 'delta');
+      clean(delta);
+      checkpoint = delta.checkpoint;
+      continuation = delta.nextPage;
+      for (const change of delta.changes) {
+        if (change.op === 'remove') {
+          removals++;
+          merged.delete(change.messageId);
+        } else {
+          merged.set(change.message.messageId, change.message);
+        }
+      }
+    } while (continuation);
+    assert.deepEqual([...merged.keys()].sort(), replay.messages.map(row => row.messageId).sort());
+    assert.equal(removals, 2);
+    await first.stop();
+    return;
+  }
   let permissionPreset;
   if (product) {
     const permission = await native.call('session.permission.get', { sessionId, branchId: actualBranch });
@@ -1624,12 +1733,12 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const copy = await reply(first, firstLink.connectionId,
     await receive(first, firstLink.connectionId, 'session.fork', { sessionId }));
   assert.ok(copy.session.id && copy.session.id !== sessionId);
-  const copiedHistory = await native.call('session.history.display', {
-    portableBytes: 512 * 1024,
+  const copiedHistory = await native.call('session.history', {
+    after: 0,
     sessionId: copy.session.id, branchId: actualBranch,
   });
   assert.ifError(copiedHistory.error);
-  assert.ok(copiedHistory.result.items.every(item => item.kind !== 'user'));
+  assert.ok(copiedHistory.result.events.every(item => !item.data.user));
 
   const attachmentID = randomUUID();
   const file = Buffer.from('attachment through a reloaded Rutis plugin\n');
@@ -1842,6 +1951,15 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const separate = await reply(second, replacement.connectionId,
     await receive(second, replacement.connectionId, 'session.send_status', { clientMessageId: intent.clientMessageId }));
   assert.equal(separate.state, 'unknown');
+  const sameRow = restored.messages.find(m => m.parts.some(part => part.text === body));
+  assert.equal(sameRow.clientMessageId, intent.clientMessageId);
+  assert.equal(rows.get(sameRow.messageId)?.clientMessageId, intent.clientMessageId);
+  const foreign = await reply(second, replacement.connectionId,
+    await receive(second, replacement.connectionId, 'session.load', { sessionId }));
+  const foreignRow = foreign.messages.find(m => m.messageId === sameRow.messageId);
+  assert.ok(foreignRow);
+  assert.equal(foreignRow.clientMessageId, undefined);
+  assert.ok(!JSON.stringify(foreign).includes(entry.submissionId));
   const rejectedCheckpoint = await reply(second, replacement.connectionId,
     await receive(second, replacement.connectionId, 'session.history.sync', {
       sessionId, branchId: actualBranch, checkpoint,
@@ -1968,3 +2086,8 @@ for (const [configuration, product] of [['development', false], ['product', true
     timeout: 90_000,
   }, t => exerciseStandaloneMobilePlugin(t, product));
 }
+
+test('the standalone Rutis mobile plugin filters ordinary v4 events across replay, older pages and sync', {
+  skip: windows || !process.env.DIM_TEST_MOBILE_APP_SERVER,
+  timeout: 45_000,
+}, t => exerciseStandaloneMobilePlugin(t, false, true));

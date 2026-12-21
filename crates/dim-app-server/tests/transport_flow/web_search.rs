@@ -594,12 +594,6 @@ async fn a_steer_sets_the_switch_for_the_next_request_of_its_turn() {
         .await;
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    let mut mobile = client_with(&server, &[]).await;
-    assert_ok(
-        &mobile
-            .rpc("session.attach", json!({"sessionId":id,"portable":true}))
-            .await,
-    );
     let session = server
         .agent()
         .unwrap()
@@ -631,32 +625,8 @@ async fn a_steer_sets_the_switch_for_the_next_request_of_its_turn() {
         .await
         .unwrap();
     wait_input_applied(&session, &steer.id).await;
-    assert_ok(&mobile.rpc("daemon.ping", json!({})).await);
-    assert!(
-        mobile
-            .notices
-            .iter()
-            .all(|notice| notice["params"]["event"]["kind"] != "steer_inserted")
-    );
-    assert!(mobile.notices.iter().any(|notice| {
-        let event = &notice["params"]["event"];
-        event["kind"] == "user" && event["id"] == steer.id && event.get("submissionId").is_none()
-    }));
     release.add_permits(1);
     session.idle("main").await.unwrap();
-    let inserted = loop {
-        let notice = mobile.notice("session.transcript.event").await;
-        if notice["params"]["event"]["kind"] == "steer_inserted" {
-            break notice;
-        }
-    };
-    assert_eq!(inserted["params"]["sessionId"], id);
-    assert_eq!(inserted["params"]["branchId"], "main");
-    let event = &inserted["params"]["event"];
-    assert_eq!(event["kind"], "steer_inserted");
-    assert_eq!(event["inputId"], steer.id);
-    assert!(event.get("submissionId").is_none());
-    assert!(event.get("text").is_none());
 
     {
         let requests = requests.lock().unwrap();
