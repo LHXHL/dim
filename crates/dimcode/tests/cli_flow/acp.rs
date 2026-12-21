@@ -1759,6 +1759,9 @@ impl Peer {
     }
 
     fn frame_before(&mut self, deadline: Instant) -> Option<Value> {
+        if Instant::now() >= deadline {
+            return None;
+        }
         if self.output.buffer().is_empty() {
             let mut fd = libc::pollfd {
                 fd: self.output.get_ref().as_raw_fd(),
