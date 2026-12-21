@@ -217,19 +217,29 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
         \x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
     std::fs::write(home.work().join("pixel.gif"), gif).unwrap();
     let reference = format!("img:{}", &format!("{:x}", Sha256::digest(gif))[..16]);
-    let cases = [true, false]
-        .into_iter()
-        .flat_map(|vision| [(vision, ToolMode::Normal), (vision, ToolMode::Codemode)]);
+    let cases = [
+        (true, ToolMode::Normal, false),
+        (true, ToolMode::Codemode, false),
+        (true, ToolMode::Codemode, true),
+        (false, ToolMode::Normal, false),
+        (false, ToolMode::Codemode, false),
+        (false, ToolMode::Codemode, true),
+    ];
     let read = json!({"path": "pixel.gif"});
-    let code = format!("return (await tools.call('read', {read})).content;");
+    let direct_code = format!("return (await tools.call('read', {read})).content;");
+    let composite_code = format!(
+        "const img = await tools.call('read', {read}); return {{note: 'captured', screen: img}};"
+    );
     let model = Arc::new(ScriptedModel {
         scripts: cases
-            .clone()
-            .flat_map(|(_, mode)| {
+            .into_iter()
+            .flat_map(|(_, mode, composite)| {
                 let call = if mode == ToolMode::Normal {
                     ("read".into(), read.clone())
+                } else if composite {
+                    ("codemode".into(), json!({"code": composite_code}))
                 } else {
-                    ("codemode".into(), json!({"code": code}))
+                    ("codemode".into(), json!({"code": direct_code}))
                 };
                 [vec![call], vec![]]
             })
@@ -249,7 +259,7 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
     dim_codemode::install(&mut builder);
     let server = launch_with(&home, builder).await;
     let files = server.service::<SessionFiles>().unwrap();
-    for (vision, mode) in cases {
+    for (vision, mode, composite) in cases {
         let mut config = SessionConfig {
             cwd: home.work().to_str().unwrap().into(),
             tools: Some(vec!["codemode".into(), "read".into()]),
@@ -303,7 +313,13 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
         assert!(source.data.is_none());
         if mode == ToolMode::Codemode {
             let child = result(Some(&outer.call_id));
-            assert_eq!(child.result.content, outer.result.content);
+            if composite {
+                assert!(blocks[0].text().unwrap().contains("\"note\":\"captured\""));
+                assert!(blocks[0].text().unwrap().contains("\"screen\""));
+                assert_eq!(blocks[2].text(), Some("]}}"));
+            } else {
+                assert_eq!(child.result.content, outer.result.content);
+            }
         }
         let bytes = files
             .0

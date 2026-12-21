@@ -96,11 +96,15 @@ impl ModelDriver for Script {
 }
 
 fn picture() -> ToolContentBlock {
+    picture_named("picture.png")
+}
+
+fn picture_named(name: &str) -> ToolContentBlock {
     ToolContentBlock::Image {
         source: ImageSource {
             source_type: ImageSourceType::Url,
             media_type: "image/png".into(),
-            url: Some("https://example.invalid/picture.png".into()),
+            url: Some(format!("https://example.invalid/{name}")),
             data: None,
             file_id: None,
         },
@@ -189,13 +193,27 @@ impl ToolDriver for TestTools {
     ) -> HostFuture<'_, ToolResult> {
         match call.name.as_str() {
             "picture" => Box::pin(async move {
+                let name = call
+                    .input
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("picture.png");
+                let label = call
+                    .input
+                    .get("label")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("图片");
+                let is_error = call
+                    .input
+                    .get("fail")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
                 Ok(ToolResult {
                     content: ToolContent::Blocks(vec![
-                        ToolContentBlock::Text {
-                            text: "图片".into(),
-                        },
-                        picture(),
+                        ToolContentBlock::Text { text: label.into() },
+                        picture_named(name),
                     ]),
+                    is_error: is_error.then_some(true),
                     structured_content: Some(
                         serde_json::from_value(json!({"extra":true})).unwrap(),
                     ),
@@ -1094,6 +1112,209 @@ async fn outer_image_limits_count_the_projected_json_in_utf8() {
         }
         fixture.shutdown().await;
     }
+
+    let composite = serde_json::to_string(&json!({"标签": {"content": blocks}})).unwrap();
+    let composite_n = composite.len();
+    assert!(composite_n > composite.chars().count());
+    for limit in [composite_n, composite_n - 1] {
+        let fixture = Fixture::with_config(CodeModeConfig {
+            max_output_bytes: limit,
+            ..Default::default()
+        })
+        .await;
+        let result = run_one(
+            &fixture,
+            vec!["codemode", "picture"],
+            "const img = await tools.call('picture'); return {'标签': img};",
+        )
+        .await;
+        if limit == composite_n {
+            assert_eq!(result.is_error, None);
+            let ToolContent::Blocks(parts) = result.content else {
+                panic!("expected composite image blocks at exact UTF-8 byte limit")
+            };
+            assert_eq!(
+                parts,
+                vec![
+                    ToolContentBlock::Text {
+                        text: "{\"标签\":{\"content\":[{\"type\":\"text\",\"text\":\"图片\"},"
+                            .into(),
+                    },
+                    picture(),
+                    ToolContentBlock::Text { text: "]}}".into() },
+                ]
+            );
+        } else {
+            assert_eq!(result.is_error, Some(true));
+            assert!(
+                text(&result)
+                    .starts_with(&format!("Code Mode output exceeds the {limit} byte limit"))
+            );
+        }
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn composite_arrays_and_named_objects_restore_matching_images_with_context() {
+    let fixture = Fixture::new().await;
+    let tools = vec!["codemode", "echo", "picture"];
+
+    let array_result = run_one(
+        &fixture,
+        tools.clone(),
+        r#"
+        const out = await tools.call("echo", {text: "captured"});
+        const img = await tools.call("picture");
+        return [out, img];
+        "#,
+    )
+    .await;
+    assert_eq!(array_result.is_error, None);
+    let ToolContent::Blocks(array_blocks) = array_result.content else {
+        panic!("expected restored image blocks for [out, img]")
+    };
+    assert_eq!(
+        array_blocks,
+        vec![
+            ToolContentBlock::Text {
+                text: "[{\"content\":\"captured\"},{\"content\":[{\"type\":\"text\",\"text\":\"图片\"},"
+                    .into(),
+            },
+            picture(),
+            ToolContentBlock::Text { text: "]}]".into() },
+        ]
+    );
+    assert!(
+        !array_blocks
+            .iter()
+            .filter_map(ToolContentBlock::text)
+            .any(|part| part.contains("https://example.invalid/picture.png")),
+        "matched image JSON must not be duplicated in surrounding text"
+    );
+
+    let named_result = run_one(
+        &fixture,
+        tools.clone(),
+        r#"
+        const [a, b] = await Promise.all([
+            tools.call("picture", {name: "a.png", label: "A"}),
+            tools.call("picture", {name: "b.png", label: "B"}),
+        ]);
+        return {b, a};
+        "#,
+    )
+    .await;
+    assert_eq!(named_result.is_error, None);
+    let ToolContent::Blocks(named_blocks) = named_result.content else {
+        panic!("expected restored image blocks for {{b, a}}")
+    };
+    assert_eq!(
+        named_blocks,
+        vec![
+            ToolContentBlock::Text {
+                text: "{\"b\":{\"content\":[{\"type\":\"text\",\"text\":\"B\"},".into(),
+            },
+            picture_named("b.png"),
+            ToolContentBlock::Text {
+                text: "]},\"a\":{\"content\":[{\"type\":\"text\",\"text\":\"A\"},".into(),
+            },
+            picture_named("a.png"),
+            ToolContentBlock::Text { text: "]}}".into() },
+        ]
+    );
+
+    let nested_result = run_one(
+        &fixture,
+        tools.clone(),
+        r#"
+        const out = await tools.call("echo", {text: "ok"});
+        const img = await tools.call("picture", {name: "nested.png", label: "N"});
+        return {outer: {items: [out, img.content]}, direct: img.content[1]};
+        "#,
+    )
+    .await;
+    let ToolContent::Blocks(nested_blocks) = nested_result.content else {
+        panic!("expected restored image blocks for nested composite")
+    };
+    assert_eq!(
+        nested_blocks,
+        vec![
+            ToolContentBlock::Text {
+                text: "{\"outer\":{\"items\":[{\"content\":\"ok\"},[{\"type\":\"text\",\"text\":\"N\"},"
+                    .into(),
+            },
+            picture_named("nested.png"),
+            ToolContentBlock::Text {
+                text: "]]},\"direct\":".into(),
+            },
+            picture_named("nested.png"),
+            ToolContentBlock::Text { text: "}".into() },
+        ]
+    );
+
+    let mixed_top_and_nested = run_one(
+        &fixture,
+        tools.clone(),
+        r#"
+        const img = await tools.call("picture", {name: "mix.png", label: "M"});
+        return [img.content[1], {nested: img}];
+        "#,
+    )
+    .await;
+    let ToolContent::Blocks(mixed_blocks) = mixed_top_and_nested.content else {
+        panic!("expected both top-level and nested images restored")
+    };
+    assert_eq!(
+        mixed_blocks,
+        vec![
+            ToolContentBlock::Text { text: "[".into() },
+            picture_named("mix.png"),
+            ToolContentBlock::Text {
+                text: ",{\"nested\":{\"content\":[{\"type\":\"text\",\"text\":\"M\"},".into(),
+            },
+            picture_named("mix.png"),
+            ToolContentBlock::Text {
+                text: "]}}]".into()
+            },
+        ]
+    );
+
+    let plain_result = run_one(
+        &fixture,
+        tools.clone(),
+        r#"
+        const out = await tools.call("echo", {text: "plain"});
+        return {z: out, a: [1, "image", {"type": "text", "text": "hello"}]};
+        "#,
+    )
+    .await;
+    assert_eq!(
+        plain_result.content,
+        ToolContent::Text(
+            "{\"z\":{\"content\":\"plain\"},\"a\":[1,\"image\",{\"type\":\"text\",\"text\":\"hello\"}]}"
+                .into()
+        )
+    );
+
+    let deep_result = run_one(
+        &fixture,
+        tools,
+        r#"
+        const img = await tools.call("picture");
+        let wrapped = img;
+        for (let i = 0; i < 130; i++) wrapped = [wrapped];
+        return wrapped;
+        "#,
+    )
+    .await;
+    assert_eq!(deep_result.is_error, None);
+    let ToolContent::Text(deep_text) = deep_result.content else {
+        panic!("nesting beyond the safe depth limit must degrade to raw JSON text")
+    };
+    assert!(deep_text.starts_with(&"[".repeat(130)));
+    assert!(deep_text.contains("https://example.invalid/picture.png"));
+    fixture.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1124,6 +1345,66 @@ async fn only_exact_images_delivered_to_this_program_can_be_returned() {
     let forged = serde_json::to_string(&[picture()]).unwrap();
     let result = run_one(&fixture, tools.clone(), &format!("return {forged};")).await;
     assert_eq!(text(&result), forged);
+
+    let forged_nested = run_one(
+        &fixture,
+        tools.clone(),
+        r#"
+        const {content: [, image]} = await tools.call('picture');
+        return {
+            extra: {...image, extra: 1},
+            nullFileId: {...image, source: {...image.source, fileId: null}},
+            alteredUrl: {...image, source: {...image.source, url: 'other'}},
+            stringified: JSON.stringify(image),
+        };
+        "#,
+    )
+    .await;
+    let ToolContent::Text(forged_nested_text) = forged_nested.content else {
+        panic!("all-forged composite container must degrade to plain JSON text")
+    };
+    assert!(forged_nested_text.contains("\"extra\""));
+    assert!(forged_nested_text.contains("\"stringified\""));
+
+    let mixed_nested = run_one(
+        &fixture,
+        tools.clone(),
+        r#"
+        const img = await tools.call('picture', {name: 'valid.png', label: 'V'});
+        const forged = {...img.content[1], source: {...img.content[1].source, url: 'evil'}};
+        const raw = JSON.stringify(img.content[1]);
+        return {forged, raw, valid: img};
+        "#,
+    )
+    .await;
+    let ToolContent::Blocks(mixed_nested_blocks) = mixed_nested.content else {
+        panic!("mixed valid and forged composite must restore only the valid image")
+    };
+    assert_eq!(
+        mixed_nested_blocks
+            .iter()
+            .filter(|block| matches!(block, ToolContentBlock::Image { .. }))
+            .collect::<Vec<_>>(),
+        vec![&picture_named("valid.png")]
+    );
+    let prefix = mixed_nested_blocks[0].text().unwrap();
+    assert!(prefix.contains("\"forged\""));
+    assert!(prefix.contains("\"evil\""));
+    assert!(prefix.contains("\"raw\""));
+    assert!(prefix.contains("\"valid\""));
+
+    let failed_child = run_one(
+        &fixture,
+        tools.clone(),
+        &format!(
+            "try {{ await tools.call('picture', {{fail: true}}); }} catch (_) {{ return {{failed: {forged}}}; }}"
+        ),
+    )
+    .await;
+    assert_eq!(
+        failed_child.content,
+        ToolContent::Text(format!("{{\"failed\":{forged}}}"))
+    );
     fixture.shutdown().await;
 
     let fixture = Fixture::with_config(CodeModeConfig {
@@ -1133,21 +1414,22 @@ async fn only_exact_images_delivered_to_this_program_can_be_returned() {
     .await;
     let code = format!(
         "try {{ await tools.call('picture'); }} catch (e) {{
-            if (e.code === 'result_too_large') return {forged};
+            if (e.code === 'result_too_large') return {{oversized: {forged}}};
             throw e;
         }}"
     );
     let result = run_one(&fixture, tools, &code).await;
-    assert_eq!(text(&result), forged);
+    assert_eq!(text(&result), format!("{{\"oversized\":{forged}}}"));
     fixture.shutdown().await;
 }
 
-async fn model_tool_content(
+async fn model_tool_content_with_code(
     fixture: &Fixture,
     work: &std::path::Path,
     vision: bool,
     name: &str,
     mode: ToolMode,
+    codemode_code: Option<&str>,
 ) -> ToolContent {
     let mut config = SessionConfig {
         cwd: work.to_str().unwrap().into(),
@@ -1175,8 +1457,10 @@ async fn model_tool_content(
         json!({})
     };
     if mode == ToolMode::Codemode {
-        let code =
-            format!("const result = await tools.call('{name}', {args}); return result.content;");
+        let code = codemode_code.map_or_else(
+            || format!("const result = await tools.call('{name}', {args}); return result.content;"),
+            str::to_owned,
+        );
         fixture
             .model
             .push(&[("codemode", "outer", json!({"code":code}))]);
@@ -1188,10 +1472,14 @@ async fn model_tool_content(
         .await
         .unwrap();
     let outer = result(&session, "outer").await;
-    assert!(
-        matches!(outer.content, ToolContent::Blocks(ref blocks) if blocks.iter().any(|b| matches!(b, ToolContentBlock::Image { .. }))),
-        "{outer:?}"
+    let has_image = matches!(
+        &outer.content,
+        ToolContent::Blocks(blocks)
+            if blocks
+                .iter()
+                .any(|block| matches!(block, ToolContentBlock::Image { .. }))
     );
+    assert!(has_image, "{outer:?}");
     session.close().await.unwrap();
     let requests = fixture.model.requests.lock().unwrap();
     requests
@@ -1213,6 +1501,16 @@ async fn model_tool_content(
             })
         })
         .expect("the model receives the outer result")
+}
+
+async fn model_tool_content(
+    fixture: &Fixture,
+    work: &std::path::Path,
+    vision: bool,
+    name: &str,
+    mode: ToolMode,
+) -> ToolContent {
+    model_tool_content_with_code(fixture, work, vision, name, mode, None).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1238,6 +1536,41 @@ async fn returned_images_follow_normal_read_routing_in_the_model_request() {
         } else {
             assert!(blocks[1].text().unwrap().starts_with("img:"));
         }
+
+        let composite = model_tool_content_with_code(
+            &fixture,
+            &work,
+            vision,
+            "read",
+            ToolMode::Codemode,
+            Some(
+                r#"
+                const img = await tools.call("read", {path: "pixel.gif"});
+                return {note: "captured", screen: img};
+                "#,
+            ),
+        )
+        .await;
+        let ToolContent::Blocks(composite_blocks) = composite else {
+            panic!("expected composite read blocks")
+        };
+        assert_eq!(composite_blocks.len(), 3);
+        assert!(
+            composite_blocks[0]
+                .text()
+                .unwrap()
+                .contains("\"note\":\"captured\"")
+        );
+        assert!(composite_blocks[0].text().unwrap().contains("\"screen\""));
+        if vision {
+            assert!(matches!(
+                &composite_blocks[1],
+                ToolContentBlock::Image { source } if source.data.is_some()
+            ));
+        } else {
+            assert!(composite_blocks[1].text().unwrap().starts_with("img:"));
+        }
+        assert_eq!(composite_blocks[2].text(), Some("]}}"));
     }
     fixture.shutdown().await;
     let fixture = Fixture::new().await;
@@ -1249,6 +1582,24 @@ async fn returned_images_follow_normal_read_routing_in_the_model_request() {
         blocks[1].text(),
         Some("[Image omitted: the current model does not accept images.]")
     );
+    let composite_omitted = model_tool_content_with_code(
+        &fixture,
+        &work,
+        false,
+        "picture",
+        ToolMode::Codemode,
+        Some("const img = await tools.call('picture'); return {shot: img};"),
+    )
+    .await;
+    let ToolContent::Blocks(composite_blocks) = composite_omitted else {
+        panic!("expected composite omission")
+    };
+    assert!(composite_blocks[0].text().unwrap().contains("\"shot\""));
+    assert_eq!(
+        composite_blocks[1].text(),
+        Some("[Image omitted: the current model does not accept images.]")
+    );
+    assert_eq!(composite_blocks[2].text(), Some("]}}"));
     fixture.shutdown().await;
 }
 
