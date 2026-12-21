@@ -429,9 +429,7 @@ impl Connection {
         display: bool,
         options: crate::protocol::DisplayOptions,
     ) -> Result<Reply, RpcError> {
-        if self.is_attached(&params.session_id) {
-            drop(self.transitions.lock().await);
-        }
+        self.wait_for_replay(&params.session_id).await?;
         let crate::protocol::DisplayOptions {
             tail,
             transcript,

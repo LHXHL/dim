@@ -2317,12 +2317,29 @@ async fn attach_replies_first_and_replays_only_current_pending_approvals() {
         assert_ne!(current_request, old_request);
 
         let mut client = Client::new_version(&server, ws, 4).await;
+        let other = control
+            .rpc("session.create", json!({"cwd":std::env::temp_dir()}))
+            .await;
+        assert_ok(&other);
+        let other_id = &other["result"]["sessionId"];
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId":other_id}))
+                .await,
+        );
+        let other_history = json!({"sessionId":other_id,"branchId":"main","after":0});
         let hold = server.hold_next_attach_replay().unwrap();
         let attach = client
             .send("session.attach", json!({"sessionId":session.id()}))
             .await;
-        let reply = client.read(&format!("response {attach}")).await;
-        assert_eq!(reply["id"], attach, "the reply precedes every notification");
+        let reply = client.response(attach).await;
+        assert!(
+            !client
+                .notices
+                .iter()
+                .any(|notice| notice["params"]["sessionId"] == session.id()),
+            "new session notifications must follow its attach reply"
+        );
         assert_eq!(reply["result"]["sessionId"], session.id());
         tokio::time::timeout(FLOW_GUARD, hold.entered.notified())
             .await
@@ -2333,6 +2350,14 @@ async fn attach_replies_first_and_replays_only_current_pending_approvals() {
                 json!({"sessionId":session.id(),"branchId":"main","after":0}),
             )
             .await;
+        let other_read = client.send("session.history", other_history.clone()).await;
+        let independent =
+            tokio::time::timeout(Duration::from_secs(3), client.response(other_read)).await;
+        let Ok(independent) = independent else {
+            hold.release.notify_one();
+            panic!("another session's replay blocked history");
+        };
+        assert_ok(&independent);
         let early =
             tokio::time::timeout(Duration::from_millis(150), client.response(history)).await;
         hold.release.notify_one();
@@ -2345,6 +2370,22 @@ async fn attach_replies_first_and_replays_only_current_pending_approvals() {
             .collect();
         assert_eq!(approvals.len(), 1);
         assert_eq!(approvals[0]["params"]["requestId"], current_request);
+
+        let publish = server.hold_next_attach_publish().unwrap();
+        let reattach = client
+            .send("session.attach", json!({"sessionId":session.id()}))
+            .await;
+        tokio::time::timeout(FLOW_GUARD, publish.entered.notified())
+            .await
+            .unwrap();
+        let independent = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.rpc("session.history", other_history),
+        )
+        .await;
+        publish.release.notify_one();
+        assert_ok(&independent.expect("another session's attach blocked history"));
+        assert_ok(&client.response(reattach).await);
         drop(client);
         let mut client = Client::new(&server, ws).await;
         let attach = client

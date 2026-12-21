@@ -29,6 +29,7 @@ pub(super) struct Attachment {
     pub availability: Option<Disposer>,
     pub tasks: TaskTracker,
     pub delivery: Arc<Delivery>,
+    replay_complete: watch::Receiver<bool>,
     pub lagged: Arc<AtomicBool>,
 }
 impl Attachment {
@@ -698,6 +699,22 @@ fn state_change(
 }
 
 impl Connection {
+    pub(super) async fn wait_for_replay(&self, session_id: &str) -> Result<(), RpcError> {
+        let replay = self
+            .attachments
+            .lock()
+            .expect("attachments")
+            .get(session_id)
+            .map(|a| a.replay_complete.clone());
+        if let Some(mut replay) = replay {
+            replay
+                .wait_for(|complete| *complete)
+                .await
+                .map_err(|_| subscription_changed())?;
+        }
+        Ok(())
+    }
+
     #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "session.attach", skip_all)]
     pub(super) async fn attach(
         self: &Arc<Self>,
@@ -970,6 +987,7 @@ impl Connection {
         let tasks = TaskTracker::new();
         let attached_clients =
             self.hub.attached_clients(&session_id) + usize::from(!self.is_attached(&session_id));
+        let (replayed, replay_complete) = watch::channel(false);
         let previous = {
             let mut attachments = self.attachments.lock().expect("attachments");
             let previous = attachments.insert(
@@ -982,6 +1000,7 @@ impl Connection {
                     availability,
                     tasks: tasks.clone(),
                     delivery,
+                    replay_complete,
                     lagged: Arc::new(AtomicBool::new(false)),
                 },
             );
@@ -1088,6 +1107,7 @@ impl Connection {
             hold.release.notified().await;
         }
         forward.release(pending_notices, &pending_ids).await;
+        replayed.send_replace(true);
         if let Some(previous) = previous {
             previous.retire().await;
         }
