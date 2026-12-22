@@ -1,6 +1,6 @@
 # Permission, Sandbox, File Access, and Grants
 
-Status: **Accepted** (see [decision ledger](README.md) — consolidates Decisions 003, 009–014, 017–018, and 024). High-level product and security decisions governing tool admission, OS process isolation, file-access boundaries, per-session grants, command output ownership, and web-fetch address policy.
+Status: **Accepted** for §§1–5 (Decisions 003, 009–014, 017–018 and 024), **Proposed** for §6 (Decision 032). See the [decision ledger](README.md). High-level product and security decisions governing tool admission, OS process isolation, file-access boundaries, per-session grants, command output ownership, and web-fetch address policy.
 
 ## 1. Approval Governs Agent Decisions Only
 
@@ -78,3 +78,13 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
   - When private-address blocking is enabled, hostname resolution and blocked-range checks execute **before** issuing the request (pinning an allowed address when no proxy is used; skipped when disabled). This is explicitly a pre-request policy check, not a connection-layer firewall guarantee.
 - **Rejected alternatives:**
   - Maintaining a custom hand-written TCP/TLS/CONNECT stack for two web tools after private-address blocking became optional.
+
+## 6. Narrow tool declarations without losing access or granting authority
+
+**032 · Proposed.** Awaiting maintainer confirmation in [#2389](https://github.com/arcships/dim/issues/2389). This complements Decisions 003 and 018 and supersedes neither.
+
+Apply [Session eligibility and tool modes](../requirements/permissions-sandbox-and-worktrees.md) first. Keep the available operations stable across turns for prompt caching. A new image or a pending approval alone should never change the tool list.
+
+**Image questions.** Prefer direct answers from pixels. Omit `image_understand` only on a model route that can also answer questions about every accessible `img:` reference without that tool. A vision flag alone gives no such guarantee. [Format limits, image budgets and payload retries](../requirements/context-compaction-and-prompts.md) can all leave a vision model with a reference. A second read cannot recover an attachment with no workspace path. Retain the fallback for text models and any route where coverage is uncertain. Reassess on model switches and preserve access to inherited references across compaction within the branch's history boundary.
+
+**Member approvals.** Keep `member_approval_allow` and `member_approval_reject` separate. The [leader decides on a member's pending action](../requirements/sessions-and-branches.md), so `agent` is a closer fit than `branch`. But a policy allowing `agent` to send messages could then authorize an approval as well. Saving two names does not justify that risk. A combined tool would need to honor existing policies that forbid approval while permitting rejection. It would also need to preserve forwarding restrictions, single-use decisions, required human confirmation and audit attribution for the original action.
