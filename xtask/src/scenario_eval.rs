@@ -12090,8 +12090,9 @@ mod tests {
                 "switch-continue-directly",
                 "switch-then-open-lines",
                 "user-line-becomes-default",
+                "verification-handoff",
             ],
-            "the committed branch set is the sixteen scenarios"
+            "the committed branch set covers the registered scenarios"
         );
         assert_eq!(
             compact
