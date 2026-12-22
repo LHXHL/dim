@@ -297,9 +297,6 @@ payload="$package/node_modules/${UPDATE_PLATFORM_PACKAGE:-dimcode-darwin-arm64}"
 mkdir -p "$payload/bin"
 printf '%s' "$UPDATE_COMMAND" > "$payload/bin/dimcode"
 chmod 700 "$payload/bin/dimcode"
-if [ -n "$UPDATE_RELEASE_MANIFEST" ]; then
-  printf '%s\n' "$UPDATE_RELEASE_MANIFEST" > "$payload/release-manifest.json"
-fi
 printf '%s\n' "$UPDATE_PACKAGE_JSON" > "$package/package.json"
 # npm links each command under the normalized manifest key, not under the key
 # as written: bin-links/lib/link-bins.js normalizes the manifest first, and
@@ -903,14 +900,6 @@ fn an_interrupted_check_ends_every_process_it_started() {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn release_manifest(platform: &str, version: &str, format: u32) -> String {
-    json!({
-        "schemaVersion": 1, "platform": platform, "version": version, "storeFormats": [format]
-    })
-    .to_string()
-}
-
 #[cfg(all(
     debug_assertions,
     feature = "dev-tests",
@@ -934,7 +923,7 @@ fn target_platform() -> Option<&'static str> {
 mod recovery {
     use super::*;
 
-    fn assert_newer_store_recovery(declared: Option<u32>, retry: bool, second_failure: bool) {
+    fn assert_newer_store_recovery(retry: bool, second_failure: bool) {
         let Some(platform) = target_platform() else {
             return;
         };
@@ -1023,17 +1012,7 @@ mod recovery {
                 "UPDATE_BINS",
                 format!("{}=bin/dimcode.mjs", launcher_name()),
             )
-            .env("UPDATE_COMMAND", launcher)
-            .env(
-                "UPDATE_RELEASE_MANIFEST",
-                declared.map_or_else(String::new, |declared| {
-                    json!({
-                        "schemaVersion": 1, "platform": platform, "version": version,
-                        "storeFormats": [declared]
-                    })
-                    .to_string()
-                }),
-            );
+            .env("UPDATE_COMMAND", launcher);
         if retry {
             command.env("DIMCODE_STARTUP_RETRY", "1");
         }
@@ -1051,7 +1030,7 @@ mod recovery {
         assert!(!output.contains("store-newer"), "{output}");
         assert_eq!(fs::read(&database).unwrap(), original);
         assert!(!installed.staging().exists());
-        let switched = declared == Some(future) && !retry;
+        let switched = !retry;
         assert_eq!(status.success(), switched && !second_failure, "{output}");
         if switched {
             assert_eq!(
@@ -1079,56 +1058,26 @@ mod recovery {
         } else {
             assert_eq!(installed.installed(), CURRENT);
             assert!(!marker.exists());
-            if retry {
-                assert!(
-                    !output.contains(&format!("Checking {}", npm_package())),
-                    "{output}"
-                );
-            } else if declared.is_some() {
-                assert!(
-                    output.contains(&format!(
-                        "{version} does not support native store v{future}"
-                    )),
-                    "{output}"
-                );
-            } else {
-                assert!(
-                    output.contains(&format!(
-                        "{version} does not declare support for native store v{future}"
-                    )),
-                    "{output}"
-                );
-            }
+            assert!(
+                !output.contains(&format!("Checking {}", npm_package())),
+                "{output}"
+            );
         }
     }
 
     #[test]
-    fn a_newer_store_recovers_with_a_compatible_staged_release() {
-        assert_newer_store_recovery(
-            Some(dim_app_server::storage::STORE_FORMAT + 1),
-            false,
-            false,
-        );
-    }
-
-    #[test]
-    fn a_newer_store_refuses_a_staged_release_for_an_older_store_format() {
-        assert_newer_store_recovery(Some(dim_app_server::storage::STORE_FORMAT), false, false);
-    }
-
-    #[test]
-    fn a_newer_store_refuses_a_staged_release_without_declared_store_formats() {
-        assert_newer_store_recovery(None, false, false);
+    fn a_newer_store_recovers_with_a_newer_staged_release() {
+        assert_newer_store_recovery(false, false);
     }
 
     #[test]
     fn a_newer_store_does_not_retry_recovery_when_already_restarted() {
-        assert_newer_store_recovery(Some(dim_app_server::storage::STORE_FORMAT + 1), true, false);
+        assert_newer_store_recovery(true, false);
     }
 
     #[test]
     fn a_newer_store_stops_if_replacement_launcher_fails_again() {
-        assert_newer_store_recovery(Some(dim_app_server::storage::STORE_FORMAT + 1), false, true);
+        assert_newer_store_recovery(false, true);
     }
 
     #[test]
@@ -1269,15 +1218,7 @@ mod recovery {
                 "UPDATE_BINS",
                 format!("{}=bin/dimcode.mjs", launcher_name()),
             )
-            .env("UPDATE_COMMAND", launcher)
-            .env(
-                "UPDATE_RELEASE_MANIFEST",
-                json!({
-                    "schemaVersion": 1, "platform": platform, "version": skipped,
-                    "storeFormats": [future]
-                })
-                .to_string(),
-            );
+            .env("UPDATE_COMMAND", launcher);
         let mut terminal = Terminal::launch_tui(command);
         let shown = format!("Store format: v{future}");
         let status = terminal.wait();
@@ -1369,15 +1310,7 @@ mod recovery {
                 "UPDATE_BINS",
                 format!("{}=bin/dimcode.mjs", launcher_name()),
             )
-            .env("UPDATE_COMMAND", launcher)
-            .env(
-                "UPDATE_RELEASE_MANIFEST",
-                json!({
-                    "schemaVersion": 1, "platform": case.platform, "version": case.version,
-                    "storeFormats": [future]
-                })
-                .to_string(),
-            );
+            .env("UPDATE_COMMAND", launcher);
         command
     }
 
@@ -2236,10 +2169,6 @@ printf 'Updated launcher started\n'
             .env("NO_PROXY", "127.0.0.1")
             .env("UPDATE_RESTART", &marker)
             .env("UPDATE_PLATFORM_PACKAGE", format!("dimcode-{platform}"))
-            .env(
-                "UPDATE_RELEASE_MANIFEST",
-                release_manifest(platform, &version, dim_app_server::storage::STORE_FORMAT),
-            )
             .env("UPDATE_VERSION", &version)
             .env("UPDATE_ARGS", installed.home.0.join("install-args"))
             .env("UPDATE_GATE", installed.home.0.join("gate"))
@@ -2906,10 +2835,10 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
     }
 
     #[test]
-    fn offline_update_checks_the_persisted_format_without_migrating_the_store() {
-        let Some(platform) = platform() else {
+    fn an_update_leaves_an_older_store_for_the_new_version_to_migrate() {
+        if platform().is_none() {
             return;
-        };
+        }
         let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
@@ -2917,37 +2846,20 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         fs::create_dir(&rust).unwrap();
         fs::set_permissions(&rust, fs::Permissions::from_mode(0o700)).unwrap();
         let database = rust.join("dimcode.sqlite");
-        let future = dim_app_server::storage::STORE_FORMAT + 1;
+        let previous = dim_app_server::storage::STORE_FORMAT - 1;
         rusqlite::Connection::open(&database)
             .unwrap()
             .execute_batch(&format!(
                 "CREATE TABLE agent_store_format (version INTEGER PRIMARY KEY);
-                 INSERT INTO agent_store_format VALUES ({future});"
+                 INSERT INTO agent_store_format VALUES ({previous});"
             ))
             .unwrap();
         let original = fs::read(&database).unwrap();
         let version = next_version();
-        let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
-        let mut update = |declared| {
-            command
-                .env(
-                    "UPDATE_RELEASE_MANIFEST",
-                    release_manifest(platform, &version, declared),
-                )
-                .output()
-                .unwrap()
-        };
-        let refused = update(future - 1);
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(!refused.status.success(), "{stderr}");
-        assert!(
-            stderr.contains(&format!("does not support native store v{future}")),
-            "{stderr}"
-        );
-        assert_eq!(installed.installed(), CURRENT);
-        assert_eq!(fs::read(&database).unwrap(), original);
-        let accepted = update(future);
-        assert!(accepted.status.success(), "{accepted:?}");
+        let output = orchestration_command(&installed, &version, &launcher_script(&version))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
         assert_eq!(installed.installed(), version);
         assert_eq!(fs::read(&database).unwrap(), original);
     }
@@ -3100,28 +3012,6 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
 
         let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
         command.args(["--model-config", config.to_str().unwrap()]);
-        let format = dim_app_server::storage::STORE_FORMAT;
-        let manifest = |supported| release_manifest(platform().unwrap(), &version, supported);
-        for (declaration, expected) in [
-            (String::new(), "does not declare support for"),
-            (manifest(format - 1), "does not support"),
-        ] {
-            let refused = command
-                .env("UPDATE_RELEASE_MANIFEST", declaration)
-                .output()
-                .unwrap();
-            let stderr = String::from_utf8_lossy(&refused.stderr);
-            assert!(!refused.status.success(), "{stderr}");
-            assert!(
-                stderr.contains(&format!("{expected} native store v{format}")),
-                "{stderr}"
-            );
-            assert!(!installed.staging().exists());
-            assert_eq!(installed.installed(), CURRENT);
-            let ping = test_rpc(&mut client, 6, "daemon.ping", json!({}));
-            assert!(ping.get("result").is_some(), "{ping}");
-        }
-        command.env("UPDATE_RELEASE_MANIFEST", manifest(format));
         let update = OwnedChild::spawn(
             command
                 .stdin(Stdio::null())

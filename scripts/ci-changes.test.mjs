@@ -126,7 +126,7 @@ test('Windows-native flows follow their storage, host and named pipe paths',()=>
 
 test('native macOS CI follows its runner, packaging and Mach-O layout sources',()=>{
   assert.deepEqual(classify(['scripts/test-macos-native.mjs']),only('rust','scripts'));
-  for (const name of ['release.test.mjs','stage-release.mjs','pack-release.mjs','native-binary.mjs','store-formats.mjs',
+  for (const name of ['release.test.mjs','stage-release.mjs','pack-release.mjs','native-binary.mjs',
     'code-layout-darwin.test.mjs','code-layout/macho.py','code-layout/link_capture.rs']) {
     assert.deepEqual(classify([`scripts/${name}`]),only('scripts','macos_scripts'),name);
   }

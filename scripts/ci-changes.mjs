@@ -52,7 +52,7 @@ const rules=[
   [/^scripts\/ci-windows-target\.ps1$/,['scripts','windows']],
   [/^scripts\/ci-windows-native-tools\.ps1$/,['scripts','windows','windows_native']],
   [/^scripts\/(code-layout\/|code-layout-darwin\.test\.mjs$)/,['scripts','macos_scripts']],
-  [/^scripts\/(stage-release|pack-release|native-binary|store-formats|release\.test)\.mjs$/,['scripts','macos_scripts']],
+  [/^scripts\/(stage-release|pack-release|native-binary|release\.test)\.mjs$/,['scripts','macos_scripts']],
   [/^scripts\//,['scripts']],
   [/^docker\//,['scripts']],
   // The startup, replacement and update paths these acceptances protect.
