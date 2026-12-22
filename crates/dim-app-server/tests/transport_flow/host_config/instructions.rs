@@ -295,16 +295,33 @@ async fn creation_filters_reads_before_startup_and_replays_only_equivalent_sourc
     std::fs::remove_file(&project).unwrap();
     assert_ok(&client.rpc("session.create", params).await);
     std::os::unix::fs::symlink(&user, &project).unwrap();
-    for field in ["projectInstructions", "userInstructions"] {
+    for (project_mode, user_mode, visible, project_reads, user_reads) in [
+        ("auto", "off", true, 1, 0),
+        ("off", "auto", true, 0, 1),
+        ("auto", "auto", true, 1, 0),
+    ] {
         let before = reads();
-        let created = client
-            .rpc("session.create", json!({"cwd":cwd,field:"off"}))
-            .await;
+        let mut params = json!({"cwd":cwd});
+        if project_mode == "off" {
+            params["projectInstructions"] = json!(project_mode);
+        }
+        if user_mode == "off" {
+            params["userInstructions"] = json!(user_mode);
+        }
+        let created = client.rpc("session.create", params).await;
         assert_ok(&created);
         let id = created["result"]["sessionId"].as_str().unwrap();
         let body = turn_messages(&mut client, &model, id, "main", "alias").await;
-        assert!(!body.contains("USER_RULE_2986"));
-        assert_eq!(reads(), before);
+        assert_eq!(
+            body.contains("USER_RULE_2986"),
+            visible,
+            "{project_mode}/{user_mode}"
+        );
+        assert_eq!(
+            reads(),
+            (before.0 + project_reads, before.1 + user_reads),
+            "{project_mode}/{user_mode}"
+        );
     }
     assert_ok(
         &old.rpc(

@@ -506,8 +506,7 @@ async fn render_session_environments(
 #[derive(Clone, Copy)]
 enum InstructionFile {
     Project,
-    UnsharedProject,
-    User,
+    User { dedupe_with_project: bool },
 }
 
 async fn load_remote_instructions(
@@ -521,16 +520,14 @@ async fn load_remote_instructions(
     let project = resolve_remote_path(cwd, &manifest.home, "AGENTS.md").ok()?;
     let path = match file {
         InstructionFile::Project => project,
-        InstructionFile::UnsharedProject | InstructionFile::User => {
+        InstructionFile::User {
+            dedupe_with_project,
+        } => {
             let user = resolve_remote_path(cwd, &manifest.home, "~/AGENTS.md").ok()?;
-            if user == project {
+            if dedupe_with_project && user == project {
                 return None;
             }
-            if matches!(file, InstructionFile::User) {
-                user
-            } else {
-                project
-            }
+            user
         }
     };
     #[cfg(feature = "testing")]
@@ -542,15 +539,15 @@ async fn load_remote_instructions(
     if trimmed.is_empty() {
         return None;
     }
-    if !matches!(file, InstructionFile::User) {
+    if matches!(file, InstructionFile::User { .. }) {
         Some(format!(
-            "# Project instructions ({}; applies to this directory and below)\n{}",
-            context_block::text(&path),
+            "# User instructions (~/AGENTS.md)\n{}",
             context_block::text(trimmed)
         ))
     } else {
         Some(format!(
-            "# User instructions (~/AGENTS.md)\n{}",
+            "# Project instructions ({}; applies to this directory and below)\n{}",
+            context_block::text(&path),
             context_block::text(trimmed)
         ))
     }
@@ -580,12 +577,17 @@ fn read_instructions(
         .map(|dir| dir.join("AGENTS.md"))
         .find(|candidate| candidate.exists());
     let user_path = home.join("AGENTS.md");
-    if !matches!(file, InstructionFile::Project) && project_path.as_ref().is_some_and(
+    if matches!(
+        file,
+        InstructionFile::User {
+            dedupe_with_project: true
+        }
+    ) && project_path.as_ref().is_some_and(
         |path| matches!((path.canonicalize(), user_path.canonicalize()), (Ok(a), Ok(b)) if a == b),
     ) {
         return Ok(None);
     }
-    if !matches!(file, InstructionFile::User) {
+    if matches!(file, InstructionFile::Project) {
         return project_path
             .map(|path| {
                 let content = read_project_instructions(&path)?;
@@ -1191,9 +1193,10 @@ impl LoadPrompt for Sources {
                     let file = match (project, modes.project_instructions, modes.user_instructions)
                     {
                         (true, Off, _) | (false, _, Off) => return Ok(None),
-                        (true, Auto, Auto) => InstructionFile::Project,
-                        (true, Auto, Off) => InstructionFile::UnsharedProject,
-                        (false, _, Auto) => InstructionFile::User,
+                        (true, Auto, _) => InstructionFile::Project,
+                        (false, _, Auto) => InstructionFile::User {
+                            dedupe_with_project: matches!(modes.project_instructions, Auto),
+                        },
                     };
                     let state = self.environments.get();
                     let body = if state.invalid.is_some() {

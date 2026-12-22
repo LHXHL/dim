@@ -4358,6 +4358,7 @@ async fn instruction_settings_follow_the_default_environment_without_fallback() 
         (1, before)
     );
     for field in ["projectInstructions", "userInstructions"] {
+        let before = instruction_reads(&user);
         let alias = client
             .rpc(
                 "session.create",
@@ -4371,11 +4372,12 @@ async fn instruction_settings_follow_the_default_environment_without_fallback() 
         let alias_id = alias["result"]["sessionId"].as_str().unwrap();
         let shared = request(&mut client, &model, alias_id, "shared path").await;
         assert!(
-            !serde_json::to_string(&shared.messages)
+            serde_json::to_string(&shared.messages)
                 .unwrap()
-                .contains("REMOTE_USER_RULE")
+                .contains("REMOTE_USER_RULE"),
+            "{field} off left the enabled source unread"
         );
-        assert_eq!(instruction_reads(&user), before);
+        assert_eq!(instruction_reads(&user), before + 1, "{field}");
     }
     server.shutdown();
     server.join().await.unwrap();
