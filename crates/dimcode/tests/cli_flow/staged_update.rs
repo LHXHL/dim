@@ -3,6 +3,28 @@ use std::path::Path;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
+fn channel() -> &'static str {
+    CURRENT
+        .split_once('-')
+        .map_or("latest", |(_, pre)| pre.split('.').next().unwrap())
+}
+
+fn npm_package() -> &'static str {
+    if channel() == "alpha" {
+        "dimcode-alpha"
+    } else {
+        "dimcode"
+    }
+}
+
+fn launcher_name() -> &'static str {
+    if channel() == "alpha" {
+        "dima"
+    } else {
+        "dimcode"
+    }
+}
+
 fn next_version() -> String {
     bump(CURRENT)
 }
@@ -18,7 +40,10 @@ fn package_json(version: &str, bins: &[(&str, &str)]) -> String {
         .map(|(key, file)| format!("\"{key}\":\"{file}\""))
         .collect::<Vec<_>>()
         .join(",");
-    format!("{{\"name\":\"dimcode-alpha\",\"version\":\"{version}\",\"bin\":{{{map}}}}}")
+    format!(
+        "{{\"name\":\"{}\",\"version\":\"{version}\",\"bin\":{{{map}}}}}",
+        npm_package()
+    )
 }
 
 const REPORTS_VERSION: &str = r#"#!/bin/sh
@@ -116,7 +141,7 @@ impl Installed {
         fs::remove_dir_all(home.0.join("rust")).unwrap();
         let root = InstallRoot::new();
         let prefix = root.0.join("node prefix");
-        let package = prefix.join("lib/node_modules/dimcode-alpha");
+        let package = prefix.join("lib/node_modules").join(npm_package());
         fs::create_dir_all(package.join("bin")).unwrap();
         fs::create_dir_all(package.join("node_modules/dimcode-darwin-arm64/bin")).unwrap();
         fs::create_dir_all(prefix.join("bin")).unwrap();
@@ -127,12 +152,12 @@ impl Installed {
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(
             package.join("package.json"),
-            package_json(version, &[("dima", "bin/dimcode.mjs")]),
+            package_json(version, &[(launcher_name(), "bin/dimcode.mjs")]),
         )
         .unwrap();
         for command in commands {
             std::os::unix::fs::symlink(
-                "../lib/node_modules/dimcode-alpha/bin/dimcode.mjs",
+                format!("../lib/node_modules/{}/bin/dimcode.mjs", npm_package()),
                 prefix.join("bin").join(command),
             )
             .unwrap();
@@ -148,7 +173,9 @@ impl Installed {
     fn declare(&self, bins: &[(&str, &str)]) {
         fs::write(
             self.prefix
-                .join("lib/node_modules/dimcode-alpha/package.json"),
+                .join("lib/node_modules")
+                .join(npm_package())
+                .join("package.json"),
             package_json(CURRENT, bins),
         )
         .unwrap();
@@ -169,7 +196,7 @@ impl Installed {
             .join("\n");
         command
             .args(["--home", self.home.0.to_str().unwrap(), "update"])
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("UPDATE_ARGS", self.home.0.join("install-args"))
             .env("UPDATE_VERSION", version)
             .env("UPDATE_PACKAGE_JSON", package_json(version, bins))
@@ -223,11 +250,11 @@ impl Installed {
     }
 
     fn installed(&self) -> String {
-        self.version("dima")
+        self.version(launcher_name())
     }
 
     fn staging(&self) -> PathBuf {
-        self.prefix.join(".dimcode-staging").join("dimcode-alpha")
+        self.prefix.join(".dimcode-staging").join(npm_package())
     }
 
     fn recorded(&self) -> Vec<String> {
@@ -251,8 +278,8 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 echo 'Downloading package' >&2
-package="$prefix/lib/node_modules/dimcode-alpha"
-retired="$prefix/lib/node_modules/.dimcode-alpha.retired"
+package="$prefix/lib/node_modules/$DIMCODE_NPM_PACKAGE"
+retired="$prefix/lib/node_modules/.$DIMCODE_NPM_PACKAGE.retired"
 rm -rf "$retired"
 if [ -d "$package" ]; then mv "$package" "$retired"; fi
 : > "$UPDATE_WAITING"
@@ -288,7 +315,7 @@ printf '%s\n' "$UPDATE_BINS" | while IFS= read -r line; do
   mkdir -p "$(dirname "$package/$file")"
   printf '%s' "$UPDATE_COMMAND" > "$package/$file"
   chmod 700 "$package/$file"
-  ln -sfn "../lib/node_modules/dimcode-alpha/$file" "$prefix/bin/$name"
+  ln -sfn "../lib/node_modules/$DIMCODE_NPM_PACKAGE/$file" "$prefix/bin/$name"
 done
 if [ -n "$UPDATE_NATIVE" ]; then
   mkdir -p "$package/bin"
@@ -310,11 +337,11 @@ fn an_interrupted_staged_update_keeps_the_installed_command() {
         } else {
             "SIGTERM while the manager waits"
         };
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         let mut command = installed.update(
             &next_version(),
-            &[("dima", "bin/dimcode.mjs")],
+            &[(launcher_name(), "bin/dimcode.mjs")],
             &[
                 ("UPDATE_COMMAND", REPORTS_VERSION),
                 ("UPDATE_FAIL", if dies { "1" } else { "0" }),
@@ -328,7 +355,7 @@ fn an_interrupted_staged_update_keeps_the_installed_command() {
         );
         installed.until_waiting();
         assert_eq!(
-            installed.try_version("dima").as_deref(),
+            installed.try_version(launcher_name()).as_deref(),
             Ok(CURRENT),
             "{case}: the installed command must run while the manager retires and rewrites its package"
         );
@@ -360,7 +387,7 @@ fn an_interrupted_staged_update_keeps_the_installed_command() {
         let output = installed
             .update(
                 &next_version(),
-                &[("dima", "bin/dimcode.mjs")],
+                &[(launcher_name(), "bin/dimcode.mjs")],
                 &[("UPDATE_COMMAND", REPORTS_VERSION), ("UPDATE_FAIL", "1")],
             )
             .output()
@@ -379,13 +406,13 @@ fn an_update_that_installs_nothing_keeps_the_installed_command() {
         ("it exits without writing", String::new()),
         ("it writes the installed version", CURRENT.to_owned()),
     ] {
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let output = installed
             .update(
                 &version,
-                &[("dima", "bin/dimcode.mjs")],
+                &[(launcher_name(), "bin/dimcode.mjs")],
                 &[("UPDATE_COMMAND", REPORTS_VERSION)],
             )
             .output()
@@ -411,25 +438,34 @@ fn an_update_that_installs_nothing_keeps_the_installed_command() {
 
 #[test]
 fn a_staged_update_switches_the_package_its_commands_and_the_global_config() {
-    let installed = Installed::new(CURRENT, &["dima", "retired"]);
-    installed.declare(&[("dima", "bin/dimcode.mjs"), ("retired", "bin/dimcode.mjs")]);
+    let (command, added, expected) = match channel() {
+        "alpha" => ("dima", "added", "dimcode-alpha@alpha"),
+        "beta" => ("dimcode", "dim", "dimcode@beta"),
+        "latest" => ("dimcode", "dim", "dimcode@latest"),
+        other => panic!("unexpected npm channel: {other}"),
+    };
+    let installed = Installed::new(CURRENT, &[command, "retired"]);
+    installed.declare(&[(command, "bin/dimcode.mjs"), ("retired", "bin/dimcode.mjs")]);
     installed.mock_npm();
     installed.release();
     let version = next_version();
     let output = installed
         .update(
             &version,
-            &[("dima", "bin/dimcode.mjs"), ("added", "bin/dimcode.mjs")],
+            &[(command, "bin/dimcode.mjs"), (added, "bin/dimcode.mjs")],
             &[("UPDATE_COMMAND", REPORTS_VERSION)],
         )
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy_owned(output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains("Updated dimcode-alpha"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("Updated {}", npm_package())),
+        "{stderr}"
+    );
     assert_eq!(installed.installed(), version);
     assert_eq!(
-        installed.version("added"),
+        installed.version(added),
         version,
         "a command the new version installs must run"
     );
@@ -457,22 +493,18 @@ fn a_staged_update_switches_the_package_its_commands_and_the_global_config() {
         prefix.starts_with(&format!("{}/.dimcode-staging/", installed.prefix.display())),
         "the manager must install into staging, not the live prefix: {args:?}"
     );
-    assert_eq!(
-        args.last().map(String::as_str),
-        Some("dimcode-alpha@alpha"),
-        "{args:?}"
-    );
+    assert_eq!(args.last().map(String::as_str), Some(expected), "{args:?}");
 }
 
 #[test]
 fn a_staged_update_whose_new_command_fails_puts_the_previous_version_back() {
-    let installed = Installed::new(CURRENT, &["dima"]);
+    let installed = Installed::new(CURRENT, &[launcher_name()]);
     installed.mock_npm();
     installed.release();
     let output = installed
         .update(
             &next_version(),
-            &[("dima", "bin/dimcode.mjs")],
+            &[(launcher_name(), "bin/dimcode.mjs")],
             &[("UPDATE_COMMAND", BREAKS)],
         )
         .output()
@@ -490,7 +522,7 @@ fn a_staged_update_whose_new_command_fails_puts_the_previous_version_back() {
 
 #[test]
 fn a_command_the_manager_renames_takes_the_name_of_its_link() {
-    let installed = Installed::new(CURRENT, &["dima"]);
+    let installed = Installed::new(CURRENT, &[launcher_name()]);
     installed.mock_npm();
     installed.release();
     let version = next_version();
@@ -498,7 +530,7 @@ fn a_command_the_manager_renames_takes_the_name_of_its_link() {
         .update(
             &version,
             &[
-                ("dima", "bin/dimcode.mjs"),
+                (launcher_name(), "bin/dimcode.mjs"),
                 ("../bin2/escape", "bin/dimcode.mjs"),
             ],
             &[("UPDATE_COMMAND", REPORTS_VERSION)],
@@ -520,7 +552,7 @@ fn a_command_the_manager_renames_takes_the_name_of_its_link() {
 
 #[test]
 fn a_command_another_package_owns_is_never_taken() {
-    let installed = Installed::new(CURRENT, &["dima"]);
+    let installed = Installed::new(CURRENT, &[launcher_name()]);
     installed.mock_npm();
     installed.release();
     let other = installed.prefix.join("lib/node_modules/other-cli");
@@ -534,7 +566,7 @@ fn a_command_another_package_owns_is_never_taken() {
         .update(
             &next_version(),
             &[
-                ("dima", "bin/dimcode.mjs"),
+                (launcher_name(), "bin/dimcode.mjs"),
                 ("shared-cli", "bin/dimcode.mjs"),
             ],
             &[("UPDATE_COMMAND", REPORTS_VERSION)],
@@ -566,15 +598,24 @@ fn a_command_another_package_owns_is_never_taken() {
 
 #[test]
 fn one_packages_staging_survives_the_others_update() {
-    let installed = Installed::new(CURRENT, &["dima"]);
+    let installed = Installed::new(CURRENT, &[launcher_name()]);
     installed.mock_npm();
     installed.release();
-    let stable = installed.staging().parent().unwrap().join("dimcode");
-    let retired = stable.join("staging-4242/retired");
+    let other = if npm_package() == "dimcode" {
+        "dimcode-alpha"
+    } else {
+        "dimcode"
+    };
+    let retired = installed
+        .staging()
+        .parent()
+        .unwrap()
+        .join(other)
+        .join("staging-4242/retired");
     fs::create_dir_all(retired.join("bin")).unwrap();
     fs::write(
         retired.join("package.json"),
-        "{\"name\":\"dimcode\",\"version\":\"0.1.0-alpha.1\"}",
+        format!("{{\"name\":\"{other}\",\"version\":\"0.1.0-alpha.1\"}}"),
     )
     .unwrap();
     let payload = retired.join("bin/dim");
@@ -584,7 +625,7 @@ fn one_packages_staging_survives_the_others_update() {
     let output = installed
         .update(
             &version,
-            &[("dima", "bin/dimcode.mjs")],
+            &[(launcher_name(), "bin/dimcode.mjs")],
             &[("UPDATE_COMMAND", REPORTS_VERSION)],
         )
         .output()
@@ -599,21 +640,20 @@ fn one_packages_staging_survives_the_others_update() {
     );
     assert!(
         retired.is_dir(),
-        "an alpha update must not remove the stable package's staging: {stderr}"
+        "an update must not remove the other package's staging: {stderr}"
     );
 
-    let stable_updater = installed.prefix.join("lib/node_modules/dimcode-alpha/bin");
-    let updater = stable_updater.join("dim-stable");
+    let updater = installed.updater.with_file_name("other-updater");
     install_updater(&updater);
     let mut command = Command::new(fs::canonicalize(updater).unwrap());
     command
         .args(["--home", installed.home.0.to_str().unwrap(), "update"])
-        .env("DIMCODE_NPM_PACKAGE", "dimcode")
+        .env("DIMCODE_NPM_PACKAGE", other)
         .env("UPDATE_ARGS", installed.home.0.join("install-args"))
         .env("UPDATE_VERSION", &version)
         .env(
             "UPDATE_PACKAGE_JSON",
-            "{\"name\":\"dimcode\",\"version\":\"9.9.9\"}",
+            format!("{{\"name\":\"{other}\",\"version\":\"9.9.9\"}}"),
         )
         .env("UPDATE_BINS", "dim=bin/dimcode.mjs")
         .env("UPDATE_GATE", installed.home.0.join("gate"))
@@ -623,7 +663,7 @@ fn one_packages_staging_survives_the_others_update() {
     let stderr = String::from_utf8_lossy_owned(output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("An earlier update left dimcode at"),
+        stderr.contains(&format!("An earlier update left {other} at")),
         "{stderr}"
     );
     assert!(
@@ -639,13 +679,13 @@ fn one_packages_staging_survives_the_others_update() {
 
 #[test]
 fn an_interruption_during_the_post_switch_check_puts_the_previous_version_back() {
-    let installed = Installed::new(CURRENT, &["dima"]);
+    let installed = Installed::new(CURRENT, &[launcher_name()]);
     installed.mock_npm();
     installed.release();
     let checking = installed.home.0.join("checking");
     let mut command = installed.update(
         &next_version(),
-        &[("dima", "bin/dimcode.mjs")],
+        &[(launcher_name(), "bin/dimcode.mjs")],
         &[("UPDATE_COMMAND", SLOW_VERSION), ("UPDATE_SLOW", "1")],
     );
     command.env("UPDATE_CHECKING", &checking);
@@ -692,17 +732,20 @@ fn an_interruption_during_the_post_switch_check_puts_the_previous_version_back()
 
 #[test]
 fn an_alias_the_package_never_declared_survives_an_update() {
-    let installed = Installed::new(CURRENT, &["dima"]);
+    let installed = Installed::new(CURRENT, &[launcher_name()]);
     installed.mock_npm();
     installed.release();
     let alias = installed.prefix.join("bin/mydima");
-    std::os::unix::fs::symlink("../lib/node_modules/dimcode-alpha/bin/dimcode.mjs", &alias)
-        .unwrap();
+    std::os::unix::fs::symlink(
+        format!("../lib/node_modules/{}/bin/dimcode.mjs", npm_package()),
+        &alias,
+    )
+    .unwrap();
     let version = next_version();
     let output = installed
         .update(
             &version,
-            &[("dima", "bin/dimcode.mjs")],
+            &[(launcher_name(), "bin/dimcode.mjs")],
             &[("UPDATE_COMMAND", REPORTS_VERSION)],
         )
         .output()
@@ -722,14 +765,17 @@ fn an_alias_the_package_never_declared_survives_an_update() {
 
 #[test]
 fn a_declared_command_the_new_version_drops_is_retired() {
-    let installed = Installed::new(CURRENT, &["dima", "dropped"]);
-    installed.declare(&[("dima", "bin/dimcode.mjs"), ("dropped", "bin/dimcode.mjs")]);
+    let installed = Installed::new(CURRENT, &[launcher_name(), "dropped"]);
+    installed.declare(&[
+        (launcher_name(), "bin/dimcode.mjs"),
+        ("dropped", "bin/dimcode.mjs"),
+    ]);
     installed.mock_npm();
     installed.release();
     let output = installed
         .update(
             &next_version(),
-            &[("dima", "bin/dimcode.mjs")],
+            &[(launcher_name(), "bin/dimcode.mjs")],
             &[("UPDATE_COMMAND", REPORTS_VERSION)],
         )
         .output()
@@ -744,18 +790,20 @@ fn a_declared_command_the_new_version_drops_is_retired() {
 
 #[test]
 fn a_live_manifest_that_cannot_be_read_retires_nothing_and_the_update_goes_on() {
-    let installed = Installed::new(CURRENT, &["dima", "dropped"]);
+    let installed = Installed::new(CURRENT, &[launcher_name(), "dropped"]);
     installed.mock_npm();
     installed.release();
     let manifest = installed
         .prefix
-        .join("lib/node_modules/dimcode-alpha/package.json");
+        .join("lib/node_modules")
+        .join(npm_package())
+        .join("package.json");
     fs::write(&manifest, "{").unwrap();
     let version = next_version();
     let output = installed
         .update(
             &version,
-            &[("dima", "bin/dimcode.mjs")],
+            &[(launcher_name(), "bin/dimcode.mjs")],
             &[("UPDATE_COMMAND", REPORTS_VERSION)],
         )
         .output()
@@ -763,7 +811,7 @@ fn a_live_manifest_that_cannot_be_read_retires_nothing_and_the_update_goes_on() 
     let stderr = String::from_utf8_lossy_owned(output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("Updated dimcode-alpha"),
+        stderr.contains(&format!("Updated {}", npm_package())),
         "a live manifest the update cannot read must not fail it: {stderr}"
     );
     assert!(
@@ -803,7 +851,7 @@ sed -n 's/.*"version":"\([^"]*\)".*/\1/p' "$directory/package.json"
 
 #[test]
 fn an_interrupted_check_ends_every_process_it_started() {
-    let installed = Installed::new(CURRENT, &["dima"]);
+    let installed = Installed::new(CURRENT, &[launcher_name()]);
     installed.mock_npm();
     installed.release();
     let checking = installed.home.0.join("checking");
@@ -811,7 +859,7 @@ fn an_interrupted_check_ends_every_process_it_started() {
     let marker = installed.home.0.join("check-marker");
     let mut command = installed.update(
         &next_version(),
-        &[("dima", "bin/dimcode.mjs")],
+        &[(launcher_name(), "bin/dimcode.mjs")],
         &[("UPDATE_COMMAND", CHECK_WITH_CHILD), ("UPDATE_SLOW", "1")],
     );
     command
@@ -892,7 +940,7 @@ mod recovery {
         };
         let version = next_version();
         let future = dim_app_server::storage::STORE_FORMAT + 1;
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let home = Home::new();
@@ -907,7 +955,7 @@ mod recovery {
         let original = fs::read(&database).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let registry = format!("http://{}", listener.local_addr().unwrap());
-        let reply = json!({ "alpha": version }).to_string();
+        let reply = json!({ (channel()): version }).to_string();
         let registry = if retry {
             drop(listener);
             registry
@@ -917,7 +965,9 @@ mod recovery {
                 stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
                 let mut request = String::new();
                 BufReader::new(&stream).read_line(&mut request).unwrap();
-                assert!(request.starts_with("GET /-/package/dimcode-alpha/dist-tags "));
+                assert!(
+                    request.starts_with(&format!("GET /-/package/{}/dist-tags ", npm_package()))
+                );
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -950,7 +1000,7 @@ mod recovery {
             .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
             .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "60000")
             .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "60000")
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("DIMCODE_NPM_REGISTRY", registry)
             .env("NO_PROXY", "127.0.0.1")
             .env("RECOVERY_RESTART", &marker)
@@ -967,9 +1017,12 @@ mod recovery {
             .env("UPDATE_WAITING", installed.home.0.join("waiting"))
             .env(
                 "UPDATE_PACKAGE_JSON",
-                package_json(&version, &[("dima", "bin/dimcode.mjs")]),
+                package_json(&version, &[(launcher_name(), "bin/dimcode.mjs")]),
             )
-            .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
+            .env(
+                "UPDATE_BINS",
+                format!("{}=bin/dimcode.mjs", launcher_name()),
+            )
             .env("UPDATE_COMMAND", launcher)
             .env(
                 "UPDATE_RELEASE_MANIFEST",
@@ -1001,9 +1054,14 @@ mod recovery {
         let switched = declared == Some(future) && !retry;
         assert_eq!(status.success(), switched && !second_failure, "{output}");
         if switched {
-            assert_eq!(installed.recorded().last().unwrap(), "dimcode-alpha@alpha");
             assert_eq!(
-                output.matches("Checking dimcode-alpha").count(),
+                installed.recorded().last().unwrap(),
+                &format!("{}@{}", npm_package(), channel())
+            );
+            assert_eq!(
+                output
+                    .matches(&format!("Checking {}", npm_package()))
+                    .count(),
                 1,
                 "{output}"
             );
@@ -1022,7 +1080,10 @@ mod recovery {
             assert_eq!(installed.installed(), CURRENT);
             assert!(!marker.exists());
             if retry {
-                assert!(!output.contains("Checking dimcode-alpha"), "{output}");
+                assert!(
+                    !output.contains(&format!("Checking {}", npm_package())),
+                    "{output}"
+                );
             } else if declared.is_some() {
                 assert!(
                     output.contains(&format!(
@@ -1072,7 +1133,7 @@ mod recovery {
 
     #[test]
     fn a_store_this_build_cannot_read_never_recovers() {
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let home = Home::new();
@@ -1098,7 +1159,7 @@ mod recovery {
             .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
             .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "60000")
             .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "60000")
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("DIMCODE_NPM_REGISTRY", "http://127.0.0.1:1")
             .env("UPDATE_ARGS", installed.home.0.join("install-args"))
             .env("UPDATE_GATE", installed.home.0.join("gate"))
@@ -1119,7 +1180,7 @@ mod recovery {
             "{output}"
         );
         assert!(
-            !output.contains("Checking dimcode-alpha"),
+            !output.contains(&format!("Checking {}", npm_package())),
             "a store this build cannot read must not start a recovery: {output}"
         );
         assert!(!output.contains("store-newer"), "{output}");
@@ -1137,7 +1198,7 @@ mod recovery {
         let looked_up = bump(&skipped);
         let format = dim_app_server::storage::STORE_FORMAT;
         let future = format + 1;
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let home = Home::new();
@@ -1157,13 +1218,13 @@ mod recovery {
         let original = fs::read(&database).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let registry = format!("http://{}", listener.local_addr().unwrap());
-        let reply = json!({ "alpha": looked_up }).to_string();
+        let reply = json!({ (channel()): looked_up }).to_string();
         thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
             let mut request = String::new();
             BufReader::new(&stream).read_line(&mut request).unwrap();
-            assert!(request.starts_with("GET /-/package/dimcode-alpha/dist-tags "));
+            assert!(request.starts_with(&format!("GET /-/package/{}/dist-tags ", npm_package())));
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -1190,7 +1251,7 @@ mod recovery {
             .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
             .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "60000")
             .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "60000")
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("DIMCODE_NPM_REGISTRY", registry)
             .env("NO_PROXY", "127.0.0.1")
             .env("RECOVERY_RESTART", &marker)
@@ -1202,9 +1263,12 @@ mod recovery {
             .env("UPDATE_WAITING", installed.home.0.join("waiting"))
             .env(
                 "UPDATE_PACKAGE_JSON",
-                package_json(&skipped, &[("dima", "bin/dimcode.mjs")]),
+                package_json(&skipped, &[(launcher_name(), "bin/dimcode.mjs")]),
             )
-            .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
+            .env(
+                "UPDATE_BINS",
+                format!("{}=bin/dimcode.mjs", launcher_name()),
+            )
             .env("UPDATE_COMMAND", launcher)
             .env(
                 "UPDATE_RELEASE_MANIFEST",
@@ -1284,7 +1348,7 @@ mod recovery {
             .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
             .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "60000")
             .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "60000")
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("DIMCODE_NPM_REGISTRY", case.registry)
             .env("NO_PROXY", "127.0.0.1")
             .env("RECOVERY_RESTART", case.restart_marker)
@@ -1299,9 +1363,12 @@ mod recovery {
             .env("UPDATE_WAITING", case.waiting)
             .env(
                 "UPDATE_PACKAGE_JSON",
-                package_json(case.version, &[("dima", "bin/dimcode.mjs")]),
+                package_json(case.version, &[(launcher_name(), "bin/dimcode.mjs")]),
             )
-            .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
+            .env(
+                "UPDATE_BINS",
+                format!("{}=bin/dimcode.mjs", launcher_name()),
+            )
             .env("UPDATE_COMMAND", launcher)
             .env(
                 "UPDATE_RELEASE_MANIFEST",
@@ -1340,12 +1407,12 @@ mod recovery {
         );
 
         {
-            let installed = Installed::new(CURRENT, &["dima"]);
+            let installed = Installed::new(CURRENT, &[launcher_name()]);
             installed.mock_npm();
             let home = Home::new();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let registry = format!("http://{}", listener.local_addr().unwrap());
-            let reply = json!({ "alpha": version }).to_string();
+            let reply = json!({ (channel()): version }).to_string();
             thread::spawn(move || {
                 if let Ok((mut stream, _)) = listener.accept() {
                     stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
@@ -1389,7 +1456,7 @@ mod recovery {
             let update_output = installed
                 .update(
                     &version,
-                    &[("dima", "bin/dimcode.mjs")],
+                    &[(launcher_name(), "bin/dimcode.mjs")],
                     &[
                         (
                             "UPDATE_PLATFORM_PACKAGE",
@@ -1427,12 +1494,12 @@ mod recovery {
         }
 
         {
-            let installed = Installed::new(CURRENT, &["dima"]);
+            let installed = Installed::new(CURRENT, &[launcher_name()]);
             installed.mock_npm();
             let home = Home::new();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let registry = format!("http://{}", listener.local_addr().unwrap());
-            let reply = json!({ "alpha": version }).to_string();
+            let reply = json!({ (channel()): version }).to_string();
             thread::spawn(move || {
                 if let Ok((mut stream, _)) = listener.accept() {
                     stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
@@ -1453,7 +1520,7 @@ mod recovery {
             fs::write(&gate_recovery, "go").unwrap();
             let mut update_command = installed.update(
                 &version,
-                &[("dima", "bin/dimcode.mjs")],
+                &[(launcher_name(), "bin/dimcode.mjs")],
                 &[
                     (
                         "UPDATE_PLATFORM_PACKAGE",
@@ -1535,12 +1602,12 @@ mod tui_update {
             return;
         };
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let registry = format!("http://{}", listener.local_addr().unwrap());
-        let reply = json!({ "alpha": version }).to_string();
+        let reply = json!({ (channel()): version }).to_string();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -1647,7 +1714,7 @@ printf 'Updated launcher started\n'
             .env_remove("DIMCODE_UPDATE_CHECK")
             .env("DIM_TEST_RELEASE_BUILD", "1")
             .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("DIMCODE_NPM_REGISTRY", &registry)
             .env("NO_PROXY", "127.0.0.1")
             .env("UPDATE_RESTART", &marker)
@@ -1658,9 +1725,12 @@ printf 'Updated launcher started\n'
             .env("UPDATE_WAITING", installed.home.0.join("waiting"))
             .env(
                 "UPDATE_PACKAGE_JSON",
-                package_json(&version, &[("dima", "bin/dimcode.mjs")]),
+                package_json(&version, &[(launcher_name(), "bin/dimcode.mjs")]),
             )
-            .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
+            .env(
+                "UPDATE_BINS",
+                format!("{}=bin/dimcode.mjs", launcher_name()),
+            )
             .env("UPDATE_COMMAND", &launcher);
         if case == "idle" {
             command.args(["-p", "first message", "--image", shot.to_str().unwrap()]);
@@ -1668,7 +1738,10 @@ printf 'Updated launcher started\n'
         sized(&mut command, 100, 30);
         let mut terminal = Terminal::launch_tui(command);
         if case == "old" {
-            terminal.until_plain("To update, exit DimCode and run: dima update");
+            terminal.until_plain(&format!(
+                "To update, exit DimCode and run: {} update",
+                launcher_name()
+            ));
             assert!(!strip_ansi(&terminal.transcript).contains("Update now"));
             terminal.write(b"\t\r");
             terminal.write(b"/exit\r");
@@ -1686,7 +1759,7 @@ printf 'Updated launcher started\n'
         let status = terminal.wait();
         daemon.join().unwrap();
         let output = strip_ansi(&terminal.transcript);
-        let selected = format!("dima --home {}", home.0.display());
+        let selected = format!("{} --home {}", launcher_name(), home.0.display());
         if case != "idle" {
             assert!(!status.success(), "{output}");
             let blocker = if case == "busy" {
@@ -1748,12 +1821,12 @@ printf 'Updated launcher started\n'
             return;
         };
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let registry = format!("http://{}", listener.local_addr().unwrap());
-        let reply = json!({ "alpha": version }).to_string();
+        let reply = json!({ (channel()): version }).to_string();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -1844,7 +1917,7 @@ printf 'Updated launcher started\n'
             .env_remove("DIMCODE_UPDATE_CHECK")
             .env("DIM_TEST_RELEASE_BUILD", "1")
             .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("DIMCODE_NPM_REGISTRY", &registry)
             .env("NO_PROXY", "127.0.0.1")
             .env("UPDATE_RESTART", &marker)
@@ -1856,9 +1929,12 @@ printf 'Updated launcher started\n'
             .env("UPDATE_WAITING", installed.home.0.join("waiting"))
             .env(
                 "UPDATE_PACKAGE_JSON",
-                package_json(&version, &[("dima", "bin/dimcode.mjs")]),
+                package_json(&version, &[(launcher_name(), "bin/dimcode.mjs")]),
             )
-            .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
+            .env(
+                "UPDATE_BINS",
+                format!("{}=bin/dimcode.mjs", launcher_name()),
+            )
             .env("UPDATE_COMMAND", &launcher);
         sized(&mut command, 100, 30);
         let mut terminal = Terminal::launch_tui(command);
@@ -1899,12 +1975,12 @@ printf 'Updated launcher started\n'
         };
         for case in ["cancelled_aborted", "cancelled_stopped", "failed_rpc"] {
             let version = next_version();
-            let installed = Installed::new(CURRENT, &["dima"]);
+            let installed = Installed::new(CURRENT, &[launcher_name()]);
             installed.mock_npm();
             installed.release();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let registry = format!("http://{}", listener.local_addr().unwrap());
-            let reply = json!({ "alpha": version }).to_string();
+            let reply = json!({ (channel()): version }).to_string();
             thread::spawn(move || {
                 for stream in listener.incoming() {
                     let mut stream = stream.unwrap();
@@ -1929,7 +2005,9 @@ printf '%s\n' "$@" > "{}"
                 );
                 let launcher = installed
                     .prefix
-                    .join("lib/node_modules/dimcode-alpha/bin/dimcode.mjs");
+                    .join("lib/node_modules")
+                    .join(npm_package())
+                    .join("bin/dimcode.mjs");
                 fs::write(&launcher, script).unwrap();
                 fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
             }
@@ -2036,7 +2114,7 @@ printf 'Updated launcher started\n'
                 .env_remove("DIMCODE_UPDATE_CHECK")
                 .env("DIM_TEST_RELEASE_BUILD", "1")
                 .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
-                .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+                .env("DIMCODE_NPM_PACKAGE", npm_package())
                 .env("DIMCODE_NPM_REGISTRY", &registry)
                 .env("NO_PROXY", "127.0.0.1")
                 .env("UPDATE_RESTART", &marker)
@@ -2047,9 +2125,12 @@ printf 'Updated launcher started\n'
                 .env("UPDATE_WAITING", installed.home.0.join("waiting"))
                 .env(
                     "UPDATE_PACKAGE_JSON",
-                    package_json(&version, &[("dima", "bin/dimcode.mjs")]),
+                    package_json(&version, &[(launcher_name(), "bin/dimcode.mjs")]),
                 )
-                .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
+                .env(
+                    "UPDATE_BINS",
+                    format!("{}=bin/dimcode.mjs", launcher_name()),
+                )
                 .env("UPDATE_COMMAND", &launcher);
             sized(&mut command, 100, 30);
             let mut terminal = Terminal::launch_tui(command);
@@ -2098,12 +2179,12 @@ printf 'Updated launcher started\n'
             return;
         };
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let registry = format!("http://{}", listener.local_addr().unwrap());
-        let reply = json!({ "alpha": version }).to_string();
+        let reply = json!({ (channel()): version }).to_string();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -2150,7 +2231,7 @@ printf 'Updated launcher started\n'
             .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
             .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "60000")
             .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "60000")
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("DIMCODE_NPM_REGISTRY", &registry)
             .env("NO_PROXY", "127.0.0.1")
             .env("UPDATE_RESTART", &marker)
@@ -2165,9 +2246,12 @@ printf 'Updated launcher started\n'
             .env("UPDATE_WAITING", installed.home.0.join("waiting"))
             .env(
                 "UPDATE_PACKAGE_JSON",
-                package_json(&version, &[("dima", "bin/dimcode.mjs")]),
+                package_json(&version, &[(launcher_name(), "bin/dimcode.mjs")]),
             )
-            .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
+            .env(
+                "UPDATE_BINS",
+                format!("{}=bin/dimcode.mjs", launcher_name()),
+            )
             .env("UPDATE_COMMAND", &launcher);
         sized(&mut command, 100, 30);
         let mut terminal = Terminal::launch_tui(command);
@@ -2183,7 +2267,11 @@ printf 'Updated launcher started\n'
         terminal.write(b"/update\r");
         terminal.until_plain("Update now");
         terminal.write(b"\r");
-        terminal.until_plain("Updated dimcode-alpha on the alpha channel.");
+        terminal.until_plain(&format!(
+            "Updated {} on the {} channel.",
+            npm_package(),
+            channel()
+        ));
         thread::sleep(Duration::from_secs(2));
         assert!(
             !marker.exists(),
@@ -2230,12 +2318,12 @@ printf 'Updated launcher started\n'
             return;
         };
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let registry = format!("http://{}", listener.local_addr().unwrap());
-        let reply = json!({ "alpha": version }).to_string();
+        let reply = json!({ (channel()): version }).to_string();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
@@ -2255,10 +2343,13 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
 printf 'Updated launcher started\n'
 "#
         );
-        let live = installed.prefix.join("lib/node_modules/dimcode-alpha");
+        let live = installed
+            .prefix
+            .join("lib/node_modules")
+            .join(npm_package());
         fs::write(
             live.join("package.json"),
-            package_json(&version, &[("dima", "bin/dimcode.mjs")]),
+            package_json(&version, &[(launcher_name(), "bin/dimcode.mjs")]),
         )
         .unwrap();
         let live_entry = live.join("bin/dimcode.mjs");
@@ -2372,7 +2463,7 @@ printf 'Updated launcher started\n'
             .env_remove("DIMCODE_UPDATE_CHECK")
             .env("DIM_TEST_RELEASE_BUILD", "1")
             .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("DIMCODE_NPM_REGISTRY", &registry)
             .env("NO_PROXY", "127.0.0.1")
             .env("UPDATE_RESTART", &marker)
@@ -2383,9 +2474,12 @@ printf 'Updated launcher started\n'
             .env("UPDATE_WAITING", installed.home.0.join("waiting"))
             .env(
                 "UPDATE_PACKAGE_JSON",
-                package_json(&version, &[("dima", "bin/dimcode.mjs")]),
+                package_json(&version, &[(launcher_name(), "bin/dimcode.mjs")]),
             )
-            .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
+            .env(
+                "UPDATE_BINS",
+                format!("{}=bin/dimcode.mjs", launcher_name()),
+            )
             .env("UPDATE_COMMAND", &launcher);
         sized(&mut command, 100, 30);
         let mut terminal = Terminal::launch_tui(command);
@@ -2454,7 +2548,7 @@ mod update_orchestration {
         let platform = format!("dimcode-{}", platform().unwrap());
         installed.update(
             version,
-            &[("dima", "bin/dimcode.mjs")],
+            &[(launcher_name(), "bin/dimcode.mjs")],
             &[
                 ("UPDATE_PLATFORM_PACKAGE", platform.as_str()),
                 ("UPDATE_COMMAND", launcher),
@@ -2465,7 +2559,9 @@ mod update_orchestration {
     fn record_restarts(installed: &Installed, version: &str) {
         let launcher = installed
             .prefix
-            .join("lib/node_modules/dimcode-alpha/bin/dimcode.mjs");
+            .join("lib/node_modules")
+            .join(npm_package())
+            .join("bin/dimcode.mjs");
         fs::write(&launcher, launcher_script(version)).unwrap();
         fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -2485,7 +2581,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
             return;
         }
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let daemon = fake_daemon(&installed.home.0, false);
@@ -2542,7 +2638,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
             return;
         }
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         record_restarts(&installed, CURRENT);
         installed.release();
@@ -2582,7 +2678,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
             return;
         }
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         record_restarts(&installed, CURRENT);
         installed.release();
@@ -2618,7 +2714,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
             (vec!["--no-wait"], 0_u64),
         ] {
             let version = next_version();
-            let installed = Installed::new(CURRENT, &["dima"]);
+            let installed = Installed::new(CURRENT, &[launcher_name()]);
             installed.mock_npm();
             installed.release();
             let daemon = fake_drain_daemon(&installed.home.0, expected_ms);
@@ -2648,7 +2744,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
             return;
         }
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let other_home = Home::new();
@@ -2671,7 +2767,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         let mut sibling = Command::new(&installed.updater);
         sibling
             .args(["--home", other_home.0.to_str().unwrap(), "daemon", "stop"])
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -2701,7 +2797,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         if platform().is_none() {
             return;
         }
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         let started = Command::new(&installed.updater)
             .args([
                 "--home",
@@ -2709,7 +2805,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
                 "daemon",
                 "start",
             ])
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .output()
             .unwrap();
         assert!(
@@ -2737,7 +2833,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
                 "daemon",
                 "stop",
             ])
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .output()
             .unwrap();
         assert!(
@@ -2762,7 +2858,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
             return;
         }
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let daemon = fake_daemon(&installed.home.0, true);
@@ -2792,7 +2888,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
             return;
         }
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let marker = installed.home.0.join("replacement");
@@ -2814,7 +2910,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         let Some(platform) = platform() else {
             return;
         };
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let rust = installed.home.0.join("rust");
@@ -2932,7 +3028,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         });
 
         let version = next_version();
-        let installed = Installed::new(CURRENT, &["dima"]);
+        let installed = Installed::new(CURRENT, &[launcher_name()]);
         installed.mock_npm();
         installed.release();
         let config = installed.home.0.join("model.json");
@@ -2964,7 +3060,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
                 "daemon",
                 "start",
             ])
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("DIMCODE_UPDATE_CHECK", "0")
             .output()
             .unwrap();
@@ -3104,7 +3200,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
                 "daemon",
                 "stop",
             ])
-            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_PACKAGE", npm_package())
             .env("DIMCODE_UPDATE_CHECK", "0")
             .output()
             .unwrap();
@@ -3123,7 +3219,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         };
         for &case in cases {
             let version = next_version();
-            let installed = Installed::new(CURRENT, &["dima"]);
+            let installed = Installed::new(CURRENT, &[launcher_name()]);
             installed.mock_npm();
             record_restarts(&installed, CURRENT);
             installed.release();
@@ -3212,14 +3308,17 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         }
         for pre_updated_disk in [true, false] {
             let version = next_version();
-            let installed = Installed::new(CURRENT, &["dima"]);
+            let installed = Installed::new(CURRENT, &[launcher_name()]);
             installed.mock_npm();
             installed.release();
             let shared_lock = if pre_updated_disk {
-                let live = installed.prefix.join("lib/node_modules/dimcode-alpha");
+                let live = installed
+                    .prefix
+                    .join("lib/node_modules")
+                    .join(npm_package());
                 fs::write(
                     live.join("package.json"),
-                    package_json(&version, &[("dima", "bin/dimcode.mjs")]),
+                    package_json(&version, &[(launcher_name(), "bin/dimcode.mjs")]),
                 )
                 .unwrap();
                 let live_entry = live.join("bin/dimcode.mjs");
@@ -3288,7 +3387,8 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
                 String::from_utf8_lossy(&output.stderr)
             );
             assert!(
-                String::from_utf8_lossy(&output.stderr).contains("Updated dimcode-alpha"),
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("Updated {}", npm_package())),
                 "stderr: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
