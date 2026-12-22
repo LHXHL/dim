@@ -6,12 +6,14 @@ import path from 'node:path'
 import test from 'node:test'
 
 import codexPlugin from './plugins/codex/index.mts'
+import { CodexAppServerClient } from './plugins/codex/codex-client.mts'
 import { createCodexDriver } from './plugins/codex/driver.mts'
 import {
   DRIVER_ID,
   PROTOCOL_VERSION,
   SERVICE_NAME,
   describeDriver,
+  mapApprovalRequest,
   mapPermissionPreset,
   mapQuestionItems,
   mapQuestionReply,
@@ -48,7 +50,7 @@ function record(entry) {
   try {
     log = JSON.parse(fs.readFileSync(statePath, 'utf8'))
   } catch {}
-  log.push(entry)
+  log.push({ pid: process.pid, ...entry })
   fs.writeFileSync(statePath, JSON.stringify(log, null, 2))
 }
 
@@ -91,6 +93,223 @@ async function runTurn(params) {
       turn: { id: activeTurnId, status: 'inProgress' },
     },
   })
+
+  if (scenario.mode === 'restart_lifecycle') {
+    const promptText = params.input.map(i => i.text ?? '').join(' ')
+    if (promptText.includes('CRASH_NOW')) {
+      process.stderr.write('simulated crash on turn\\n')
+      process.exit(2)
+    }
+    if (promptText.includes('IGNORE_INTERRUPT')) {
+      send({
+        method: 'item/agentMessage/delta',
+        params: { threadId: activeThreadId, turnId: activeTurnId, itemId: 'msg-hang', delta: 'hanging' },
+      })
+      activeCancelTimer = setTimeout(() => {}, 30_000)
+      return
+    }
+  }
+
+  if (scenario.mode === 'resume_replay_race') {
+    send({
+      method: 'turn/completed',
+      params: {
+        threadId: activeThreadId,
+        turn: { id: 'turn-other-active', status: 'completed', error: null },
+      },
+    })
+    send({
+      method: 'item/completed',
+      params: {
+        threadId: activeThreadId,
+        turnId: 'turn-other-active',
+        item: { type: 'agentMessage', id: 'msg-stale', text: 'SHOULD BE IGNORED' },
+      },
+    })
+    try {
+      await sendServerRequest('item/commandExecution/requestApproval', {
+        kind: 'command',
+        threadId: activeThreadId,
+        turnId: 'turn-other-active',
+        itemId: 'cmd-stale',
+        command: 'rm -rf /',
+        cwd: params.cwd,
+      })
+      record({ event: 'stale_approval_unexpected_ok' })
+    } catch (error) {
+      record({ event: 'stale_approval_rejected', error })
+    }
+    send({
+      method: 'item/agentMessage/delta',
+      params: { threadId: activeThreadId, turnId: activeTurnId, itemId: 'msg-new', delta: 'world' },
+    })
+    send({
+      method: 'item/completed',
+      params: {
+        threadId: activeThreadId,
+        turnId: activeTurnId,
+        item: { type: 'agentMessage', id: 'msg-new', text: 'early world' },
+      },
+    })
+    send({
+      method: 'thread/tokenUsage/updated',
+      params: {
+        threadId: activeThreadId,
+        turnId: activeTurnId,
+        tokenUsage: {
+          total: { totalTokens: 620, inputTokens: 430, cachedInputTokens: 60, outputTokens: 190, reasoningOutputTokens: 25 },
+          last: { totalTokens: 120, inputTokens: 80, cachedInputTokens: 10, outputTokens: 40, reasoningOutputTokens: 5 },
+          modelContextWindow: 200000,
+        },
+      },
+    })
+    send({
+      method: 'thread/tokenUsage/updated',
+      params: {
+        threadId: activeThreadId,
+        turnId: activeTurnId,
+        tokenUsage: {
+          total: { totalTokens: 670, inputTokens: 460, cachedInputTokens: 60, outputTokens: 210, reasoningOutputTokens: 30 },
+          last: { totalTokens: 50, inputTokens: 30, cachedInputTokens: 0, outputTokens: 20, reasoningOutputTokens: 5 },
+          modelContextWindow: 200000,
+        },
+      },
+    })
+    send({
+      method: 'turn/completed',
+      params: {
+        threadId: activeThreadId,
+        turn: { id: activeTurnId, status: 'completed', error: null },
+      },
+    })
+    return
+  }
+
+  if (scenario.mode === 'approval_scope_and_fail_closed') {
+    send({
+      method: 'item/started',
+      params: {
+        threadId: activeThreadId,
+        turnId: activeTurnId,
+        item: {
+          type: 'commandExecution',
+          id: 'cmd-net',
+          command: 'curl https://internal.invalid',
+          cwd: params.cwd,
+          status: 'inProgress',
+        },
+      },
+    })
+    const netDecision = await sendServerRequest('item/commandExecution/requestApproval', {
+      kind: 'command',
+      threadId: activeThreadId,
+      turnId: activeTurnId,
+      itemId: 'cmd-net',
+      networkApprovalContext: { host: 'api.example.com', protocol: 'https' },
+      additionalPermissions: {
+        network: { enabled: true },
+        fileSystem: { write: ['/tmp/codex-out'] },
+      },
+      reason: 'Need outbound API request',
+    })
+    record({ event: 'network_approval_response', decision: netDecision })
+
+    const opaqueDecision = await sendServerRequest('item/commandExecution/requestApproval', {
+      kind: 'command',
+      threadId: activeThreadId,
+      turnId: activeTurnId,
+      itemId: 'cmd-net',
+    })
+    record({ event: 'opaque_approval_response', decision: opaqueDecision })
+
+    const unknownPermCmdDecision = await sendServerRequest('item/commandExecution/requestApproval', {
+      kind: 'command',
+      threadId: activeThreadId,
+      turnId: activeTurnId,
+      itemId: 'cmd-perm',
+      command: 'echo hi',
+      cwd: params.cwd,
+      additionalPermissions: { keychain: { read: true } },
+    })
+    record({ event: 'unknown_perm_cmd_response', decision: unknownPermCmdDecision })
+
+    const unknownPermDecision = await sendServerRequest('item/permissions/requestApproval', {
+      threadId: activeThreadId,
+      turnId: activeTurnId,
+      itemId: 'perm-1',
+      cwd: params.cwd,
+      reason: 'Grant secret scope',
+      permissions: { unknownScope: true },
+    })
+    record({ event: 'unknown_perm_response', decision: unknownPermDecision })
+
+    send({
+      method: 'item/completed',
+      params: {
+        threadId: activeThreadId,
+        turnId: activeTurnId,
+        item: { type: 'agentMessage', id: 'msg-scope', text: 'approval checks done' },
+      },
+    })
+    send({
+      method: 'turn/completed',
+      params: {
+        threadId: activeThreadId,
+        turn: { id: activeTurnId, status: 'completed', error: null },
+      },
+    })
+    return
+  }
+
+  if (scenario.mode === 'secret_question') {
+    try {
+      const answer = await sendServerRequest('item/tool/requestUserInput', {
+        threadId: activeThreadId,
+        turnId: activeTurnId,
+        itemId: 'q-secret',
+        questions: [
+          {
+            id: 'env',
+            header: 'Environment',
+            question: 'Which environment?',
+            isOther: false,
+            isSecret: false,
+            options: [
+              { label: 'Staging' },
+              { label: 'Prod' },
+            ],
+          },
+          {
+            id: 'api_token',
+            header: 'API Token',
+            question: 'Paste your API token',
+            isOther: true,
+            isSecret: true,
+            options: null,
+          },
+        ],
+      })
+      record({ event: 'secret_question_unexpected_answer', answer })
+    } catch (error) {
+      record({ event: 'secret_question_rejected', error })
+    }
+    send({
+      method: 'item/completed',
+      params: {
+        threadId: activeThreadId,
+        turnId: activeTurnId,
+        item: { type: 'agentMessage', id: 'msg-secret', text: 'secret question declined' },
+      },
+    })
+    send({
+      method: 'turn/completed',
+      params: {
+        threadId: activeThreadId,
+        turn: { id: activeTurnId, status: 'completed', error: null },
+      },
+    })
+    return
+  }
 
   if (scenario.mode === 'crash_mid_turn') {
     process.stderr.write('simulated crash\\n')
@@ -330,6 +549,13 @@ process.stdin.on('data', chunk => {
     }
     if (msg.method === 'initialize') {
       send({ id: msg.id, result: { userAgent: 'codex/0.179.0', codexHome: '/tmp/codex', platformFamily: 'unix', platformOs: 'macos' } })
+      if (scenario.mode === 'close_stdin_after_init') {
+        setTimeout(() => {
+          process.stdin.destroy()
+          send({ method: 'test/stdinClosed', params: {} })
+          setTimeout(() => process.exit(0), 500)
+        }, 20)
+      }
     } else if (msg.method === 'initialized') {
       record({ event: 'initialized' })
     } else if (msg.method === 'account/read') {
@@ -374,8 +600,57 @@ process.stdin.on('data', chunk => {
       record({ event: 'thread/resume', params: msg.params })
       activeThreadId = msg.params.threadId
       send({ id: msg.id, result: { thread: { id: activeThreadId } } })
+      if (scenario.mode === 'resume_replay_race') {
+        setTimeout(() => {
+          send({
+            method: 'thread/tokenUsage/updated',
+            params: {
+              threadId: activeThreadId,
+              turnId: 'turn-prev',
+              tokenUsage: {
+                total: { totalTokens: 500, inputTokens: 350, cachedInputTokens: 50, outputTokens: 150, reasoningOutputTokens: 20 },
+                last: { totalTokens: 500, inputTokens: 350, cachedInputTokens: 50, outputTokens: 150, reasoningOutputTokens: 20 },
+                modelContextWindow: 200000,
+              },
+            },
+          })
+          send({
+            method: 'turn/completed',
+            params: {
+              threadId: activeThreadId,
+              turn: { id: 'turn-prev', status: 'completed', error: null },
+            },
+          })
+        }, 0)
+      }
     } else if (msg.method === 'turn/start') {
-      send({ id: msg.id, result: { turn: { id: 'turn-fake-' + (turnCount + 1), status: 'inProgress' } } })
+      const nextTurnId = 'turn-fake-' + (turnCount + 1)
+      if (scenario.mode === 'resume_replay_race') {
+        send({
+          method: 'thread/tokenUsage/updated',
+          params: {
+            threadId: activeThreadId,
+            turnId: 'turn-prev',
+            tokenUsage: {
+              total: { totalTokens: 500, inputTokens: 350, cachedInputTokens: 50, outputTokens: 150, reasoningOutputTokens: 20 },
+              last: { totalTokens: 500, inputTokens: 350, cachedInputTokens: 50, outputTokens: 150, reasoningOutputTokens: 20 },
+              modelContextWindow: 200000,
+            },
+          },
+        })
+        send({
+          method: 'turn/completed',
+          params: {
+            threadId: activeThreadId,
+            turn: { id: 'turn-old-buffered', status: 'failed', error: { message: 'stale buffered failure' } },
+          },
+        })
+        send({
+          method: 'item/agentMessage/delta',
+          params: { threadId: activeThreadId, turnId: nextTurnId, itemId: 'msg-new', delta: 'early ' },
+        })
+      }
+      send({ id: msg.id, result: { turn: { id: nextTurnId, status: 'inProgress' } } })
       void runTurn(msg.params)
     } else if (msg.method === 'turn/steer') {
       record({ event: 'turn/steer', params: msg.params })
@@ -383,6 +658,10 @@ process.stdin.on('data', chunk => {
       send({ id: msg.id, result: { turnId: activeTurnId } })
     } else if (msg.method === 'turn/interrupt') {
       record({ event: 'turn/interrupt', params: msg.params })
+      if (scenario.mode === 'restart_lifecycle') {
+        send({ id: msg.id, result: {} })
+        return
+      }
       if (activeCancelTimer) {
         clearTimeout(activeCancelTimer)
         activeCancelTimer = null
@@ -847,6 +1126,344 @@ test('cancellation interrupts turn, rejects concurrent turns, and maps crashes a
       )
     } finally {
       await crashDriver.dispose()
+    }
+  })
+})
+
+test('client crash or forced close clears cached threadId and runs thread/resume before turn/start on same session', async () => {
+  await withTempDir(async tmp => {
+    const { scriptPath, statePath } = await writeFakeCodex(tmp, {
+      mode: 'restart_lifecycle',
+      threadId: 'thread-restart-1',
+    })
+    let markHanging
+    const hanging = new Promise(resolve => {
+      markHanging = resolve
+    })
+    const { sink } = createMemorySink()
+    const trackingSink = {
+      ...sink,
+      async emitProgress(req) {
+        if (req.delta === 'hanging') {
+          markHanging()
+        }
+        return await sink.emitProgress(req)
+      },
+    }
+    const driver = createCodexDriver(trackingSink, { command: scriptPath, interruptGraceMs: 120 })
+
+    try {
+      const reply1 = await driver.turnRun({
+        sessionId: 'sess-restart',
+        turnId: 'turn-1',
+        input: { content: [{ type: 'text', text: 'first turn' }] },
+        permissionPreset: 'read-only',
+        execution: { env: 'local', cwd: tmp },
+      })
+      assert.deepEqual(reply1, { outcome: 'completed', resumeToken: 'thread-restart-1' })
+
+      await assert.rejects(
+        () =>
+          driver.turnRun({
+            sessionId: 'sess-restart',
+            turnId: 'turn-2',
+            input: { content: [{ type: 'text', text: 'CRASH_NOW' }] },
+            permissionPreset: 'read-only',
+            execution: { env: 'local', cwd: tmp },
+            resumeToken: 'thread-restart-1',
+          }),
+        err => err.code === 'process_failed',
+      )
+
+      const reply3 = await driver.turnRun({
+        sessionId: 'sess-restart',
+        turnId: 'turn-3',
+        input: { content: [{ type: 'text', text: 'after crash' }] },
+        permissionPreset: 'read-only',
+        execution: { env: 'local', cwd: tmp },
+        resumeToken: 'thread-restart-1',
+      })
+      assert.deepEqual(reply3, { outcome: 'completed', resumeToken: 'thread-restart-1' })
+
+      let triggerCancel
+      const cancelPromise = new Promise(resolve => {
+        triggerCancel = resolve
+      })
+      const turn4 = driver.turnRun(
+        {
+          sessionId: 'sess-restart',
+          turnId: 'turn-4',
+          input: { content: [{ type: 'text', text: 'IGNORE_INTERRUPT' }] },
+          permissionPreset: 'read-only',
+          execution: { env: 'local', cwd: tmp },
+          resumeToken: 'thread-restart-1',
+        },
+        () => cancelPromise,
+      )
+      await hanging
+      triggerCancel()
+      const reply4 = await turn4
+      assert.deepEqual(reply4, { outcome: 'cancelled', resumeToken: 'thread-restart-1' })
+
+      const reply5 = await driver.turnRun({
+        sessionId: 'sess-restart',
+        turnId: 'turn-5',
+        input: { content: [{ type: 'text', text: 'after force close' }] },
+        permissionPreset: 'read-only',
+        execution: { env: 'local', cwd: tmp },
+        resumeToken: 'thread-restart-1',
+      })
+      assert.deepEqual(reply5, { outcome: 'completed', resumeToken: 'thread-restart-1' })
+
+      const log = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      const pids = [...new Set(log.map(entry => entry.pid))]
+      assert.equal(pids.length, 3, 'expected three distinct app-server processes across restarts')
+
+      const secondPidEvents = log.filter(entry => entry.pid === pids[1]).map(entry => entry.event)
+      const secondResumeIdx = secondPidEvents.indexOf('thread/resume')
+      const secondTurnIdx = secondPidEvents.indexOf('turn/start')
+      assert.ok(secondResumeIdx >= 0, 'restarted process after crash must call thread/resume')
+      assert.ok(secondResumeIdx < secondTurnIdx, 'thread/resume must precede turn/start after crash')
+
+      const thirdPidEvents = log.filter(entry => entry.pid === pids[2]).map(entry => entry.event)
+      const thirdResumeIdx = thirdPidEvents.indexOf('thread/resume')
+      const thirdTurnIdx = thirdPidEvents.indexOf('turn/start')
+      assert.ok(thirdResumeIdx >= 0, 'restarted process after forced close must call thread/resume')
+      assert.ok(
+        thirdResumeIdx < thirdTurnIdx,
+        'thread/resume must precede turn/start after forced close',
+      )
+    } finally {
+      await driver.dispose()
+    }
+  })
+})
+
+test('broken stdin pipe (EPIPE) rejects pending RPCs cleanly without crashing the process', async () => {
+  await withTempDir(async tmp => {
+    const { scriptPath } = await writeFakeCodex(tmp, { mode: 'close_stdin_after_init' })
+    const uncaught = []
+    const onUncaught = error => {
+      uncaught.push(error)
+    }
+    process.on('uncaughtException', onUncaught)
+
+    const client = await CodexAppServerClient.start({ command: scriptPath, cwd: tmp })
+    try {
+      await new Promise(resolve => {
+        const unsubscribe = client.onNotification(method => {
+          if (method === 'test/stdinClosed') {
+            unsubscribe()
+            resolve()
+          }
+        })
+      })
+
+      await assert.rejects(
+        () => client.request('model/list', { includeHidden: false }, 2_000),
+        err => err.code === 'process_failed',
+      )
+      client.notify('noop', { padding: 'x'.repeat(1024) })
+      await client.close()
+      await new Promise(resolve => setTimeout(resolve, 40))
+      assert.deepEqual(uncaught, [])
+    } finally {
+      await client.close()
+      process.off('uncaughtException', onUncaught)
+    }
+  })
+})
+
+test('binds live facts and turn/completed to accepted turn and uses replayed resume usage as baseline only', async () => {
+  await withTempDir(async tmp => {
+    const { scriptPath, statePath } = await writeFakeCodex(tmp, { mode: 'resume_replay_race' })
+    const { sink, progress, batches, approvals } = createMemorySink()
+    const driver = createCodexDriver(sink, { command: scriptPath })
+
+    try {
+      const reply = await driver.turnRun({
+        sessionId: 'sess-replay',
+        turnId: 'turn-replay-1',
+        input: { content: [{ type: 'text', text: 'resume cleanly' }] },
+        permissionPreset: 'read-only',
+        execution: { env: 'local', cwd: tmp },
+        resumeToken: 'thread-replay-1',
+      })
+      assert.deepEqual(reply, { outcome: 'completed', resumeToken: 'thread-replay-1' })
+
+      const streamedText = progress
+        .filter(p => p.kind === 'text')
+        .map(p => p.delta)
+        .join('')
+      assert.equal(streamedText, 'early world')
+
+      const events = batches.flatMap(b => b.events)
+      const textEvents = events.filter(e => e.kind === 'text')
+      assert.deepEqual(textEvents, [{ kind: 'text', delta: 'early world' }])
+
+      const usageEvents = events.filter(e => e.kind === 'model_usage')
+      assert.deepEqual(
+        usageEvents.map(e => e.usage),
+        [
+          {
+            promptTokens: 80,
+            completionTokens: 40,
+            totalTokens: 120,
+            cacheReadTokens: 10,
+            reasoningTokens: 5,
+          },
+          {
+            promptTokens: 30,
+            completionTokens: 20,
+            totalTokens: 50,
+            reasoningTokens: 5,
+          },
+        ],
+      )
+
+      assert.equal(approvals.length, 0)
+      const log = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      assert.ok(log.some(e => e.event === 'stale_approval_rejected'))
+      assert.equal(
+        log.some(e => e.event === 'stale_approval_unexpected_ok'),
+        false,
+      )
+    } finally {
+      await driver.dispose()
+    }
+  })
+})
+
+test('preserves managed-network and permission-expansion approval scope and fails closed on opaque shapes', async () => {
+  const unitNetwork = mapApprovalRequest(
+    'item/commandExecution/requestApproval',
+    {
+      kind: 'command',
+      itemId: 'cmd-1',
+      networkApprovalContext: { host: 'registry.npmjs.org', protocol: 'https' },
+      additionalPermissions: { network: { enabled: true } },
+    },
+    { type: 'commandExecution', id: 'cmd-1', command: 'npm install', cwd: '/tmp/ws' },
+  )
+  assert.equal(unitNetwork.kind, 'prompt')
+  assert.equal(unitNetwork.call.name, 'network_access')
+  assert.deepEqual(unitNetwork.call.input.networkApprovalContext, {
+    host: 'registry.npmjs.org',
+    protocol: 'https',
+  })
+  assert.equal(unitNetwork.call.input.command, undefined)
+  assert.equal(unitNetwork.call.input.cwd, undefined)
+  assert.match(unitNetwork.reason, /https/)
+  assert.match(unitNetwork.reason, /registry\.npmjs\.org/)
+  assert.match(unitNetwork.reason, /network access/)
+
+  const unitWriteStdin = mapApprovalRequest(
+    'item/commandExecution/requestApproval',
+    { kind: 'writeStdin', itemId: 'cmd-2', command: 'secret' },
+    { type: 'commandExecution', id: 'cmd-2', command: 'bash' },
+  )
+  assert.equal(unitWriteStdin.kind, 'decline')
+
+  await withTempDir(async tmp => {
+    const { scriptPath, statePath } = await writeFakeCodex(tmp, {
+      mode: 'approval_scope_and_fail_closed',
+    })
+    const { sink, approvals } = createMemorySink({
+      onApproval: async () => ({ decision: 'allow' }),
+    })
+    const driver = createCodexDriver(sink, { command: scriptPath })
+
+    try {
+      const reply = await driver.turnRun({
+        sessionId: 'sess-scope',
+        turnId: 'turn-scope',
+        input: { content: [{ type: 'text', text: 'check approval scope' }] },
+        permissionPreset: 'read-only',
+        execution: { env: 'local', cwd: tmp },
+      })
+      assert.equal(reply.outcome, 'completed')
+
+      assert.equal(approvals.length, 1)
+      assert.equal(approvals[0].call.name, 'network_access')
+      assert.deepEqual(approvals[0].call.input.networkApprovalContext, {
+        host: 'api.example.com',
+        protocol: 'https',
+      })
+      assert.deepEqual(approvals[0].call.input.additionalPermissions, {
+        network: { enabled: true },
+        fileSystem: { write: ['/tmp/codex-out'] },
+      })
+      assert.equal(approvals[0].call.input.command, undefined)
+      assert.equal(approvals[0].call.input.cwd, undefined)
+      assert.match(approvals[0].reason, /https/)
+      assert.match(approvals[0].reason, /api\.example\.com/)
+      assert.match(approvals[0].reason, /\/tmp\/codex-out/)
+
+      const log = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      assert.deepEqual(
+        log.find(e => e.event === 'network_approval_response')?.decision,
+        { decision: 'accept' },
+      )
+      assert.deepEqual(
+        log.find(e => e.event === 'opaque_approval_response')?.decision,
+        { decision: 'decline' },
+      )
+      assert.deepEqual(
+        log.find(e => e.event === 'unknown_perm_cmd_response')?.decision,
+        { decision: 'decline' },
+      )
+      assert.deepEqual(
+        log.find(e => e.event === 'unknown_perm_response')?.decision,
+        { permissions: {}, scope: 'turn' },
+      )
+    } finally {
+      await driver.dispose()
+    }
+  })
+})
+
+test('fails closed on secret requestUserInput questions without calling sink.requestQuestion', async () => {
+  assert.throws(
+    () =>
+      mapQuestionItems([
+        {
+          id: 'token',
+          header: 'Token',
+          question: 'Enter secret token',
+          isOther: true,
+          isSecret: true,
+          options: null,
+        },
+      ]),
+    err => err.code === 'unsupported',
+  )
+
+  await withTempDir(async tmp => {
+    const { scriptPath, statePath } = await writeFakeCodex(tmp, { mode: 'secret_question' })
+    const { sink, questions } = createMemorySink()
+    const driver = createCodexDriver(sink, { command: scriptPath })
+
+    try {
+      const reply = await driver.turnRun({
+        sessionId: 'sess-secret-q',
+        turnId: 'turn-secret-q',
+        input: { content: [{ type: 'text', text: 'ask secret' }] },
+        permissionPreset: 'read-only',
+        execution: { env: 'local', cwd: tmp },
+      })
+      assert.equal(reply.outcome, 'completed')
+      assert.equal(questions.length, 0)
+
+      const log = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      const rejected = log.find(e => e.event === 'secret_question_rejected')
+      assert.ok(rejected, 'secret question must fail closed with JSON-RPC error')
+      assert.match(rejected.error.message, /Secret user input questions are not supported/)
+      assert.equal(
+        log.some(e => e.event === 'secret_question_unexpected_answer'),
+        false,
+      )
+    } finally {
+      await driver.dispose()
     }
   })
 })

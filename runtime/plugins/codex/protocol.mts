@@ -558,19 +558,25 @@ function nonNegativeNumber(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0
 }
 
+export function normalizeTokenUsageBreakdown(
+  breakdown: CodexTokenUsageBreakdown,
+): CodexTokenUsageBreakdown {
+  return {
+    totalTokens: nonNegativeNumber(breakdown.totalTokens),
+    inputTokens: nonNegativeNumber(breakdown.inputTokens),
+    cachedInputTokens: nonNegativeNumber(breakdown.cachedInputTokens),
+    cacheWriteInputTokens: nonNegativeNumber(breakdown.cacheWriteInputTokens),
+    outputTokens: nonNegativeNumber(breakdown.outputTokens),
+    reasoningOutputTokens: nonNegativeNumber(breakdown.reasoningOutputTokens),
+  }
+}
+
 export function mapTokenUsageDelta(
   total: CodexTokenUsageBreakdown,
   last: CodexTokenUsageBreakdown | undefined,
   previousTotal: CodexTokenUsageBreakdown | null,
 ): { usage: ExternalModelUsage | null; nextTotal: CodexTokenUsageBreakdown } {
-  const nextTotal: CodexTokenUsageBreakdown = {
-    totalTokens: nonNegativeNumber(total.totalTokens),
-    inputTokens: nonNegativeNumber(total.inputTokens),
-    cachedInputTokens: nonNegativeNumber(total.cachedInputTokens),
-    cacheWriteInputTokens: nonNegativeNumber(total.cacheWriteInputTokens),
-    outputTokens: nonNegativeNumber(total.outputTokens),
-    reasoningOutputTokens: nonNegativeNumber(total.reasoningOutputTokens),
-  }
+  const nextTotal = normalizeTokenUsageBreakdown(total)
 
   let step: CodexTokenUsageBreakdown
   if (
@@ -634,11 +640,201 @@ export function mapTokenUsageDelta(
   return { usage, nextTotal }
 }
 
-export interface MappedApprovalRequest {
-  call: ApprovalCallData
-  reason: string
-  summary: string
-  itemId?: string
+export type MappedApprovalRequest =
+  | {
+      kind: 'prompt'
+      call: ApprovalCallData
+      reason: string
+      summary: string
+      itemId?: string
+    }
+  | {
+      kind: 'decline'
+      reason: string
+      summary: string
+      itemId?: string
+    }
+
+type PermissionProfileInspection =
+  | { status: 'empty' }
+  | { status: 'ok'; normalized: JsonObject; descriptions: string[] }
+  | { status: 'unsupported'; detail: string }
+
+function formatSandboxEntryPath(rawPath: unknown): string | null {
+  if (typeof rawPath === 'string' && rawPath.trim().length > 0) {
+    return rawPath.trim()
+  }
+  if (isRecord(rawPath)) {
+    const serialized = JSON.stringify(toJsonValue(rawPath))
+    return serialized.length > 0 ? serialized : null
+  }
+  return null
+}
+
+function parseNonEmptyStringArray(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) {
+    return null
+  }
+  const values: string[] = []
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || entry.trim().length === 0) {
+      return null
+    }
+    values.push(entry.trim())
+  }
+  return values
+}
+
+export function inspectPermissionProfile(raw: unknown): PermissionProfileInspection {
+  if (raw === null || raw === undefined) {
+    return { status: 'empty' }
+  }
+  if (!isRecord(raw)) {
+    return { status: 'unsupported', detail: 'permission profile must be an object' }
+  }
+  for (const [key, value] of Object.entries(raw)) {
+    if (value === null || value === undefined) {
+      continue
+    }
+    if (key !== 'network' && key !== 'fileSystem') {
+      return { status: 'unsupported', detail: `unsupported permission category \`${key}\`` }
+    }
+  }
+
+  const normalized: JsonObject = {}
+  const descriptions: string[] = []
+
+  if (raw.network !== null && raw.network !== undefined) {
+    if (!isRecord(raw.network)) {
+      return { status: 'unsupported', detail: 'network permissions must be an object' }
+    }
+    for (const [key, value] of Object.entries(raw.network)) {
+      if (value === null || value === undefined) {
+        continue
+      }
+      if (key !== 'enabled') {
+        return {
+          status: 'unsupported',
+          detail: `unsupported network permission field \`${key}\``,
+        }
+      }
+      if (typeof value !== 'boolean') {
+        return { status: 'unsupported', detail: 'network.enabled must be a boolean' }
+      }
+    }
+    if (raw.network.enabled === true) {
+      normalized.network = { enabled: true }
+      descriptions.push('network access')
+    }
+  }
+
+  if (raw.fileSystem !== null && raw.fileSystem !== undefined) {
+    if (!isRecord(raw.fileSystem)) {
+      return { status: 'unsupported', detail: 'fileSystem permissions must be an object' }
+    }
+    for (const [key, value] of Object.entries(raw.fileSystem)) {
+      if (value === null || value === undefined) {
+        continue
+      }
+      if (key !== 'read' && key !== 'write' && key !== 'globScanMaxDepth' && key !== 'entries') {
+        return {
+          status: 'unsupported',
+          detail: `unsupported fileSystem permission field \`${key}\``,
+        }
+      }
+    }
+    const fsDescriptions: string[] = []
+    if (raw.fileSystem.read !== null && raw.fileSystem.read !== undefined) {
+      const readPaths = parseNonEmptyStringArray(raw.fileSystem.read)
+      if (!readPaths) {
+        return { status: 'unsupported', detail: 'fileSystem.read must be an array of paths' }
+      }
+      if (readPaths.length > 0) {
+        fsDescriptions.push(`read ${readPaths.join(', ')}`)
+      }
+    }
+    if (raw.fileSystem.write !== null && raw.fileSystem.write !== undefined) {
+      const writePaths = parseNonEmptyStringArray(raw.fileSystem.write)
+      if (!writePaths) {
+        return { status: 'unsupported', detail: 'fileSystem.write must be an array of paths' }
+      }
+      if (writePaths.length > 0) {
+        fsDescriptions.push(`write ${writePaths.join(', ')}`)
+      }
+    }
+    if (raw.fileSystem.entries !== null && raw.fileSystem.entries !== undefined) {
+      if (!Array.isArray(raw.fileSystem.entries)) {
+        return { status: 'unsupported', detail: 'fileSystem.entries must be an array' }
+      }
+      const entryLabels: string[] = []
+      for (const entry of raw.fileSystem.entries) {
+        if (!isRecord(entry) || typeof entry.access !== 'string' || entry.access.trim().length === 0) {
+          return {
+            status: 'unsupported',
+            detail: 'fileSystem.entries contains an invalid entry',
+          }
+        }
+        const formattedPath = formatSandboxEntryPath(entry.path)
+        if (!formattedPath) {
+          return {
+            status: 'unsupported',
+            detail: 'fileSystem.entries entry is missing path',
+          }
+        }
+        entryLabels.push(`${entry.access.trim()} ${formattedPath}`)
+      }
+      if (entryLabels.length > 0) {
+        fsDescriptions.push(entryLabels.join(', '))
+      }
+    }
+    if (raw.fileSystem.globScanMaxDepth !== null && raw.fileSystem.globScanMaxDepth !== undefined) {
+      if (
+        typeof raw.fileSystem.globScanMaxDepth !== 'number' ||
+        !Number.isFinite(raw.fileSystem.globScanMaxDepth)
+      ) {
+        return {
+          status: 'unsupported',
+          detail: 'fileSystem.globScanMaxDepth must be a finite number',
+        }
+      }
+      if (fsDescriptions.length === 0) {
+        fsDescriptions.push(`globScanMaxDepth=${raw.fileSystem.globScanMaxDepth}`)
+      }
+    }
+    if (fsDescriptions.length > 0) {
+      normalized.fileSystem = toJsonObject(raw.fileSystem)
+      descriptions.push(...fsDescriptions)
+    }
+  }
+
+  if (descriptions.length === 0) {
+    return { status: 'empty' }
+  }
+  return { status: 'ok', normalized, descriptions }
+}
+
+function parseNetworkApprovalContext(
+  raw: unknown,
+): { status: 'absent' } | { status: 'ok'; host: string; protocol: string } | { status: 'invalid' } {
+  if (raw === null || raw === undefined) {
+    return { status: 'absent' }
+  }
+  if (!isRecord(raw)) {
+    return { status: 'invalid' }
+  }
+  const host = typeof raw.host === 'string' ? raw.host.trim() : ''
+  const protocol = typeof raw.protocol === 'string' ? raw.protocol.trim() : ''
+  if (!host || !protocol) {
+    return { status: 'invalid' }
+  }
+  return { status: 'ok', host, protocol }
+}
+
+function appendScopeToReason(baseReason: string | undefined, scopeDetail: string): string {
+  if (!baseReason) {
+    return scopeDetail
+  }
+  return `${baseReason} (${scopeDetail})`
 }
 
 export function mapApprovalRequest(
@@ -647,92 +843,218 @@ export function mapApprovalRequest(
   startedItem?: CodexThreadItemBase,
 ): MappedApprovalRequest {
   const itemId = typeof params.itemId === 'string' ? params.itemId : undefined
+  const providedReason =
+    typeof params.reason === 'string' && params.reason.trim().length > 0
+      ? params.reason.trim()
+      : undefined
+
   if (method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval') {
+    const approvalKind = typeof params.kind === 'string' ? params.kind : undefined
+    if (
+      method === 'item/commandExecution/requestApproval' &&
+      approvalKind !== undefined &&
+      approvalKind !== 'command' &&
+      approvalKind !== 'humanCommand'
+    ) {
+      return {
+        kind: 'decline',
+        reason: `Unsupported command approval kind \`${approvalKind}\``,
+        summary: `unsupported approval (${approvalKind})`,
+        itemId,
+      }
+    }
+
+    const permissionExpansion = inspectPermissionProfile(params.additionalPermissions)
+    if (permissionExpansion.status === 'unsupported') {
+      return {
+        kind: 'decline',
+        reason: `Unsupported permission expansion in approval request: ${permissionExpansion.detail}`,
+        summary: 'unsupported permission expansion',
+        itemId,
+      }
+    }
+
+    const networkContext = parseNetworkApprovalContext(params.networkApprovalContext)
+    if (networkContext.status === 'invalid') {
+      return {
+        kind: 'decline',
+        reason: 'Malformed networkApprovalContext in approval request',
+        summary: 'malformed network approval',
+        itemId,
+      }
+    }
+
     const command =
       typeof params.command === 'string'
-        ? params.command
+        ? params.command.trim()
         : Array.isArray(params.command)
-          ? params.command.map(String).join(' ')
-          : typeof startedItem?.command === 'string'
-            ? startedItem.command
-            : ''
+          ? params.command.map(String).join(' ').trim()
+          : ''
     const cwd =
-      typeof params.cwd === 'string'
-        ? params.cwd
-        : typeof startedItem?.cwd === 'string'
-          ? startedItem.cwd
-          : undefined
+      typeof params.cwd === 'string' && params.cwd.trim().length > 0
+        ? params.cwd.trim()
+        : undefined
+
     const input: JsonObject = {}
+    if (networkContext.status === 'ok') {
+      input.networkApprovalContext = {
+        host: networkContext.host,
+        protocol: networkContext.protocol,
+      }
+    }
     if (command) {
       input.command = command
     }
     if (cwd) {
       input.cwd = cwd
     }
-    if (typeof params.kind === 'string') {
-      input.kind = params.kind
+    if (approvalKind) {
+      input.kind = approvalKind
     }
     if (Array.isArray(params.commandActions) && params.commandActions.length > 0) {
       input.commandActions = toJsonValue(params.commandActions)
     }
-    const reasonText =
-      typeof params.reason === 'string' && params.reason.trim().length > 0
-        ? params.reason.trim()
-        : command
-          ? `Approve command execution: ${command}`
-          : 'Approve command execution'
+    if (permissionExpansion.status === 'ok') {
+      input.additionalPermissions = permissionExpansion.normalized
+    }
+
+    const permissionSuffix =
+      permissionExpansion.status === 'ok'
+        ? `additional permissions: ${permissionExpansion.descriptions.join('; ')}`
+        : undefined
+
+    if (networkContext.status === 'ok') {
+      const target = `${networkContext.protocol} access to ${networkContext.host}`
+      const scopeDetail = permissionSuffix ? `${target}; ${permissionSuffix}` : target
+      const summary = permissionExpansion.status === 'ok'
+        ? `network access (${networkContext.protocol} ${networkContext.host}) with additional permissions (${permissionExpansion.descriptions.join(', ')})`
+        : `network access (${networkContext.protocol} ${networkContext.host})`
+      return {
+        kind: 'prompt',
+        call: { name: 'network_access', input },
+        reason: providedReason
+          ? appendScopeToReason(providedReason, scopeDetail)
+          : `Approve ${scopeDetail}`,
+        summary,
+        itemId,
+      }
+    }
+
+    if (command) {
+      const summary = permissionExpansion.status === 'ok'
+        ? `command \`${command}\` with additional permissions (${permissionExpansion.descriptions.join(', ')})`
+        : `command \`${command}\``
+      const baseReason = providedReason ?? `Approve command execution: ${command}`
+      const reason = permissionSuffix
+        ? appendScopeToReason(baseReason, permissionSuffix)
+        : baseReason
+      return {
+        kind: 'prompt',
+        call: { name: 'command_execution', input },
+        reason,
+        summary,
+        itemId,
+      }
+    }
+
+    if (permissionExpansion.status === 'ok') {
+      const permDetail = permissionExpansion.descriptions.join('; ')
+      return {
+        kind: 'prompt',
+        call: { name: 'permissions', input },
+        reason: providedReason
+          ? appendScopeToReason(providedReason, `additional permissions: ${permDetail}`)
+          : `Approve additional permissions: ${permDetail}`,
+        summary: `additional permissions (${permissionExpansion.descriptions.join(', ')})`,
+        itemId,
+      }
+    }
+
     return {
-      call: { name: 'command_execution', input },
-      reason: reasonText,
-      summary: command ? `command \`${command}\`` : 'command execution',
+      kind: 'decline',
+      reason: 'Approval request is missing command, network, and permission details',
+      summary: 'opaque approval request',
       itemId,
     }
   }
+
   if (method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval') {
     const input: JsonObject = {}
     if (itemId) {
       input.itemId = itemId
     }
-    if (typeof params.grantRoot === 'string' && params.grantRoot.length > 0) {
-      input.grantRoot = params.grantRoot
+    const grantRoot =
+      typeof params.grantRoot === 'string' && params.grantRoot.trim().length > 0
+        ? params.grantRoot.trim()
+        : undefined
+    if (grantRoot) {
+      input.grantRoot = grantRoot
     }
-    if (Array.isArray(startedItem?.changes)) {
+    let hasChanges = false
+    if (Array.isArray(startedItem?.changes) && startedItem.changes.length > 0) {
       input.changes = toJsonValue(startedItem.changes)
-    } else if (isRecord(params.fileChanges)) {
+      hasChanges = true
+    } else if (isRecord(params.fileChanges) && Object.keys(params.fileChanges).length > 0) {
       input.changes = toJsonValue(params.fileChanges)
+      hasChanges = true
     }
-    const reasonText =
-      typeof params.reason === 'string' && params.reason.trim().length > 0
-        ? params.reason.trim()
-        : 'Approve file changes'
+    if (!hasChanges && !grantRoot) {
+      return {
+        kind: 'decline',
+        reason: 'File change approval request is missing change and grantRoot details',
+        summary: 'opaque file change approval',
+        itemId,
+      }
+    }
+    const baseReason = providedReason ?? 'Approve file changes'
+    const reason = grantRoot
+      ? appendScopeToReason(baseReason, `grant write root: ${grantRoot}`)
+      : baseReason
+    const summary = grantRoot ? `file change (grantRoot: ${grantRoot})` : 'file change'
     return {
+      kind: 'prompt',
       call: { name: 'file_change', input },
-      reason: reasonText,
-      summary: 'file change',
+      reason,
+      summary,
       itemId,
     }
   }
+
   if (method === 'item/permissions/requestApproval') {
+    const inspected = inspectPermissionProfile(params.permissions)
+    if (inspected.status !== 'ok') {
+      const detail =
+        inspected.status === 'unsupported'
+          ? inspected.detail
+          : 'requested permissions are empty'
+      return {
+        kind: 'decline',
+        reason: `Unsupported permissions approval request: ${detail}`,
+        summary: 'unsupported permission escalation',
+        itemId,
+      }
+    }
     const input: JsonObject = {
-      permissions: toJsonValue(params.permissions ?? {}),
+      permissions: inspected.normalized,
     }
-    if (typeof params.cwd === 'string' && params.cwd.length > 0) {
-      input.cwd = params.cwd
+    if (typeof params.cwd === 'string' && params.cwd.trim().length > 0) {
+      input.cwd = params.cwd.trim()
     }
-    const reasonText =
-      typeof params.reason === 'string' && params.reason.trim().length > 0
-        ? params.reason.trim()
-        : 'Approve requested permissions'
+    const permDetail = inspected.descriptions.join('; ')
     return {
+      kind: 'prompt',
       call: { name: 'permissions', input },
-      reason: reasonText,
-      summary: 'permission escalation',
+      reason: providedReason
+        ? appendScopeToReason(providedReason, `permissions: ${permDetail}`)
+        : `Approve requested permissions: ${permDetail}`,
+      summary: `permissions (${inspected.descriptions.join(', ')})`,
       itemId,
     }
   }
+
   return {
-    call: { name: method, input: toJsonObject(params) },
-    reason: `Approve ${method}`,
+    kind: 'decline',
+    reason: `Unsupported approval method \`${method}\``,
     summary: method,
     itemId,
   }
@@ -763,7 +1085,17 @@ function truncateChars(value: string, maxChars: number): string {
   return chars.length <= maxChars ? value : chars.slice(0, maxChars).join('')
 }
 
+export function hasSecretQuestion(rawQuestions: unknown[]): boolean {
+  return rawQuestions.some(raw => isRecord(raw) && raw.isSecret === true)
+}
+
 export function mapQuestionItems(rawQuestions: CodexUserInputQuestion[]): QuestionItem[] {
+  if (hasSecretQuestion(rawQuestions)) {
+    throw new ExternalAgentDriverError(
+      'unsupported',
+      'Secret user input questions are not supported by Dim',
+    )
+  }
   const mapped: QuestionItem[] = []
   const seenIds = new Set<string>()
   for (const raw of rawQuestions.slice(0, MAX_QUESTIONS)) {

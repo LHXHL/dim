@@ -9,6 +9,7 @@ import {
   extractAgentMessageText,
   extractReasoningText,
   formatDenialSteerText,
+  hasSecretQuestion,
   isRecord,
   mapApprovalRequest,
   mapCodexErrorToDriverError,
@@ -20,6 +21,7 @@ import {
   mapTokenUsageDelta,
   mapToolItemFacts,
   mapUserInput,
+  normalizeTokenUsageBreakdown,
   validateTurnRequest,
 } from './protocol.mts'
 import {
@@ -50,12 +52,50 @@ interface ActiveTurnControl {
   settled: Promise<void>
 }
 
-interface SessionRuntime {
-  client: CodexAppServerClient | null
+interface ClientThreadState {
+  client: CodexAppServerClient
   threadId: string | null
-  activeTurn: ActiveTurnControl | null
   lastTokenUsageTotal: CodexTokenUsageBreakdown | null
+}
+
+interface SessionRuntime {
+  process: ClientThreadState | null
+  activeTurn: ActiveTurnControl | null
   closing: boolean
+}
+
+type TurnLifecyclePhase = 'before_turn_start' | 'starting_turn' | 'active'
+
+interface BufferedNotification {
+  method: string
+  params: Record<string, unknown>
+}
+
+interface BufferedServerRequest {
+  id: string | number
+  method: string
+  params: unknown
+}
+
+function extractTurnId(method: string, params: Record<string, unknown>): string | null {
+  if (method === 'turn/started' || method === 'turn/completed') {
+    if (isRecord(params.turn) && typeof params.turn.id === 'string' && params.turn.id.length > 0) {
+      return params.turn.id
+    }
+  }
+  if (typeof params.turnId === 'string' && params.turnId.length > 0) {
+    return params.turnId
+  }
+  return null
+}
+
+function isTurnScopedServerRequest(method: string): boolean {
+  return (
+    method === 'item/commandExecution/requestApproval' ||
+    method === 'item/fileChange/requestApproval' ||
+    method === 'item/permissions/requestApproval' ||
+    method === 'item/tool/requestUserInput'
+  )
 }
 
 export interface CodexDriverOptions {
@@ -112,25 +152,35 @@ export function createCodexDriver(
     return models
   }
 
-  async function ensureSessionClient(
+  async function ensureSessionProcess(
     session: SessionRuntime,
     cwd: string,
-  ): Promise<CodexAppServerClient> {
-    if (session.client && session.client.isAlive()) {
-      return session.client
+  ): Promise<ClientThreadState> {
+    if (session.process && session.process.client.isAlive()) {
+      return session.process
     }
+    session.process = null
     const client = await CodexAppServerClient.start({
       command: options?.command,
       env: options?.env,
       cwd,
     })
-    session.client = client
-    return client
+    const state: ClientThreadState = {
+      client,
+      threadId: null,
+      lastTokenUsageTotal: null,
+    }
+    client.onExit(() => {
+      if (session.process === state) {
+        session.process = null
+      }
+    })
+    session.process = state
+    return state
   }
 
   async function ensureThread(
-    session: SessionRuntime,
-    client: CodexAppServerClient,
+    proc: ClientThreadState,
     request: TurnRunRequest,
     permissions: ReturnType<typeof mapPermissionPreset>,
   ): Promise<string> {
@@ -144,10 +194,11 @@ export function createCodexDriver(
         : undefined
 
     if (requestedResume) {
-      if (session.threadId === requestedResume && client.isAlive()) {
+      if (proc.threadId === requestedResume && proc.client.isAlive()) {
         return requestedResume
       }
-      const resumed = await client.request<{ thread?: { id?: string } }>('thread/resume', {
+      proc.lastTokenUsageTotal = null
+      const resumed = await proc.client.request<{ thread?: { id?: string } }>('thread/resume', {
         threadId: requestedResume,
         cwd: request.execution.cwd,
         approvalPolicy: permissions.approvalPolicy,
@@ -157,16 +208,16 @@ export function createCodexDriver(
         ...(model ? { model } : {}),
       })
       const threadId = resumed?.thread?.id ?? requestedResume
-      session.threadId = threadId
-      session.lastTokenUsageTotal = null
+      proc.threadId = threadId
       return threadId
     }
 
-    if (session.threadId && client.isAlive()) {
-      return session.threadId
+    if (proc.threadId && proc.client.isAlive()) {
+      return proc.threadId
     }
 
-    const started = await client.request<{ thread?: { id?: string } }>('thread/start', {
+    proc.lastTokenUsageTotal = null
+    const started = await proc.client.request<{ thread?: { id?: string } }>('thread/start', {
       cwd: request.execution.cwd,
       approvalPolicy: permissions.approvalPolicy,
       approvalsReviewer: permissions.approvalsReviewer,
@@ -180,8 +231,7 @@ export function createCodexDriver(
         'Codex app-server thread/start did not return a thread id',
       )
     }
-    session.threadId = threadId
-    session.lastTokenUsageTotal = null
+    proc.threadId = threadId
     return threadId
   }
 
@@ -258,10 +308,8 @@ export function createCodexDriver(
       let session = sessions.get(request.sessionId)
       if (!session) {
         session = {
-          client: null,
-          threadId: null,
+          process: null,
           activeTurn: null,
-          lastTokenUsageTotal: null,
           closing: false,
         }
         sessions.set(request.sessionId, session)
@@ -279,13 +327,22 @@ export function createCodexDriver(
         )
       }
 
+      const requestedResume =
+        typeof request.resumeToken === 'string' && request.resumeToken.trim().length > 0
+          ? request.resumeToken.trim()
+          : undefined
+
       let cancelled = false
       let finished = false
+      let phase: TurnLifecyclePhase = 'before_turn_start'
       let codexTurnId: string | null = null
-      let activeThreadId: string | null = session.threadId ?? request.resumeToken ?? null
-      let client: CodexAppServerClient | null = null
+      let activeThreadId: string | null = session.process?.threadId ?? requestedResume ?? null
+      let proc: ClientThreadState | null = null
+      let hasRecordedUsageForCurrentTurn = false
       let cancelInterruptSent = false
       let cancelForceTimer: NodeJS.Timeout | undefined
+      const bufferedNotifications: BufferedNotification[] = []
+      const bufferedServerRequests: BufferedServerRequest[] = []
 
       let resolveSettled!: () => void
       const settled = new Promise<void>(resolve => {
@@ -371,9 +428,9 @@ export function createCodexDriver(
         if (finished) {
           return
         }
-        if (client && client.isAlive() && activeThreadId && codexTurnId && !cancelInterruptSent) {
+        if (proc && proc.client.isAlive() && activeThreadId && codexTurnId && !cancelInterruptSent) {
           cancelInterruptSent = true
-          client
+          proc.client
             .request('turn/interrupt', {
               threadId: activeThreadId,
               turnId: codexTurnId,
@@ -384,8 +441,12 @@ export function createCodexDriver(
           if (finished) {
             return
           }
-          if (client) {
-            void client.close()
+          if (proc) {
+            const closingProc = proc
+            if (session.process === closingProc) {
+              session.process = null
+            }
+            void closingProc.client.close()
           }
           finishWith({
             outcome: 'cancelled',
@@ -440,7 +501,7 @@ export function createCodexDriver(
       const unsubscribers: (() => void)[] = []
 
       try {
-        client = await ensureSessionClient(session, request.execution.cwd)
+        proc = await ensureSessionProcess(session, request.execution.cwd)
         if (cancelled) {
           return {
             outcome: 'cancelled',
@@ -448,15 +509,403 @@ export function createCodexDriver(
           }
         }
 
-        activeThreadId = await ensureThread(session, client, request, permissions)
+        const activeProc = proc
+        const activeClient = activeProc.client
+
+        const captureHistoricalUsageBaseline = (rawParams: Record<string, unknown>) => {
+          const tokenUsage = rawParams.tokenUsage
+          if (!isRecord(tokenUsage) || !isRecord(tokenUsage.total)) {
+            return
+          }
+          activeProc.lastTokenUsageTotal = normalizeTokenUsageBreakdown(
+            tokenUsage.total as unknown as CodexTokenUsageBreakdown,
+          )
+        }
+
+        const processActiveNotification = (method: string, rawParams: Record<string, unknown>) => {
+          if (finished) {
+            return
+          }
+          if (
+            typeof rawParams.threadId === 'string' &&
+            activeThreadId &&
+            rawParams.threadId !== activeThreadId
+          ) {
+            return
+          }
+
+          const eventTurnId = extractTurnId(method, rawParams)
+          if (!codexTurnId || eventTurnId !== codexTurnId) {
+            if (method === 'thread/tokenUsage/updated' && !hasRecordedUsageForCurrentTurn) {
+              captureHistoricalUsageBaseline(rawParams)
+            }
+            return
+          }
+
+          switch (method) {
+            case 'turn/started':
+              break
+            case 'item/started': {
+              if (isRecord(rawParams.item) && typeof rawParams.item.id === 'string') {
+                startedItems.set(rawParams.item.id, rawParams.item as CodexThreadItemBase)
+              }
+              break
+            }
+            case 'item/reasoning/summaryTextDelta':
+            case 'item/reasoning/textDelta': {
+              const itemId = typeof rawParams.itemId === 'string' ? rawParams.itemId : 'reasoning'
+              const delta = typeof rawParams.delta === 'string' ? rawParams.delta : ''
+              if (delta) {
+                reasoningDeltas.set(itemId, (reasoningDeltas.get(itemId) ?? '') + delta)
+                emitProgressSafe('thinking', itemId, delta)
+              }
+              break
+            }
+            case 'item/agentMessage/delta': {
+              const itemId = typeof rawParams.itemId === 'string' ? rawParams.itemId : 'message'
+              const delta = typeof rawParams.delta === 'string' ? rawParams.delta : ''
+              if (delta) {
+                textDeltas.set(itemId, (textDeltas.get(itemId) ?? '') + delta)
+                emitProgressSafe('text', itemId, delta)
+              }
+              break
+            }
+            case 'item/commandExecution/outputDelta':
+            case 'item/fileChange/outputDelta': {
+              const itemId = typeof rawParams.itemId === 'string' ? rawParams.itemId : 'tool'
+              const delta = typeof rawParams.delta === 'string' ? rawParams.delta : ''
+              if (delta) {
+                toolOutputDeltas.set(itemId, (toolOutputDeltas.get(itemId) ?? '') + delta)
+                emitProgressSafe('tool_output', itemId, delta, itemId)
+              }
+              break
+            }
+            case 'item/completed': {
+              if (!isRecord(rawParams.item) || typeof rawParams.item.type !== 'string') {
+                break
+              }
+              const item = rawParams.item as CodexThreadItemBase
+              const itemId = typeof item.id === 'string' ? item.id : ''
+              if (item.type === 'reasoning') {
+                const text = extractReasoningText(item, reasoningDeltas.get(itemId))
+                if (text.length > 0) {
+                  enqueueCommit([{ kind: 'thinking', delta: text }])
+                }
+              } else if (item.type === 'agentMessage') {
+                const text = extractAgentMessageText(item, textDeltas.get(itemId))
+                if (text.length > 0) {
+                  enqueueCommit([{ kind: 'text', delta: text }])
+                }
+              } else if (item.type === 'plan') {
+                if (typeof item.text === 'string' && item.text.length > 0) {
+                  enqueueCommit([{ kind: 'thinking', delta: item.text }])
+                }
+              } else {
+                const facts = mapToolItemFacts(
+                  item,
+                  uniqueCallId(itemId || item.type),
+                  denialReasons.get(itemId),
+                  toolOutputDeltas.get(itemId),
+                )
+                if (facts) {
+                  enqueueCommit(facts)
+                }
+              }
+              if (itemId) {
+                startedItems.delete(itemId)
+                reasoningDeltas.delete(itemId)
+                textDeltas.delete(itemId)
+                toolOutputDeltas.delete(itemId)
+              }
+              break
+            }
+            case 'thread/tokenUsage/updated': {
+              const tokenUsage = rawParams.tokenUsage
+              if (!isRecord(tokenUsage) || !isRecord(tokenUsage.total)) {
+                break
+              }
+              const { usage, nextTotal } = mapTokenUsageDelta(
+                tokenUsage.total as unknown as CodexTokenUsageBreakdown,
+                isRecord(tokenUsage.last)
+                  ? (tokenUsage.last as unknown as CodexTokenUsageBreakdown)
+                  : undefined,
+                activeProc.lastTokenUsageTotal,
+              )
+              activeProc.lastTokenUsageTotal = nextTotal
+              hasRecordedUsageForCurrentTurn = true
+              if (usage) {
+                enqueueCommit([{ kind: 'model_usage', usage }])
+              }
+              break
+            }
+            case 'turn/completed': {
+              const turn = isRecord(rawParams.turn) ? rawParams.turn : {}
+              const status = typeof turn.status === 'string' ? turn.status : 'completed'
+              void commitQueue.then(() => {
+                if (commitFailure) {
+                  failWith(commitFailure)
+                  return
+                }
+                if (status === 'interrupted' || cancelled) {
+                  finishWith({
+                    outcome: 'cancelled',
+                    ...(activeThreadId ? { resumeToken: activeThreadId } : {}),
+                  })
+                  return
+                }
+                if (status === 'failed') {
+                  const turnError = isRecord(turn.error) ? turn.error : null
+                  const message =
+                    turnError && typeof turnError.message === 'string'
+                      ? turnError.message
+                      : 'Codex turn failed'
+                  failWith(new Error(message))
+                  return
+                }
+                finishWith({
+                  outcome: 'completed',
+                  ...(activeThreadId ? { resumeToken: activeThreadId } : {}),
+                })
+              })
+              break
+            }
+            default:
+              break
+          }
+        }
+
+        const respondApprovalDecline = (
+          id: string | number,
+          method: string,
+          reason: string,
+        ) => {
+          if (method === 'item/permissions/requestApproval') {
+            activeClient.respond(id, { permissions: {}, scope: 'turn' })
+          } else if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+            activeClient.respond(id, { decision: { denied: { rejection: reason } } })
+          } else {
+            activeClient.respond(id, { decision: 'decline' })
+          }
+        }
+
+        const processActiveServerRequest = async (
+          id: string | number,
+          method: string,
+          rawParams: unknown,
+        ) => {
+          if (finished) {
+            activeClient.respondError(id, -32000, 'Turn is no longer active')
+            return
+          }
+          const params = isRecord(rawParams) ? rawParams : {}
+          const reqThreadId =
+            typeof params.threadId === 'string'
+              ? params.threadId
+              : typeof params.conversationId === 'string'
+                ? params.conversationId
+                : null
+          if (reqThreadId && activeThreadId && reqThreadId !== activeThreadId) {
+            activeClient.respondError(id, -32000, 'Thread is not active')
+            return
+          }
+
+          const reqTurnId =
+            typeof params.turnId === 'string' && params.turnId.length > 0 ? params.turnId : null
+          if (isTurnScopedServerRequest(method)) {
+            if (!codexTurnId || reqTurnId !== codexTurnId) {
+              activeClient.respondError(id, -32000, 'Turn is not active')
+              return
+            }
+          } else if (reqTurnId !== null && (!codexTurnId || reqTurnId !== codexTurnId)) {
+            activeClient.respondError(id, -32000, 'Turn is not active')
+            return
+          }
+
+          if (
+            method === 'item/commandExecution/requestApproval' ||
+            method === 'item/fileChange/requestApproval' ||
+            method === 'item/permissions/requestApproval' ||
+            method === 'execCommandApproval' ||
+            method === 'applyPatchApproval'
+          ) {
+            const itemId = typeof params.itemId === 'string' ? params.itemId : undefined
+            const mapped = mapApprovalRequest(
+              method,
+              params,
+              itemId ? startedItems.get(itemId) : undefined,
+            )
+            if (mapped.kind === 'decline') {
+              if (mapped.itemId) {
+                denialReasons.set(mapped.itemId, mapped.reason)
+              }
+              respondApprovalDecline(id, method, mapped.reason)
+              return
+            }
+            try {
+              await commitQueue
+              const reply = await sink.requestApproval({
+                turnId: request.turnId,
+                call: mapped.call,
+                reason: mapped.reason,
+                env: request.execution.env,
+              })
+              const allow = reply.decision === 'allow'
+              const denyReason =
+                !allow && typeof reply.reason === 'string' && reply.reason.trim().length > 0
+                  ? reply.reason.trim()
+                  : undefined
+
+              if (denyReason && mapped.itemId) {
+                denialReasons.set(mapped.itemId, denyReason)
+              }
+
+              if (method === 'item/permissions/requestApproval') {
+                activeClient.respond(id, {
+                  permissions: allow ? mapGrantedPermissions(params.permissions) : {},
+                  scope: 'turn',
+                })
+              } else if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+                activeClient.respond(id, {
+                  decision: allow
+                    ? 'approved'
+                    : { denied: { rejection: denyReason ?? 'Denied by user' } },
+                })
+              } else {
+                activeClient.respond(id, { decision: allow ? 'accept' : 'decline' })
+              }
+
+              if (
+                denyReason &&
+                activeThreadId &&
+                codexTurnId &&
+                method !== 'execCommandApproval' &&
+                method !== 'applyPatchApproval' &&
+                !finished &&
+                !cancelled
+              ) {
+                await activeClient
+                  .request('turn/steer', {
+                    threadId: activeThreadId,
+                    expectedTurnId: codexTurnId,
+                    input: [
+                      {
+                        type: 'text',
+                        text: formatDenialSteerText(mapped.summary, denyReason),
+                        text_elements: [],
+                      },
+                    ],
+                  })
+                  .catch(() => {})
+              }
+            } catch (error) {
+              if (method === 'item/permissions/requestApproval') {
+                activeClient.respond(id, { permissions: {}, scope: 'turn' })
+              } else if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
+                activeClient.respond(id, { decision: 'abort' })
+              } else {
+                activeClient.respond(id, { decision: 'cancel' })
+              }
+              if (!isTurnInactiveError(error) && !cancelled) {
+                failWith(error)
+              }
+            }
+            return
+          }
+
+          if (method === 'item/tool/requestUserInput') {
+            const rawQuestions = Array.isArray(params.questions)
+              ? (params.questions as CodexUserInputQuestion[])
+              : []
+            if (hasSecretQuestion(rawQuestions)) {
+              activeClient.respondError(
+                id,
+                -32000,
+                'Secret user input questions are not supported by Dim',
+              )
+              return
+            }
+            const questions = mapQuestionItems(rawQuestions)
+            if (questions.length === 0) {
+              activeClient.respond(id, { answers: {} })
+              return
+            }
+            try {
+              await commitQueue
+              const reply = await sink.requestQuestion({
+                turnId: request.turnId,
+                questions,
+              })
+              activeClient.respond(id, mapQuestionReply(reply))
+            } catch (error) {
+              activeClient.respond(id, { answers: {} })
+              if (!isTurnInactiveError(error) && !cancelled) {
+                failWith(error)
+              }
+            }
+            return
+          }
+
+          if (method === 'mcpServer/elicitation/request') {
+            activeClient.respond(id, {
+              action: 'decline',
+              content: null,
+              _meta: null,
+            })
+            return
+          }
+
+          activeClient.respondError(id, -32601, `Unsupported server request \`${method}\``)
+        }
+
+        unsubscribers.push(
+          activeClient.onNotification((method, rawParams) => {
+            if (finished || !isRecord(rawParams)) {
+              return
+            }
+            if (phase === 'before_turn_start') {
+              const expectedThreadId = activeThreadId ?? requestedResume ?? activeProc.threadId
+              if (
+                method === 'thread/tokenUsage/updated' &&
+                expectedThreadId &&
+                rawParams.threadId === expectedThreadId
+              ) {
+                captureHistoricalUsageBaseline(rawParams)
+              }
+              return
+            }
+            if (phase === 'starting_turn') {
+              bufferedNotifications.push({ method, params: rawParams })
+              return
+            }
+            processActiveNotification(method, rawParams)
+          }),
+        )
+
+        unsubscribers.push(
+          activeClient.onServerRequest(async (id, method, rawParams) => {
+            if (finished) {
+              activeClient.respondError(id, -32000, 'Turn is no longer active')
+              return
+            }
+            if (phase === 'before_turn_start') {
+              activeClient.respondError(id, -32000, 'Turn is not active')
+              return
+            }
+            if (phase === 'starting_turn') {
+              bufferedServerRequests.push({ id, method, params: rawParams })
+              return
+            }
+            await processActiveServerRequest(id, method, rawParams)
+          }),
+        )
+
+        activeThreadId = await ensureThread(activeProc, request, permissions)
         if (cancelled) {
           return {
             outcome: 'cancelled',
             resumeToken: activeThreadId,
           }
         }
-
-        const activeClient = client
 
         unsubscribers.push(
           activeClient.onExit(info => {
@@ -480,299 +929,6 @@ export function createCodexDriver(
           }),
         )
 
-        unsubscribers.push(
-          activeClient.onNotification((method, rawParams) => {
-            if (finished || !isRecord(rawParams)) {
-              return
-            }
-            if (
-              typeof rawParams.threadId === 'string' &&
-              activeThreadId &&
-              rawParams.threadId !== activeThreadId
-            ) {
-              return
-            }
-            if (
-              typeof rawParams.turnId === 'string' &&
-              codexTurnId &&
-              rawParams.turnId !== codexTurnId
-            ) {
-              return
-            }
-
-            switch (method) {
-              case 'turn/started': {
-                if (isRecord(rawParams.turn) && typeof rawParams.turn.id === 'string') {
-                  codexTurnId = rawParams.turn.id
-                }
-                break
-              }
-              case 'item/started': {
-                if (isRecord(rawParams.item) && typeof rawParams.item.id === 'string') {
-                  startedItems.set(rawParams.item.id, rawParams.item as CodexThreadItemBase)
-                }
-                break
-              }
-              case 'item/reasoning/summaryTextDelta':
-              case 'item/reasoning/textDelta': {
-                const itemId = typeof rawParams.itemId === 'string' ? rawParams.itemId : 'reasoning'
-                const delta = typeof rawParams.delta === 'string' ? rawParams.delta : ''
-                if (delta) {
-                  reasoningDeltas.set(itemId, (reasoningDeltas.get(itemId) ?? '') + delta)
-                  emitProgressSafe('thinking', itemId, delta)
-                }
-                break
-              }
-              case 'item/agentMessage/delta': {
-                const itemId = typeof rawParams.itemId === 'string' ? rawParams.itemId : 'message'
-                const delta = typeof rawParams.delta === 'string' ? rawParams.delta : ''
-                if (delta) {
-                  textDeltas.set(itemId, (textDeltas.get(itemId) ?? '') + delta)
-                  emitProgressSafe('text', itemId, delta)
-                }
-                break
-              }
-              case 'item/commandExecution/outputDelta':
-              case 'item/fileChange/outputDelta': {
-                const itemId = typeof rawParams.itemId === 'string' ? rawParams.itemId : 'tool'
-                const delta = typeof rawParams.delta === 'string' ? rawParams.delta : ''
-                if (delta) {
-                  toolOutputDeltas.set(itemId, (toolOutputDeltas.get(itemId) ?? '') + delta)
-                  emitProgressSafe('tool_output', itemId, delta, itemId)
-                }
-                break
-              }
-              case 'item/completed': {
-                if (!isRecord(rawParams.item) || typeof rawParams.item.type !== 'string') {
-                  break
-                }
-                const item = rawParams.item as CodexThreadItemBase
-                const itemId = typeof item.id === 'string' ? item.id : ''
-                if (item.type === 'reasoning') {
-                  const text = extractReasoningText(item, reasoningDeltas.get(itemId))
-                  if (text.length > 0) {
-                    enqueueCommit([{ kind: 'thinking', delta: text }])
-                  }
-                } else if (item.type === 'agentMessage') {
-                  const text = extractAgentMessageText(item, textDeltas.get(itemId))
-                  if (text.length > 0) {
-                    enqueueCommit([{ kind: 'text', delta: text }])
-                  }
-                } else if (item.type === 'plan') {
-                  if (typeof item.text === 'string' && item.text.length > 0) {
-                    enqueueCommit([{ kind: 'thinking', delta: item.text }])
-                  }
-                } else {
-                  const facts = mapToolItemFacts(
-                    item,
-                    uniqueCallId(itemId || item.type),
-                    denialReasons.get(itemId),
-                    toolOutputDeltas.get(itemId),
-                  )
-                  if (facts) {
-                    enqueueCommit(facts)
-                  }
-                }
-                if (itemId) {
-                  startedItems.delete(itemId)
-                  reasoningDeltas.delete(itemId)
-                  textDeltas.delete(itemId)
-                  toolOutputDeltas.delete(itemId)
-                }
-                break
-              }
-              case 'thread/tokenUsage/updated': {
-                const tokenUsage = rawParams.tokenUsage
-                if (!isRecord(tokenUsage) || !isRecord(tokenUsage.total)) {
-                  break
-                }
-                const { usage, nextTotal } = mapTokenUsageDelta(
-                  tokenUsage.total as unknown as CodexTokenUsageBreakdown,
-                  isRecord(tokenUsage.last)
-                    ? (tokenUsage.last as unknown as CodexTokenUsageBreakdown)
-                    : undefined,
-                  session.lastTokenUsageTotal,
-                )
-                session.lastTokenUsageTotal = nextTotal
-                if (usage) {
-                  enqueueCommit([{ kind: 'model_usage', usage }])
-                }
-                break
-              }
-              case 'turn/completed': {
-                const turn = isRecord(rawParams.turn) ? rawParams.turn : {}
-                const status = typeof turn.status === 'string' ? turn.status : 'completed'
-                void commitQueue.then(() => {
-                  if (commitFailure) {
-                    failWith(commitFailure)
-                    return
-                  }
-                  if (status === 'interrupted' || cancelled) {
-                    finishWith({
-                      outcome: 'cancelled',
-                      ...(activeThreadId ? { resumeToken: activeThreadId } : {}),
-                    })
-                    return
-                  }
-                  if (status === 'failed') {
-                    const turnError = isRecord(turn.error) ? turn.error : null
-                    const message =
-                      turnError && typeof turnError.message === 'string'
-                        ? turnError.message
-                        : 'Codex turn failed'
-                    failWith(new Error(message))
-                    return
-                  }
-                  finishWith({
-                    outcome: 'completed',
-                    ...(activeThreadId ? { resumeToken: activeThreadId } : {}),
-                  })
-                })
-                break
-              }
-              default:
-                break
-            }
-          }),
-        )
-
-        unsubscribers.push(
-          activeClient.onServerRequest(async (id, method, rawParams) => {
-            if (finished) {
-              activeClient.respondError(id, -32000, 'Turn is no longer active')
-              return
-            }
-            const params = isRecord(rawParams) ? rawParams : {}
-            if (
-              typeof params.threadId === 'string' &&
-              activeThreadId &&
-              params.threadId !== activeThreadId
-            ) {
-              return
-            }
-
-            if (
-              method === 'item/commandExecution/requestApproval' ||
-              method === 'item/fileChange/requestApproval' ||
-              method === 'item/permissions/requestApproval' ||
-              method === 'execCommandApproval' ||
-              method === 'applyPatchApproval'
-            ) {
-              const itemId = typeof params.itemId === 'string' ? params.itemId : undefined
-              const mapped = mapApprovalRequest(
-                method,
-                params,
-                itemId ? startedItems.get(itemId) : undefined,
-              )
-              try {
-                await commitQueue
-                const reply = await sink.requestApproval({
-                  turnId: request.turnId,
-                  call: mapped.call,
-                  reason: mapped.reason,
-                  env: request.execution.env,
-                })
-                const allow = reply.decision === 'allow'
-                const denyReason =
-                  !allow && typeof reply.reason === 'string' && reply.reason.trim().length > 0
-                    ? reply.reason.trim()
-                    : undefined
-
-                if (denyReason && mapped.itemId) {
-                  denialReasons.set(mapped.itemId, denyReason)
-                }
-
-                if (method === 'item/permissions/requestApproval') {
-                  activeClient.respond(id, {
-                    permissions: allow ? mapGrantedPermissions(params.permissions) : {},
-                    scope: 'turn',
-                  })
-                } else if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
-                  activeClient.respond(id, {
-                    decision: allow
-                      ? 'approved'
-                      : { denied: { rejection: denyReason ?? 'Denied by user' } },
-                  })
-                } else {
-                  activeClient.respond(id, { decision: allow ? 'accept' : 'decline' })
-                }
-
-                if (
-                  denyReason &&
-                  activeThreadId &&
-                  codexTurnId &&
-                  method !== 'execCommandApproval' &&
-                  method !== 'applyPatchApproval' &&
-                  !finished &&
-                  !cancelled
-                ) {
-                  await activeClient
-                    .request('turn/steer', {
-                      threadId: activeThreadId,
-                      expectedTurnId: codexTurnId,
-                      input: [
-                        {
-                          type: 'text',
-                          text: formatDenialSteerText(mapped.summary, denyReason),
-                          text_elements: [],
-                        },
-                      ],
-                    })
-                    .catch(() => {})
-                }
-              } catch (error) {
-                if (method === 'item/permissions/requestApproval') {
-                  activeClient.respond(id, { permissions: {}, scope: 'turn' })
-                } else if (method === 'execCommandApproval' || method === 'applyPatchApproval') {
-                  activeClient.respond(id, { decision: 'abort' })
-                } else {
-                  activeClient.respond(id, { decision: 'cancel' })
-                }
-                if (!isTurnInactiveError(error) && !cancelled) {
-                  failWith(error)
-                }
-              }
-              return
-            }
-
-            if (method === 'item/tool/requestUserInput') {
-              const rawQuestions = Array.isArray(params.questions)
-                ? (params.questions as CodexUserInputQuestion[])
-                : []
-              const questions = mapQuestionItems(rawQuestions)
-              if (questions.length === 0) {
-                activeClient.respond(id, { answers: {} })
-                return
-              }
-              try {
-                await commitQueue
-                const reply = await sink.requestQuestion({
-                  turnId: request.turnId,
-                  questions,
-                })
-                activeClient.respond(id, mapQuestionReply(reply))
-              } catch (error) {
-                activeClient.respond(id, { answers: {} })
-                if (!isTurnInactiveError(error) && !cancelled) {
-                  failWith(error)
-                }
-              }
-              return
-            }
-
-            if (method === 'mcpServer/elicitation/request') {
-              activeClient.respond(id, {
-                action: 'decline',
-                content: null,
-                _meta: null,
-              })
-              return
-            }
-
-            activeClient.respondError(id, -32601, `Unsupported server request \`${method}\``)
-          }),
-        )
-
         const model =
           typeof request.modelId === 'string' && request.modelId.trim().length > 0
             ? request.modelId.trim()
@@ -782,6 +938,7 @@ export function createCodexDriver(
             ? request.reasoningEffort.trim()
             : undefined
 
+        phase = 'starting_turn'
         const startedTurn = await activeClient.request<{ turn?: { id?: string } }>('turn/start', {
           threadId: activeThreadId,
           cwd: request.execution.cwd,
@@ -793,11 +950,32 @@ export function createCodexDriver(
           ...(effort ? { effort } : {}),
         })
 
-        if (typeof startedTurn?.turn?.id === 'string') {
-          codexTurnId = startedTurn.turn.id
+        const acceptedTurnId =
+          typeof startedTurn?.turn?.id === 'string' && startedTurn.turn.id.length > 0
+            ? startedTurn.turn.id
+            : null
+        if (!acceptedTurnId) {
+          throw new ExternalAgentDriverError(
+            'process_failed',
+            'Codex app-server turn/start did not return a turn id',
+          )
+        }
+        codexTurnId = acceptedTurnId
+        phase = 'active'
+
+        for (const buffered of bufferedNotifications.splice(0)) {
+          processActiveNotification(buffered.method, buffered.params)
+        }
+        for (const buffered of bufferedServerRequests.splice(0)) {
+          void processActiveServerRequest(buffered.id, buffered.method, buffered.params).catch(
+            error => {
+              const message = error instanceof Error ? error.message : String(error)
+              activeClient.respondError(buffered.id, -32000, message)
+            },
+          )
         }
 
-        if (cancelled && codexTurnId && !cancelInterruptSent && activeClient.isAlive()) {
+        if (!finished && cancelled && codexTurnId && !cancelInterruptSent && activeClient.isAlive()) {
           cancelInterruptSent = true
           activeClient
             .request('turn/interrupt', {
@@ -818,6 +996,11 @@ export function createCodexDriver(
         throw mapCodexErrorToDriverError(error)
       } finally {
         finished = true
+        if (proc && bufferedServerRequests.length > 0) {
+          for (const buffered of bufferedServerRequests.splice(0)) {
+            proc.client.respondError(buffered.id, -32000, 'Turn is no longer active')
+          }
+        }
         if (cancelForceTimer) {
           clearTimeout(cancelForceTimer)
         }
@@ -845,8 +1028,8 @@ export function createCodexDriver(
         session.activeTurn.cancel()
         await session.activeTurn.settled.catch(() => {})
       }
-      const client = session.client
-      session.client = null
+      const client = session.process?.client ?? null
+      session.process = null
       sessions.delete(request.sessionId)
       if (client) {
         await client.close()
@@ -879,9 +1062,9 @@ export function createCodexDriver(
           if (session.activeTurn) {
             session.activeTurn.cancel()
           }
-          if (session.client) {
-            const client = session.client
-            session.client = null
+          if (session.process) {
+            const client = session.process.client
+            session.process = null
             await client.close()
           }
         }),

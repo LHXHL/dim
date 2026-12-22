@@ -178,6 +178,15 @@ export class CodexAppServerClient {
       })
     })
 
+    child.stdin.on('error', error => {
+      this.rejectAllPending(
+        new ExternalAgentDriverError(
+          'process_failed',
+          `Codex app-server stdin error: ${error.message}`,
+        ),
+      )
+    })
+
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', chunk => {
       this.stderrTail += chunk
@@ -334,9 +343,11 @@ export class CodexAppServerClient {
     if (this.exited) {
       return
     }
-    try {
-      this.child.stdin.end()
-    } catch {
+    if (!this.child.stdin.destroyed && !this.child.stdin.writableEnded) {
+      try {
+        this.child.stdin.end()
+      } catch {
+      }
     }
     try {
       this.child.kill('SIGTERM')
@@ -373,6 +384,10 @@ export class CodexAppServerClient {
   }
 
   private writeLine(payload: unknown, onError?: (error: Error) => void): void {
+    if (this.child.stdin.destroyed || this.child.stdin.writableEnded) {
+      onError?.(new Error('Codex app-server stdin is closed'))
+      return
+    }
     try {
       const serialized = `${JSON.stringify(payload)}\n`
       this.child.stdin.write(serialized, error => {
