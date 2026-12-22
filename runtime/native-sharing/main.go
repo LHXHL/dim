@@ -54,7 +54,7 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] != "--home" {
-		plugins := []*rutis.Definition{rcp.Plugin(nil), rcpMonitorRow, rcpSessionRow, terminalSessionRow}
+		plugins := []*rutis.Definition{rcp.Plugin(nil), rcpMonitorRow, rcpSessionRow, terminalSessionRow, terminalDrainRow}
 		for _, id := range slices.Sorted(maps.Keys(sharingMethods)) {
 			for _, plugin := range sharingMethods[id].plugins {
 				if !slices.Contains(plugins, plugin) {

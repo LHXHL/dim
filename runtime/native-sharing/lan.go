@@ -163,7 +163,7 @@ func (h *linkHost) waitFile(ctx context.Context, path string, value any) error {
 func mountLAN(ctx, startup context.Context, dir, name, provider string, link linkConfig, config any) (*linkHost, error) {
 	link.ControlService = "lanControl"
 	isolate := map[string]string{"rutis/sessions": "dim-terminal"}
-	rows := []linkRow{{ID: "terminal", Name: provider, Config: config, Isolate: isolate}, {ID: "lan", Name: name, Config: link, Isolate: isolate}}
+	rows := []linkRow{{ID: "terminal", Name: provider, Config: config, Isolate: isolate}, {ID: "lan", Name: name, Config: link, Isolate: isolate}, {ID: "drain", Name: "go:dim-terminal-drain", Config: terminalDrainConfig{}}}
 	if link.CredentialService != "" {
 		isolate[link.CredentialService] = "dim-terminal"
 		rows[1].Inject = []string{"rutis/sessions", link.CredentialService}

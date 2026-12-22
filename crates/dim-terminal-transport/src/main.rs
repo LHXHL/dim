@@ -242,7 +242,19 @@ async fn run_rows(
             }
         }
     };
+    if host.service("terminalDrain").is_some() {
+        let root = host.root();
+        let drain = rutis_bridge::session::call_service::<()>(&root, "terminalDrain", "wait", ());
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
+    }
     host.root().shutdown().await?;
+    if host
+        .processes_exit(rutis_host::host::PROCESS_EXIT)
+        .await
+        .is_err()
+    {
+        host.kill_processes().await;
+    }
     result
 }
 
