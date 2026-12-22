@@ -121,6 +121,30 @@ pub fn provider(
                     };
                     aimux_providers::create_provider(name, settings).map_err(unavailable)
                 }
+                Package::Codex => {
+                    let account_id = take_case_insensitive(&mut headers, "chatgpt-account-id");
+                    let originator = take_case_insensitive(&mut headers, "originator");
+                    let headers = (!headers.is_empty()).then(|| {
+                        headers
+                            .into_iter()
+                            .map(|(name, value)| (name, Some(value)))
+                            .collect()
+                    });
+                    let settings = aimux_providers::codex::CodexProviderSettings {
+                        mode: aimux_providers::codex::CodexMode::ChatGptAccount {
+                            token: Resolvable::Value(credential),
+                            account_id,
+                        },
+                        base_url,
+                        headers,
+                        originator,
+                        fetch: Some(fetch),
+                        ..Default::default()
+                    };
+                    aimux_providers::codex::create_codex(settings)
+                        .map(|provider| Arc::new(provider) as Arc<dyn Provider>)
+                        .map_err(unavailable)
+                }
                 Package::OpenaiCompatible => {
                     let settings =
                         aimux_providers::openai_compatible::OpenAICompatibleProviderSettings {
@@ -164,6 +188,22 @@ pub fn serves_edit(binding: &Binding, model: &str) -> bool {
             match provider.image_model(model) {
                 Ok(image) => image.supports_file_inputs() != Some(false),
                 Err(_) => true,
+            }
+        }
+        Package::Codex => {
+            let settings = aimux_providers::codex::CodexProviderSettings {
+                mode: aimux_providers::codex::CodexMode::ChatGptAccount {
+                    token: Resolvable::Value(String::new()),
+                    account_id: None,
+                },
+                ..Default::default()
+            };
+            let Ok(provider) = aimux_providers::codex::create_codex(settings) else {
+                return true;
+            };
+            match Provider::image_model(&provider, model) {
+                Ok(image) => image.supports_file_inputs() != Some(false),
+                Err(_) => false,
             }
         }
         Package::OpenaiCompatible => {
