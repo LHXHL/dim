@@ -2625,22 +2625,14 @@ impl TimelineTree {
         admission: &CancellationToken,
     ) -> Result<String> {
         let (info, ready) = existing;
-        let parent = info
-            .parent
-            .as_deref()
-            .ok_or_else(|| AgentError::fault("TimelineTree", "keyed line has no parent"))?;
-        let anchor = info.create_anchor.ok_or_else(|| {
-            AgentError::fault("TimelineTree", "keyed line has no creation anchor")
-        })?;
-        let recorded = self
-            .recorded_creation(parent, &info.id, anchor)
-            .await?
-            .ok_or_else(|| AgentError::Storage("branch creation event is missing".into()))?;
         if info.parent.as_deref() != Some(content.parent)
             || info.branch_point != Some(content.at)
-            || recorded.prompt != content.prompt
-            || recorded.title.as_deref() != content.title
-            || !same_creation_source(&recorded.source, content.source)
+            || info.creation_prompt.as_deref() != Some(content.prompt)
+            || info.creation_title.as_deref() != content.title
+            || info
+                .creation_source
+                .as_ref()
+                .is_none_or(|source| !same_creation_source(source, content.source))
         {
             return Err(AgentError::refused(
                 BranchRefusal::CreationConflict,
@@ -2904,6 +2896,15 @@ impl TimelineTree {
                             &original.prompt,
                         )),
                         creation_key: original.creation_key.clone(),
+                        creation_source: original
+                            .creation_key
+                            .as_ref()
+                            .map(|_| original.source.clone()),
+                        creation_prompt: original
+                            .creation_key
+                            .as_ref()
+                            .map(|_| original.prompt.clone()),
+                        creation_title: original.creation_key.as_ref().and(original.title.clone()),
                     },
                     open.map_or(IdleNotice::Steer, |open| open.idle_notice),
                 )?;
@@ -3238,6 +3239,9 @@ impl TimelineLifecycle for TimelineTree {
                         source: None,
                         title: None,
                         creation_key: None,
+                        creation_source: None,
+                        creation_prompt: None,
+                        creation_title: None,
                     },
                     IdleNotice::Steer,
                 )?;
@@ -3328,6 +3332,11 @@ impl TimelineLifecycle for TimelineTree {
                     self.step_finished().await;
                     if let Ok(Some(recorded)) = &creation {
                         next.creation_key = recorded.creation_key.clone();
+                        if next.creation_key.is_some() {
+                            next.creation_source = Some(recorded.source.clone());
+                            next.creation_prompt = Some(recorded.prompt.clone());
+                            next.creation_title = recorded.title.clone();
+                        }
                     }
                     creation
                 } else {

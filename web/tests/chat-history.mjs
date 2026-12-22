@@ -2647,6 +2647,28 @@ test("createLine sends title and creation key only when advertised, omits blank 
   assert.equal("creationKey" in calls[4], false)
 })
 
+test("createLine keeps the creation key for the same pending proposal", async t => {
+  const calls = []
+  let fail = true
+  const chat = session(t, () => page([], 0), {
+    "session.branch_create": params => {
+      calls.push(params)
+      if (fail) {
+        fail = false
+        throw new Error("lost reply")
+      }
+      return { branch: { branchId: "b-keyed", parentBranchId: params.parentBranchId, branchPoint: params.at } }
+    },
+  })
+  await assert.rejects(() => chat.createLine("session", "main", 4, "work", "title"))
+  await chat.createLine("session", "main", 4, "work", "title")
+  assert.equal(calls[0].creationKey, calls[1].creationKey)
+  await chat.createLine("session", "main", 4, "changed work", "title")
+  assert.notEqual(calls[2].creationKey, calls[1].creationKey)
+  await chat.createLine("session", "main", 4, "work", "title")
+  assert.notEqual(calls[3].creationKey, calls[1].creationKey)
+})
+
 test("createLine rejects titles with leading or trailing line separators without sending RPC", async t => {
   const calls = []
   const chat = session(t, () => page([], 0), {

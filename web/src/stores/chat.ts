@@ -1136,6 +1136,7 @@ export const useChatStore = defineStore("chat", () => {
   const uploadedImages = new WeakMap<File, Map<string, ReturnType<typeof readUploadedImage>>>()
   const uploadedFiles = new WeakMap<File, { sessionId: string; file: ReturnType<typeof readUploadedFile> }>()
   const uploadedPastes = new Map<string, { submissionId: string; files: Map<number, ReturnType<typeof readUploadedFile>> }>()
+  const pendingCreationKeys = new Map<string, string>()
 
   function dropUploadedPastes(sessionId: string): void {
     const prefix = `${sessionId}\0`
@@ -1153,6 +1154,10 @@ export const useChatStore = defineStore("chat", () => {
     }
     delete views[sessionId]
     dropUploadedPastes(sessionId)
+    const prefix = `${sessionId}\0`
+    for (const key of pendingCreationKeys.keys()) {
+      if (key.startsWith(prefix)) pendingCreationKeys.delete(key)
+    }
   }
 
 
@@ -1289,14 +1294,24 @@ function uploadReason(body: string): string {
     if (prepared.problem !== undefined) {
       throw new Error(`Branch title must be a single non-empty line of at most ${BRANCH_TITLE_LIMIT} characters`)
     }
+    const scope = `${sessionId}\0${parentBranchId}\0${at}\0${JSON.stringify([prompt, prepared.title ?? null])}`
+    let creationKey: string | undefined
+    if (supportsKey) {
+      creationKey = pendingCreationKeys.get(scope)
+      if (creationKey === undefined) {
+        creationKey = randomId()
+        pendingCreationKeys.set(scope, creationKey)
+      }
+    }
     const opened = await client().call("session.branch_create", {
       sessionId,
       parentBranchId,
       at,
       prompt,
       ...(prepared.title === undefined ? {} : { title: prepared.title }),
-      ...(supportsKey ? { creationKey: randomId() } : {}),
+      ...(creationKey === undefined ? {} : { creationKey }),
     }, readBranchCreate)
+    if (creationKey !== undefined) pendingCreationKeys.delete(scope)
     return opened.branchId
   }
 

@@ -1088,10 +1088,19 @@ impl Connection {
         params: BranchCreate,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
-        self.line_ended_aware(&session, &params.parent_branch_id)?
-            .context()
-            .state()
-            .map_err(RpcError::from)?;
+        let parent_line = if params.creation_key.is_none() {
+            let line = self.line_ended_aware(&session, &params.parent_branch_id)?;
+            line.context().state().map_err(RpcError::from)?;
+            Some(line)
+        } else {
+            match self.line(&session, &params.parent_branch_id) {
+                Ok(line) => {
+                    line.context().state().map_err(RpcError::from)?;
+                    Some(line)
+                }
+                Err(_) => None,
+            }
+        };
         if params.prompt.trim().is_empty() {
             return Err(RpcError::invalid("Branch prompt must not be empty"));
         }
@@ -1125,13 +1134,15 @@ impl Connection {
         {
             return Err(RpcError::invalid("Branch tool is not enabled"));
         }
-        let boundary = dim_agent_capabilities::history::validate_context_boundary_at(
-            self.line(&session, &params.parent_branch_id)?.timeline(),
-            params.at,
-        )
-        .await
-        .map_err(RpcError::from)?;
-        boundary.map_err(RpcError::invalid)?;
+        if let Some(parent) = &parent_line {
+            let boundary = dim_agent_capabilities::history::validate_context_boundary_at(
+                parent.timeline(),
+                params.at,
+            )
+            .await
+            .map_err(RpcError::from)?;
+            boundary.map_err(RpcError::invalid)?;
+        }
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
             let adopted = session
                 .session_service::<TimelineTree>()?
