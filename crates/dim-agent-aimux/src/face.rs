@@ -2,8 +2,8 @@ use crate::AimuxModels;
 use crate::plugin::ConfiguredConnection;
 use dim_agent_capabilities::auxiliary_model::{self, Collected};
 use dim_agent_capabilities::host::{
-    HostError, HostErrorKind, HostFuture, ModelFailurePolicy, ModelHost, ModelPortError,
-    ResolveModelConnection,
+    HostError, HostErrorKind, HostFuture, ModelDecisionReply, ModelDecisionRequest,
+    ModelFailurePolicy, ModelHost, ModelPortError, ResolveModelConnection,
 };
 use dim_agent_capabilities::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_capabilities::provider_service::{
@@ -166,6 +166,48 @@ impl ProviderOperations for ConfiguredFace {
                     usage,
                 },
             )
+        })
+    }
+
+    fn decide(
+        &self,
+        request: ModelDecisionRequest,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelDecisionReply> {
+        let models = self.models.clone();
+        let connection = self.connection.clone();
+        let host = self.host.clone();
+        Box::pin(async move {
+            if connection.generation.is_cancelled() {
+                return Err(HostError::classified(
+                    HostErrorKind::OwnerClosed,
+                    "Model catalog owner is closed",
+                ));
+            }
+            if request.questions.is_empty() {
+                return Err(HostError::classified(
+                    HostErrorKind::InvalidRequest,
+                    "Decision request must include at least one question",
+                ));
+            }
+            let _entry = models
+                .get(&request.provider_id, &request.model_id)
+                .map_err(|_| unavailable())?;
+            let probe = Arc::new(dim_agent_types::ModelRequest {
+                provider_id: request.provider_id.clone(),
+                model_id: request.model_id.clone(),
+                system: None,
+                messages: Vec::new(),
+                tools: None,
+                config: None,
+                metadata: None,
+                capability_snapshot: None,
+            });
+            let resolved =
+                ResolveModelConnection::resolve(connection.as_ref(), probe, cancel.clone()).await?;
+            host.0
+                .decide(Arc::new(request), resolved.connection, cancel)
+                .await
         })
     }
 

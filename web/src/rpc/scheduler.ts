@@ -41,7 +41,7 @@ function list<T>(value: unknown, read: (value: unknown) => T): T[] {
   return value.map(read)
 }
 function preset(value: unknown): PermissionPreset {
-  if (value === "read-only" || value === "workspace-write" || value === "full-access") return value
+  if (value === "read-only" || value === "workspace-write" || value === "auto-review" || value === "full-access") return value
   throw new ProtocolError("Invalid Scheduler permission preset")
 }
 function policy(value: unknown): PermissionPolicy { return readPermissionPolicy(value, "schedule.policy") }

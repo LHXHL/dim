@@ -749,14 +749,10 @@ fn title_request(request: &Value) -> bool {
         .any(|(role, text)| role == "system" && text == TITLE_PROMPT)
 }
 
-fn goal_requests(requests: &Arc<Mutex<Vec<Value>>>) -> Vec<Value> {
-    requests
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|request| !title_request(request))
-        .cloned()
-        .collect()
+fn request_counts(requests: &Mutex<Vec<Value>>) -> (usize, usize) {
+    let seen = requests.lock().unwrap();
+    let titles = seen.iter().filter(|request| title_request(request)).count();
+    (seen.len() - titles, titles)
 }
 
 fn model_reply(request: &Value, index: usize) -> String {
@@ -822,7 +818,7 @@ fn model_endpoint() -> (String, Arc<Mutex<Vec<Value>>>, Arc<AtomicBool>) {
                 continue;
             }
             let request: Value = serde_json::from_slice(&body).unwrap();
-            let index = goal_requests(&seen).len();
+            let (index, _) = request_counts(&seen);
             let reply = model_reply(&request, index);
             seen.lock().unwrap().push(request);
             let head = format!(
@@ -1001,7 +997,11 @@ fn the_product_profile_installs_native_goal_without_a_foreign_runtime() {
     }
 
     let deadline = Instant::now() + PATIENCE;
-    while goal_requests(&requests).len() < 3 {
+    loop {
+        let (turns, titles) = request_counts(&requests);
+        if turns >= 3 && titles >= 1 {
+            break;
+        }
         if Instant::now() >= deadline {
             let seen = requests.lock().unwrap().clone();
             let dump: Vec<String> = seen
@@ -1023,10 +1023,7 @@ fn the_product_profile_installs_native_goal_without_a_foreign_runtime() {
                 json!({"sessionId":session,"branchId":"main","after":0,"limit":256}),
             );
             panic!(
-                "the goal's turns reach the model ({} requests)\nrequests: {dump:#?}\nhistory: {history}",
-                seen.iter()
-                    .filter(|request| !title_request(request))
-                    .count()
+                "expected three goal turns and a title request, saw {turns} turns and {titles} titles\nrequests: {dump:#?}\nhistory: {history}"
             );
         }
         thread::sleep(Duration::from_millis(10));

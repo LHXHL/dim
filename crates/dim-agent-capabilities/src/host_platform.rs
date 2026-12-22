@@ -957,6 +957,12 @@ pub struct HostInfo {
     pub exec_shell: ShellStatus,
 }
 
+fn utf8_path(path: &Path, label: &str) -> Result<String, HostPlatformError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| HostPlatformError::Invalid(format!("{label} must be valid UTF-8")))
+}
+
 #[rutis::service]
 impl HostPlatform {
     pub fn current(shell: ShellStatus) -> io::Result<Self> {
@@ -1038,9 +1044,12 @@ impl HostPlatform {
         waiter.abort();
         let output = result.map_err(|error| match error {
             confined::ConfinedError::InvalidPath { path, reason } => {
-                HostPlatformError::InvalidPath {
-                    path: path.to_string_lossy().into_owned(),
-                    reason,
+                match path.into_os_string().into_string() {
+                    Ok(path) => HostPlatformError::InvalidPath { path, reason },
+                    Err(raw) => HostPlatformError::InvalidPath {
+                        path: String::new(),
+                        reason: format!("non-UTF-8 path {raw:?}: {reason}"),
+                    },
                 }
             }
             confined::ConfinedError::TimedOut => HostPlatformError::TimedOut,
@@ -1446,7 +1455,13 @@ impl HostPlatform {
             spec.env.retain(|(name, _)| !env_name_eq(name, "PATH"));
         }
         let output_path = matches!(request.stdout, StdoutSink::Capture)
-            .then(|| output_dir.join(format!("{}.log", request.task_id)));
+            .then(|| {
+                utf8_path(
+                    &output_dir.join(format!("{}.log", request.task_id)),
+                    "output path",
+                )
+            })
+            .transpose()?;
         self.start_command(command::StartCommand {
             task_id: &request.task_id,
             spec,
@@ -1464,7 +1479,7 @@ impl HostPlatform {
         .map_err(Self::process_error)?;
         Ok(SpawnReply {
             task_id: request.task_id,
-            output_path: output_path.map(|path| path.to_string_lossy().into_owned()),
+            output_path,
         })
     }
 
@@ -1736,9 +1751,10 @@ impl HostPlatform {
             )
             .await
             .map_err(Self::process_error)?;
+        let output_path = utf8_path(shell.output_path(), "output path")?;
         Ok(SpawnReply {
             task_id: request.task_id,
-            output_path: Some(shell.output_path().to_string_lossy().into_owned()),
+            output_path: Some(output_path),
         })
     }
 
@@ -2171,12 +2187,12 @@ impl HostPlatform {
     ) -> Result<OutputPathReply, HostPlatformError> {
         if let Some(shell) = self.shell_task(&request.task_id) {
             return Ok(OutputPathReply {
-                output_path: shell.output_path().to_string_lossy().into_owned(),
+                output_path: utf8_path(shell.output_path(), "output path")?,
             });
         }
         if let Some(command) = self.shell_command(&request.task_id) {
             return Ok(OutputPathReply {
-                output_path: command.output_path().to_string_lossy().into_owned(),
+                output_path: utf8_path(command.output_path(), "output path")?,
             });
         }
         let output_path = self.retain_output_by_id(&request.task_id).await?;

@@ -2648,6 +2648,114 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
     );
 
     observer
+        .execute(
+            &format!("UPDATE {schema}.dim_store_format SET version = 7 WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let upgraded_v8 = PostgresStorage::open(&scoped).await.unwrap();
+    let after_v8: i32 = observer
+        .query_one(
+            &format!("SELECT version FROM {schema}.dim_store_format WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(after_v8, dim_app_server::storage::postgres::FORMAT);
+    let pg = PostgresTimelineStore::new(upgraded_v8.clone());
+    let review_fact = dim_agent_types::ExtensionEvent::new(
+        "auto-review",
+        "decision",
+        serde_json::json!({
+            "callId": "pg-c1",
+            "toolName": "exec",
+            "outcome": "allow",
+            "reason": "safe command",
+        }),
+    )
+    .unwrap();
+    let perm_fact = dim_agent_types::PermissionChangedData {
+        policy: dim_agent_types::PermissionPolicy {
+            preset: dim_agent_types::PermissionPreset::AutoReview,
+            ..Default::default()
+        },
+    };
+    publish(
+        pg.as_ref(),
+        &TimelineKey {
+            session_id: "s1".into(),
+            branch_id: "main".into(),
+        },
+        &[
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "pg-v8-perm".into(),
+                    sequence: 3,
+                    create_at: 3000,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::PermissionChanged(perm_fact.clone()),
+                }),
+                batch_end: 4,
+                trace: None,
+            },
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "pg-v8-review".into(),
+                    sequence: 4,
+                    create_at: 3002,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::Extension(review_fact.clone()),
+                }),
+                batch_end: 4,
+                trace: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    pg.shutdown().await.unwrap();
+    drop(pg);
+    drop(upgraded_v8);
+
+    let reopened_v8 = PostgresStorage::open(&scoped).await.unwrap();
+    let pg = PostgresTimelineStore::new(reopened_v8);
+    let read = pg
+        .query(
+            &TimelineReadScope {
+                key: TimelineKey {
+                    session_id: "s1".into(),
+                    branch_id: "main".into(),
+                },
+                through: 4,
+                segments: vec![TimelineReadSegment {
+                    branch_id: "main".into(),
+                    from: 3,
+                    through: 4,
+                    stored_through: 4,
+                    tail: vec![],
+                }],
+            },
+            &query(None),
+            None,
+        )
+        .await
+        .unwrap();
+    let QueryOutput::Events { events } = read.result else {
+        panic!("expected events");
+    };
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0].event.kind,
+        EventKind::PermissionChanged(perm_fact)
+    );
+    assert_eq!(events[1].event.kind, EventKind::Extension(review_fact));
+    pg.shutdown().await.unwrap();
+
+    observer
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
         .unwrap();

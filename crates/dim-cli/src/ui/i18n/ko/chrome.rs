@@ -769,6 +769,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "컨텍스트 압축을 건너뜀",
         "Context compaction failed" => "컨텍스트 압축 실패",
         "Context compaction cancelled" => "컨텍스트 압축 취소됨",
+        "Context" => "컨텍스트",
+        "Context unavailable until the model answers" => {
+            "모델이 응답하면 컨텍스트 사용량이 표시됩니다"
+        }
+        "Context available after the next model request" => {
+            "다음 모델 요청 후 컨텍스트 사용량이 표시됩니다"
+        }
+        "Context usage unavailable" => "컨텍스트 사용량을 확인할 수 없습니다",
         "near the compaction threshold" => "압축 임계값에 근접",
         "This daemon does not support context compaction" => {
             "이 데몬은 컨텍스트 압축을 지원하지 않습니다"
@@ -1088,6 +1096,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "샌드박스 없음",
         "Read only" => "읽기 전용",
         "Workspace write" => "작업 공간 쓰기",
+        "Auto review" => "자동 검토",
+        "Auto-review model" => "자동 검토 모델",
+        "Choose the model used for Auto review." => "자동 검토에 사용할 모델을 선택합니다.",
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "안전한 요청은 자동 검토되며 위험한 작업은 요약과 함께 확인을 요청합니다."
+        }
+        "Loading auto-review settings…" => "자동 검토 설정을 불러오는 중…",
+        "Follow session model" => "세션 모델 따르기",
+        "Fast approval" => "빠른 승인",
+        "Optional decision model for faster approval checks." => {
+            "승인 판단 속도를 높이기 위한 선택적 결정 모델입니다."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "오류나 시간 초과 시 수동 승인으로 전환됩니다."
+        }
+        "auto-approved" => "자동 승인됨",
+        "auto-denied" => "자동 거부됨",
         "Agent" => "에이전트",
         "agent" => "에이전트",
         "command" => "명령",

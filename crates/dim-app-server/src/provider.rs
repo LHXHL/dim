@@ -575,8 +575,9 @@ impl ProviderRecord {
     }
 }
 
-fn project_model(model: EffectiveModel<'_>, name: String) -> ProviderModel {
+fn project_model(mut model: EffectiveModel<'_>, name: String) -> ProviderModel {
     let (unavailable_reason, modality_unavailable_reason) = catalog_reasons(&model.unavailable);
+    model.entry.capabilities.decision = model.source.protocol.supports_decision_model(None);
     ProviderModel {
         id: model.entry.model_id,
         name,
@@ -689,6 +690,15 @@ impl ProviderCatalog {
     fn selectable_modality(&self, id: &str) -> Option<&ProviderModel> {
         self.models.iter().find(|model| {
             model.id == id
+                && model.modality_unavailable_reason.is_none()
+                && !self.disabled_model_ids.contains(&model.id)
+        })
+    }
+
+    pub(super) fn selectable_decision(&self, id: &str) -> Option<&ProviderModel> {
+        self.models.iter().find(|model| {
+            model.id == id
+                && model.capabilities.decision
                 && model.modality_unavailable_reason.is_none()
                 && !self.disabled_model_ids.contains(&model.id)
         })
@@ -1269,13 +1279,20 @@ fn static_models_from_entries(
         .into_iter()
         .zip(names)
         .map(|(mut entry, name)| {
+            let endpoint = record.routes.get(&entry.model_id).copied();
+            let preset =
+                endpoint.and_then(|protocol| drivers::preset(&record.driver_kind, protocol));
             entry.capabilities.provider_web_search = static_official_route(record, &entry.model_id);
-            entry.resolve_service_tier(record.routes.get(&entry.model_id).copied());
+            entry.capabilities.decision = endpoint
+                .is_some_and(|protocol| protocol.supports_decision_model(preset.as_deref()));
+            entry.resolve_service_tier(endpoint);
             let missing_limits = entry.capabilities.missing_limits();
             let status_unavailable =
                 matches!(entry.status, crate::model_catalog::ModelStatus::Unavailable);
             let chat_route_unavailable = chat_unavailable.contains(&entry.model_id);
-            let chat_only_unavailable = !entry.capabilities.modalities.iter().any(|m| m == "text")
+            let decision_only = endpoint == Some(ModelProtocol::Jev);
+            let chat_only_unavailable = decision_only
+                || !entry.capabilities.modalities.iter().any(|m| m == "text")
                 || (record.driver_kind != "new-api-router"
                     && entry
                         .metadata
@@ -1283,7 +1300,7 @@ fn static_models_from_entries(
                         .and_then(crate::model_catalog::model_kind)
                         .is_some_and(|kind| kind != "chat"));
             let provider_unavailable = !record.enabled
-                || !record.routes.contains_key(&entry.model_id)
+                || endpoint.is_none()
                 || !account_available
                 || (record.credential_authority == CredentialAuthority::Static
                     && record.auth != StaticAuth::Anonymous
@@ -1298,7 +1315,6 @@ fn static_models_from_entries(
                 None
             };
             let (unavailable_reason, modality_unavailable_reason) = catalog_reasons(&unavailable);
-            let endpoint = record.routes.get(&entry.model_id).copied();
             ProviderModel {
                 id: entry.model_id,
                 name,
@@ -3246,6 +3262,7 @@ enum ConnectionUse<'a> {
     Store(&'a crate::managed_provider::StoreExecutionIdentity),
     Chat(&'a ModelRequest),
     Modality { operation: &'a str },
+    Decision,
 }
 impl ConnectionUse<'_> {
     fn select<'a>(
@@ -3277,6 +3294,9 @@ impl ConnectionUse<'_> {
                 }
                 Ok(model)
             }
+            Self::Decision => catalog.selectable_decision(model_id).ok_or_else(|| {
+                HostError::classified(HostErrorKind::Unsupported, "Decision model is unavailable")
+            }),
         }
     }
 

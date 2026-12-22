@@ -152,7 +152,7 @@ async fn a_stale_reservation_is_reclaimed_and_the_flight_stays_exclusive() {
     assert!(!record.published);
     let host = index.host(None).unwrap();
     let input = claim.input("{}".into(), None);
-    let (session, _) = index
+    let (session, _, _) = index
         .create_with_worktree(
             &host,
             SessionConfig {
@@ -233,7 +233,7 @@ async fn a_failed_finish_rolls_back_the_session_and_releases_the_key() {
     };
     assert!(index.reserve_launch(&mut claim).await.unwrap().is_none());
     let input = claim.input("{}".into(), None);
-    let (session, _) = index
+    let (session, _, _) = index
         .create_with_worktree(
             &host,
             config,

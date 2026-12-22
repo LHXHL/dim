@@ -18,16 +18,16 @@ pub(crate) struct PluginTools {
     tools: Key<ToolRegistry>,
     config: Key<SessionScope>,
     methods: Key<ManagementMethods>,
-    operations: PluginOperations,
+    operations: Key<PluginOperations>,
 }
 
 impl PluginTools {
-    pub fn new(names: &Names<'_>, operations: PluginOperations) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             tools: names.key()?,
             config: names.key()?,
             methods: names.key()?,
-            operations,
+            operations: Key::of(),
         })
     }
 }
@@ -722,7 +722,7 @@ struct Input {
 }
 
 struct Plugin {
-    operations: PluginOperations,
+    operations: Arc<PluginOperations>,
     methods: Arc<ManagementMethods>,
     cwd: String,
 }
@@ -938,12 +938,14 @@ impl DynPlugin for PluginTools {
             self.tools.erase(),
             self.config.erase(),
             self.methods.erase(),
+            self.operations.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let registry = ctx.require_at(&self.tools)?;
             let methods = ctx.require_at(&self.methods)?;
+            let operations = ctx.require_at(&self.operations)?;
             let config = Arc::new(
                 ctx.require_at(&self.config)?
                     .describe()
@@ -966,7 +968,7 @@ impl DynPlugin for PluginTools {
                 ToolContribution {
                     definition,
                     handler: Arc::new(Plugin {
-                        operations: self.operations.clone(),
+                        operations,
                         methods,
                         cwd: config.cwd.clone(),
                     }),

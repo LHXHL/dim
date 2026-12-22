@@ -831,6 +831,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "Compression du contexte ignorée",
         "Context compaction failed" => "La compression du contexte a échoué",
         "Context compaction cancelled" => "Compression du contexte annulée",
+        "Context" => "Contexte",
+        "Context unavailable until the model answers" => {
+            "Contexte indisponible avant la réponse du modèle"
+        }
+        "Context available after the next model request" => {
+            "Contexte disponible après la prochaine requête au modèle"
+        }
+        "Context usage unavailable" => "Utilisation du contexte indisponible",
         "near the compaction threshold" => "proche du seuil de compression",
         "This daemon does not support context compaction" => {
             "Ce démon ne prend pas en charge la compression du contexte"
@@ -1172,6 +1180,27 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "Sans bac à sable",
         "Read only" => "Lecture seule",
         "Workspace write" => "Écriture espace de travail",
+        "Auto review" => "Vérification automatique",
+        "Auto-review model" => "Modèle de vérification automatique",
+        "Choose the model used for Auto review." => {
+            "Choisissez le modèle utilisé pour la vérification automatique."
+        }
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "Les demandes sûres sont validées automatiquement ; les actions risquées vous sont soumises avec un résumé."
+        }
+        "Loading auto-review settings…" => {
+            "Chargement des paramètres de vérification automatique…"
+        }
+        "Follow session model" => "Suivre le modèle de la session",
+        "Fast approval" => "Approbation rapide",
+        "Optional decision model for faster approval checks." => {
+            "Modèle de décision facultatif pour accélérer les vérifications."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "En cas d'erreur ou d'expiration, une approbation manuelle est demandée."
+        }
+        "auto-approved" => "approuvé automatiquement",
+        "auto-denied" => "refusé automatiquement",
         "Agent" => "Agent",
         "agent" => "agent",
         "command" => "commande",

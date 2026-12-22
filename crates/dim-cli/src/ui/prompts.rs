@@ -237,6 +237,12 @@ pub enum Effect {
         network: bool,
     },
     ResetIsolation(String),
+    ReadAutoReview,
+    SaveAutoReview {
+        expected_revision: String,
+        model: Option<dim_agent_types::ModelId>,
+        decision_model: Option<dim_agent_types::ModelId>,
+    },
     SetModelPolicy {
         expected_revision: String,
         policy: crate::model::session::SubagentModelPolicy,

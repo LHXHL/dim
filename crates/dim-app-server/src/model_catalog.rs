@@ -1174,7 +1174,7 @@ pub(crate) fn declared_limit_values(input: &Map<String, Value>) -> (Vec<&Value>,
         keys: &[&str],
         limit: &str,
         capability: &str,
-        nested: Option<(&str, &str)>,
+        fallback: Option<&'a Value>,
     ) -> Vec<&'a Value> {
         keys.iter()
             .filter_map(|key| input.get(*key))
@@ -1184,10 +1184,7 @@ pub(crate) fn declared_limit_values(input: &Map<String, Value>) -> (Vec<&Value>,
                     .get("capabilities")
                     .and_then(|value| value.get(capability)),
             )
-            .chain(
-                nested
-                    .and_then(|(outer, inner)| input.get(outer).and_then(|value| value.get(inner))),
-            )
+            .chain(fallback)
             .collect()
     }
     (
@@ -1203,14 +1200,16 @@ pub(crate) fn declared_limit_values(input: &Map<String, Value>) -> (Vec<&Value>,
             ],
             "context",
             "contextWindow",
-            None,
+            input.get("max_input_tokens"),
         ),
         values(
             input,
             &["maxOutputTokens", "max_output_tokens", "outputTokenLimit"],
             "output",
             "maxOutputTokens",
-            Some(("top_provider", "max_completion_tokens")),
+            input
+                .get("top_provider")
+                .and_then(|provider| provider.get("max_completion_tokens")),
         ),
     )
 }

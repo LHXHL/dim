@@ -791,6 +791,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "コンテキストの圧縮をスキップしました",
         "Context compaction failed" => "コンテキストの圧縮に失敗しました",
         "Context compaction cancelled" => "コンテキストの圧縮をキャンセルしました",
+        "Context" => "コンテキスト",
+        "Context unavailable until the model answers" => {
+            "モデルの応答後にコンテキスト使用量を表示します"
+        }
+        "Context available after the next model request" => {
+            "次のモデルリクエスト後にコンテキスト使用量を表示します"
+        }
+        "Context usage unavailable" => "コンテキスト使用量を取得できません",
         "near the compaction threshold" => "圧縮しきい値に接近",
         "This daemon does not support context compaction" => {
             "このデーモンはコンテキストの圧縮に対応していません"
@@ -1120,6 +1128,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "サンドボックスなし",
         "Read only" => "読み取り専用",
         "Workspace write" => "ワークスペース書き込み",
+        "Auto review" => "自動レビュー",
+        "Auto-review model" => "自動レビューモデル",
+        "Choose the model used for Auto review." => "自動レビューに使用するモデルを選択します。",
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "安全な確認は自動承認され、リスクのある操作は要約付きで確認を求めます。"
+        }
+        "Loading auto-review settings…" => "自動レビュー設定を読み込んでいます…",
+        "Follow session model" => "セッションモデルに従う",
+        "Fast approval" => "高速承認",
+        "Optional decision model for faster approval checks." => {
+            "承認判定を高速化するためのオプション判定モデル。"
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "エラーまたはタイムアウト時は手動承認にフォールバックします。"
+        }
+        "auto-approved" => "自動承認",
+        "auto-denied" => "自動拒否",
         "Agent" => "エージェント",
         "agent" => "エージェント",
         "command" => "コマンド",

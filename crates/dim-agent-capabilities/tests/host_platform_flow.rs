@@ -2774,15 +2774,24 @@ async fn a_program_with_piped_stdin_answers_read() {
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let page = platform
-        .output(OutputRequest {
-            task_id,
-            cursor: Some(0),
-            limit: Some(1_024),
-        })
-        .await
-        .unwrap();
+    let page = tokio::time::timeout(FIXTURE_BOUND, async {
+        loop {
+            let page = platform
+                .output(OutputRequest {
+                    task_id: task_id.clone(),
+                    cursor: Some(0),
+                    limit: Some(1_024),
+                })
+                .await
+                .unwrap();
+            if page.text.contains('\n') {
+                break page;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cat echoes a line while stdin is open");
     assert_eq!(page.text, "hi\n");
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -4525,7 +4534,7 @@ async fn agent_persistent_shell_filters_host_environment_with_sandbox_off() {
     assert_eq!(terminal.status, WaitStatus::Exited);
     let page = platform
         .output(OutputRequest {
-            task_id: "agent-env-shell".into(),
+            task_id: "agent-env-shell-cmd".into(),
             cursor: None,
             limit: Some(64 * 1024),
         })
@@ -4910,7 +4919,7 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
     let terminal = platform
         .wait(
             WaitRequest {
-                task_id: cmd_id,
+                task_id: cmd_id.clone(),
                 timeout_ms: Some(15_000),
             },
             never_cancelled(),
@@ -4920,7 +4929,7 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
     assert_eq!(terminal.status, WaitStatus::Exited, "{terminal:?}");
     let page = platform
         .output(OutputRequest {
-            task_id: task_id.clone(),
+            task_id: cmd_id.clone(),
             cursor: None,
             limit: Some(64 * 1024),
         })
@@ -4933,14 +4942,11 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
         .await
         .unwrap();
     platform.settle(TaskRequest { task_id }).await.unwrap();
-    let normalized = page.text.replace('\r', "");
-    let after_start = normalized
-        .split_once("__DIM_START_11112222_33334444__\n")
-        .map_or(normalized.as_str(), |(_, rest)| rest);
-    after_start
-        .split_once("__DIM_END_55556666_77778888__")
-        .map_or(after_start, |(body, _)| body)
-        .to_owned()
+    platform
+        .settle(TaskRequest { task_id: cmd_id })
+        .await
+        .unwrap();
+    page.text
 }
 
 #[cfg(unix)]

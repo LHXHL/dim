@@ -367,3 +367,188 @@ async fn execution_settings_decide_the_next_process_boundary() {
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_review_settings_and_decision_model_query_flow() {
+    use dim_agent_capabilities::model_provider::ModelProviderPlugin;
+    use dim_agent_capabilities::timeline_tree::BranchToolConfig;
+    use dim_agent_capabilities::workspace_tools::WorkspaceToolsConfig;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let root = std::path::PathBuf::from("/tmp").join(format!(
+        "ar-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let home = root.join("dimcode");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&home)
+        .unwrap();
+    let native = home.join("rust");
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: native.join("outputs"),
+        },
+        BranchToolConfig::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(native.clone()),
+            unix_path: Some(native.join("daemon.sock")),
+            websocket_address: Some(([127, 0, 0, 1], 0).into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let initial_rules = client.rpc("permission.rules", json!({})).await;
+    assert_ok(&initial_rules);
+
+    let review_read = client
+        .rpc(
+            "settings.read",
+            json!({"source": "approval-review", "scope": "user"}),
+        )
+        .await;
+    assert_ok(&review_read);
+    let revision = review_read["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let updated = client
+        .rpc(
+            "settings.update",
+            json!({
+                "source": "approval-review",
+                "scope": "user",
+                "expectedRevision": revision,
+                "document": {
+                    "model": {"providerId": "openai-fix", "modelId": "gpt-mini"},
+                    "decisionModel": {"providerId": "jev-fix", "modelId": "jev-fast"}
+                }
+            }),
+        )
+        .await;
+    assert_ok(&updated);
+    let review_after = client
+        .rpc(
+            "settings.read",
+            json!({"source": "approval-review", "scope": "user"}),
+        )
+        .await;
+    assert_ok(&review_after);
+    assert_eq!(
+        review_after["result"]["document"],
+        json!({
+            "model": {"providerId": "openai-fix", "modelId": "gpt-mini"},
+            "decisionModel": {"providerId": "jev-fix", "modelId": "jev-fast"}
+        })
+    );
+    assert_ne!(review_after["result"]["revision"], revision);
+    let rules_after = client.rpc("permission.rules", json!({})).await;
+    assert_ok(&rules_after);
+    assert_eq!(
+        rules_after["result"]["revision"], initial_rules["result"]["revision"],
+        "approval-review.json updates must stay decoupled from permission.json"
+    );
+
+    let caps = dim_agent_types::CatalogCapabilities::with_limits(32000, 2048);
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000010",
+                    "displayName": "Jev Decision",
+                    "connection": {
+                        "driverKind": "jev",
+                        "baseUrl": "https://jev.example/v1",
+                        "auth": {"type": "bearer"},
+                        "credential": {"action": "set", "value": "jev-key"}
+                    },
+                    "models": [{
+                        "modelId": "jev-fast",
+                        "displayName": "Jev Fast",
+                        "status": "active",
+                        "capabilities": caps
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000011",
+                    "displayName": "OpenAI Chat",
+                    "connection": {
+                        "driverKind": "openai-responses",
+                        "baseUrl": "https://openai.example/v1",
+                        "auth": {"type": "bearer"},
+                        "credential": {"action": "set", "value": "oa-key"}
+                    },
+                    "models": [{
+                        "modelId": "gpt-mini",
+                        "displayName": "GPT Mini",
+                        "status": "active",
+                        "capabilities": caps
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+
+    let chat_page = client
+        .rpc("provider.models.query", json!({"selectableOnly": true}))
+        .await;
+    assert_ok(&chat_page);
+    let chat_ids: Vec<&str> = chat_page["result"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["model"]["id"].as_str())
+        .collect();
+    assert!(chat_ids.contains(&"gpt-mini"), "{chat_ids:?}");
+    assert!(
+        !chat_ids.contains(&"jev-fast"),
+        "decision-only jev model must not appear in chat selectableOnly picker: {chat_ids:?}"
+    );
+
+    let decision_page = client
+        .rpc("provider.models.query", json!({"decisionOnly": true}))
+        .await;
+    assert_ok(&decision_page);
+    let decision_ids: Vec<&str> = decision_page["result"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["model"]["id"].as_str())
+        .collect();
+    assert!(
+        decision_ids.contains(&"jev-fast"),
+        "jev decision model must appear in decisionOnly query: {decision_ids:?}"
+    );
+    assert!(
+        decision_ids.contains(&"gpt-mini"),
+        "openai decision-capable model must appear in decisionOnly query: {decision_ids:?}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}

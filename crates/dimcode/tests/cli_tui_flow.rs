@@ -6064,7 +6064,7 @@ fn tui_permissions_keep_pending_file_and_member_questions_and_save_command_rules
     terminal.until("test / model");
     terminal.write(b"/approvals\r");
     terminal.until("Full access");
-    terminal.write(b"\x1b[B\r");
+    terminal.write(b"\x1b[B\x1b[B\r");
     terminal.until("⏵⏵ Full access");
     terminal.until_anywhere("Allow always");
     terminal.write(b"a");
@@ -6184,11 +6184,11 @@ fn tui_approval_alias_selects_presets_and_remembers_them() {
     terminal.until("test / model");
     terminal.write(b"/approval\r");
     terminal.until("Full access");
-    terminal.write(b"\x1b[B\r");
+    terminal.write(b"\x1b[B\x1b[B\r");
     terminal.until("⏵⏵ Full access");
     terminal.write(b"/approval\r");
     terminal.until("Full access");
-    terminal.write(b"\x1b[A\r");
+    terminal.write(b"\x1b[A\x1b[A\r");
     terminal.until("⏵⏵ Workspace write");
     home.kill(&terminal);
     terminal.wait();
@@ -6225,7 +6225,12 @@ fn tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes() {
             wait_controls.recv_timeout(PATIENCE).unwrap();
             wire.quiet(Duration::from_millis(200));
             checked.send(()).unwrap();
-            for (version, preset) in [(1, "workspace-write"), (2, "full-access"), (3, "read-only")] {
+            for (version, preset) in [
+                (1, "workspace-write"),
+                (2, "auto-review"),
+                (3, "full-access"),
+                (4, "read-only"),
+            ] {
                 let read = wire.read("session.permission.get");
                 wire.reply(&read, json!({"version":version,"policy":policy}));
                 policy["preset"] = json!(preset);
@@ -6233,9 +6238,14 @@ fn tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes() {
                 assert_eq!(update["params"], json!({"sessionId":"session","branchId":"main","expectedVersion":version,"policy":policy}));
                 wire.reply(&update, json!({"version":version + 1}));
             }
-            for (version, preset) in [(4, "workspace-write"), (5, "full-access"), (6, "read-only")] {
+            for (version, preset) in [
+                (5, "workspace-write"),
+                (6, "auto-review"),
+                (7, "full-access"),
+                (8, "read-only"),
+            ] {
                 let read = wire.read("session.permission.get");
-                if version == 4 {
+                if version == 5 {
                     wait_burst.recv_timeout(PATIENCE).unwrap();
                 }
                 wire.reply(&read, json!({"version":version,"policy":policy}));
@@ -6245,15 +6255,15 @@ fn tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes() {
                 wire.reply(&update, json!({"version":version + 1}));
             }
             let read = wire.read("session.permission.get");
-            wire.reply(&read, json!({"version":7,"policy":policy}));
+            wire.reply(&read, json!({"version":9,"policy":policy}));
             let update = wire.read("session.permission.update");
             wire.send(json!({"jsonrpc":"2.0","id":update["id"],"error":{"code":-32000,"message":"permission update refused"}}));
             let read = wire.read("session.permission.get");
-            wire.reply(&read, json!({"version":7,"policy":policy}));
+            wire.reply(&read, json!({"version":9,"policy":policy}));
             policy["preset"] = json!("workspace-write");
             let update = wire.read("session.permission.update");
             assert_eq!(update["params"]["policy"], policy);
-            wire.reply(&update, json!({"version":8}));
+            wire.reply(&update, json!({"version":10}));
             let submit = wire.read("session.submit");
             assert_eq!(submit["params"]["text"], "keep this draft");
             wire.reply(&submit, json!({"event":{}}));
@@ -6285,6 +6295,7 @@ fn tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes() {
         terminal.write(b"keep this draft");
         for (preset, label, color) in [
             ("workspace-write", "Workspace write", "177;139;255"),
+            ("auto-review", "Auto review", "177;139;255"),
             ("full-access", "Full access", "255;204;0"),
             ("read-only", "Read only", "117;216;227"),
         ] {
@@ -6295,7 +6306,7 @@ fn tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes() {
                     .unwrap();
             assert_eq!(config["permission"], preset);
         }
-        terminal.write(b"\x1b[Z\x1b[Z\x1b[Zx");
+        terminal.write(b"\x1b[Z\x1b[Z\x1b[Z\x1b[Zx");
         terminal.until("keep this draftx");
         terminal.write(b"\x7f");
         let config: Value =

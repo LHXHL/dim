@@ -1,3 +1,4 @@
+use crate::model::session::MemberContext;
 use crate::model::view::{
     MemberConversationState, MemberTarget, RowKind, TaskKind, TaskOutcome, TaskOutputState,
     TaskTarget, TaskView, ViewSnapshot, WorkflowAction, WorkflowInventory, WorkflowView,
@@ -15,6 +16,7 @@ use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::fg;
 use crate::ui::transcript::block::{opens_group, project_row};
 use crate::ui::transcript::tool_group::Detail as ToolDetail;
+use crate::usage::format_tokens;
 use crate::wire::{ActivityState, ReportState, WorkflowState};
 use dim_agent_types::ROOT_BRANCH_ID;
 use std::cell::Cell;
@@ -51,6 +53,7 @@ enum DetailBody {
         snapshot: Box<ViewSnapshot>,
         state: MemberConversationState,
         model: Option<String>,
+        context: Option<MemberContext>,
     },
     Result,
     Workflow,
@@ -424,6 +427,7 @@ impl TasksPanel {
                 snapshot: Box::default(),
                 state: MemberConversationState::Loading,
                 model: None,
+                context: None,
             },
             TaskKind::Member(_) if task.finished.is_some() => DetailBody::Result,
             TaskKind::Member(MemberTarget::Starting) => {
@@ -467,10 +471,16 @@ impl TasksPanel {
         }
     }
 
-    pub fn member_target(&self) -> Option<&str> {
+    pub fn member_target(&self) -> Option<(&str, TaskTarget)> {
         let detail = self.detail.as_ref()?;
         match (&detail.task.kind, &detail.body) {
-            (TaskKind::Member(MemberTarget::Session(id)), DetailBody::Member { .. }) => Some(id),
+            (TaskKind::Member(MemberTarget::Session(id)), DetailBody::Member { .. }) => Some((
+                id,
+                TaskTarget {
+                    branch_id: detail.task.branch_id.clone(),
+                    task_id: detail.task.id.clone(),
+                },
+            )),
             _ => None,
         }
     }
@@ -530,6 +540,7 @@ impl TasksPanel {
         snapshot: Box<ViewSnapshot>,
         state: MemberConversationState,
         model: Option<String>,
+        context: Option<MemberContext>,
     ) {
         if let Some(Detail {
             task:
@@ -542,6 +553,7 @@ impl TasksPanel {
                     snapshot: current,
                     state: status,
                     model: observed,
+                    context: usage,
                 },
             ..
         }) = self.detail.as_deref_mut()
@@ -550,6 +562,7 @@ impl TasksPanel {
             *current = snapshot;
             *status = state;
             *observed = model;
+            *usage = context;
         }
     }
 
@@ -632,6 +645,7 @@ impl TasksPanel {
                 snapshot,
                 state,
                 model,
+                context,
             } => {
                 title = format!("{} - {}", title, t("read-only"));
                 let TaskKind::Member(MemberTarget::Session(id)) = &detail.task.kind else {
@@ -648,6 +662,9 @@ impl TasksPanel {
                     &truncate_cells(&format!("{}: {model}", t("Member model")), inner),
                     &p.muted,
                 ));
+                if let Some(context) = context {
+                    content.push(member_usage(*context, inner, p));
+                }
                 let status = match state {
                     MemberConversationState::Loading => t("Loading conversation...").to_owned(),
                     MemberConversationState::Live if snapshot.rows.is_empty() => {
@@ -835,6 +852,7 @@ impl TasksPanel {
                     snapshot,
                     state,
                     model,
+                    context,
                 },
             ..
         }) = self.detail.as_deref()
@@ -868,11 +886,14 @@ impl TasksPanel {
         } else {
             t("Esc back · ↑↓ PgUp PgDn scroll · Home/End jump")
         };
+        let mut rows = Vec::new();
+        if let Some(context) = context {
+            rows.push(member_usage(*context, content, p));
+        }
+        rows.push(fg(&truncate_cells(note, content), &p.muted));
+        rows.push(key_hints(&truncate_cells(keys, content), p));
         let bar = bordered(
-            &[
-                fg(&truncate_cells(note, content), &p.muted),
-                key_hints(&truncate_cells(keys, content), p),
-            ],
+            &rows,
             width,
             None,
             &p.border,
@@ -886,6 +907,31 @@ impl TasksPanel {
         title.push_str(&format!(" · {}", t("read-only")));
         (title, bar)
     }
+}
+
+fn member_usage(context: MemberContext, width: usize, p: &Palette) -> String {
+    let mut color = &p.muted;
+    let label = match context {
+        MemberContext::Reading(reading) => {
+            let mut label = format!(
+                "{} {} / {} ({}%)",
+                t("Context"),
+                format_tokens(reading.input as f64),
+                format_tokens(reading.window as f64),
+                u128::from(reading.input) * 100 / u128::from(reading.window)
+            );
+            if reading.near_threshold() {
+                color = &p.warning;
+                label.push_str(" · ");
+                label.push_str(t("near the compaction threshold"));
+            }
+            label
+        }
+        MemberContext::Unanswered => t("Context unavailable until the model answers").into(),
+        MemberContext::Waiting => t("Context available after the next model request").into(),
+        MemberContext::Unavailable => t("Context usage unavailable").into(),
+    };
+    fg(&truncate_cells(&label, width), color)
 }
 
 fn workflow_state(state: WorkflowState) -> &'static str {

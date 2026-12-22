@@ -4543,13 +4543,16 @@ async fn read_clamps_a_limit_above_the_maximum() {
 }
 
 #[tokio::test]
-async fn exec_declares_the_title_as_a_few_capitalized_words() {
+async fn exec_describes_background_execution_and_command_titles() {
     let platform = dim_agent_capabilities::host_platform::testing::platform_with(
         dim_agent_capabilities::host_platform::HostFacts::default(),
     );
     let definition = dim_agent_capabilities::workspace_tools::exec::definition_for(
         &platform.info().await.unwrap(),
     );
+    assert!(definition.description.contains(
+        "exec refuses POSIX shell background markers such as `&`. Set runInBackground: true"
+    ));
     let schema = serde_json::to_value(&definition.input_schema).unwrap();
     assert_eq!(
         schema["properties"]["title"]["description"],

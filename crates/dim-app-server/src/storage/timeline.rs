@@ -1451,7 +1451,7 @@ impl SessionStore {
         mode: GrantMode,
     ) -> Result<()> {
         let id = session_id.to_owned();
-        let path = path.to_string_lossy().into_owned();
+        let path = utf8_path(&path)?;
         let kind = match kind {
             GrantKind::File => "file",
             GrantKind::Dir => "dir",
@@ -1482,7 +1482,7 @@ impl SessionStore {
     }
     pub async fn remove_grant(&self, session_id: &str, path: PathBuf) -> Result<()> {
         let id = session_id.to_owned();
-        let path = path.to_string_lossy().into_owned();
+        let path = utf8_path(&path)?;
         match &self.backend {
             SessionBackend::Postgres(t) => t.db.remove_grant(&id, &path).await?,
             SessionBackend::Sqlite(t) => {

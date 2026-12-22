@@ -2412,17 +2412,15 @@ impl DynPlugin for PluginManagerPlugin {
             let background = manager.clone();
             if self.plugin_tools {
                 let parts = ctx.require_at(&self.parts)?;
-                let operations = PluginOperations::new(manager.clone());
+                let operations = Arc::new(PluginOperations::new(manager.clone()));
                 let withdrawn = operations.clone();
                 ctx.effect(move || async move {
                     withdrawn.withdraw();
                     Ok(())
                 })?;
+                ctx.provide_as::<PluginOperations>(operations)?;
                 parts.register(ctx, PartScope::Session, "PluginTools", move |mount| {
-                    Ok(Some(Box::new(tools::PluginTools::new(
-                        mount.names,
-                        operations.clone(),
-                    )?)))
+                    Ok(Some(Box::new(tools::PluginTools::new(mount.names)?)))
                 })?;
             }
             if !self.state.reacquire_started.swap(true, Ordering::AcqRel) {

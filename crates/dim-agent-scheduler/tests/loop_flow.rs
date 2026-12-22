@@ -1681,6 +1681,30 @@ async fn loop_state_changes_emit_scheduler_session_notices() {
         })
     );
 
+    client
+        .rpc("plugin.disable", json!({"name": "Scheduler"}))
+        .await
+        .unwrap();
+    client
+        .rpc("plugin.enable", json!({"name": "Scheduler"}))
+        .await
+        .unwrap();
+    let listed: Value = client
+        .rpc(
+            "session.loop.list",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        listed["loops"].as_array().is_some_and(|loops| {
+            loops.iter().any(|entry| {
+                entry["loopId"] == json!(expiring_id) && entry["state"] == json!("expired")
+            })
+        }),
+        "{listed}"
+    );
+
     drop(client);
     server.shutdown();
     server.join().await.unwrap();

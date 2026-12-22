@@ -811,6 +811,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "Kompresi konteks dilewati",
         "Context compaction failed" => "Kompresi konteks gagal",
         "Context compaction cancelled" => "Kompresi konteks dibatalkan",
+        "Context" => "Konteks",
+        "Context unavailable until the model answers" => {
+            "Konteks belum tersedia hingga model menjawab"
+        }
+        "Context available after the next model request" => {
+            "Konteks tersedia setelah permintaan berikutnya ke model"
+        }
+        "Context usage unavailable" => "Penggunaan konteks tidak tersedia",
         "near the compaction threshold" => "mendekati ambang kompresi",
         "This daemon does not support context compaction" => {
             "Daemon ini tidak mendukung kompresi konteks"
@@ -1142,6 +1150,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "Tanpa sandbox",
         "Read only" => "Hanya baca",
         "Workspace write" => "Tulis ruang kerja",
+        "Auto review" => "Tinjauan otomatis",
+        "Auto-review model" => "Model tinjauan otomatis",
+        "Choose the model used for Auto review." => {
+            "Pilih model yang digunakan untuk tinjauan otomatis."
+        }
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "Permintaan aman ditinjau otomatis; tindakan berisiko diteruskan kepada Anda beserta ringkasan."
+        }
+        "Loading auto-review settings…" => "Memuat pengaturan tinjauan otomatis…",
+        "Follow session model" => "Ikuti model sesi",
+        "Fast approval" => "Persetujuan cepat",
+        "Optional decision model for faster approval checks." => {
+            "Model keputusan opsional untuk pemeriksaan persetujuan lebih cepat."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "Kembali ke persetujuan manual jika terjadi kesalahan atau waktu habis."
+        }
+        "auto-approved" => "disetujui otomatis",
+        "auto-denied" => "ditolak otomatis",
         "Agent" => "Agen",
         "agent" => "agen",
         "command" => "perintah",

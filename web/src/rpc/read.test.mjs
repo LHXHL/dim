@@ -15,7 +15,7 @@ registerHooks({
   },
 })
 
-const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog, readSummaries, readTool } = await import("./read.ts")
+const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog, readSessionUsageTotals, readSummaries, readTool } = await import("./read.ts")
 const { readBranchEntry } = await import("./read.ts")
 
 test("model preview reads the model creation would adopt, and an empty pair is no usable model", () => {
@@ -69,7 +69,9 @@ function event(type, name, data, sequence = 1) {
 test("branch facts are decoded with their line and cut", () => {
   const summary = event("display", "compaction", { strategy: "summary" }, 2)
   const display = readDisplayHistory({ items: [summary], through: 2, nextAfter: 2, nextBefore: 2, done: true })
-  assert.deepEqual(display.events[0], { id: "e2", sequence: 2, createAt: 1002, content: { kind: "other" } })
+  assert.deepEqual(display.events[0], { id: "e2", sequence: 2, createAt: 1002, content: { kind: "context-compacted" } })
+  assert.deepEqual(page(event("context", "compaction", { status: "completed" })).events[0].content, display.events[0].content)
+  assert.deepEqual(page(event("context", "compaction", { status: "skipped" })).events[0].content, { kind: "other" })
   assert.deepEqual(readNotification("session.display", { sessionId: "s", branchId: "main", item: summary }), {
     method: "session.display", sessionId: "s", branchId: "main", event: display.events[0],
   })
@@ -570,4 +572,42 @@ test("approval.request preserves target env and session.notice decodes SessionEn
       version: 3,
     },
   })
+})
+
+test("auto-review protocol readers decode preset, extension events, and usage totals", () => {
+  assert.deepEqual(readPermissionState({
+    version: 3,
+    policy: { preset: "auto-review", allowedTools: [], disallowedTools: [] },
+  }), {
+    version: 3,
+    policy: { preset: "auto-review", allowedTools: [], disallowedTools: [] },
+  })
+
+  assert.deepEqual(readNotification("approval.request", {
+    sessionId: "s1",
+    branchId: "main",
+    requestId: "r2",
+    source: { kind: "tool", call_id: "c2" },
+    call: { name: "exec", input: { command: "cargo test" } },
+    reason: "[medium risk] Runs workspace tests",
+  }), {
+    method: "approval.request",
+    request: {
+      sessionId: "s1",
+      branchId: "main",
+      requestId: "r2",
+      callId: "c2",
+      call: { name: "exec", input: { command: "cargo test" } },
+      reason: "[medium risk] Runs workspace tests",
+    },
+  })
+
+  const totals = readSessionUsageTotals({
+    total: { calls: 3, promptTokens: 200, completionTokens: 50, totalTokens: 250 },
+    conversation: { calls: 1, promptTokens: 100, completionTokens: 25, totalTokens: 125 },
+    compaction: { calls: 1, promptTokens: 60, completionTokens: 15, totalTokens: 75 },
+    approvalReview: { calls: 1, promptTokens: 40, completionTokens: 10, totalTokens: 50 },
+  })
+  assert.equal(totals.total.totalTokens, 250)
+  assert.equal(totals.approvalReview.totalTokens, 50)
 })

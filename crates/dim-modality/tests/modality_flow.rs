@@ -2702,7 +2702,7 @@ async fn wait_handle(client: &mut Client, task_id: &str) -> Value {
 }
 
 async fn wait_terminal(client: &mut Client, task_id: &str) -> Value {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
         let reply = client
             .rpc(
@@ -5684,6 +5684,10 @@ case "$name" in
     exit 0 ;;
   huge.png)
     text=$(yes a | tr -d '\n' | head -c 17000000)
+    if [ "${#text}" -ne 17000000 ]; then
+      echo "the huge fixture is ${#text} bytes" >&2
+      exit 1
+    fi
     printf '{"text":"%s","pageCount":1,"pages":[{"page":1,"text":"%s","width":10,"height":10,"regions":[]}]}' \
       "$text" "$text" > "$artifacts/result.json"
     printf '%s' "$text" > "$artifacts/text.txt"

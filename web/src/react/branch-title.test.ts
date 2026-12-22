@@ -25,6 +25,9 @@ vi.hoisted(() => {
       value: { escape: (value: string) => value },
     })
   }
+  if (!Range.prototype.getClientRects) Object.assign(Range.prototype, {
+    getClientRects: () => [], getBoundingClientRect: () => new DOMRect(),
+  })
   if (typeof globalThis.ResizeObserver === "undefined") {
     globalThis.ResizeObserver = class ResizeObserver {
       constructor(private readonly callback: ResizeObserverCallback) {}
@@ -56,9 +59,11 @@ vi.hoisted(() => {
 })
 
 import type { LineView } from "../lines"
+import { RpcError } from "../rpc/client"
 import { readHello } from "../rpc/read"
 import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import type { SessionView } from "../stores/chat"
+import { Composer } from "./composer"
 import { readDelegationInventory } from "./delegations"
 import { chat, connection, sessions } from "./stores"
 import { Timeline } from "./timeline"
@@ -176,6 +181,157 @@ describe("workspace UI", () => {
     })
   }
 
+  it("reloads Home Skills from the palette or submit button without creating a session", async () => {
+    connection.hello = makeHello(["skills.catalog", "skills.refresh"])
+    window.history.replaceState(null, "", "/chat/new?cwd=/repo")
+    const create = vi.spyOn(sessions, "create")
+    const submit = vi.spyOn(chat, "submit")
+    const initial = deferred()
+    const refreshed: unknown[] = []
+    vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+      if (method === "skills.refresh") {
+        refreshed.push(params.cwd)
+        return read({})
+      }
+      if (method === "skills.catalog") {
+        const name = `review-${refreshed.length}`
+        if (name === "review-0") await initial.promise
+        const skill = { name, description: "Review", enabled: true, id: name, allowedTools: [], filePath: "/repo/SKILL.md" }
+        return read({ version: 1, issues: [], entries: [skill, { ...skill, name: "off", enabled: false },
+          { ...skill, name: "hidden", userInvocable: false }, { ...skill, name: "shadowed", shadowedBy: name }] })
+      }
+      throw new Error(`Unexpected RPC: ${method}`)
+    })
+    await render(createElement(WorkspaceApp))
+    const field = container.querySelector<HTMLTextAreaElement>(".rw-home-composer textarea")!
+    const type = (text: string) => act(async () => { field.focus(); setInputValue(field, text) })
+    const press = (key: string) => act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })) })
+    const send = () => act(async () => { field.form!.querySelector<HTMLButtonElement>('button[type="submit"]')!.click() })
+    const choices = () => [...container.querySelectorAll(".rw-command-palette code")].map(item => item.textContent)
+    await type("/rel")
+    expect(choices()[0]).toBe("/reload-skills")
+    await act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true })) })
+    expect(refreshed).toEqual([])
+    await press("Tab")
+    expect(field.value).toBe("/reload-skills")
+    await press("Enter")
+    expect(field.value).toBe("")
+    await act(async () => { initial.resolve() })
+    await type("/skill:")
+    expect(choices()).toEqual(["/skill:review-1"])
+    await type("/RELOAD-SKILLS")
+    await send()
+    await type("/skill:")
+    expect(choices()).toEqual(["/skill:review-2"])
+    await act(async () => { connection.hello = makeHello(["skills.catalog"]) })
+    await type("/reload-skills")
+    expect(choices()).toEqual([])
+    await send()
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("This command is unavailable here.")
+    expect(refreshed).toEqual(["/repo", "/repo"])
+    expect(create).not.toHaveBeenCalled()
+    expect(submit).not.toHaveBeenCalled()
+    expect(location.pathname).toBe("/chat/new")
+  })
+
+  it("refreshes the current workspace and offers only invocable Skills on the selected branch", async () => {
+    connection.hello = makeHello(["session.skills", "skills.refresh", "schedule.list"])
+    sessions.byId.set("s-1", { sessionId: "s-1", cwd: "/repo", createdAt: 1, updatedAt: 1, running: false, sequence: 0,
+      title: "Session", titleSource: "manual", titleRevision: 1, model: { providerId: "p", modelId: "m" } })
+    const line = { status: "ready" as const, rows: [], model: undefined, running: false, stopping: false, retry: undefined,
+      queued: [], error: "", lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: undefined }
+    const session: SessionView = { ...line, sessionId: "s-1", defaultBranchId: ROOT_BRANCH_ID, sessionRunning: false,
+      approvals: [], questions: [], methods: [], delegationRevision: 0, permission: undefined, permissionVersion: undefined,
+      toolMode: undefined, environments: undefined, goal: undefined, lines: [], branches: { child: line } }
+    const scheduled = vi.fn()
+    const submit = vi.spyOn(chat, "submit")
+    const calls: unknown[] = []
+    let name = "old"
+    vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+      calls.push([method, params])
+      if (method === "skills.refresh") { name = "new"; return read({}) }
+      if (method === "session.skills") return read({ skills: [{ name, description: "Review" }, { name: "hidden", description: "", userInvocable: false }] })
+      throw new Error(`Unexpected RPC: ${method}`)
+    })
+    await render(createElement(Composer, { session, connected: true, branchId: "child", actions: { newSession: vi.fn(), scheduled, settings: vi.fn() } }))
+    const field = container.querySelector<HTMLElement>('[contenteditable="true"]')!
+    const type = (text: string) => act(async () => { field.focus(); field.querySelector("p")!.textContent = text })
+    const enter = () => act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true, cancelable: true })) })
+    await type("/rel")
+    expect(container.querySelector(".rw-command-palette code")?.textContent).toBe("/reload-skills")
+    await enter()
+    await type("/skill:")
+    expect([...container.querySelectorAll(".rw-command-palette code")].map(item => item.textContent)).toEqual(["/skill:new"])
+    expect(calls).toContainEqual(["skills.refresh", { cwd: "/repo" }])
+    expect(calls.at(-1)).toEqual(["session.skills", { sessionId: "s-1", branchId: "child" }])
+    await type("/schedule ")
+    await enter()
+    expect(scheduled).toHaveBeenCalledOnce()
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  it("completes /effort with a trailing space and lets Escape disarm Home slash commands", async () => {
+    connection.hello = makeHello(["provider.models.query", "session.model.update"])
+    window.history.replaceState(null, "", "/chat/new?cwd=/repo")
+    const create = vi.spyOn(sessions, "create").mockResolvedValue("s-created")
+    const submit = vi.spyOn(chat, "submit").mockResolvedValue("in-1")
+    const calls: Array<[string, Record<string, unknown>]> = []
+    vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+      calls.push([method, params])
+      if (method === "provider.models.query") {
+        const reply = {
+          models: [{
+            providerId: "p", providerName: "P", disabled: false,
+            model: { id: "m", name: "M", capabilities: { reasoning: true }, metadata: { reasoning: { supported: true, effortOptions: ["low", "high"] } } },
+          }],
+          next: null,
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.model.preview") return { model: { providerId: "p", modelId: "m" } }
+      if (method === "session.model.update") return read ? read({ model: { providerId: "p", modelId: "m", reasoningEffort: "low" } }) : {}
+      return {}
+    })
+    await render(createElement(WorkspaceApp))
+    const homeField = container.querySelector<HTMLTextAreaElement>(".rw-home-composer textarea")!
+    const homeType = (text: string) => act(async () => { homeField.focus(); setInputValue(homeField, text) })
+    const homePress = (key: string) => act(async () => { homeField.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })) })
+    await homeType("/settings")
+    expect(container.querySelector(".rw-command-palette code")?.textContent).toBe("/settings")
+    await homePress("Escape")
+    expect(homeField.value).toBe("/")
+    expect(container.querySelector(".rw-command-palette")).not.toBeNull()
+    await homePress("Escape")
+    expect(container.querySelector(".rw-command-palette")).toBeNull()
+    await homeType("/settings")
+    await homePress("Enter")
+    expect(location.pathname).not.toBe("/settings")
+    expect(create).toHaveBeenCalledOnce()
+    expect(submit).toHaveBeenCalledWith("s-created", ROOT_BRANCH_ID, "/settings", undefined, "queue", expect.any(String))
+
+    submit.mockClear()
+    const line = { status: "ready" as const, rows: [], model: { providerId: "p", modelId: "m" }, running: false, stopping: false, retry: undefined,
+      queued: [], error: "", lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: undefined }
+    const session: SessionView = { ...line, sessionId: "s-1", defaultBranchId: ROOT_BRANCH_ID, sessionRunning: false,
+      approvals: [], questions: [], methods: [], delegationRevision: 0, permission: undefined, permissionVersion: undefined,
+      toolMode: undefined, environments: undefined, goal: undefined, lines: [], branches: { [ROOT_BRANCH_ID]: line } }
+    await render(createElement(Composer, { session, connected: true, branchId: ROOT_BRANCH_ID, actions: { newSession: vi.fn(), scheduled: vi.fn(), settings: vi.fn() } }))
+    const field = container.querySelector<HTMLElement>('[contenteditable="true"]')!
+    const type = (text: string) => act(async () => { field.focus(); field.querySelector("p")!.textContent = text })
+    const press = (key: string) => act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key, keyCode: key === "Enter" ? 13 : key === "Tab" ? 9 : 0, bubbles: true, cancelable: true })) })
+    await type("/eff")
+    await waitForDom(container, () => container.querySelector(".rw-command-palette code")?.textContent === "/effort")
+    await press("Enter")
+    expect(field.textContent).toBe("/effort ")
+    await type("/eff")
+    await press("Tab")
+    expect(field.textContent).toBe("/effort ")
+    await type("/effort low")
+    await press("Enter")
+    expect(calls).toContainEqual(["session.model.update", { sessionId: "s-1", branchId: ROOT_BRANCH_ID, modelPreferences: { reasoningEffort: "low" } }])
+    expect(submit).not.toHaveBeenCalled()
+  })
+
   it("explains a fixed file profile in the new composer and Agent settings only without catalog switching", async () => {
     const daemonProfile = { kind: "configured", modelConfigSha256: "a".repeat(64) }
     connection.hello = readHello({ ...makeHello([]), daemonProfile })
@@ -204,6 +360,62 @@ describe("workspace UI", () => {
     })
     expect(container.textContent).not.toContain("--model-config")
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("unavailable")
+  })
+
+  it("shows active context after the first turn and warns at 90% of the compaction threshold", async () => {
+    let input = 71_999
+    let reads = 0
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      const line = { branchId: params.branchId, through: 0 }
+      const replies: Record<string, unknown> = {
+        "session.attach": { model: { providerId: "p", modelId: "m" } },
+        "session.methods": { methods: ["session.input.pending", "session.question.pending", "session.turn.get", "session.context.usage"].map(name => ({ name })) },
+        "session.branches": { branches: [{ branchId: ROOT_BRANCH_ID, state: "open", head: 0 }], defaultBranchId: ROOT_BRANCH_ID },
+        "session.history": { events: [], through: 0, nextAfter: 0, done: true },
+        "session.input.pending": { ...line, inputs: [], next: null },
+        "session.question.pending": { ...line, batches: [], next: null },
+        "session.turn.get": { ...line, turn: null, output: null },
+        "session.context.usage": { estimatedInputTokens: input, contextWindow: 128_000, thresholdTokens: 80_000, outputTokens: 1024, baselineSource: "estimated" },
+        "ui.extensions.list": { revision: 1, extensions: [], errors: [] },
+        "schedule.list": { jobs: [] },
+      }
+      if (method === "session.context.usage") reads++
+      if (!(method in replies)) throw new Error(`Unexpected RPC: ${method}`)
+      return read ? read(replies[method]) : replies[method]
+    })
+    chat.open("s-1")
+    await waitForState(() => chat.views["s-1"]?.status !== "loading")
+    expect(chat.views["s-1"]?.status).toBe("ready")
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    const pane = (active: boolean) => createElement(SessionPane, {
+      id: "s-1", active, readOnly: false, sessionDirectoryError: "", connected: true,
+      openSession() {}, openMember() {}, openBranch() {}, newSession() {}, scheduled() {}, openSettings() {},
+    })
+    const meter = () => container.querySelector<HTMLElement>(".rw-composer-bar .rw-context-meter")
+    const publish = () => act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    await render(pane(true))
+    await publish()
+    expect(meter()).toBeNull()
+    expect(reads).toBe(0)
+    chat.receive({ method: "session.event", sessionId: "s-1", branchId: ROOT_BRANCH_ID,
+      event: { id: "end", sequence: 1, createAt: 1, content: { kind: "turn-end", outcome: "completed" } } })
+    await publish()
+    expect(meter()?.textContent).toContain("71.9K / 128K")
+    expect(meter()?.textContent).not.toContain("near the compaction threshold")
+    input = 71_999.5
+    chat.receive({ method: "session.display", sessionId: "s-1", branchId: ROOT_BRANCH_ID,
+      event: { id: "compact", sequence: 2, createAt: 2, content: { kind: "context-compacted" } } })
+    await publish()
+    expect(meter()?.textContent).toContain("72K / 128K · near the compaction threshold")
+    expect(meter()?.dataset.warning).toBe("true")
+    await render(pane(false))
+    await publish()
+    expect(meter()).toBeNull()
+    input = 800
+    await render(pane(true))
+    await publish()
+    expect(meter()?.textContent).toContain("800 / 128K")
+    expect(meter()?.dataset.warning).toBe("false")
   })
 
   it("wires the real new-line modal through BranchConversation to session.branch_create with verbatim prompt and optional title", async () => {
@@ -656,6 +868,52 @@ describe("workspace UI", () => {
     expect(filteredButtons.map((button) => button.textContent?.trim())).toEqual(["CI watch"])
   })
 
+  it("tracks only the visible running member line and ignores replies after switching or stopping", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+    const reply = { contextWindow: 1000, thresholdTokens: 0, estimatedInputTokens: 996, outputTokens: 0, baselineSource: "model" }
+    const pending = deferred<typeof reply>()
+    const usage = vi.spyOn(chat, "usage").mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new RpcError(-1, "unavailable", "context_usage_unavailable"))
+      .mockResolvedValueOnce({ ...reply, contextWindow: 0 }).mockResolvedValue(reply)
+    const line = {
+      sessionId: "s-1", defaultBranchId: ROOT_BRANCH_ID, running: true, stopping: false, sessionRunning: true,
+      status: "ready", error: "", model: undefined, permission: undefined, permissionVersion: undefined,
+      toolMode: undefined, environments: undefined, goal: undefined, retry: undefined, lastTurnEnd: undefined,
+      historyError: undefined, rows: [], queued: [], earlier: false, loadingEarlier: false, lines: [], branches: {},
+      approvals: [], questions: [], methods: ["session.context.usage"], delegationRevision: 0,
+    } satisfies SessionView
+    chat.views["s-1"] = { ...line, lines: [
+      { id: "other", parentId: ROOT_BRANCH_ID, purpose: "Another", rawPurpose: false, state: { kind: "working" }, cut: null, depth: 1 },
+    ], branches: { other: line } }
+    const pane = (branch: string, memberParentId?: string) => render(createElement(SessionPane, {
+      id: "s-1", branch, active: true, readOnly: true, connected: true, memberParentId, sessionDirectoryError: "",
+      openSession() {}, openMember() {}, openBranch() {}, newSession() {}, scheduled() {}, openSettings() {},
+    }))
+    const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    const meter = () => container.querySelector(".rw-member-usage")
+    await pane(ROOT_BRANCH_ID)
+    await advance(30_000)
+    expect(usage).not.toHaveBeenCalled()
+    await pane(ROOT_BRANCH_ID, "leader")
+    await advance(60_000)
+    expect(usage.mock.calls).toEqual([["s-1", ROOT_BRANCH_ID]])
+    await pane("other", "leader")
+    await advance(0)
+    await act(async () => { pending.resolve(reply) })
+    expect(usage).toHaveBeenLastCalledWith("s-1", "other")
+    expect(meter()?.textContent).toContain("waiting for the next model request")
+    await advance(30_000)
+    expect(meter()?.textContent).toBe("Context · unavailable")
+    await advance(30_000)
+    expect(meter()?.textContent).toContain("Context 996 / 1,000 (99%)")
+    expect(meter()?.getAttribute("data-warning")).toBe("false")
+    await act(async () => { chat.views["s-1"] = { ...chat.views["s-1"]!, branches: { other: { ...line, running: false } } } })
+    await advance(60_000)
+    expect(usage).toHaveBeenCalledTimes(4)
+    expect(meter()).toBeNull()
+  })
+
   it("shows line titles across timeline cross-line notices, overview, header, scheduled reminders, and real delegation panels", async () => {
     const rawExpected = "🎉".repeat(116)
     const lines: LineView[] = [
@@ -707,6 +965,11 @@ describe("workspace UI", () => {
     const scheduleLoaded = deferred()
     const collabDone = deferred()
     const execDone = deferred()
+    const assignment = {
+      eventId: "t-collab-purpose-1", startedAt: 2, request: { title: "Purpose subagent", prompt: "Inspect trace" },
+      delivery: { status: "ok", agent_id: "native", session_id: "member" },
+    }
+    let finished = false
     vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
       if (method === "session.attach") return read ? read({ model: { providerId: "p", modelId: "m" } }) : { model: { providerId: "p", modelId: "m" } }
       if (method === "session.methods") {
@@ -822,12 +1085,7 @@ describe("workspace UI", () => {
           const reply = {
             through: 1,
             next: "page-2",
-            requests: [{
-              eventId: "t-collab-purpose-1",
-              startedAt: 2,
-              request: { title: "Purpose subagent", prompt: "Inspect trace" },
-              delivery: { status: "ok", agent_id: "a:p1" },
-            }],
+            requests: finished ? [] : [assignment],
           }
           return read ? read(reply) : reply
         }
@@ -861,7 +1119,9 @@ describe("workspace UI", () => {
       }
       if (method === "session.collaboration.finished") {
         if (params.branchId === "b-unknown") collabDone.resolve()
-        return read ? read({ requests: [] }) : { requests: [] }
+        const reply = { requests: finished && params.branchId === "b-purpose"
+          ? [{ start: assignment, endedAt: 5, result: { status: "completed", text: "Inspection finished" } }] : [] }
+        return read ? read(reply) : reply
       }
       if (method === "session.exec.pending") {
         const tasks = params.branchId === "b-titled"
@@ -947,11 +1207,44 @@ describe("workspace UI", () => {
     expect(subagentTexts.some((text) => text.includes("Purpose subagent") && text.includes("Known purpose line"))).toBe(true)
     expect(subagentTexts.some((text) => text.includes("Purpose follow-up") && text.includes("Known purpose line"))).toBe(true)
     expect(subagentTexts.some((text) => text.includes("Unknown subagent") && text.includes("b-unknown"))).toBe(true)
+    const usage = vi.spyOn(chat, "usage").mockResolvedValue({
+      contextWindow: 100000, thresholdTokens: 80000, estimatedInputTokens: 71999.9, outputTokens: 0, baselineSource: "model",
+    })
+    sessions.summaries = [{
+      sessionId: "member", origin: "internal", parentSessionId: "s-1", running: true,
+      model: { providerId: "p", modelId: "m" }, sequence: 1, cwd: "/", createdAt: 0, updatedAt: 1,
+      title: null, titleRevision: 0, titleSource: null,
+      branches: { defaultBranchId: "member-line", branchCount: 2, openBranchCount: 2, hasBranches: true },
+    }]
     const taskRow = subagentRows.find((button) => button.textContent?.includes("Purpose subagent"))!
     await act(async () => {
       taskRow.click()
     })
     expect(document.body.querySelector(".rw-delegation-list .rw-muted")?.textContent).toContain("Known purpose line")
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(usage.mock.calls).toEqual([["member", "member-line"]])
+    const meter = () => document.body.querySelector(".rw-member-usage")
+    expect(meter()?.textContent).toContain("(72%) · near the compaction threshold")
+    expect(meter()?.getAttribute("data-warning")).toBe("true")
+    usage.mockRejectedValueOnce(new RpcError(-1, "not configured", "context_not_configured"))
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    expect(meter()?.textContent).toContain("the model has not answered yet")
+    await act(async () => { sessions.summaries = [{ ...sessions.summaries[0]!, closed: true }] })
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(meter()).toBeNull()
+    expect(usage).toHaveBeenCalledTimes(2)
+    await act(async () => { sessions.summaries = [{ ...sessions.summaries[0]!, closed: false }] })
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(usage).toHaveBeenCalledTimes(3)
+    finished = true
+    await act(async () => { chat.views["s-1"]!.delegationRevision++ })
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(document.body.textContent).toContain("Inspection finished")
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(meter()).toBeNull()
+    expect(usage).toHaveBeenCalledTimes(3)
+    finished = false
 
     const backgroundTrigger = [...container.querySelectorAll<HTMLButtonElement>(".rw-dock-chip")]
       .find((button) => button.textContent?.includes("Background Tasks"))!

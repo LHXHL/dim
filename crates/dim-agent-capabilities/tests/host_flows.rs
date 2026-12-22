@@ -4229,6 +4229,7 @@ fn model_with_vision(model_id: &str, vision: bool) -> ModelSelection {
                 audio: false,
                 reasoning: false,
                 provider_web_search: false,
+                decision: false,
                 context_window: 32_000,
                 max_output_tokens: 4096,
                 provider_state: None,

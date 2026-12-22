@@ -1904,6 +1904,7 @@ fn preset(preset: &PermissionPreset) -> &'static str {
     match preset {
         PermissionPreset::ReadOnly => "read-only",
         PermissionPreset::WorkspaceWrite => "workspace-write",
+        PermissionPreset::AutoReview => "auto-review",
         PermissionPreset::FullAccess => "full-access",
     }
 }

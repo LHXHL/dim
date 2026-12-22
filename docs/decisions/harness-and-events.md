@@ -55,3 +55,14 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
 - **Rejected alternatives:**
   - Leaving store format markers at `v65`/`v5` (lets older builds open stores containing denial reasons and fail mid-history on unknown-field decode errors).
   - Requiring exact current-format equality during backup restoration (blocks restoring intact pre-upgrade backups after updating).
+
+## 6. Auto-Review Permission Preset and Store Format Markers (`SQLite v68` / `PostgreSQL v8`)
+
+- **Status:** Accepted (`#2991` / PR `#3005`, confirmed by `@eric8810`).
+- **Question:** Persisted permission-change decoders reject unknown preset enum values on read. Introducing the `auto-review` permission preset produces permission records that older builds cannot replay. How should store format markers guard this change while keeping auto-review audit facts out of the core event schema?
+- **Decision:**
+  - **Core preset + opaque extension audit:** Permission changes admit the `auto-review` preset alongside existing bounded and full-access modes. Auto-review decision audit records and token usage persist through the existing opaque extension event envelope (Decision 001) rather than adding new core event variants or approval-request payload fields.
+  - **Store format markers (`SQLite v68`, `PostgreSQL v8`):** Advance the native SQLite store format marker from `v67` to `v68` and the PostgreSQL Session store format marker from `v7` to `v8` as pure marker upgrades with no table-layout changes beyond `v67`/`v7`. New builds upgrade supported older stores (including `v67`/`v7`) in place and preserve all existing history, grants, and new facts across reopen, while older builds reject `v68`/`v8` up front before reading history.
+  - **Backup recovery path:** Pre-upgrade native store backups (including `v67` archives) remain directly restorable without modifying the archive so the next open upgrades the restored store in place to `v68`; future or mismatched archive markers are rejected up front.
+- **Rejected alternatives:**
+  - Leaving store format markers at `v67`/`v7` (lets older builds open stores containing `auto-review` permission changes and fail mid-history during replay).
