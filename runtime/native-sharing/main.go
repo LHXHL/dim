@@ -54,7 +54,7 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] != "--home" {
-		plugins := []*rutis.Definition{rcp.Plugin(nil), rcpMonitorRow, rcpSessionRow, terminalSessionRow}
+		plugins := []*rutis.Definition{rcp.Plugin(nil), rcpMonitorRow, rcpSessionRow, terminalSessionRow, terminalDrainRow}
 		for _, id := range slices.Sorted(maps.Keys(sharingMethods)) {
 			for _, plugin := range sharingMethods[id].plugins {
 				if !slices.Contains(plugins, plugin) {
@@ -126,9 +126,19 @@ func run(ctx context.Context, args []string) error {
 		if len(rest) != 1 {
 			return errors.New("missing App Server endpoint")
 		}
-		ctx, stop := context.WithCancel(ctx)
+		parent := ctx
+		ctx, stop := context.WithCancel(context.WithoutCancel(parent))
 		defer stop()
-		go func() { _, _ = io.Copy(io.Discard, os.Stdin); stop() }()
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			draining.Store(true)
+			stop()
+		}()
+		go func() {
+			<-parent.Done()
+			draining.Store(true)
+			stop()
+		}()
 		return sharing(ctx, dir, rest[0])
 	case "known", "discover":
 		picker := false

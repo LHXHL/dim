@@ -395,9 +395,12 @@ test('a remembered shared link carries independent native streams, large frames 
     handshake.resume();
   });
   const beforeReset = await readFile(knownFile, 'utf8');
+  const resetStarted = Date.now();
   await share('reset');
+  const resetElapsed = Date.now() - resetStarted;
   await resetHandoff('revoked');
   await Promise.all([pendingClose, interrupted]);
+  assert.ok(resetElapsed < 1000, `revoking active streams waited ${resetElapsed}ms`);
   hold.stdin.end();
   const stale = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.notEqual(stale.code, 0);

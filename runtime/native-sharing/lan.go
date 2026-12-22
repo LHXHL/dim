@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -47,6 +48,9 @@ type linkRow struct {
 	Isolate map[string]string `json:"isolate"`
 	Inject  []string          `json:"inject,omitempty"`
 }
+
+var draining atomic.Bool
+
 type linkHost struct {
 	readiness atomic.Pointer[listenerReadiness]
 	endpoint  string
@@ -163,7 +167,7 @@ func (h *linkHost) waitFile(ctx context.Context, path string, value any) error {
 func mountLAN(ctx, startup context.Context, dir, name, provider string, link linkConfig, config any) (*linkHost, error) {
 	link.ControlService = "lanControl"
 	isolate := map[string]string{"rutis/sessions": "dim-terminal"}
-	rows := []linkRow{{ID: "terminal", Name: provider, Config: config, Isolate: isolate}, {ID: "lan", Name: name, Config: link, Isolate: isolate}}
+	rows := []linkRow{{ID: "terminal", Name: provider, Config: config, Isolate: isolate}, {ID: "lan", Name: name, Config: link, Isolate: isolate}, {ID: "drain", Name: "go:dim-terminal-drain", Config: terminalDrainConfig{}}}
 	if link.CredentialService != "" {
 		isolate[link.CredentialService] = "dim-terminal"
 		rows[1].Inject = []string{"rutis/sessions", link.CredentialService}
@@ -206,7 +210,12 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 		stop()
 		return nil, err
 	}
-	cmd.Cancel = input.Close
+	cmd.Cancel = func() error {
+		if draining.Load() {
+			_, _ = io.WriteString(input, "drain\n")
+		}
+		return input.Close()
+	}
 	cmd.WaitDelay = 3 * time.Second
 	if err = cmd.Start(); err != nil {
 		stop()
