@@ -1502,3 +1502,75 @@ async fn a_stop_of_a_recovered_paused_run_announces_itself() {
     assert_eq!(states, ["stopping", "stopped"]);
     server.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_exposes_derived_phases_metrics_and_paginates_recent_runs() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _session = create_session(&mut client, home.path()).await;
+    let script_source = r#"export const meta = {"schema":"dim.workflow/script/v1","name":"phased-review","description":"Phased","phases":[{"title":"Prepare"},{"title":"Unused"},{"title":"Review"}]};
+const a = await workflow.stage({ prompt: "prepare", phase: "Prepare", label: "prepare:1" });
+const b = await workflow.stage({ prompt: "review", phase: "Review", label: "review:1" });
+return { a, b };"#;
+    let first: Value = client
+        .typed(
+            "workflow.submit",
+            json!({"script": script_source, "cwd": home.path()}),
+        )
+        .await
+        .unwrap();
+    let first_id = first["run_id"].as_str().unwrap().to_string();
+    let status = wait_for(&mut client, &first_id, |status| {
+        status["run"]["state"] == json!("completed")
+    })
+    .await;
+
+    let phases = status["phases"].as_array().unwrap();
+    assert_eq!(phases.len(), 2, "{status}");
+    assert_eq!(phases[0]["title"], json!("Prepare"));
+    assert_eq!(phases[0]["state"], json!("completed"));
+    assert_eq!(phases[0]["total"], json!(1));
+    assert_eq!(phases[0]["completed"], json!(1));
+    assert_eq!(phases[1]["title"], json!("Review"));
+    assert_eq!(phases[1]["state"], json!("completed"));
+
+    assert_eq!(status["metrics"]["phase_count"], json!(2));
+    assert_eq!(status["metrics"]["stage_count"], json!(2));
+    assert_eq!(status["metrics"]["completed_stage_count"], json!(2));
+    assert_eq!(status["metrics"]["failed_stage_count"], json!(0));
+    assert_eq!(status["metrics"]["running_stage_count"], json!(0));
+    assert_eq!(status["metrics"]["max_concurrent_stages"], json!(8));
+    assert!(status["metrics"]["duration_ms"].as_u64().is_some());
+
+    let items = status["activities"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["output_bytes"], json!(4));
+    assert_eq!(items[1]["output_bytes"], json!(4));
+
+    let second_id = submit(&mut client, home.path(), "return { ok: true };").await;
+    wait_for(&mut client, &second_id, |status| {
+        status["run"]["state"] == json!("completed")
+    })
+    .await;
+
+    let page1: Value = client
+        .typed("workflow.status", json!({"limit": 1}))
+        .await
+        .unwrap();
+    assert_eq!(page1["total"], json!(2));
+    assert_eq!(page1["truncated"], json!(true));
+    assert_eq!(page1["runs"].as_array().unwrap().len(), 1);
+    let cursor = page1["next_cursor"].as_str().unwrap().to_string();
+
+    let page2: Value = client
+        .typed("workflow.status", json!({"limit": 1, "cursor": cursor}))
+        .await
+        .unwrap();
+    assert_eq!(page2["total"], json!(2));
+    assert_eq!(page2["truncated"], json!(false));
+    assert!(page2["next_cursor"].is_null());
+    assert_eq!(page2["runs"].as_array().unwrap().len(), 1);
+    assert_ne!(page1["runs"][0]["run_id"], page2["runs"][0]["run_id"]);
+    server.shutdown();
+}

@@ -118,7 +118,7 @@ fn declaration() -> ToolDefinition {
                 "args": {"description": "submit: JSON arguments exposed to the script as args"},
                 "run_id": {"type": "string", "description": "status/control: the run to read or control; status may omit it for recent runs"},
                 "control": {"type": "string", "enum": ["pause", "resume", "stop"], "description": "control: pause, resume or stop"},
-                "cursor": {"type": "string", "description": "status: activity page cursor"},
+                "cursor": {"type": "string", "description": "status: page cursor for activities or recent runs"},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "status: activities per page, 1 to 50"}
             }
         }),
