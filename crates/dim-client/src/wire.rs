@@ -646,6 +646,193 @@ pub struct MethodDeclaration {
     pub mutating: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventHubOrigin {
+    Tool,
+    Client,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubTypeDeclaration {
+    pub r#type: String,
+    pub description: String,
+    pub mode: dim_agent_types::InputMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubDeclareRequest {
+    pub source: String,
+    pub guide: String,
+    pub types: Vec<EventHubTypeDeclaration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubPublishTarget {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<dim_agent_types::InputMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubPublishRequest {
+    pub source: String,
+    pub r#type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub attributes: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<EventHubPublishTarget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubTypeReport {
+    pub r#type: String,
+    pub description: String,
+    pub mode: dim_agent_types::InputMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubSourceReport {
+    pub source: String,
+    pub guide: String,
+    pub types: Vec<EventHubTypeReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubSourcesReply {
+    pub sources: Vec<EventHubSourceReport>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubSubscriptionsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubTarget {
+    pub session_id: String,
+    pub branch_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct EventHubLastFailure {
+    pub code: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubSubscription {
+    pub id: String,
+    pub types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "match")]
+    pub matches: Option<std::collections::BTreeMap<String, String>>,
+    pub target: EventHubTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<dim_agent_types::InputMode>,
+    pub origin: EventHubOrigin,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<EventHubLastFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubSubscriptionsReply {
+    pub subscriptions: Vec<EventHubSubscription>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubSubscribeTarget {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubSubscribeRequest {
+    pub types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "match")]
+    pub matches: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    pub target: EventHubSubscribeTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<dim_agent_types::InputMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubSubscribeReply {
+    pub subscription_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubUnsubscribeRequest {
+    pub session_id: String,
+    pub subscription_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum EventHubDelivery {
+    #[serde(rename_all = "camelCase")]
+    Delivered {
+        session_id: String,
+        branch_id: String,
+        subscription_ids: Vec<String>,
+        input_id: String,
+        sequence: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        truncated: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeated: Option<bool>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Gone {
+        session_id: String,
+        branch_id: String,
+        subscription_ids: Vec<String>,
+        code: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    Failed {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch_id: Option<String>,
+        subscription_ids: Vec<String>,
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubReceipt {
+    pub event_id: String,
+    pub deliveries: Vec<EventHubDelivery>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,5 +1084,34 @@ mod tests {
         .unwrap();
         assert_eq!(notice.branch_id, "b1");
         assert_eq!(notice.title, "Focused review");
+    }
+
+    #[test]
+    fn eventhub_wire_types_round_trip() {
+        let sub_req = serde_json::json!({
+            "types": ["im.*"],
+            "match": {"channel": "general"},
+            "target": {"sessionId": "s1", "branchId": "main"},
+            "mode": "queue",
+        });
+        let parsed: EventHubSubscribeRequest = serde_json::from_value(sub_req.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), sub_req);
+
+        let receipt: EventHubReceipt = serde_json::from_value(serde_json::json!({
+            "eventId": "evt-1",
+            "deliveries": [
+                {
+                    "status": "delivered",
+                    "sessionId": "s1",
+                    "branchId": "main",
+                    "subscriptionIds": ["sub-1"],
+                    "inputId": "in-1",
+                    "sequence": 3
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(receipt.event_id, "evt-1");
+        assert_eq!(receipt.deliveries.len(), 1);
     }
 }

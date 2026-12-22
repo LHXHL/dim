@@ -16,9 +16,15 @@ pub struct DeclaredType {
     pub mode: InputMode,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Owner {
+    Plugin(rutis::host::InstanceId),
+    Connection(String),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Declaration {
-    pub(crate) owner: rutis::host::InstanceId,
+    pub(crate) owner: Owner,
     pub(crate) guide: String,
     pub(crate) types: BTreeMap<String, DeclaredType>,
     token: u64,
@@ -31,12 +37,7 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
-    pub(crate) fn declare(
-        self: &Arc<Self>,
-        ctx: &Ctx,
-        request: &DeclareRequest,
-    ) -> Result<(), EventHubError> {
-        let owner = ctx.instance();
+    fn insert(&self, owner: Owner, request: &DeclareRequest) -> Result<Option<u64>, EventHubError> {
         let types = request
             .types
             .iter()
@@ -50,40 +51,46 @@ impl Catalog {
                 )
             })
             .collect();
-        let token;
-        {
-            let mut state = self.state.lock().expect("the catalog");
-            let existing = state.get(&request.source).cloned();
-            if let Some(existing) = existing {
-                if existing.owner != owner {
-                    return Err(EventHubError::duplicate_source(format!(
-                        "another row holds source {}",
-                        request.source
-                    )));
-                }
-                token = existing.token;
-                state.insert(
-                    request.source.clone(),
-                    Declaration {
-                        owner,
-                        guide: request.guide.clone(),
-                        types,
-                        token,
-                    },
-                );
-                return Ok(());
+        let mut state = self.state.lock().expect("the catalog");
+        if let Some(existing) = state.get(&request.source).cloned() {
+            if existing.owner != owner {
+                return Err(EventHubError::duplicate_source(format!(
+                    "another owner holds source {}",
+                    request.source
+                )));
             }
-            token = self.next.fetch_add(1, Ordering::Relaxed);
             state.insert(
                 request.source.clone(),
                 Declaration {
                     owner,
                     guide: request.guide.clone(),
                     types,
-                    token,
+                    token: existing.token,
                 },
             );
+            return Ok(None);
         }
+        let token = self.next.fetch_add(1, Ordering::Relaxed);
+        state.insert(
+            request.source.clone(),
+            Declaration {
+                owner,
+                guide: request.guide.clone(),
+                types,
+                token,
+            },
+        );
+        Ok(Some(token))
+    }
+
+    pub(crate) fn declare(
+        self: &Arc<Self>,
+        ctx: &Ctx,
+        request: &DeclareRequest,
+    ) -> Result<(), EventHubError> {
+        let Some(token) = self.insert(Owner::Plugin(ctx.instance()), request)? else {
+            return Ok(());
+        };
         let source = request.source.clone();
         let catalog = self.clone();
         let registered = ctx.effect(move || async move {
@@ -101,16 +108,20 @@ impl Catalog {
         }
     }
 
-    pub(crate) fn held_by(
+    pub(crate) fn declare_for_connection(
         &self,
-        source: &str,
-        owner: rutis::host::InstanceId,
-    ) -> Option<Declaration> {
+        connection_id: String,
+        request: &DeclareRequest,
+    ) -> Result<Option<u64>, EventHubError> {
+        self.insert(Owner::Connection(connection_id), request)
+    }
+
+    pub(crate) fn held_by(&self, source: &str, owner: &Owner) -> Option<Declaration> {
         self.state
             .lock()
             .expect("the catalog")
             .get(source)
-            .filter(|declaration| declaration.owner == owner)
+            .filter(|declaration| &declaration.owner == owner)
             .cloned()
     }
 
@@ -154,7 +165,7 @@ impl Catalog {
             .collect()
     }
 
-    fn withdraw(&self, source: &str, token: u64) {
+    pub(crate) fn withdraw(&self, source: &str, token: u64) {
         let mut state = self.state.lock().expect("the catalog");
         if state
             .get(source)

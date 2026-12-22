@@ -1,16 +1,19 @@
 use crate::{
+    catalog::Owner,
     error::EventHubError,
     model::{
-        DeclareRequest, ListSubscriptionsRequest, SourcesReply, SubscribeReply, SubscribeRequest,
-        SubscriptionsReply, UnsubscribeRequest, validate_declaration,
+        DeclareRequest, ListSubscriptionsRequest, PublishRequest, SourcesReply, SubscribeReply,
+        SubscribeRequest, SubscriptionsReply, UnsubscribeRequest, validate_declaration,
     },
+    publish::Receipt,
     state::InstanceState,
     store::{Store, Subscription},
 };
+use dim_agent_capabilities::methods::Caller;
 use dim_app_server::{SessionRequest, Sessions};
 use rutis::Ctx;
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(crate) struct Shared {
     pub(crate) ctx: Ctx,
@@ -19,6 +22,7 @@ pub(crate) struct Shared {
     pub(crate) state: Arc<InstanceState>,
     pub(crate) store: Arc<Store>,
     pub(crate) stop: CancellationToken,
+    pub(crate) tasks: TaskTracker,
 }
 
 impl Shared {
@@ -32,6 +36,55 @@ impl Shared {
         }
         validate_declaration(&request)?;
         self.state.catalog().declare(ctx, &request)
+    }
+
+    pub(crate) fn declare_for_connection(
+        &self,
+        caller: Caller,
+        request: DeclareRequest,
+    ) -> Result<(), EventHubError> {
+        if self.stop.is_cancelled() {
+            return Err(EventHubError::service_reloading("EventHub is closing"));
+        }
+        validate_declaration(&request)?;
+        if caller.is_closed() {
+            return Err(EventHubError::cancelled("the caller connection is closed"));
+        }
+        let Some(token) = self
+            .state
+            .catalog()
+            .declare_for_connection(caller.id().to_owned(), &request)?
+        else {
+            return Ok(());
+        };
+        if caller.is_closed() || self.stop.is_cancelled() {
+            self.state.catalog().withdraw(&request.source, token);
+            return Err(EventHubError::cancelled("the caller connection is closed"));
+        }
+        let catalog = self.state.catalog().clone();
+        let source = request.source;
+        let stop = self.stop.clone();
+        self.tasks.spawn(async move {
+            tokio::select! {
+                _ = caller.closed() => {}
+                _ = stop.cancelled() => {}
+            }
+            catalog.withdraw(&source, token);
+        });
+        Ok(())
+    }
+
+    pub(crate) async fn publish_for_connection(
+        self: &Arc<Self>,
+        caller: Caller,
+        request: PublishRequest,
+    ) -> Result<Receipt, EventHubError> {
+        crate::publish::publish_as(
+            self.clone(),
+            Owner::Connection(caller.id().to_owned()),
+            request,
+        )
+        .await
     }
 
     pub(crate) fn sources(&self) -> SourcesReply {
