@@ -729,6 +729,27 @@ impl ContextUsage {
             Err(ContextOpError::Read(error)) => Err(HostError::failed(error.to_string())),
         }
     }
+    pub(crate) fn exclude_calibration(&self, request_id: &str) {
+        let mut association = self.association.lock().unwrap();
+        if association
+            .prepared
+            .as_ref()
+            .is_some_and(|prepared| prepared.request_id == request_id)
+        {
+            association.prepared = None;
+        }
+        if association
+            .call
+            .as_ref()
+            .is_some_and(|call| call.request_id == request_id)
+        {
+            association.call = None;
+        }
+        association
+            .measurements
+            .retain(|_, call| call.request_id != request_id);
+    }
+
     fn associate(&self, event: &AgentEvent) {
         let mut association = self.association.lock().unwrap();
         match &event.kind {

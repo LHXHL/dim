@@ -16,6 +16,7 @@ const SPENT_FAILURE_CHAIN: &str = "the failure chain's retry budget is spent";
 pub trait RetryObserver {
     fn waiting(&mut self, _retry: Option<RetryWaiting<'_>>) {}
     fn retrying(&mut self) {}
+    fn reduced_history_pixels(&mut self) {}
 }
 
 pub struct RetryWaiting<'a> {
@@ -108,6 +109,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 let reduced = super::images::without_history_pixels(&request, cancel).await?;
                 if !Arc::ptr_eq(&reduced, &request) {
                     request = reduced;
+                    state.reduced_history_pixels();
                     state.retrying();
                     continue;
                 }

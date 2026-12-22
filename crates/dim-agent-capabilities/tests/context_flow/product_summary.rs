@@ -3155,3 +3155,252 @@ async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_
     );
     agent.close().await.unwrap();
 }
+
+struct TransientImageLimitProvider {
+    inner: Recorder,
+    reject_next_full_image: AtomicBool,
+}
+
+impl TransientImageLimitProvider {
+    fn count_wire_tokens(request: &ModelRequest) -> (f64, usize) {
+        let fixed_bytes = serde_json::to_vec(&request.system).unwrap().len()
+            + serde_json::to_vec(&request.tools).unwrap().len();
+        let mut text_bytes = fixed_bytes;
+        let mut wire_images = 0usize;
+        for message in &request.messages {
+            match &message.content {
+                MessageContent::Text(_) => {
+                    text_bytes += serde_json::to_vec(message).unwrap().len();
+                }
+                MessageContent::Parts(parts) => {
+                    for part in parts {
+                        match part {
+                            MessagePart::Image { .. } => wire_images += 1,
+                            MessagePart::ToolResult {
+                                content: ToolContent::Blocks(blocks),
+                                ..
+                            } => {
+                                for block in blocks {
+                                    match block {
+                                        ToolContentBlock::Image { .. } => wire_images += 1,
+                                        block => {
+                                            text_bytes += serde_json::to_vec(block).unwrap().len();
+                                        }
+                                    }
+                                }
+                            }
+                            part => text_bytes += serde_json::to_vec(part).unwrap().len(),
+                        }
+                    }
+                }
+            }
+        }
+        (
+            text_bytes as f64 / 4. + wire_images as f64 * 10_000.,
+            wire_images,
+        )
+    }
+
+    fn payload_too_large() -> HostError {
+        HostError::Failed {
+            kind: HostErrorKind::Http {
+                status: Some(413),
+                code: None,
+            },
+            message: "payload too large".into(),
+            budget: None,
+            model: Some(Box::new(ModelFailureFacts {
+                http_rejection: true,
+                kind: ModelFailureKind::InvalidRequest,
+                reason: Some("payload too large".into()),
+                status: Some(413),
+                provider_code: None,
+                request_id: None,
+                cause: Vec::new(),
+                retry_after: None,
+                attempts: 1,
+                waited: Duration::ZERO,
+                retry_after_stop: None,
+                retry_forbidden: false,
+            })),
+            presentation: None,
+        }
+    }
+}
+
+impl ModelDriver for TransientImageLimitProvider {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let summarizer = matches!(request.system.as_deref(),
+            Some(SystemPrompt::Text(text)) if text.starts_with(self.inner.prefix.as_ref()));
+        if !summarizer {
+            let (prompt_tokens, wire_images) = Self::count_wire_tokens(&request);
+            if wire_images > 0 && self.reject_next_full_image.swap(false, Ordering::SeqCst) {
+                return Box::pin(async { Err(Self::payload_too_large()) });
+            }
+            return Box::pin(async move {
+                let stream = self.inner.invoke(request, connection, cancel).await?;
+                use futures_util::StreamExt;
+                let chunks: Vec<_> = stream.collect().await;
+                let chunks = chunks
+                    .into_iter()
+                    .map(|chunk| {
+                        chunk.map(|chunk| match chunk {
+                            ModelChunk::Usage(mut usage) => {
+                                usage.prompt_tokens = prompt_tokens;
+                                usage.total_tokens = prompt_tokens + usage.completion_tokens;
+                                ModelChunk::Usage(usage)
+                            }
+                            chunk => chunk,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+            });
+        }
+        self.inner.invoke(request, connection, cancel)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reduced_image_retries_do_not_replace_the_full_image_baseline() {
+    const RETRY_WINDOW: u64 = 20_000;
+    const RETRY_OUTPUT: u64 = 400;
+    let gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    let driver = Arc::new(TransientImageLimitProvider {
+        inner: Recorder::default(),
+        reject_next_full_image: AtomicBool::new(false),
+    });
+    let (agent, session) = product_session_on(
+        RETRY_WINDOW,
+        Arc::new(MockTools),
+        driver.clone(),
+        RETRY_OUTPUT,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig::default(),
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+
+    let mut vision_selection = adopted_selection(&session);
+    let snapshot = vision_selection.capability_snapshot.as_mut().unwrap();
+    snapshot.capabilities.vision = true;
+    snapshot.capabilities.modalities =
+        serde_json::from_value(serde_json::json!(["text", "image"])).unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(vision_selection),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    session
+        .input(
+            InputMessageData {
+                user: Some(UserInput {
+                    content: vec![
+                        ContentBlock::Text {
+                            text: "first".repeat(400),
+                        },
+                        ContentBlock::Image {
+                            source: ImageSource {
+                                file_id: None,
+                                source_type: ImageSourceType::Base64,
+                                media_type: "image/gif".into(),
+                                data: Some(gif.into()),
+                                url: None,
+                            },
+                        },
+                    ],
+                }),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    let after_full_image = session
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
+        .unwrap()
+        .usage()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_full_image.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    assert!(
+        after_full_image.estimated_input_tokens > 10_000.,
+        "the full-pixel turn calibrates against the full provider image cost: {after_full_image:?}"
+    );
+
+    driver.reject_next_full_image.store(true, Ordering::SeqCst);
+    session
+        .submit("second".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    session
+        .submit("x".repeat(22_000), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let usages: Vec<f64> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ModelUsage(data) => Some(data.usage.prompt_tokens),
+            _ => None,
+        })
+        .collect();
+    let budgets: Vec<ContextBudgetData> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ContextBudget(data) => Some(data.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        usages[0] > 10_000. && usages[1] < 3_000.,
+        "turn one reported full image tokens while turn two's 413 retry reported reduced tokens: {usages:?}"
+    );
+    assert_eq!(budgets[2].baseline_source, BaselineSource::ProviderBaseline);
+    assert_eq!(
+        budgets[2].baseline_prompt_tokens,
+        Some(usages[0]),
+        "turn three keeps turn one's full-image baseline instead of turn two's reduced retry usage"
+    );
+    assert!(
+        budgets[2].estimated_input_tokens > 15_680.,
+        "turn three budgets the full image plus new text above the compaction threshold: {:?}",
+        budgets[2]
+    );
+    let outcomes = compaction_outcomes(&session).await;
+    assert!(
+        outcomes.iter().any(|data| matches!(
+            &data.outcome,
+            ContextCompactionResult::Completed { diagnostics, .. }
+                if diagnostics.trigger == CompactionTrigger::Threshold
+        )),
+        "preserving the full-image baseline across a reduced retry triggers threshold compaction on time, {outcomes:#?}"
+    );
+    agent.close().await.unwrap();
+}
