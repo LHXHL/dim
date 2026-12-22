@@ -2642,14 +2642,15 @@ impl CollaborationSession {
             }
             CollaborationTarget::Temporary { .. } => {}
         }
-        let approval_tools = adopted
-            .as_ref()
-            .and_then(|config| config.tools.as_ref())
-            .map_or(self.approval_tools, |tools| {
-                [MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_REJECT]
-                    .into_iter()
-                    .all(|name| tools.iter().any(|tool| tool.name == name))
-            });
+        let approval_tools = self.interactive
+            && adopted
+                .as_ref()
+                .and_then(|config| config.tools.as_ref())
+                .map_or(self.approval_tools, |tools| {
+                    [MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_REJECT]
+                        .into_iter()
+                        .all(|name| tools.iter().any(|tool| tool.name == name))
+                });
         let adopted = adopted.map(Self::adopted_model);
         let (peer, new) = match &data.target {
             CollaborationTarget::Agent { agent_id } => (
@@ -4618,10 +4619,11 @@ impl DynPlugin for CollaborationSessionPlugin {
                 model: ctx.get::<ProviderService>(),
                 state: Mutex::new(State::default()),
                 interactive: config.interactive,
-                approval_tools: config.tools.as_ref().is_none_or(|tools| {
-                    tools.iter().any(|name| name == MEMBER_APPROVAL_ALLOW)
-                        && tools.iter().any(|name| name == MEMBER_APPROVAL_REJECT)
-                }),
+                approval_tools: config.interactive
+                    && config.tools.as_ref().is_none_or(|tools| {
+                        tools.iter().any(|name| name == MEMBER_APPROVAL_ALLOW)
+                            && tools.iter().any(|name| name == MEMBER_APPROVAL_REJECT)
+                    }),
             });
             ToolRegistry::register_contribution(
                 &tools,

@@ -810,7 +810,7 @@ pub(super) fn install(
     guide: &GuideEntries,
     methods: &SessionMethods,
 ) -> rutis::Result<()> {
-    if service.role == CollaborationRole::Leader {
+    if service.role == CollaborationRole::Leader && service.interactive {
         for (name, allow) in [
             (MEMBER_APPROVAL_ALLOW, true),
             (MEMBER_APPROVAL_REJECT, false),
