@@ -1080,6 +1080,34 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
         .await
         .unwrap();
     session.idle("main").await.unwrap();
+    session
+        .input(
+            InputMessageData {
+                user: Some(UserInput {
+                    content: vec![
+                        ContentBlock::Text {
+                            text: "with image".into(),
+                        },
+                        ContentBlock::Image {
+                            source: ImageSource {
+                                file_id: None,
+                                source_type: ImageSourceType::Base64,
+                                media_type: "image/gif".into(),
+                                data: Some(
+                                    "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==".into(),
+                                ),
+                                url: None,
+                            },
+                        },
+                    ],
+                }),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
     let usage = session
         .line("main")
         .and_then(|line| {
@@ -1091,10 +1119,12 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
         .unwrap();
     assert_eq!(usage.baseline_source, BaselineSource::FullEstimate);
     let events = chain_events(&session, "main", ..).await.unwrap();
-    assert!(
+    assert_eq!(
         events
             .iter()
-            .any(|event| matches!(event.kind, EventKind::ModelUsage(_)))
+            .filter(|event| matches!(event.kind, EventKind::ModelUsage(_)))
+            .count(),
+        6
     );
     assert!(!events.iter().any(|event| matches!(&event.kind,
         EventKind::Extension(data) if data.key() == "context-usage/request-base")));
