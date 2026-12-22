@@ -90,7 +90,8 @@ fn codemode_definition() -> dim_agent_types::ToolDefinition {
             "properties": {
                 "title": {
                     "type": "string",
-                    "description": "One short line, at most 20 characters, saying what the program does; the transcript shows it instead of `Ran code`."
+                    "minLength": 1,
+                    "description": "A single-line transcript label of at most 20 characters naming what the program does. Use a 2-5 word noun phrase such as \"CLI check\" or \"Diff review\", capitalizing the first word where appropriate."
                 },
                 "code": {
                     "type": "string",
@@ -98,7 +99,7 @@ fn codemode_definition() -> dim_agent_types::ToolDefinition {
                     "description": "Raw JavaScript async function body. Return a JSON-serializable value."
                 }
             },
-            "required": ["code"],
+            "required": ["code", "title"],
             "additionalProperties": false
         }),
     );

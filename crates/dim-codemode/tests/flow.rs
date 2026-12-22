@@ -988,7 +988,7 @@ async fn two_sessions_with_main_branches_keep_their_own_runners() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_declaration_makes_the_title_optional_and_the_program_accepts_it() {
+async fn the_declaration_requires_a_title_and_the_titled_program_runs() {
     let fixture = Fixture::new().await;
     let session = fixture.session().await;
     fixture.model.push(&[(
@@ -1013,19 +1013,10 @@ async fn the_declaration_makes_the_title_optional_and_the_program_accepts_it() {
             .iter()
             .find(|tool| tool.name == "codemode")
             .expect("codemode is declared");
-        assert!(
-            declaration
-                .input_schema
-                .properties
-                .as_ref()
-                .is_some_and(|properties| properties.contains_key("title")),
-            "the declaration offers a title"
-        );
-        assert_eq!(
-            declaration.input_schema.required.as_deref(),
-            Some(&["code".to_owned()][..]),
-            "the title stays optional"
-        );
+        let schema = serde_json::to_value(&declaration.input_schema).unwrap();
+        assert_eq!(schema["required"], json!(["code", "title"]));
+        assert_eq!(schema["properties"]["title"]["type"], "string");
+        assert_eq!(schema["properties"]["title"]["minLength"], 1);
     }
     fixture.shutdown().await;
 }
