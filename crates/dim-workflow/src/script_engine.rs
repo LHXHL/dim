@@ -746,6 +746,10 @@ impl Attempt {
                 "a workflow record could not be written",
             );
         }
+        let evaluation = match evaluation {
+            Ok(outcome) => outcome,
+            Err(error) => Err(caught_job(&context, &error).await),
+        };
         let envelope = match evaluation {
             Err(failure) => return AttemptOutcome::failed(failure.code, &failure.message),
             Ok(envelope) if envelope.len() > MAX_ENVELOPE_BYTES => {
@@ -1417,6 +1421,26 @@ fn caught(ctx: &Ctx<'_>, code: &'static str, error: rquickjs::Error) -> ScriptFa
     ScriptFailure {
         code,
         message: bounded(&rquickjs::CaughtError::from_error(ctx, error).to_string()),
+    }
+}
+
+async fn caught_job(context: &AsyncContext, error: &rquickjs::JobError) -> ScriptFailure {
+    let message = context
+        .with(|ctx| match error.into_value(&ctx) {
+            Ok(value) => {
+                let caught = value
+                    .as_object()
+                    .and_then(|object| rquickjs::Exception::from_object(object.clone()))
+                    .map(rquickjs::CaughtError::Exception)
+                    .unwrap_or(rquickjs::CaughtError::Value(value));
+                bounded(&caught.to_string())
+            }
+            Err(_) => bounded(&error.to_string()),
+        })
+        .await;
+    ScriptFailure {
+        code: "script_failed",
+        message,
     }
 }
 
