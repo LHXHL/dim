@@ -126,9 +126,19 @@ func run(ctx context.Context, args []string) error {
 		if len(rest) != 1 {
 			return errors.New("missing App Server endpoint")
 		}
-		ctx, stop := context.WithCancel(ctx)
+		parent := ctx
+		ctx, stop := context.WithCancel(context.WithoutCancel(parent))
 		defer stop()
-		go func() { _, _ = io.Copy(io.Discard, os.Stdin); stop() }()
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			draining.Store(true)
+			stop()
+		}()
+		go func() {
+			<-parent.Done()
+			draining.Store(true)
+			stop()
+		}()
 		return sharing(ctx, dir, rest[0])
 	case "known", "discover":
 		picker := false

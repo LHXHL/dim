@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -47,6 +48,9 @@ type linkRow struct {
 	Isolate map[string]string `json:"isolate"`
 	Inject  []string          `json:"inject,omitempty"`
 }
+
+var draining atomic.Bool
+
 type linkHost struct {
 	readiness atomic.Pointer[listenerReadiness]
 	endpoint  string
@@ -206,7 +210,12 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 		stop()
 		return nil, err
 	}
-	cmd.Cancel = input.Close
+	cmd.Cancel = func() error {
+		if draining.Load() {
+			_, _ = io.WriteString(input, "drain\n")
+		}
+		return input.Close()
+	}
 	cmd.WaitDelay = 3 * time.Second
 	if err = cmd.Start(); err != nil {
 		stop()

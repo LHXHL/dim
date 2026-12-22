@@ -10,7 +10,14 @@ use rutis_bridge::{
     channel::{ChannelError, Closer, Sender},
     pipe,
 };
-use std::{io, path::PathBuf, sync::Arc};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 struct ShareEndpoint(PathBuf);
 
@@ -225,8 +232,20 @@ async fn run_rows(
         Ok::<_, Error>(())
     };
     let (stop, ended) = tokio::sync::oneshot::channel();
+    let draining = Arc::new(AtomicBool::new(false));
+    let flag = draining.clone();
     std::thread::spawn(move || {
-        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0; 1]);
+        use std::io::BufRead;
+        let mut stdin = io::BufReader::new(io::stdin().lock());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match stdin.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if line.trim() == "drain" => flag.store(true, Ordering::SeqCst),
+                Ok(_) => {}
+            }
+        }
         let _ = stop.send(());
     });
     let result = tokio::select! {
@@ -242,7 +261,7 @@ async fn run_rows(
             }
         }
     };
-    if host.service("terminalDrain").is_some() {
+    if draining.load(Ordering::SeqCst) && host.service("terminalDrain").is_some() {
         let root = host.root();
         let drain = rutis_bridge::session::call_service::<()>(&root, "terminalDrain", "wait", ());
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain).await;
