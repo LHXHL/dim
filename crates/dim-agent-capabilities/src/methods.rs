@@ -288,7 +288,7 @@ pub struct Caller(Arc<CallerInner>);
 struct CallerInner {
     connection: Arc<dyn CallerConnection>,
     provider: Weak<MethodProvider>,
-    stopping: CancellationToken,
+    notifying: CancellationToken,
     call: Option<String>,
 }
 impl Caller {
@@ -310,7 +310,7 @@ impl Caller {
         method: &str,
         params: serde_json::Map<String, Value>,
     ) -> Result<(), NotifyError> {
-        if self.0.stopping.is_cancelled() {
+        if self.0.notifying.is_cancelled() {
             return Err(NotifyError::Gone);
         }
         let Some(provider) = self.0.provider.upgrade() else {
@@ -565,6 +565,7 @@ pub struct MethodProvider {
     index: Mutex<Option<Arc<Callers>>>,
     gate: Mutex<()>,
     stopping: CancellationToken,
+    notifying: CancellationToken,
     calls: TaskTracker,
 }
 
@@ -607,6 +608,7 @@ impl MethodProvider {
             index: Mutex::new(None),
             gate: Mutex::new(()),
             stopping: ctx.cancellation_token().child_token(),
+            notifying: CancellationToken::new(),
             calls: TaskTracker::new(),
         });
         let owner = provider.clone();
@@ -614,6 +616,7 @@ impl MethodProvider {
             {
                 let _guard = owner.gate.lock().unwrap();
                 owner.stopping.cancel();
+                owner.notifying.cancel();
                 owner.calls.close();
             }
             owner.calls.wait().await;
@@ -660,7 +663,7 @@ impl MethodProvider {
             let caller = Caller(Arc::new(CallerInner {
                 connection: site.connection.clone(),
                 provider: Arc::downgrade(self),
-                stopping: self.stopping.clone(),
+                notifying: self.notifying.clone(),
                 call: call.clone(),
             }));
             if let Some(call) = call {
@@ -1623,6 +1626,120 @@ mod tests {
         assert_eq!(
             *writes.lock().unwrap(),
             ["held:alpha.changed", "held:beta.changed"]
+        );
+        root.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn caller_notify_stays_open_for_later_unload_effects_until_provider_teardown() {
+        let root = Ctx::root().unwrap();
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::new(Mutex::new(None::<Caller>));
+        let capture = captured.clone();
+        let provider_cell = Arc::new(Mutex::new(None::<Arc<MethodProvider>>));
+        let provider_out = provider_cell.clone();
+        let accept_in_effect = Arc::new(Mutex::new(None::<Result<(), String>>));
+        let accept_out = accept_in_effect.clone();
+
+        struct ResetPlugin {
+            capture: Arc<Mutex<Option<Caller>>>,
+            provider_out: Arc<Mutex<Option<Arc<MethodProvider>>>>,
+            accept_out: Arc<Mutex<Option<Result<(), String>>>>,
+        }
+        impl rutis::Plugin for ResetPlugin {
+            type Deps = ();
+            fn name(&self) -> &str {
+                "reset-notify-test"
+            }
+            async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+                let capture = self.capture.clone();
+                let provider = MethodProvider::new(
+                    ctx,
+                    "notes",
+                    vec![MethodDecl {
+                        name: "notes.subscribe".into(),
+                        mutating: false,
+                        interruption: Interruption::Drain,
+                        progress: false,
+                        notifications: vec!["notes.changed".into()],
+                    }],
+                    Arc::new(move |call, _, _| {
+                        *capture.lock().unwrap() = call.origin.caller;
+                        Box::pin(async { Ok(serde_json::json!({})) })
+                    }),
+                    false,
+                )?;
+                *self.provider_out.lock().unwrap() = Some(provider.clone());
+                let capture = self.capture.clone();
+                let accept_out = self.accept_out.clone();
+                ctx.effect(move || async move {
+                    let probe = provider
+                        .accept(
+                            "notes.subscribe".into(),
+                            serde_json::json!({}),
+                            None,
+                            CancellationToken::new(),
+                            |_| {},
+                        )
+                        .map(|_| ())
+                        .map_err(|error| error.code.to_string());
+                    *accept_out.lock().unwrap() = Some(probe);
+                    let caller = capture.lock().unwrap().clone().expect("captured caller");
+                    caller
+                        .notify("notes.changed", Default::default())
+                        .expect("later unload effect delivers reset notification");
+                    Ok(())
+                })?;
+                Ok(())
+            }
+        }
+
+        let view = root.plugin(ResetPlugin {
+            capture,
+            provider_out,
+            accept_out,
+        });
+        (&view).await.unwrap();
+        let provider = provider_cell.lock().unwrap().take().unwrap();
+        let callers = Arc::new(Callers::default());
+        let site = CallSite {
+            connection: channel("conn", "direct", &writes),
+            direct: channel("conn", "direct", &writes),
+            callers,
+            closed: CancellationToken::new(),
+        };
+        let accepted = provider
+            .accept(
+                "notes.subscribe".into(),
+                serde_json::json!({}),
+                Some(site),
+                CancellationToken::new(),
+                |_| {},
+            )
+            .unwrap();
+        accepted.reply.await.unwrap().unwrap();
+        let caller = captured.lock().unwrap().clone().expect("caller captured");
+
+        view.shutdown().await.unwrap();
+
+        assert_eq!(
+            *writes.lock().unwrap(),
+            ["direct:notes.changed"],
+            "reset notification sent during later effect before MethodProvider teardown"
+        );
+        assert!(
+            accept_in_effect
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("accept probed")
+                .is_err(),
+            "new calls are already rejected during unload"
+        );
+        assert_eq!(
+            caller.notify("notes.changed", Default::default()),
+            Err(NotifyError::Gone),
+            "post-teardown notifications return Gone"
         );
         root.shutdown().await.unwrap();
     }
