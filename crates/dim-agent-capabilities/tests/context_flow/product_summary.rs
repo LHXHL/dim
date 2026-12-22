@@ -2819,3 +2819,339 @@ fn a_response_record_counts_only_on_the_route_that_replays_it() {
         );
     }
 }
+
+struct DiagramImageTool(String);
+
+impl ToolDriver for DiagramImageTool {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            risk: Some("session".into()),
+            ..dim_agent_capabilities::tool_registry::definition(
+                "read_diagram",
+                "Return an image block from a tool.",
+                serde_json::json!({"type":"object","properties":{}}),
+            )
+        }]
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        let data = self.0.clone();
+        Box::pin(async move {
+            assert_eq!(call.name, "read_diagram");
+            Ok(ToolResult {
+                content: ToolContent::Blocks(vec![
+                    ToolContentBlock::Text {
+                        text: "diagram".into(),
+                    },
+                    ToolContentBlock::Image {
+                        source: ImageSource {
+                            file_id: None,
+                            source_type: ImageSourceType::Base64,
+                            media_type: "image/gif".into(),
+                            data: Some(data),
+                            url: None,
+                        },
+                    },
+                ]),
+                ..ToolResult::text("")
+            })
+        })
+    }
+}
+
+struct DenseImageProvider {
+    inner: Recorder,
+    wire_prompts: std::sync::Mutex<Vec<f64>>,
+}
+
+impl DenseImageProvider {
+    fn count_wire_tokens(request: &ModelRequest) -> f64 {
+        let fixed_bytes = serde_json::to_vec(&request.system).unwrap().len()
+            + serde_json::to_vec(&request.tools).unwrap().len();
+        let mut text_bytes = fixed_bytes;
+        let mut wire_images = 0usize;
+        for message in &request.messages {
+            match &message.content {
+                MessageContent::Text(_) => {
+                    text_bytes += serde_json::to_vec(message).unwrap().len();
+                }
+                MessageContent::Parts(parts) => {
+                    for part in parts {
+                        match part {
+                            MessagePart::Image { .. } => wire_images += 1,
+                            MessagePart::ToolResult {
+                                content: ToolContent::Blocks(blocks),
+                                ..
+                            } => {
+                                for block in blocks {
+                                    match block {
+                                        ToolContentBlock::Image { .. } => wire_images += 1,
+                                        block => {
+                                            text_bytes += serde_json::to_vec(block).unwrap().len();
+                                        }
+                                    }
+                                }
+                            }
+                            part => text_bytes += serde_json::to_vec(part).unwrap().len(),
+                        }
+                    }
+                }
+            }
+        }
+        text_bytes as f64 / 2. + wire_images as f64 * 2_400.
+    }
+}
+
+impl ModelDriver for DenseImageProvider {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let summarizer = matches!(request.system.as_deref(),
+            Some(SystemPrompt::Text(text)) if text.starts_with(self.inner.prefix.as_ref()));
+        let prompt_tokens = Self::count_wire_tokens(&request);
+        if !summarizer {
+            self.wire_prompts.lock().unwrap().push(prompt_tokens);
+        }
+        Box::pin(async move {
+            let stream = self.inner.invoke(request, connection, cancel).await?;
+            if summarizer {
+                return Ok(stream);
+            }
+            use futures_util::StreamExt;
+            let chunks: Vec<_> = stream.collect().await;
+            let chunks = chunks
+                .into_iter()
+                .map(|chunk| {
+                    chunk.map(|chunk| match chunk {
+                        ModelChunk::Usage(mut usage) => {
+                            usage.prompt_tokens = prompt_tokens;
+                            usage.total_tokens = prompt_tokens + usage.completion_tokens;
+                            ModelChunk::Usage(usage)
+                        }
+                        chunk => chunk,
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_usage_baseline_rolls_across_image_history_and_triggers_timely_compaction() {
+    const IMAGE_WINDOW: u64 = 10_000;
+    const IMAGE_OUTPUT: u64 = 200;
+    let gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+    let driver = Arc::new(DenseImageProvider {
+        inner: Recorder {
+            calls: std::sync::Mutex::new(VecDeque::from([
+                Vec::new(),
+                vec![("read_diagram".into(), serde_json::json!({}))],
+                Vec::new(),
+            ])),
+            ..Default::default()
+        },
+        wire_prompts: Default::default(),
+    });
+    let (agent, session) = product_session_on(
+        IMAGE_WINDOW,
+        Arc::new(DiagramImageTool(gif.into())),
+        driver.clone(),
+        IMAGE_OUTPUT,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig {
+            tools: Some(vec!["read_diagram".into()]),
+            permission_policy: PermissionPolicy {
+                preset: PermissionPreset::FullAccess,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+
+    session
+        .submit("turn-1".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    session
+        .submit("inspect diagram".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    session
+        .input(
+            InputMessageData {
+                user: Some(UserInput {
+                    content: vec![
+                        ContentBlock::Text {
+                            text: "user image turn".into(),
+                        },
+                        ContentBlock::Image {
+                            source: ImageSource {
+                                file_id: None,
+                                source_type: ImageSourceType::Base64,
+                                media_type: "image/gif".into(),
+                                data: Some(gif.into()),
+                                url: None,
+                            },
+                        },
+                    ],
+                }),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    let pre_switch_events = chain_events(&session, "main", ..).await.unwrap();
+    let pre_switch_usages: Vec<f64> = pre_switch_events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ModelUsage(data) => Some(data.usage.prompt_tokens),
+            _ => None,
+        })
+        .collect();
+    let pre_switch_budgets: Vec<ContextBudgetData> = pre_switch_events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ContextBudget(data) => Some(data.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pre_switch_usages.len(), 4);
+    assert_eq!(pre_switch_budgets.len(), 4);
+    assert_eq!(
+        pre_switch_budgets[3].baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    assert_eq!(
+        pre_switch_budgets[3].baseline_prompt_tokens,
+        Some(pre_switch_usages[2]),
+        "the turn after a tool-result image advances baseline_prompt_tokens to that post-image usage instead of freezing on the pre-image usage"
+    );
+    let live_usage = session
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
+        .unwrap()
+        .usage()
+        .await
+        .unwrap();
+    assert_eq!(live_usage.baseline_source, BaselineSource::ProviderBaseline);
+
+    let mut vision_selection = adopted_selection(&session);
+    let snapshot = vision_selection.capability_snapshot.as_mut().unwrap();
+    snapshot.capabilities.vision = true;
+    snapshot.capabilities.modalities =
+        serde_json::from_value(serde_json::json!(["text", "image"])).unwrap();
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+        .unwrap()
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(vision_selection),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let after_reconfigure = session
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
+        .unwrap()
+        .usage()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_reconfigure.baseline_source,
+        BaselineSource::FullEstimate,
+        "switching model capabilities invalidates the non-vision calibration"
+    );
+
+    for _ in 0..5 {
+        session
+            .submit("d".repeat(1_800), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+    }
+
+    let outcomes = compaction_outcomes(&session).await;
+    assert!(
+        outcomes.iter().any(|data| matches!(
+            &data.outcome,
+            ContextCompactionResult::Completed { diagnostics, .. }
+                if diagnostics.trigger == CompactionTrigger::Threshold
+        )),
+        "rolling post-image provider calibration triggers threshold auto-compaction on dense text growth, {outcomes:#?}"
+    );
+    let max_wire_prompt = driver
+        .wire_prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .fold(0.0, f64::max);
+    assert!(
+        max_wire_prompt <= (IMAGE_WINDOW - IMAGE_OUTPUT) as f64,
+        "proactive compaction keeps every wire request within the model input budget, max={max_wire_prompt}"
+    );
+
+    let all_events = chain_events(&session, "main", ..).await.unwrap();
+    let vision_budgets: Vec<&ContextBudgetData> = all_events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ContextBudget(data) => Some(data),
+            _ => None,
+        })
+        .skip(4)
+        .collect();
+    assert_eq!(
+        vision_budgets[0].baseline_source,
+        BaselineSource::FullEstimate
+    );
+    assert_eq!(
+        vision_budgets[1].baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    assert!(
+        vision_budgets[1].baseline_prompt_tokens.unwrap() >= 4_800.,
+        "the vision configuration calibrates against the provider prompt tokens including wire images: {:?}",
+        vision_budgets[1]
+    );
+    let post_compaction_usage = session
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
+        .unwrap()
+        .usage()
+        .await
+        .unwrap();
+    assert_eq!(
+        post_compaction_usage.baseline_source,
+        BaselineSource::ProviderBaseline
+    );
+    agent.close().await.unwrap();
+}

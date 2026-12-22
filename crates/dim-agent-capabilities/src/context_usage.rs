@@ -992,39 +992,33 @@ impl ContextUsage {
             replay_ratio,
         )
         .map_err(|error| HostError::failed(error.to_string()))?;
-        if total(&summary, replays)
-            .map_err(|error| HostError::failed(error.to_string()))?
-            .images
-            == 0
-        {
-            self.association.lock().unwrap().prepared = Some(PreparedSource {
-                request_id: source.request_id.clone(),
-                through,
-                request: Arc::downgrade(request_value),
-                configuration: source.configuration.clone(),
-                prompt: source.prompt.clone(),
-                calibration: RequestCalibration {
-                    configuration: counter
-                        .identity()
-                        .map_err(|error| HostError::failed(error.to_string()))?,
-                    compression: summary
-                        .compression
-                        .as_ref()
-                        .map(|compression| compression.event_id.clone()),
-                    request_identity: request_local.map(|_| identity),
-                    algorithm: counter.algorithm.clone(),
-                    local: request_local
-                        .or_else(|| {
-                            summary.local.and_then(|local| {
-                                replay_bytes(&summary)
-                                    .ok()
-                                    .map(|replay| local + replay as f64 * replay_ratio)
-                            })
+        self.association.lock().unwrap().prepared = Some(PreparedSource {
+            request_id: source.request_id.clone(),
+            through,
+            request: Arc::downgrade(request_value),
+            configuration: source.configuration.clone(),
+            prompt: source.prompt.clone(),
+            calibration: RequestCalibration {
+                configuration: counter
+                    .identity()
+                    .map_err(|error| HostError::failed(error.to_string()))?,
+                compression: summary
+                    .compression
+                    .as_ref()
+                    .map(|compression| compression.event_id.clone()),
+                request_identity: request_local.map(|_| identity),
+                algorithm: counter.algorithm.clone(),
+                local: request_local
+                    .or_else(|| {
+                        summary.local.and_then(|local| {
+                            replay_bytes(&summary)
+                                .ok()
+                                .map(|replay| local + replay as f64 * replay_ratio)
                         })
-                        .ok_or_else(|| HostError::failed("Missing request estimate"))?,
-                },
-            });
-        }
+                    })
+                    .ok_or_else(|| HostError::failed("Missing request estimate"))?,
+            },
+        });
         Ok(Some(UsageEvidence {
             boundary: summary.last_entry.clone(),
             estimate,
