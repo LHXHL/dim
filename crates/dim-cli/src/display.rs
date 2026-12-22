@@ -614,6 +614,18 @@ impl Display {
                     self.requests.clear();
                 }
             }
+            EventContent::AutoReviewDecision(data) => match data.outcome.as_str() {
+                "allow" => {
+                    self.record(&format!("[auto-review] allowed {}", data.tool_name))?;
+                }
+                "deny" => {
+                    self.record(&format!(
+                        "[auto-review] denied {}: {}",
+                        data.tool_name, data.reason
+                    ))?;
+                }
+                _ => {}
+            },
             _ => {}
         }
         Ok(())

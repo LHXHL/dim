@@ -29,9 +29,10 @@ export function commandChoices(draft: string, available: ReadonlySet<CommandName
   if (!/^\/[A-Za-z0-9_.-]*(?::[A-Za-z0-9_.-]*)?$/.test(draft)) return []
   const { name, skillsOnly } = skillCommandQuery(draft)
   const commands = skillsOnly ? [] : commandOrder.filter((command) => available.has(command) && command.startsWith(name))
+  const skillNamePrefix = SKILL_TOKEN_PREFIX.startsWith(draft.toLowerCase()) ? "" : name
   return [
     ...commands.map((name) => ({ name } as const)),
-    ...skills.filter((skill) => namesSkillToken(skill.name) && skill.name.toLowerCase().startsWith(name))
+    ...skills.filter((skill) => namesSkillToken(skill.name) && skill.name.toLowerCase().startsWith(skillNamePrefix))
       .map((skill) => ({ ...skill, skill: true } as const)),
   ]
 }
@@ -115,10 +116,13 @@ export async function contextCommand(name: "compact" | "usage", sessionId: strin
     const result = await chat.compact(sessionId, branchId)
     return result.status === "completed" ? translate("command.compacted") : `${translate("command.compactSkipped")} · ${result.reason}`
   }
-  const reading = await chat.usage(sessionId, branchId)
+  const [reading, totals] = await Promise.all([
+    chat.usage(sessionId, branchId),
+    chat.usageTotals(sessionId),
+  ])
   const input = Math.round(reading.estimatedInputTokens)
   const window = Math.round(reading.contextWindow)
-  return translate("command.usage", {
+  const contextLine = translate("command.usage", {
     input: input.toLocaleString(),
     window: window.toLocaleString(),
     percent: window > 0 ? Math.floor((input * 100) / window) : 0,
@@ -126,6 +130,30 @@ export async function contextCommand(name: "compact" | "usage", sessionId: strin
     output: Math.round(reading.outputTokens).toLocaleString(),
     threshold: Math.round(reading.thresholdTokens).toLocaleString(),
   })
+  if (totals === undefined) return contextLine
+  const totalTokens = Math.round(totals.total.totalTokens)
+  const promptTokens = Math.round(totals.total.promptTokens)
+  const completionTokens = Math.round(totals.total.completionTokens)
+  const compactionTokens = Math.round(totals.compaction.totalTokens)
+  const reviewTokens = Math.round(totals.approvalReview.totalTokens)
+  let totalLine = translate("command.usageTotal", {
+    total: totalTokens.toLocaleString(),
+    input: promptTokens.toLocaleString(),
+    output: completionTokens.toLocaleString(),
+  })
+  if (compactionTokens > 0 || reviewTokens > 0) {
+    const parts = [
+      translate("command.usageBreakdownConversation", { tokens: Math.round(totals.conversation.totalTokens).toLocaleString() }),
+    ]
+    if (compactionTokens > 0) {
+      parts.push(translate("command.usageBreakdownCompaction", { tokens: compactionTokens.toLocaleString() }))
+    }
+    if (reviewTokens > 0) {
+      parts.push(translate("command.usageBreakdownAutoReview", { tokens: reviewTokens.toLocaleString() }))
+    }
+    totalLine = `${totalLine} · ${parts.join(" · ")}`
+  }
+  return `${contextLine}\n${totalLine}`
 }
 
 export async function goalCommand(sessionId: string, branchId: string, words: string): Promise<string> {

@@ -16,8 +16,8 @@ use crate::model::view::{
     ApprovalView, CompactionDetail, CompactionDetailState, CompactionPart, CompactionPartSize,
     CompactionState, CompactionView, Dispatch, FailureDetail, LineCut, LineState, LineView,
     MemberCard, MemberConversationState, MemberTarget, PlanRecovery, QueuedInput, RetryView,
-    RowKind, RowTone, TaskFinish, TaskKind, TaskOutcome, TaskTarget, TaskView, TurnEnd, ViewRow,
-    ViewSnapshot, WorkflowAction, WorkflowView,
+    RowKind, RowTone, TaskFinish, TaskKind, TaskOutcome, TaskTarget, TaskView, ToolReviewBadge,
+    TurnEnd, ViewRow, ViewSnapshot, WorkflowAction, WorkflowView,
 };
 use crate::wire::{
     ActivityState, Event, EventContent, Progress, ReportState, WorkflowEvent, WorkflowEventKind,
@@ -826,6 +826,21 @@ impl Projection {
                 self.inputs.retain(|input| input.input_id != data.input_id);
                 if let Some(index) = self.input_rows.remove(&data.input_id) {
                     self.row(index).pending = false;
+                }
+            }
+            EventContent::AutoReviewDecision(data) => {
+                if let Some(call_id) = data.call_id.as_deref()
+                    && let Some(index) = self
+                        .tool_rows
+                        .iter()
+                        .find_map(|((_, call), index)| (call == call_id).then_some(*index))
+                {
+                    let badge = match data.outcome.as_str() {
+                        "allow" => Some(ToolReviewBadge::AutoApproved),
+                        "deny" => Some(ToolReviewBadge::AutoDenied),
+                        _ => None,
+                    };
+                    self.row(index).review = badge;
                 }
             }
             EventContent::Configuration(_)
@@ -2258,6 +2273,7 @@ impl Projection {
             compaction: None,
             failure: None,
             reportable: false,
+            review: None,
         }
     }
 

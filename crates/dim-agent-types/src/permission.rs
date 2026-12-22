@@ -40,6 +40,7 @@ pub enum PermissionPreset {
     #[default]
     ReadOnly,
     WorkspaceWrite,
+    AutoReview,
     FullAccess,
 }
 
@@ -107,14 +108,17 @@ impl PermissionPreset {
         match self {
             PermissionPreset::ReadOnly => 0,
             PermissionPreset::WorkspaceWrite => 1,
-            PermissionPreset::FullAccess => 2,
+            PermissionPreset::AutoReview => 2,
+            PermissionPreset::FullAccess => 3,
         }
     }
 
     pub fn file_access(self) -> FileAccess {
         match self {
             PermissionPreset::ReadOnly => FileAccess::ReadOnly,
-            PermissionPreset::WorkspaceWrite => FileAccess::WorkspaceReadWrite,
+            PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview => {
+                FileAccess::WorkspaceReadWrite
+            }
             PermissionPreset::FullAccess => FileAccess::Unrestricted,
         }
     }

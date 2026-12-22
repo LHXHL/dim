@@ -293,7 +293,7 @@ pub enum Command {
     },
     WatchMember {
         projection_id: u64,
-        member_id: Option<String>,
+        member: Option<(String, TaskTarget)>,
     },
     TaskHistory {
         projection_id: u64,
@@ -342,6 +342,12 @@ pub enum Command {
         network: bool,
     },
     ResetIsolation(String),
+    ReadAutoReview,
+    SaveAutoReview {
+        expected_revision: String,
+        model: Option<dim_agent_types::ModelId>,
+        decision_model: Option<dim_agent_types::ModelId>,
+    },
     Suggest {
         turn_id: String,
     },
@@ -1025,6 +1031,22 @@ pub fn stored_title(title: Option<&str>) -> Option<&str> {
     (!title.is_empty() && !title.eq_ignore_ascii_case("new session")).then_some(title)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoReviewModelOption {
+    pub id: dim_agent_types::ModelId,
+    pub label: String,
+    pub provider_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoReviewSnapshot {
+    pub revision: String,
+    pub model: Option<dim_agent_types::ModelId>,
+    pub decision_model: Option<dim_agent_types::ModelId>,
+    pub models: Vec<AutoReviewModelOption>,
+    pub decision_models: Vec<AutoReviewModelOption>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchKind {
     New,
@@ -1037,6 +1059,20 @@ pub struct ContextReading {
     pub input: u64,
     pub window: u64,
     pub threshold: u64,
+}
+
+impl ContextReading {
+    pub fn near_threshold(self) -> bool {
+        self.threshold > 0 && u128::from(self.input) * 100 >= u128::from(self.threshold) * 90
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberContext {
+    Reading(ContextReading),
+    Unanswered,
+    Waiting,
+    Unavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1191,9 +1227,11 @@ pub enum Update {
     MemberConversation {
         projection_id: u64,
         session_id: String,
+        target: TaskTarget,
         snapshot: Box<ViewSnapshot>,
         state: MemberConversationState,
         model: Option<String>,
+        context: Option<MemberContext>,
     },
     #[expect(
         dead_code,
@@ -1237,6 +1275,7 @@ pub enum Update {
     ModelPolicy(ModelPolicyUpdate),
     Isolation(Result<ExecutionSnapshot, String>),
     IsolationBackend(Result<SandboxBackend, String>),
+    AutoReview(Result<AutoReviewSnapshot, String>),
     SuggestionMethods(bool),
     SuggestionSetting(Result<SuggestionSetting, String>),
     CompactionRead(Result<CompactionSetting, String>),

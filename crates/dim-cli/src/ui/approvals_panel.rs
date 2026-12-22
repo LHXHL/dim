@@ -51,6 +51,7 @@ impl ApprovalsPanel {
                 Item::heading(t("Related settings")),
                 Item::new("rules", t("Command rules"), "›"),
                 Item::new("grants", t("Workspace grants"), "›"),
+                Item::new("auto-review-model", t("Auto-review model"), "›"),
                 Item::new("isolation", t("Process isolation"), "›"),
             ])
             .collect::<Vec<_>>();
@@ -73,6 +74,10 @@ impl ApprovalsPanel {
                 t("open"),
                 t("Saved path grants for this workspace. Remove entries to revoke access.")
                     .to_owned(),
+            ),
+            Some("auto-review-model") => (
+                t("open"),
+                t("Choose the model used for Auto review.").to_owned(),
             ),
             Some("isolation") => (
                 t("open"),
@@ -118,6 +123,9 @@ impl ApprovalsPanel {
                     area: Area::WorkspaceGrants,
                     note: None,
                 },
+                "auto-review-model" => {
+                    Effect::Setting(crate::ui::settings_panel::Setting::AutoReview)
+                }
                 "isolation" => Effect::Setting(crate::ui::settings_panel::Setting::Isolation),
                 name => match PRESETS
                     .into_iter()
@@ -144,6 +152,7 @@ pub(crate) fn preset_label(preset: PermissionPreset) -> &'static str {
     t(match preset {
         PermissionPreset::ReadOnly => "Read only",
         PermissionPreset::WorkspaceWrite => "Workspace write",
+        PermissionPreset::AutoReview => "Auto review",
         PermissionPreset::FullAccess => "Full access",
     })
 }
@@ -153,6 +162,9 @@ fn consequence(preset: PermissionPreset) -> &'static str {
         PermissionPreset::ReadOnly => "Writes and commands denied; external reads may ask.",
         PermissionPreset::WorkspaceWrite => {
             "Workspace and granted paths writable (enforced for files and commands); other risks usually ask."
+        }
+        PermissionPreset::AutoReview => {
+            "Safe asks are auto-reviewed; risky actions escalate to you with a summary."
         }
         PermissionPreset::FullAccess => {
             "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain."

@@ -1247,6 +1247,7 @@ export type ModelCapabilities = {
   audio: boolean
   reasoning: boolean
   providerWebSearch?: boolean
+  decision?: boolean
   contextWindow: number | bigint
   maxOutputTokens: number | bigint
   providerState?: import('./plugin.js').BridgeJsonObject | null
@@ -1308,6 +1309,7 @@ export type ModelProtocol =
   | "anthropic"
   | "gemini"
   | "bedrock"
+  | "jev"
 
 export type StartupAuth = "anonymous" | "apiKey" | "bearer"
 
@@ -1612,6 +1614,35 @@ export type InvokeReply = {
   usage?: import('./plugin.js').ProviderUsage | null
 }
 
+export type DecisionOption = {
+  id: string
+  description: string
+}
+
+export type DecisionQuestionSpec = {
+  id: string
+  instructions: string
+  options: DecisionOption[]
+}
+
+export type ModelDecisionRequest = {
+  providerId: string
+  modelId: string
+  state: string
+  questions: DecisionQuestionSpec[]
+  images?: ImageSource[]
+}
+
+export type DecisionChoiceAnswer = {
+  choice: string
+  probabilities?: Record<string, number> | null
+}
+
+export type ModelDecisionReply = {
+  answers: Record<string, DecisionChoiceAnswer>
+  usage?: import('./plugin.js').ProviderUsage | null
+}
+
 export type StartupTarget = {
   provider?: string | null
   modelId?: string | null
@@ -1712,6 +1743,8 @@ export interface ProviderService {
   selectable(request: SelectableRequest): Promise<SelectableReply>
   /** @throws {ModelPortErrorThrown} */
   invoke(request: InvokeRequest, cancelled: () => void | Promise<void>): Promise<InvokeReply>
+  /** @throws {ModelPortErrorThrown} */
+  decide(request: ModelDecisionRequest, cancelled: () => void | Promise<void>): Promise<ModelDecisionReply>
   /** @throws {ModelPortErrorThrown} */
   adoptStartup(request: AdoptStartupRequest, adopt: (arg0: ModelSelection) => AdoptStartupAdopted | Promise<AdoptStartupAdopted>): Promise<AdoptStartupReply>
   /** @throws {ModelPortErrorThrown} */
@@ -2729,7 +2762,7 @@ export type EverySchedule = {
 
 export type Schedule = CronSchedule | EverySchedule | { at: string }
 
-export type PermissionPreset = "read-only" | "workspace-write" | "full-access"
+export type PermissionPreset = "read-only" | "workspace-write" | "auto-review" | "full-access"
 
 export type Target =
   | { kind: "session"; session_id: string; branch_id?: string; input_mode?: InputMode }
@@ -2929,6 +2962,7 @@ export type CatalogCapabilities = {
   audio: boolean
   reasoning: boolean
   providerWebSearch?: boolean
+  decision?: boolean
   contextWindow?: number | bigint | null
   maxOutputTokens?: number | bigint | null
   providerState?: import('./plugin.js').BridgeJsonObject | null

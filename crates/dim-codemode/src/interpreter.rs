@@ -392,7 +392,47 @@ fn image_digest(mut block: Value) -> [u8; 32] {
     digest.finalize().into()
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 fn outer_result(output: String, images: &HashSet<[u8; 32]>) -> ToolResult {
+    if images.is_empty() || !output.contains("\"image\"") {
+        return ToolResult::text(output);
+    }
+    let Some(matches) = find_matched_images(&output, images) else {
+        return ToolResult::text(output);
+    };
+    if matches.is_empty() {
+        return ToolResult::text(output);
+    }
+    let blocks = top_level_blocks(&output, &matches).unwrap_or_else(|| {
+        let mut blocks = Vec::with_capacity(matches.len() * 2 + 1);
+        let mut cursor = 0;
+        for (start, end, block) in matches {
+            if start > cursor {
+                blocks.push(ToolContentBlock::Text {
+                    text: output[cursor..start].to_owned(),
+                });
+            }
+            blocks.push(block);
+            cursor = end;
+        }
+        if cursor < output.len() {
+            blocks.push(ToolContentBlock::Text {
+                text: output[cursor..].to_owned(),
+            });
+        }
+        blocks
+    });
+    ToolResult {
+        content: ToolContent::Blocks(blocks),
+        ..ToolResult::text("")
+    }
+}
+
+fn top_level_blocks(
+    output: &str,
+    matches: &[(usize, usize, ToolContentBlock)],
+) -> Option<Vec<ToolContentBlock>> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Projected<'a> {
@@ -400,42 +440,398 @@ fn outer_result(output: String, images: &HashSet<[u8; 32]>) -> ToolResult {
         content: Vec<&'a RawValue>,
     }
 
-    if images.is_empty() || !output.contains("\"image\"") {
-        return ToolResult::text(output);
-    }
-    let items = if output.starts_with('[') {
-        serde_json::from_str::<Vec<&RawValue>>(&output)
+    let trimmed = output.trim_start();
+    let items = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<&RawValue>>(output).ok()?
+    } else if trimmed.starts_with('{') {
+        serde_json::from_str::<Projected>(output).ok()?.content
     } else {
-        serde_json::from_str::<Projected>(&output).map(|result| result.content)
+        return None;
     };
-    let Ok(items) = items else {
-        return ToolResult::text(output);
-    };
-    let mut blocks = Vec::new();
-    let mut matched = false;
+
+    let base = output.as_ptr() as usize;
+    let mut blocks = Vec::with_capacity(items.len());
+    let mut match_index = 0;
     for item in items {
-        let block = match serde_json::from_str::<ToolContentBlock>(item.get()) {
-            Ok(block @ ToolContentBlock::Text { .. }) => block,
-            Ok(block @ ToolContentBlock::Image { .. })
-                if serde_json::from_str(item.get())
-                    .is_ok_and(|value| images.contains(&image_digest(value))) =>
-            {
-                matched = true;
-                block
+        let raw = item.get();
+        let start = raw.as_ptr() as usize - base;
+        let end = start + raw.len();
+        if let Some((match_start, match_end, block)) = matches.get(match_index)
+            && *match_start < end
+        {
+            if *match_start == start && *match_end == end {
+                blocks.push(block.clone());
+                match_index += 1;
+                continue;
             }
-            _ => ToolContentBlock::Text {
-                text: item.get().into(),
-            },
+            return None;
+        }
+        let block = match serde_json::from_str::<ToolContentBlock>(raw) {
+            Ok(block @ ToolContentBlock::Text { .. }) => block,
+            _ => ToolContentBlock::Text { text: raw.into() },
         };
         blocks.push(block);
     }
-    if !matched {
-        return ToolResult::text(output);
+    (match_index == matches.len()).then_some(blocks)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArrayState {
+    ValueOrEnd,
+    CommaOrEnd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjectState {
+    KeyOrEnd,
+    Key,
+    Colon,
+    CommaOrEnd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjectKey {
+    None,
+    Type,
+    Source,
+    Other,
+}
+
+enum JsonFrame {
+    Array {
+        state: ArrayState,
+    },
+    Object {
+        start: usize,
+        state: ObjectState,
+        field_count: usize,
+        has_type_image: bool,
+        source_is_flat_object: bool,
+        has_nested_container: bool,
+        current_key: ObjectKey,
+    },
+}
+
+fn find_matched_images(
+    output: &str,
+    images: &HashSet<[u8; 32]>,
+) -> Option<Vec<(usize, usize, ToolContentBlock)>> {
+    let bytes = output.as_bytes();
+    let mut stack: Vec<JsonFrame> = Vec::new();
+    let mut matches = Vec::new();
+    let mut pos = 0;
+    let mut expecting_value = true;
+
+    loop {
+        while bytes
+            .get(pos)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            pos += 1;
+        }
+
+        if expecting_value {
+            let byte = *bytes.get(pos)?;
+            match byte {
+                b'{' => {
+                    if stack.len() >= MAX_JSON_DEPTH {
+                        return None;
+                    }
+                    if let Some(JsonFrame::Object {
+                        has_nested_container,
+                        ..
+                    }) = stack.last_mut()
+                    {
+                        *has_nested_container = true;
+                    }
+                    stack.push(JsonFrame::Object {
+                        start: pos,
+                        state: ObjectState::KeyOrEnd,
+                        field_count: 0,
+                        has_type_image: false,
+                        source_is_flat_object: false,
+                        has_nested_container: false,
+                        current_key: ObjectKey::None,
+                    });
+                    pos += 1;
+                    expecting_value = false;
+                }
+                b'[' => {
+                    if stack.len() >= MAX_JSON_DEPTH {
+                        return None;
+                    }
+                    if let Some(JsonFrame::Object {
+                        has_nested_container,
+                        ..
+                    }) = stack.last_mut()
+                    {
+                        *has_nested_container = true;
+                    }
+                    stack.push(JsonFrame::Array {
+                        state: ArrayState::ValueOrEnd,
+                    });
+                    pos += 1;
+                    expecting_value = false;
+                }
+                b'"' => {
+                    let end = scan_string(bytes, pos)?;
+                    if let Some(JsonFrame::Object {
+                        current_key,
+                        has_type_image,
+                        ..
+                    }) = stack.last_mut()
+                    {
+                        if *current_key == ObjectKey::Type
+                            && json_string_eq(&output[pos..end], "image")
+                        {
+                            *has_type_image = true;
+                        }
+                        *current_key = ObjectKey::None;
+                    }
+                    pos = end;
+                    expecting_value = false;
+                }
+                b't' if bytes[pos..].starts_with(b"true") => {
+                    clear_parent_key(&mut stack);
+                    pos += 4;
+                    expecting_value = false;
+                }
+                b'f' if bytes[pos..].starts_with(b"false") => {
+                    clear_parent_key(&mut stack);
+                    pos += 5;
+                    expecting_value = false;
+                }
+                b'n' if bytes[pos..].starts_with(b"null") => {
+                    clear_parent_key(&mut stack);
+                    pos += 4;
+                    expecting_value = false;
+                }
+                b'-' | b'0'..=b'9' => {
+                    pos = scan_number(bytes, pos)?;
+                    clear_parent_key(&mut stack);
+                    expecting_value = false;
+                }
+                _ => return None,
+            }
+            continue;
+        }
+
+        match stack.last_mut() {
+            None => return (pos == bytes.len()).then_some(matches),
+            Some(JsonFrame::Array { state }) => match *state {
+                ArrayState::ValueOrEnd => {
+                    if bytes.get(pos) == Some(&b']') {
+                        pos += 1;
+                        stack.pop();
+                        clear_parent_key(&mut stack);
+                    } else {
+                        *state = ArrayState::CommaOrEnd;
+                        expecting_value = true;
+                    }
+                }
+                ArrayState::CommaOrEnd => match bytes.get(pos) {
+                    Some(&b',') => {
+                        pos += 1;
+                        expecting_value = true;
+                    }
+                    Some(&b']') => {
+                        pos += 1;
+                        stack.pop();
+                        clear_parent_key(&mut stack);
+                    }
+                    _ => return None,
+                },
+            },
+            Some(JsonFrame::Object {
+                state,
+                field_count,
+                current_key,
+                ..
+            }) => match *state {
+                ObjectState::KeyOrEnd => match bytes.get(pos) {
+                    Some(&b'}') => {
+                        pos += 1;
+                        finish_object(output, pos, images, &mut stack, &mut matches);
+                    }
+                    Some(&b'"') => {
+                        let end = scan_string(bytes, pos)?;
+                        *field_count += 1;
+                        *current_key = classify_object_key(&output[pos..end]);
+                        pos = end;
+                        *state = ObjectState::Colon;
+                    }
+                    _ => return None,
+                },
+                ObjectState::Key => {
+                    if bytes.get(pos) != Some(&b'"') {
+                        return None;
+                    }
+                    let end = scan_string(bytes, pos)?;
+                    *field_count += 1;
+                    *current_key = classify_object_key(&output[pos..end]);
+                    pos = end;
+                    *state = ObjectState::Colon;
+                }
+                ObjectState::Colon => {
+                    if bytes.get(pos) != Some(&b':') {
+                        return None;
+                    }
+                    pos += 1;
+                    *state = ObjectState::CommaOrEnd;
+                    expecting_value = true;
+                }
+                ObjectState::CommaOrEnd => match bytes.get(pos) {
+                    Some(&b',') => {
+                        pos += 1;
+                        *state = ObjectState::Key;
+                    }
+                    Some(&b'}') => {
+                        pos += 1;
+                        finish_object(output, pos, images, &mut stack, &mut matches);
+                    }
+                    _ => return None,
+                },
+            },
+        }
     }
-    ToolResult {
-        content: ToolContent::Blocks(blocks),
-        ..ToolResult::text("")
+}
+
+fn clear_parent_key(stack: &mut [JsonFrame]) {
+    if let Some(JsonFrame::Object { current_key, .. }) = stack.last_mut() {
+        *current_key = ObjectKey::None;
     }
+}
+
+fn finish_object(
+    output: &str,
+    end: usize,
+    images: &HashSet<[u8; 32]>,
+    stack: &mut Vec<JsonFrame>,
+    matches: &mut Vec<(usize, usize, ToolContentBlock)>,
+) {
+    let Some(JsonFrame::Object {
+        start,
+        field_count,
+        has_type_image,
+        source_is_flat_object,
+        has_nested_container,
+        ..
+    }) = stack.pop()
+    else {
+        return;
+    };
+    if field_count == 2
+        && has_type_image
+        && source_is_flat_object
+        && let Some(block) = match_image_block(&output[start..end], images)
+    {
+        matches.push((start, end, block));
+    }
+    if let Some(JsonFrame::Object {
+        current_key,
+        source_is_flat_object: parent_source_is_flat_object,
+        ..
+    }) = stack.last_mut()
+    {
+        if *current_key == ObjectKey::Source && !has_nested_container {
+            *parent_source_is_flat_object = true;
+        }
+        *current_key = ObjectKey::None;
+    }
+}
+
+fn match_image_block(slice: &str, images: &HashSet<[u8; 32]>) -> Option<ToolContentBlock> {
+    let block = match serde_json::from_str::<ToolContentBlock>(slice) {
+        Ok(block @ ToolContentBlock::Image { .. }) => block,
+        _ => return None,
+    };
+    let value = serde_json::from_str::<Value>(slice).ok()?;
+    images.contains(&image_digest(value)).then_some(block)
+}
+
+fn classify_object_key(raw: &str) -> ObjectKey {
+    if json_string_eq(raw, "type") {
+        ObjectKey::Type
+    } else if json_string_eq(raw, "source") {
+        ObjectKey::Source
+    } else {
+        ObjectKey::Other
+    }
+}
+
+fn json_string_eq(raw: &str, target: &str) -> bool {
+    let inner = &raw[1..raw.len() - 1];
+    if !inner.as_bytes().contains(&b'\\') {
+        inner == target
+    } else {
+        serde_json::from_str::<String>(raw).is_ok_and(|decoded| decoded == target)
+    }
+}
+
+fn scan_string(bytes: &[u8], start: usize) -> Option<usize> {
+    debug_assert_eq!(bytes.get(start), Some(&b'"'));
+    let mut index = start + 1;
+    while let Some(&byte) = bytes.get(index) {
+        match byte {
+            b'"' => return Some(index + 1),
+            b'\\' => {
+                index += 1;
+                match *bytes.get(index)? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => index += 1,
+                    b'u' => {
+                        let hex = bytes.get(index + 1..index + 5)?;
+                        if !hex.iter().all(u8::is_ascii_hexdigit) {
+                            return None;
+                        }
+                        index += 5;
+                    }
+                    _ => return None,
+                }
+            }
+            0x00..=0x1f => return None,
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn scan_number(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut index = start;
+    if bytes.get(index) == Some(&b'-') {
+        index += 1;
+    }
+    match *bytes.get(index)? {
+        b'0' => index += 1,
+        b'1'..=b'9' => {
+            index += 1;
+            while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+                index += 1;
+            }
+        }
+        _ => return None,
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        if !bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        if !bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+    }
+    Some(index)
 }
 
 struct LimitedWriter {

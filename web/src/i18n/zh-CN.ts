@@ -114,6 +114,10 @@ const zhCN: Messages = {
   "queue.steer": "插话",
   "queue.title": "排队中的消息",
   "command.usage": "上下文：{input} / {window} tokens（{percent}%），{basis} · 输出最多 {output} · 在 {threshold} 时压缩",
+  "command.usageTotal": "会话累计：{total} tokens（输入 {input} · 输出 {output}）",
+  "command.usageBreakdownConversation": "对话 {tokens}",
+  "command.usageBreakdownCompaction": "压缩 {tokens}",
+  "command.usageBreakdownAutoReview": "智能审批 {tokens}",
   "command.usageTitle": "上下文用量",
   "composer.command.compact": "压缩上下文",
   "composer.command.fork": "在最近一次完成的回合处分叉",
@@ -161,9 +165,11 @@ const zhCN: Messages = {
   "composer.permission.label": "权限",
   "composer.permission.preset.read-only": "只读",
   "composer.permission.preset.workspace-write": "工作区读写",
+  "composer.permission.preset.auto-review": "智能审批",
   "composer.permission.preset.full-access": "完全访问",
   "composer.permission.description.read-only": "读取文件，拒绝写入和进程命令。",
   "composer.permission.description.workspace-write": "允许工作区与已授权路径写入（文件和命令共用本地沙盒边界）；其他风险需询问。",
+  "composer.permission.description.auto-review": "自动审批安全请求；有风险的操作会附带说明交由你确认。",
   "composer.permission.description.full-access": "不限路径、跳过工具询问，且本地命令无沙盒直接本机运行；明确拒绝仍然生效。",
   "composer.permission.fullAccessConfirm": "允许不限路径、跳过工具询问，并关闭本地沙盒直接本机运行命令？明确拒绝仍然生效。",
   "composer.permission.allowedTools": "允许的工具",
@@ -475,6 +481,8 @@ const zhCN: Messages = {
   "env.refresh": "刷新环境",
   "env.setDefault": "设 {target} 为默认",
   "env.detach": "移除 {target}",
+  "approval.autoApproved": "自动放行",
+  "approval.autoDenied": "自动拒绝",
 }
 
 export default zhCN

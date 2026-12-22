@@ -932,6 +932,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "上下文压缩已跳过",
         "Context compaction failed" => "上下文压缩失败",
         "Context compaction cancelled" => "上下文压缩已取消",
+        "Context" => "上下文",
+        "Context unavailable until the model answers" => "上下文 · 模型尚未应答",
+        "Context available after the next model request" => "上下文 · 等待下一次模型请求",
+        "Context usage unavailable" => "上下文用量暂不可用",
         "near the compaction threshold" => "接近压缩阈值",
         "This daemon does not support context compaction" => "此守护进程不支持上下文压缩",
         "compact the context of the shown line" => "压缩当前显示线的上下文",
@@ -1028,6 +1032,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "无沙箱",
         "Read only" => "只读",
         "Workspace write" => "工作区写入",
+        "Auto review" => "智能审批",
+        "Auto-review model" => "自动审批模型",
+        "Choose the model used for Auto review." => "选择用于智能审批的模型。",
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "安全请求会自动审批；有风险的操作会附带说明交由你确认。"
+        }
+        "Loading auto-review settings…" => "正在读取智能审批设置…",
+        "Follow session model" => "跟随当前会话模型",
+        "Fast approval" => "加速审批",
+        "Optional decision model for faster approval checks." => {
+            "可选的决策模型，用于加快审批判断。"
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "自动审批模型出错或超时时会回退为人工审批。"
+        }
+        "auto-approved" => "自动放行",
+        "auto-denied" => "自动拒绝",
         "Agent" => "智能体",
         "agent" => "智能体",
         "command" => "命令",

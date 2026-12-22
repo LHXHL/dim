@@ -1132,6 +1132,7 @@ fn warn_dropped(kind: &ProviderKind) {
             ProviderKind::Xai => "xai",
             ProviderKind::Gemini => "gemini",
             ProviderKind::Bedrock => "bedrock",
+            ProviderKind::Jev => "jev",
         },
         "thinking without usable continuation data was left out of the request"
     );

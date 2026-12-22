@@ -837,6 +837,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "Compresión del contexto omitida",
         "Context compaction failed" => "La compresión del contexto falló",
         "Context compaction cancelled" => "Compresión del contexto cancelada",
+        "Context" => "Contexto",
+        "Context unavailable until the model answers" => {
+            "Contexto no disponible hasta que responda el modelo"
+        }
+        "Context available after the next model request" => {
+            "Contexto disponible tras la próxima solicitud al modelo"
+        }
+        "Context usage unavailable" => "Uso del contexto no disponible",
         "near the compaction threshold" => "cerca del umbral de compresión",
         "This daemon does not support context compaction" => {
             "Este daemon no admite la compresión del contexto"
@@ -1180,6 +1188,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "No sandbox" => "Sin sandbox",
         "Read only" => "Solo lectura",
         "Workspace write" => "Escritura en espacio de trabajo",
+        "Auto review" => "Revisión automática",
+        "Auto-review model" => "Modelo de revisión automática",
+        "Choose the model used for Auto review." => {
+            "Elige el modelo usado para la revisión automática."
+        }
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "Las solicitudes seguras se revisan automáticamente; las riesgosas se escalan con un resumen."
+        }
+        "Loading auto-review settings…" => "Cargando configuración de revisión automática…",
+        "Follow session model" => "Seguir modelo de la sesión",
+        "Fast approval" => "Aprobación rápida",
+        "Optional decision model for faster approval checks." => {
+            "Modelo de decisión opcional para agilizar las aprobaciones."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "Si ocurre un error o tiempo agotado, pasa a aprobación manual."
+        }
+        "auto-approved" => "aprobado automáticamente",
+        "auto-denied" => "rechazado automáticamente",
         "Agent" => "Agente",
         "agent" => "agente",
         "command" => "comando",

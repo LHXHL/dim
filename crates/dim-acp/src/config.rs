@@ -6,11 +6,12 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
-pub(crate) const MODES: [&str; 3] = ["read-only", "workspace-write", "full-access"];
+pub(crate) const MODES: [&str; 4] = ["read-only", "workspace-write", "auto-review", "full-access"];
 pub(crate) fn mode(preset: PermissionPreset) -> &'static str {
     match preset {
         PermissionPreset::ReadOnly => "read-only",
         PermissionPreset::WorkspaceWrite => "workspace-write",
+        PermissionPreset::AutoReview => "auto-review",
         PermissionPreset::FullAccess => "full-access",
     }
 }

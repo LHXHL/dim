@@ -20,6 +20,13 @@ const DRIVERS: &[(&str, Option<ModelProtocol>)] = &[
     ("anthropic", Some(ModelProtocol::Anthropic)),
     ("gemini", Some(ModelProtocol::Gemini)),
     ("amazon-bedrock", Some(ModelProtocol::Bedrock)),
+    ("jev", Some(ModelProtocol::Jev)),
+    ("ollama", Some(ModelProtocol::OpenaiCompatible)),
+    ("vllm", Some(ModelProtocol::OpenaiCompatible)),
+    ("sglang", Some(ModelProtocol::OpenaiCompatible)),
+    ("llamacpp", Some(ModelProtocol::OpenaiCompatible)),
+    ("localai", Some(ModelProtocol::OpenaiCompatible)),
+    ("laya", Some(ModelProtocol::OpenaiCompatible)),
     ("new-api-router", None),
 ];
 
@@ -38,7 +45,7 @@ pub(super) fn remote_model_list(driver: &str) -> bool {
     supported(driver)
         && !matches!(
             driver,
-            "amazon-bedrock" | "azure-openai" | "openai-codex" | "xai-grok-build"
+            "amazon-bedrock" | "azure-openai" | "openai-codex" | "xai-grok-build" | "jev"
         )
 }
 
@@ -99,15 +106,6 @@ pub(super) fn connection(
     {
         headers.insert("APP-Code".into(), "WHVL9885".into());
     }
-    let preset = match driver {
-        "xai-grok-build" => Some("xai".to_owned()),
-        "deepseek" | "moonshotai" | "aihubmix" | "zenmux"
-            if protocol == ModelProtocol::OpenaiCompatible =>
-        {
-            Some(driver.to_owned())
-        }
-        _ => None,
-    };
     HttpModelConnection {
         protocol,
         base_url,
@@ -115,7 +113,20 @@ pub(super) fn connection(
         headers,
         bearer: None,
         api_key: None,
-        preset,
+        preset: preset(driver, protocol),
+    }
+}
+
+pub(super) fn preset(driver: &str, protocol: ModelProtocol) -> Option<String> {
+    match driver {
+        "xai-grok-build" => Some("xai".to_owned()),
+        "deepseek" | "moonshotai" | "aihubmix" | "zenmux" | "ollama" | "vllm" | "sglang"
+        | "llamacpp" | "localai" | "laya"
+            if protocol == ModelProtocol::OpenaiCompatible =>
+        {
+            Some(driver.to_owned())
+        }
+        _ => None,
     }
 }
 

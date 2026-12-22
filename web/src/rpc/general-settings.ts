@@ -342,6 +342,24 @@ export function readSandboxBackend(value: unknown): SandboxBackend {
   return boolean(source.available) ? { available: true } : { available: false, reason: string(source.reason) }
 }
 
+export type ApprovalReviewSettings = { revision: string; model?: ModelId; decisionModel?: ModelId }
+function readOptionalModelId(value: unknown): ModelId | undefined {
+  if (value === undefined || value === null) return undefined
+  const model = object(value)
+  return { providerId: string(model.providerId), modelId: string(model.modelId) }
+}
+export function readApprovalReviewSettings(value: unknown): ApprovalReviewSettings {
+  const source = object(value)
+  const document = object(source.document)
+  const model = readOptionalModelId(document.model)
+  const decisionModel = readOptionalModelId(document.decisionModel)
+  return {
+    revision: string(source.revision),
+    ...(model === undefined ? {} : { model }),
+    ...(decisionModel === undefined ? {} : { decisionModel }),
+  }
+}
+
 export type ModalityReason = { dimension: string; detail: string }
 export type ModalityOption = ModelId & { available: boolean; reason?: ModalityReason }
 export type ModalityEffective = ModelId & { source: "default" | "automatic" }

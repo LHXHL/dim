@@ -2,6 +2,7 @@ pub mod account;
 mod agent_records;
 mod agents;
 mod approval;
+pub mod auto_review;
 pub mod cli;
 mod close;
 pub mod codex_oauth;
@@ -1555,6 +1556,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 ))
             },
         )?);
+        rows.push(register_part(&mut builtins, builder.catalog(), |names| {
+            Ok(Box::new(auto_review::AutoReviewPlugin::new(names)?))
+        })?);
         let product_home = config.product_home.clone();
         rows.push(register_part(
             &mut builtins,
