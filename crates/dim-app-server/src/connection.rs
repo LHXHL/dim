@@ -1413,6 +1413,8 @@ impl Connection {
                 startup: None,
                 system_prompt: None,
                 append_system_prompt: None,
+                project_instructions: None,
+                user_instructions: None,
                 tools: None,
                 permission_policy: None,
                 agent_id: None,
