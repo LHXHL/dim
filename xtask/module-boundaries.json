@@ -50,7 +50,7 @@
   ],
   "rootModuleCaps": {
     "dim-agent-capabilities": 61,
-    "dim-app-server": 65,
+    "dim-app-server": 64,
     "dim-cli": 54
   },
   "capabilitiesHostBridges": [

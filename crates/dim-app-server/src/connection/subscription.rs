@@ -29,6 +29,7 @@ pub(super) struct Attachment {
     pub availability: Option<Disposer>,
     pub tasks: TaskTracker,
     pub delivery: Arc<Delivery>,
+    replay_complete: watch::Receiver<bool>,
     pub lagged: Arc<AtomicBool>,
 }
 impl Attachment {
@@ -354,7 +355,6 @@ struct Forward {
     session_id: String,
     generation: u64,
     display: bool,
-    mobile: bool,
     ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
@@ -449,56 +449,7 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
-                    if self.mobile
-                        && let Some(question) = crate::mobile_projection::MobileQuestionNotice::new(
-                            &self.session_id,
-                            branch_id,
-                            event,
-                        )
-                    {
-                        connection.notify(
-                            &self.session_id,
-                            self.generation,
-                            Notification::MobileQuestion(question),
-                        );
-                        return;
-                    }
-                    let mobile_history = self.mobile
-                        && !matches!(
-                            &event.kind,
-                            EventKind::ApprovalRequest(_)
-                                | EventKind::ApprovalCancelled(_)
-                                | EventKind::ApprovalRespond(_)
-                        );
-                    let notice = if mobile_history {
-                        crate::mobile_projection::MobileEvent::project(event, |query| async {
-                            let line = connection
-                                .hub
-                                .with_rpc(|rpc| rpc.index.line(&self.session_id, branch_id))?
-                                .map_err(RpcError::from)?;
-                            line.query(query).await.map_err(RpcError::from)
-                        })
-                        .await
-                        .unwrap_or_else(|_| {
-                            Some(crate::mobile_projection::MobileEvent::incomplete(event))
-                        })
-                        .map(|event| {
-                            let steer = matches!(
-                                &event.fact,
-                                crate::mobile_projection::MobileFact::SteerInserted { .. }
-                            );
-                            let notice = crate::mobile_projection::MobileNotice {
-                                session_id: self.session_id.clone(),
-                                branch_id: branch_id.clone(),
-                                event,
-                            };
-                            if steer {
-                                Notification::MobileSteer(notice)
-                            } else {
-                                Notification::MobileEvent(notice)
-                            }
-                        })
-                    } else {
+                    let notice = {
                         let identities = (version >= 3
                             && connection.mcp_identity()
                             && names_identity(&event.kind))
@@ -748,6 +699,22 @@ fn state_change(
 }
 
 impl Connection {
+    pub(super) async fn wait_for_replay(&self, session_id: &str) -> Result<(), RpcError> {
+        let replay = self
+            .attachments
+            .lock()
+            .expect("attachments")
+            .get(session_id)
+            .map(|a| a.replay_complete.clone());
+        if let Some(mut replay) = replay {
+            replay
+                .wait_for(|complete| *complete)
+                .await
+                .map_err(|_| subscription_changed())?;
+        }
+        Ok(())
+    }
+
     #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "session.attach", skip_all)]
     pub(super) async fn attach(
         self: &Arc<Self>,
@@ -929,7 +896,6 @@ impl Connection {
             session_id: session_id.clone(),
             generation,
             display: params.display,
-            mobile: params.mobile,
             ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,
@@ -1001,7 +967,9 @@ impl Connection {
             ));
         }
         #[cfg(feature = "testing")]
-        if let Some(hold) = self.hub.take_attach_publish_hold() {
+        let publish_hold = self.hub.take_attach_publish_hold();
+        #[cfg(feature = "testing")]
+        if let Some(hold) = publish_hold.as_ref().filter(|h| !h.after_reply) {
             hold.entered.notify_one();
             hold.release.notified().await;
         }
@@ -1019,6 +987,7 @@ impl Connection {
         let tasks = TaskTracker::new();
         let attached_clients =
             self.hub.attached_clients(&session_id) + usize::from(!self.is_attached(&session_id));
+        let (replayed, replay_complete) = watch::channel(false);
         let previous = {
             let mut attachments = self.attachments.lock().expect("attachments");
             let previous = attachments.insert(
@@ -1031,6 +1000,7 @@ impl Connection {
                     availability,
                     tasks: tasks.clone(),
                     delivery,
+                    replay_complete,
                     lagged: Arc::new(AtomicBool::new(false)),
                 },
             );
@@ -1104,7 +1074,6 @@ impl Connection {
                 ..record_info
             };
             let reply = AttachResult {
-                mobile_approval_replay: params.mobile,
                 session: record,
                 default_branch: record_default,
                 turn_id,
@@ -1132,16 +1101,13 @@ impl Connection {
         };
         drop(admitted);
         drop(scoped_admission);
-        forward.release(pending_notices, &pending_ids).await;
-        if params.mobile {
-            self.notify(
-                &session_id,
-                generation,
-                Notification::MobileApprovalsReady {
-                    session_id: session_id.clone(),
-                },
-            );
+        #[cfg(feature = "testing")]
+        if let Some(hold) = publish_hold.filter(|h| h.after_reply) {
+            hold.entered.notify_one();
+            hold.release.notified().await;
         }
+        forward.release(pending_notices, &pending_ids).await;
+        replayed.send_replace(true);
         if let Some(previous) = previous {
             previous.retire().await;
         }

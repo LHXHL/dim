@@ -1,6 +1,10 @@
 package main
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+)
 
 type v4MobileCall struct {
 	ID    string          `json:"id"`
@@ -9,10 +13,35 @@ type v4MobileCall struct {
 }
 
 type v4MobileToolResult struct {
+	fields     *mobileResultFields
 	CallID     string          `json:"callId"`
 	Content    json.RawMessage `json:"content"`
 	Structured json.RawMessage `json:"structuredContent"`
 	IsError    *bool           `json:"isError"`
+}
+
+func (call *v4MobileCall) UnmarshalJSON(data []byte) error {
+	type wire v4MobileCall
+	if err := json.Unmarshal(data, (*wire)(call)); err != nil {
+		return err
+	}
+	if call.Name == "" {
+		call.Name = "tool"
+	}
+	return nil
+}
+
+func mobileAnswerSummary(answers []v4MobileQuestionAnswer) string {
+	var text strings.Builder
+	text.WriteString("User answered:")
+	for i, answer := range answers {
+		chosen := answer.Selected
+		if answer.Custom != "" {
+			chosen = append(chosen, "(custom) "+answer.Custom)
+		}
+		text.WriteString("\n" + strconv.Itoa(i+1) + ". " + answer.QuestionID + "\n   -> " + strings.Join(chosen, ", "))
+	}
+	return text.String()
 }
 
 func (result v4MobileToolResult) valid() bool {
@@ -25,6 +54,7 @@ type mobileToolKey struct {
 	dispatchID string
 	requestID  string
 	callID     string
+	turnID     string
 }
 
 type mobileToolProgress struct {
@@ -91,10 +121,10 @@ func (active *mobileSubscription) toolFacts(event v4MobileFact, send func(mobile
 			if active.toolBytes > mobileHistoryBytes {
 				return errMobileHistoryIncomplete
 			}
-			active.tools[mobileToolKey{event.ID, event.RequestID, call.ID}] = mobileToolProgress{call: call}
+			active.tools[mobileToolKey{event.ID, event.RequestID, call.ID, event.TurnID}] = mobileToolProgress{call: call}
 		}
 	case "tool_start":
-		key := mobileToolKey{event.CallEventID, event.RequestID, event.CallID}
+		key := mobileToolKey{event.CallEventID, event.RequestID, event.CallID, event.TurnID}
 		state, known := active.tools[key]
 		if !known {
 			return errMobileHistoryIncomplete
@@ -126,8 +156,9 @@ func (active *mobileSubscription) toolFacts(event v4MobileFact, send func(mobile
 			return errMobileHistoryIncomplete
 		}
 		for _, result := range results {
-			key := mobileToolKey{event.CallEventID, event.RequestID, result.CallID}
+			key := mobileToolKey{event.CallEventID, event.RequestID, result.CallID, event.TurnID}
 			state, known := active.tools[key]
+			result.summarize(state.call.Name)
 			if !known || !result.valid() {
 				return errMobileHistoryIncomplete
 			}

@@ -67,13 +67,13 @@ func TestMobileTurnCompletionResetsTheUsageBeforeClientsRefresh(t *testing.T) {
 		lastSequence:   head,
 	}}
 	b.controls = []string{mobileContextUsageCapability}
-	raw := json.RawMessage(`{"sessionId":"session","branchId":"main","event":{"id":"end","sequence":8,"createAt":9,"kind":"turn_end","turnId":"turn"}}`)
+	raw := json.RawMessage(`{"sessionId":"session","branchId":"main","event":{"id":"end","sequence":8,"create_at":9,"type":"turn","name":"end","data":{"turn_id":"turn"}}}`)
 	for _, count := range []int{2, 0} {
 		var notices []mobileNotification
-		if err := b.bufferNotice(mobileBackendMessage{Method: "session.mobile.event", Params: raw}); err != nil {
+		if err := b.bufferNotice(mobileBackendMessage{Method: "session.event", Params: raw}); err != nil {
 			t.Fatal(err)
 		}
-		if err := b.flushNotices(func(notice mobileNotification) error {
+		if err := b.flushNotices(t.Context(), func(notice mobileNotification) error {
 			notices = append(notices, notice)
 			return nil
 		}); err != nil {

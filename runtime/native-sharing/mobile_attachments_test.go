@@ -60,10 +60,6 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 	expectReceipt := fmt.Sprintf(`{"status":"accepted","event":{"id":"written","type":"input","name":"message","data":{"submission_id":%q}}}`, nativeID)
 	authorizedReceipt := strings.Replace(expectReceipt, `"status":"accepted"`, `"status":"accepted","executionAuthorized":true`, 1)
 	var authorized atomic.Bool
-	dispatch := "session.submit"
-	if policy != nil {
-		dispatch = mobileIOSSubmitMethod
-	}
 	handle := func(request mobileInputTestRequest) string {
 		if request.Method == "session.methods" {
 			return attachmentMethods(t, request, "s")
@@ -86,16 +82,16 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 			}
 			return expectReceipt
 		}
-		var input v4MobileStoreSubmit
-		if request.Method != dispatch || json.Unmarshal(request.Params, &input) != nil ||
+		var input v4MobileSubmit
+		if request.Method != "session.submit" || json.Unmarshal(request.Params, &input) != nil ||
 			input.SessionID != "s" || input.BranchID != "real-branch" || input.UUID != nativeID ||
-			input.Text != "" || input.User == nil || len(input.User.Content) != 1 ||
+			(policy == nil) != (input.Authorization == nil) || input.Text != "" || input.User == nil || len(input.User.Content) != 1 ||
 			input.User.Content[0].Source == nil || input.User.Content[0].Source.FileID != "native-image" {
 			t.Errorf("unexpected native input: %s %s", request.Method, request.Params)
 			return ""
 		}
-		if policy != nil && (input.Identity.Owner != "credential/1" || input.Identity.Issuer != policy.Issuer || input.Identity.Subject != policy.Subject) {
-			t.Errorf("Store attachment lost its execution authority: %+v", input.Identity)
+		if policy != nil && (input.Authorization == nil || input.Authorization.ProviderID != "dimcode-api-oauth" || input.Mode != "queue" || input.Authorization.Claims.Owner != "credential/1" || input.Authorization.Claims.ClientPolicy.Issuer != policy.Issuer || input.Authorization.Claims.ClientPolicy.Subject != policy.Subject) {
+			t.Errorf("Store attachment lost its execution authority: %+v", input.Authorization)
 			return ""
 		}
 		if attempts.Add(1) == 1 {
@@ -108,7 +104,7 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 		b := inputTestBusiness(t, newMobileInputStore(dir, ticket), handle)
 		b.attachments = &mobileAttachmentStore{dir}
 		if policy != nil {
-			b.eligibility = &accountIOSEligibility{Owner: "credential/1", ClientPolicy: *policy}
+			b.eligibility = &accountIOSEligibility{ProviderID: "dimcode-api-oauth", Owner: "credential/1", ClientPolicy: *policy}
 		}
 		b.fileImport = func(_ context.Context, header mobileNativeUploadHeader, input io.Reader, _ func(context.Context) error) (mobileNativeFile, bool, error) {
 			got, err := io.ReadAll(input)
@@ -126,6 +122,16 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 	startResult, startError := mobileAttachmentTestCall(t, first, start)
 	if startError != nil || startResult.Offset != 2 || startResult.Complete || imports.Load() != 0 {
 		t.Fatalf("first block: %+v %+v", startResult, startError)
+	}
+	if policy != nil {
+		first.inputAuthorize = func(context.Context) error { return errIOSMobilePolicy }
+		if _, failure := mobileAttachmentTestCall(t, first, end); failure == nil || imports.Load() != 0 || sends.Load() != 0 {
+			t.Fatalf("expired Store eligibility imported the attachment: %+v", failure)
+		}
+		pending, err := first.attachments.read(startResult.ID)
+		if err != nil || pending.Offset != startResult.Offset || pending.Imported != nil {
+			t.Fatalf("interrupted attachment changed while read-only: %+v %v", pending, err)
+		}
 	}
 	next := configure(ticket)
 	final, finalError := mobileAttachmentTestCall(t, next, end)
@@ -342,8 +348,8 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 				return ""
 			}
 			return fmt.Sprintf(`{"sessionId":"new","cwd":%q,"defaultBranch":{"branchId":"main","sequence":0}}`, child)
-		case "session.history.mobile":
-			return `{"items":[],"through":0,"nextAfter":0,"done":true,"historySource":"live_owner","execution":"idle"}`
+		case "session.history":
+			return `{"events":[],"through":0,"nextAfter":0,"done":true}`
 		case "session.input_lookup":
 			if interruption != "session.submit" || submitted.Load() != 0 {
 				t.Errorf("unexpected lookup: %s", request.Params)
@@ -549,6 +555,46 @@ func attachmentPipe(t *testing.T, payload []byte, reply string, imports *atomic.
 		return conn, nil
 	}
 	return backend.importFile(dial)
+}
+
+func TestMobileNativeFileKeepsTheGrantWhenTheUploadConnectionLacksAuthorizationSupport(t *testing.T) {
+	auth := &v4ExecutionAuthorization{ProviderID: "managed"}
+	auth.Claims.Owner = "original"
+	backend := mobileBackend{instanceID: "owner", authorization: auth, iosInput: true, features: []string{mobileNativeUploadMethod}}
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if err := peer.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	upload := backend.importFile(func(context.Context) (io.ReadWriteCloser, error) { return conn, nil })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, sent, err := upload(ctx, mobileNativeUploadHeader{"s", "test.txt", 1, false}, strings.NewReader("x"), func(context.Context) error { return nil })
+		if err == nil || sent {
+			t.Errorf("unsupported transfer dispatched: %v %v", sent, err)
+		}
+	}()
+	var hello struct {
+		Params struct {
+			Authorization *v4ExecutionAuthorization `json:"submissionAuthorization"`
+		} `json:"params"`
+	}
+	reader := json.NewDecoder(peer)
+	if err := reader.Decode(&hello); err != nil || hello.Params.Authorization == nil || *hello.Params.Authorization != *auth {
+		t.Fatalf("transfer lost the original authorization: %+v %v", hello, err)
+	}
+	if _, err := fmt.Fprintln(peer, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":4,"instanceId":"owner","features":["session.submit.authorization.binding","native.uploadSessionFile"]}}`); err != nil {
+		t.Fatal(err)
+	}
+	var header json.RawMessage
+	if err := reader.Decode(&header); err != io.EOF {
+		t.Fatalf("expected disconnect before the upload header: %s %v", header, err)
+	}
+	<-done
 }
 
 func TestMobileNativeFileUsesTheOriginalInstanceAndWaitsForReceipt(t *testing.T) {

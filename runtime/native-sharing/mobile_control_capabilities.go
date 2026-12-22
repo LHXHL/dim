@@ -11,21 +11,21 @@ type mobileControl struct {
 
 var mobileControls = []mobileControl{
 	{capability: mobileInputResumeCapability, native: []string{"session.create.launchId"}, requiresInput: true},
-	{mobileModelSelectCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate}, true, true},
-	{mobileEffortCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate, "session.model.update.expectedModel"}, true, true},
+	{mobileModelSelectCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate}, false, true},
+	{mobileEffortCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate, "session.model.update.expectedModel"}, false, true},
 	{mobileCancelCapability, []string{mobileNativeStop}, false, true},
 	{mobileSteerCapability, []string{"session.submit", "session.input_lookup"}, false, true},
 	{mobileContextUsageCapability, []string{mobileNativeModelGet, "session.methods"}, true, true},
 	{mobilePermissionPresetCapability, []string{mobileModelQuery, mobileNativePermissionGet}, true, true},
-	{mobilePermissionUpdateCapability, []string{mobileModelQuery, mobileNativePermissionGet, mobileNativePermissionUpdate}, true, true},
+	{mobilePermissionUpdateCapability, []string{mobileModelQuery, mobileNativePermissionGet, mobileNativePermissionUpdate}, false, true},
 	{mobileGoalCapability, []string{mobileModelQuery, "session.methods"}, false, true},
 	{capability: mobileArtifactCapability, restricted: true},
 	{capability: mobileWorktreeGroupCapability, native: []string{mobileWorktreeListMethod, "session.catalog.workspaces"}, restricted: true},
 	{capability: mobileCatalogMergeCapability, restricted: true},
 	{capability: mobileAttachmentCapability, native: []string{mobileNativeUploadMethod, "session.methods"}, requiresInput: true},
-	{capability: mobileApprovalCapability, native: []string{"session.attach.mobile.approvals"}, requiresInput: true},
-	{capability: mobileHistoryResumeCapability, native: []string{mobileHistoryForwardFeature}, restricted: true},
-	{capability: mobileQuestionCapability, native: []string{"session.attach.mobile.questions", "session.methods"}, requiresInput: true},
+	{capability: mobileApprovalCapability, native: []string{"session.history"}, requiresInput: true},
+	{capability: mobileHistoryResumeCapability, native: []string{"session.history"}, restricted: true},
+	{capability: mobileQuestionCapability, native: []string{"session.methods"}, requiresInput: true},
 	{capability: mobileForkCapability, native: []string{"session.fork", mobileForkResolve}, requiresInput: true},
 	{capability: mobileForkAnchorCapability, native: []string{"session.fork", mobileForkResolve}, requiresInput: true},
 	{capability: mobileCreatePreferencesCapability, native: []string{"session.create", mobileModelQuery}, requiresInput: true},
@@ -39,12 +39,8 @@ func negotiateMobileControls(request, features []string, policy *accountIOSPolic
 	var negotiated []string
 	for _, control := range mobileControls {
 		store := policy != nil && policy.Name == iosStorePolicy
-		storeAttachment := store && control.capability == mobileAttachmentCapability
-		storeControl := store && (storeAttachment || control.capability == mobileApprovalCapability || control.capability == mobileInputResumeCapability)
+		storeControl := store && (control.capability == mobileAttachmentCapability || control.capability == mobileApprovalCapability || control.capability == mobileInputResumeCapability)
 		if (policy != nil && !control.restricted && !storeControl) || (control.requiresInput && !input) || !slices.Contains(request, control.capability) {
-			continue
-		}
-		if storeAttachment && features != nil && !slices.Contains(features, mobileIOSAttachmentFeature) {
 			continue
 		}
 		if control.capability == mobileForkAnchorCapability && !slices.Contains(request, mobileForkCapability) {

@@ -7,6 +7,7 @@ import (
 )
 
 const iosStorePolicy = "ios_store_v1"
+const iosProviderID = "dimcode-api-oauth"
 
 var errIOSMobilePolicy = errors.New("the restricted iOS policy is unavailable for this connection")
 
@@ -45,7 +46,7 @@ func readIOSMobileEligibility(ctx context.Context, dir, owner string, t accountT
 	if err := callAccountOwner(check, dir, request, &result); err != nil {
 		return accountIOSEligibility{}, errIOSMobilePolicy
 	}
-	if result.Owner != owner || result.ClientPolicy != *t.ClientPolicy || result.ProviderID != "dimcode-api-oauth" || len(result.AllowedModels) == 0 {
+	if result.Owner != owner || result.ClientPolicy != *t.ClientPolicy || result.ProviderID != iosProviderID || len(result.AllowedModels) == 0 {
 		return accountIOSEligibility{}, errIOSMobilePolicy
 	}
 	return result, nil

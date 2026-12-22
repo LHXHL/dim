@@ -4,7 +4,7 @@ use crate::{
     store::{Grant, GrantRef, Store},
 };
 use dim_app_server::managed_provider::{
-    AccountSnapshot, CredentialLease, ManagedError, StoreExecutionIdentity,
+    AccountSnapshot, CredentialLease, ExecutionAuthorization, ManagedError,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,7 @@ impl Error {
             Self::InvalidRequest => ManagedError::InvalidInput,
             Self::AccountChanged => ManagedError::AccountChanged,
             Self::OfficialProviderRequired => ManagedError::ConfigError,
-            Self::NotEligible => ManagedError::StoreExecutionDenied,
+            Self::NotEligible => ManagedError::ExecutionDenied,
             Self::Unavailable => ManagedError::Transient,
             Self::InvalidResponse => ManagedError::InvalidResponse,
         }
@@ -207,21 +207,30 @@ pub(super) async fn check(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExecutionClaims {
+    owner: String,
+    client_policy: ClientPolicy,
+}
+
 pub(crate) async fn authorize_store_execution(
     store: &Store,
     client: &Client,
     lease: &CredentialLease,
     model: &str,
-    identity: &StoreExecutionIdentity,
+    authorization: &ExecutionAuthorization,
 ) -> Result<(), ManagedError> {
-    let policy = ClientPolicy {
-        name: PolicyName::Store,
-        issuer: identity.issuer.clone(),
-        subject: identity.subject.clone(),
-    };
+    if authorization.provider_id != PROVIDER_ID {
+        return Err(ManagedError::ExecutionDenied);
+    }
+    let claims =
+        ExecutionClaims::deserialize(serde_json::Value::Object(authorization.claims.clone()))
+            .map_err(|_| ManagedError::ExecutionDenied)?;
+    let policy = claims.client_policy;
     let issuer = trusted_issuer(&policy.issuer).map_err(Error::execution_error)?;
     let check =
-        EligibilityCheck::new(issuer, &identity.owner, &policy).map_err(Error::execution_error)?;
+        EligibilityCheck::new(issuer, &claims.owner, &policy).map_err(Error::execution_error)?;
     let reference = GrantRef::parse(lease.id()).ok_or(ManagedError::LeaseNotFound)?;
     let grant = store
         .current(None)
@@ -250,7 +259,7 @@ pub(crate) async fn authorize_store_execution(
         return Err(ManagedError::AccountChanged);
     }
     if !models.iter().any(|allowed| allowed == model) {
-        return Err(ManagedError::StoreExecutionDenied);
+        return Err(ManagedError::ExecutionDenied);
     }
     Ok(())
 }

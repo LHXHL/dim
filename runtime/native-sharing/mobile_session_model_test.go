@@ -75,6 +75,15 @@ func TestMobileModelSettingsReportTheAdoptedBranchAndRejectIneligibleChanges(t *
 		t.Fatalf("could not change the attached branch model: %+v", response.Error)
 	}
 	expectSelection("second", "", "")
+	offered := []string{mobileModelSelectCapability, mobileEffortCapability, mobilePermissionUpdateCapability}
+	b.controls = negotiateMobileControls(offered, nil, &accountIOSPolicy{Name: iosStorePolicy}, true)
+	if len(b.controls) != 0 {
+		t.Fatalf("bound link offered settings writes: %v", b.controls)
+	}
+	expectSelection("second", "", "")
+	if response := call("session.set_model", `{"sessionId":"s","branchId":"real-branch","providerId":"catalog","modelId":"first"}`); response.Error == nil || response.Error.Code != -32601 {
+		t.Fatalf("unnegotiated model change: %+v", response)
+	}
 }
 
 func TestMobileEffortUsesAdoptedOptionsAndAConditionalPreferenceUpdate(t *testing.T) {

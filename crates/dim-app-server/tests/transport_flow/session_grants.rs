@@ -44,6 +44,7 @@ async fn a_session_grant_admits_the_next_write_until_it_is_removed() {
         ServerConfig {
             product_home: Some(product_home),
             target_home: Some(native.clone()),
+            managed_provider: Some(managed_provider::approval_provider()),
             unix_path: Some(native.join("daemon.sock")),
             websocket_address: Some(([127, 0, 0, 1], 0).into()),
             session_defaults: SessionConfig {
@@ -129,8 +130,15 @@ async fn a_session_grant_admits_the_next_write_until_it_is_removed() {
     });
     assert_ok(&client.rpc("session.submit", write).await);
     let approval = client.notice("approval.request").await;
+    let mut bound = managed_provider::bound_client(&server).await;
+    assert_ok(&bound.rpc("session.attach", json!({"sessionId":sid})).await);
+    let replay = bound.notice("approval.request").await;
+    assert_eq!(
+        replay["params"]["requestId"],
+        approval["params"]["requestId"]
+    );
     assert_ok(
-        &client
+        &bound
             .rpc(
                 "approval.respond",
                 json!({"sessionId":sid,"branchId":"main","requestId":approval["params"]["requestId"],"decision":"deny"}),
@@ -262,6 +270,7 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
         ServerConfig {
             product_home: Some(product_home.clone()),
             target_home: Some(native.clone()),
+            managed_provider: Some(managed_provider::approval_provider()),
             unix_path: Some(native.join("daemon.sock")),
             websocket_address: Some(([127, 0, 0, 1], 0).into()),
             session_defaults: SessionConfig {
@@ -475,6 +484,37 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
     let req_id = approval["params"]["requestId"].as_str().unwrap().to_owned();
 
     let branch_approval = session.line("main").unwrap().service::<Approval>().unwrap();
+    let mut bound = managed_provider::bound_client(&server).await;
+    assert_ok(&bound.rpc("session.attach", json!({"sessionId":sid})).await);
+    let grants = || {
+        rusqlite::Connection::open_with_flags(
+            native.join("dimcode.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row(
+            "SELECT (SELECT count(*) FROM session_grants), (SELECT count(*) FROM workspace_grants)",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(grants(), (0, 0));
+    for scope in ["session", "workspace"] {
+        let rejected=bound.rpc("approval.respond",json!({"sessionId":sid,"branchId":"main","requestId":req_id,"decision":"allow","grantScope":scope})).await;
+        assert_eq!(
+            rejected["error"]["data"]["appError"], "invalid_params",
+            "{rejected}"
+        );
+        assert!(
+            branch_approval
+                .pending()
+                .iter()
+                .any(|item| item.approval_id == req_id)
+        );
+        assert_eq!(grants(), (0, 0));
+    }
+    drop(bound);
     let delegated_err = branch_approval
         .decide(DecideRequest::delegated(
             req_id.clone(),

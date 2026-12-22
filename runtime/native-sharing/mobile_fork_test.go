@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -35,12 +36,12 @@ func TestMobileForkPinsTheOriginalRootAndOpensOnlyTheReturnedSession(t *testing.
 			return fmt.Sprintf(`{"sessions":[{"sessionId":"copy","cwd":%q,"title":"Actual copy title","createdAt":1720000000000,"updatedAt":1720000000001,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
 		case "session.attach":
 			var params v4MobileAttach
-			if json.Unmarshal(request.Params, &params) != nil || params.SessionID != "copy" || params.Cwd != workspace || !params.Mobile {
+			if json.Unmarshal(request.Params, &params) != nil || params.SessionID != "copy" || params.Cwd != workspace {
 				t.Errorf("the explicit load did not attach the actual new workspace: %s", request.Params)
 			}
 			return fmt.Sprintf(`{"sessionId":"copy","cwd":%q,"defaultBranch":{"branchId":"main","sequence":20}}`, workspace)
-		case "session.history.mobile":
-			return `{"items":[],"through":20,"nextAfter":20,"done":true,"execution":"idle","historySource":"live_owner"}`
+		case "session.history":
+			return `{"events":[],"through":20,"nextAfter":20,"done":true}`
 		case "session.detach":
 			if string(request.Params) != `{"sessionId":"s"}` {
 				t.Errorf("the new load detached another conversation: %s", request.Params)
@@ -140,5 +141,23 @@ func TestMobileForkKeepsReadRejectionAndCopyUncertaintyDistinct(t *testing.T) {
 				t.Fatalf("lost the distinction between an uncertain copy and a known ID: %+v", reply.Error)
 			}
 		})
+	}
+}
+
+func TestMobileForkRequiresRefreshForAStaleUserMessage(t *testing.T) {
+	var calls atomic.Int32
+	b := inputTestBusiness(t, newMobileInputStore(t.TempDir(), accountTicket{}), func(request mobileInputTestRequest) string {
+		if calls.Add(1) != 1 || request.Method != mobileForkResolve || string(request.Params) != `{"sessionId":"s","branchId":"main","anchor":{"kind":"user","id":"old-input"}}` {
+			t.Errorf("unexpected operation for a stale message: %s %s", request.Method, request.Params)
+		}
+		return `{"code":-32000,"data":{"appError":"session_invalid_input"}}`
+	})
+	b.active.BranchID, b.active.cwd = "main", t.TempDir()
+	b.controls = append(b.controls, mobileForkCapability, mobileForkAnchorCapability)
+	params := fmt.Sprintf(`{"sessionId":"s","messageId":%q}`, mobileMessageID(b.active.v4MobileTarget, "user", "old-input"))
+	reply := callMobileControl(t, b, "session.fork", params)
+	if calls.Load() != 1 || b.active.SessionID != "s" || reply.Result != nil || reply.Error == nil ||
+		reply.Error.Data != nil || !strings.Contains(reply.Error.Message, "Refresh the conversation") {
+		t.Fatalf("stale selection did not leave the original session open for refresh: %+v", reply)
 	}
 }

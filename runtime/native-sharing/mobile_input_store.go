@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"iter"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -100,17 +102,39 @@ func (s mobileInputStore) save(record mobileInputRecord) error {
 	return writeJSON(s.path(record.NativeID), record, replaceDurably)
 }
 
-func (s mobileInputStore) projectedID(id string, target v4MobileTarget) string {
-	native, err := uuid.Parse(id)
-	if err != nil || native.Version() != 8 {
-		return id
+func (s mobileInputStore) records(ctx context.Context, target v4MobileTarget) iter.Seq[mobileInputRecord] {
+	return func(yield func(mobileInputRecord) bool) {
+		dir, err := os.Open(s.dir)
+		if err != nil {
+			return
+		}
+		defer dir.Close()
+		prefix := "rcp-input-v1-" + s.scope + "-"
+		for ctx.Err() == nil {
+			names, err := dir.Readdirnames(128)
+			for _, name := range names {
+				id, ok := strings.CutPrefix(name, prefix)
+				if !ok {
+					continue
+				}
+				id, ok = strings.CutSuffix(id, ".json")
+				if !ok {
+					continue
+				}
+				native, err := mobileClientUUID(id)
+				if err != nil {
+					continue
+				}
+				receipt, err := s.find(native)
+				if err == nil && receipt.Target == target && !yield(receipt) {
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
 	}
-	record, err := s.find(native)
-	if err != nil || record.Target != target ||
-		record.Phase != inputSubmitting && record.Phase != inputAccepted {
-		return id
-	}
-	return record.ID
 }
 
 func (s mobileInputStore) lockDispatch(ctx context.Context) (*flock.Flock, error) {

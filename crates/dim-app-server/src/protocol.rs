@@ -85,14 +85,73 @@ impl From<crate::agents::AgentOpError> for RpcError {
 pub struct Request {
     pub id: RequestId,
     pub call: Call,
+    pub bound_access: BoundAccess,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum BoundAccess {
+    Read,
+    Write,
+    Denied,
+}
+
+impl BoundAccess {
+    pub fn method(name: &str) -> Self {
+        match name {
+            "daemon.ping"
+            | "session.summaries"
+            | "session.active"
+            | "session.catalog"
+            | "session.catalog.cancel"
+            | "session.workspace.summaries"
+            | "session.attach"
+            | "session.detach"
+            | "session.input_lookup"
+            | "session.history"
+            | "session.history.display"
+            | "session.methods"
+            | "session.model.get"
+            | "session.permission.get"
+            | "session.context.usage"
+            | "provider.models.query"
+            | "worktree.list" => Self::Read,
+            "session.create"
+            | "session.submit"
+            | "approval.respond"
+            | dim_agent_types::native_files::UPLOAD
+            | "attachment.import"
+            | "attachment.put" => Self::Write,
+            _ => Self::Denied,
+        }
+    }
+
+    pub fn feature(name: &str) -> Self {
+        match name {
+            "session.catalog.origins"
+            | "session.catalog.workspaces"
+            | "session.catalog.sessionIds"
+            | "session.catalog.includeClosed"
+            | "session.attach.expectedCwd"
+            | "session.history.latestTurn"
+            | "session.submit.authorization.binding"
+            | dim_agent_types::SESSION_LAGGED_FEATURE => Self::Read,
+            "session.create.launchId" | "session.submit.authorization" => Self::Write,
+            _ => Self::method(name),
+        }
+    }
+
+    pub fn allowed(self, writes: bool) -> bool {
+        match self {
+            Self::Read => true,
+            Self::Write => writes,
+            Self::Denied => false,
+        }
+    }
 }
 #[derive(Debug)]
 pub enum Call {
     Hello(Hello),
-    Contributed {
-        method: String,
-        params: Value,
-    },
+    Contributed { method: String, params: Value },
     Ping,
     Shutdown(Shutdown),
     Create(Box<Create>),
@@ -107,10 +166,7 @@ pub enum Call {
     WorkspaceSummaries(WorkspaceSummaries),
     Attach(Attach),
     Detach(SessionId),
-    Submit(
-        Submit,
-        Option<crate::managed_provider::StoreExecutionIdentity>,
-    ),
+    Submit(Submit),
     InputLookup(InputLookup),
     History(History),
     HistoryDisplay(History, DisplayOptions),
@@ -187,7 +243,7 @@ impl Call {
         )
     }
     pub(crate) fn defaults_to_the_default_branch(&self) -> bool {
-        matches!(self, Self::Submit(_, _) | Self::Stop(_) | Self::Idle(_))
+        matches!(self, Self::Submit(_) | Self::Stop(_) | Self::Idle(_))
     }
     pub(crate) fn is_ui_host(&self) -> bool {
         matches!(
@@ -550,6 +606,8 @@ pub struct SessionSkillsResult {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Hello {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub submission_authorization: Option<crate::managed_provider::ExecutionAuthorization>,
     #[serde(deserialize_with = "protocol_version")]
     pub protocol_version: u32,
     pub client_kind: ClientKind,
@@ -1030,8 +1088,6 @@ pub struct SessionImport {
 pub struct Attach {
     pub session_id: String,
     #[serde(default)]
-    pub mobile: bool,
-    #[serde(default)]
     pub display: bool,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub expected_cwd: Option<String>,
@@ -1041,6 +1097,8 @@ pub struct Attach {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Submit {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub authorization: Option<crate::managed_provider::ExecutionAuthorization>,
     pub session_id: String,
     #[serde(default, deserialize_with = "optional_uuid_string")]
     pub submission_id: Option<String>,
@@ -1054,26 +1112,9 @@ pub struct Submit {
     pub mode: Option<InputMode>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub web_search: Option<bool>,
-    #[serde(default)]
-    pub references: Vec<dim_agent_types::InputReference>,
-}
-pub(crate) const STORE_SUBMIT_METHOD: &str = "session.submit.store";
-pub(crate) const STORE_SUBMIT_ATTACHMENTS_FEATURE: &str = "session.submit.store.attachments";
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoreSubmit {
-    session_id: String,
-    branch_id: String,
-    #[serde(deserialize_with = "uuid_string")]
-    submission_id: String,
     #[serde(default, deserialize_with = "optional_non_null")]
-    text: Option<String>,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    user: Option<UserInput>,
-    identity: crate::managed_provider::StoreExecutionIdentity,
+    pub references: Option<Vec<dim_agent_types::InputReference>>,
 }
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InputLookup {
@@ -1103,7 +1144,6 @@ pub struct History {
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DisplayOptions {
-    pub mobile: bool,
     pub tail: bool,
     pub transcript: bool,
     pub entries: Option<u32>,
@@ -1214,7 +1254,7 @@ pub struct BranchCreate {
     pub creation_key: Option<String>,
 }
 
-const BUILTIN_METHODS: [&str; 54] = [
+const BUILTIN_METHODS: [&str; 53] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1245,7 +1285,6 @@ const BUILTIN_METHODS: [&str; 54] = [
     "session.input_lookup",
     "session.history",
     "session.history.display",
-    "session.history.mobile",
     "session.history.detail",
     "session.keys",
     "session.stop",
@@ -1306,6 +1345,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
     let raw_params = obj
         .remove("params")
         .unwrap_or_else(|| Value::Object(Default::default()));
+    let bound_access = BoundAccess::method(&method);
     let result = (|| -> Result<Call, RpcError> {
         Ok(match method.as_str() {
             "hello" => Call::Hello(params(raw_params)?),
@@ -1333,25 +1373,21 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.workspace.summaries" => Call::WorkspaceSummaries(params(raw_params)?),
             "session.attach" => Call::Attach(params(raw_params)?),
             "session.detach" => Call::Detach(params(raw_params)?),
-            "session.submit" => Call::Submit(params(raw_params)?, None),
-            STORE_SUBMIT_METHOD => {
-                let input: StoreSubmit = params(raw_params)?;
-                if input.text.is_some() == input.user.is_some() {
-                    return Err(RpcError::invalid("Specify exactly one of text or user"));
+            "session.submit" => {
+                let input: Submit = params(raw_params)?;
+                if input.authorization.is_some()
+                    && (input.branch_id.as_deref().is_none_or(str::is_empty)
+                        || input.submission_id.is_none()
+                        || input.text.is_some() == input.user.is_some()
+                        || !matches!(input.mode, Some(InputMode::Queue))
+                        || input.web_search.is_some()
+                        || input.references.is_some())
+                {
+                    return Err(RpcError::invalid(
+                        "Authorized submissions require a branch, submission ID and queued text or user input",
+                    ));
                 }
-                Call::Submit(
-                    Submit {
-                        session_id: input.session_id,
-                        submission_id: Some(input.submission_id),
-                        branch_id: Some(input.branch_id),
-                        text: input.text,
-                        user: input.user,
-                        mode: Some(InputMode::Queue),
-                        web_search: None,
-                        references: Vec::new(),
-                    },
-                    Some(input.identity),
-                )
+                Call::Submit(input)
             }
             "session.input_lookup" => Call::InputLookup(params(raw_params)?),
             "session.history" => Call::History(params(raw_params)?),
@@ -1377,22 +1413,12 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                 Call::HistoryDisplay(
                     params(value)?,
                     DisplayOptions {
-                        mobile: false,
                         tail,
                         transcript,
                         entries,
                     },
                 )
             }
-            "session.history.mobile" => Call::HistoryDisplay(
-                params(raw_params)?,
-                DisplayOptions {
-                    mobile: true,
-                    tail: true,
-                    transcript: true,
-                    entries: None,
-                },
-            ),
             "session.history.detail" => Call::HistoryDetail(params(raw_params)?),
             "session.keys" => Call::Keys(params(raw_params)?),
             "session.stop" => Call::Stop(params(raw_params)?),
@@ -1458,6 +1484,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
     })();
     result
         .map(|call| Request {
+            bound_access,
             id: id.clone(),
             call,
         })
@@ -1743,11 +1770,6 @@ pub struct SessionRecord {
 }
 #[derive(Debug, Serialize)]
 pub struct AttachResult {
-    #[serde(
-        rename = "mobileApprovalReplay",
-        skip_serializing_if = "std::ops::Not::not"
-    )]
-    pub mobile_approval_replay: bool,
     #[serde(flatten)]
     pub session: SessionInfo,
     #[serde(rename = "defaultBranch")]
@@ -1930,7 +1952,6 @@ pub enum Reply {
     InputLookup(InputLookupResult),
     History(crate::tree_protocol::HistoryResult),
     HistoryDisplay(crate::tree_protocol::DisplayResult),
-    HistoryMobile(crate::mobile_projection::MobileHistory),
     HistoryDetail(Box<serde_json::value::RawValue>),
     Branches(crate::tree_protocol::BranchesResult),
     BranchGet(crate::tree_protocol::BranchDirectoryView),
@@ -2050,11 +2071,6 @@ notifications! {
     Lagged(LaggedNotice) = "session.lagged",
     TreeEvent(crate::tree_protocol::EventNotice) = "session.event",
     Display(crate::tree_protocol::DisplayNotice) = "session.display",
-    MobileEvent(crate::mobile_projection::MobileNotice) = "session.mobile.event",
-    MobileQuestion(crate::mobile_projection::MobileQuestionNotice) = "session.mobile.question",
-    #[serde(rename_all = "camelCase")]
-    MobileApprovalsReady { session_id: String } = "session.mobile.approvals_ready",
-    MobileSteer(crate::mobile_projection::MobileNotice) = "session.mobile.steer",
     BranchState(crate::tree_protocol::StateNotice) = "session.state",
     TreeApprovalRequest(crate::tree_protocol::ApprovalRequest) = "approval.request",
     TreeApprovalCancelled(crate::tree_protocol::ApprovalCancelled) = "approval.cancelled",

@@ -3259,7 +3259,7 @@ impl ProviderService {
 }
 #[derive(Clone, Copy)]
 enum ConnectionUse<'a> {
-    Store(&'a crate::managed_provider::StoreExecutionIdentity),
+    Authorized(&'a crate::managed_provider::ExecutionAuthorization),
     Chat(&'a ModelRequest),
     Modality { operation: &'a str },
     Decision,
@@ -3272,7 +3272,7 @@ impl ConnectionUse<'_> {
         model_id: &str,
     ) -> Result<&'a ProviderModel, HostError> {
         match self {
-            Self::Chat(_) | Self::Store(_) => catalog.selectable(model_id).ok_or_else(|| {
+            Self::Chat(_) | Self::Authorized(_) => catalog.selectable(model_id).ok_or_else(|| {
                 let message = catalog
                     .models
                     .iter()
@@ -3375,16 +3375,16 @@ impl ProviderService {
         .flatten()
     }
 
-    pub(crate) async fn prepare_store(
+    pub(crate) async fn prepare_authorized(
         self: &Arc<Self>,
         target: &dim_agent_types::ModelId,
-        identity: &crate::managed_provider::StoreExecutionIdentity,
+        authorization: &crate::managed_provider::ExecutionAuthorization,
         cancel: &CancellationToken,
     ) -> Result<ResolvedModelConnection, HostError> {
-        if target.provider_id != "dimcode-api-oauth" {
+        if target.provider_id != authorization.provider_id {
             return Err(HostError::classified(
                 HostErrorKind::InvalidRequest,
-                "Store input requires the official managed provider",
+                "The selected provider does not match the execution authorization",
             ));
         }
         self.check(cancel)?;
@@ -3392,7 +3392,7 @@ impl ProviderService {
             .resolve_connection(
                 &target.provider_id,
                 &target.model_id,
-                ConnectionUse::Store(identity),
+                ConnectionUse::Authorized(authorization),
                 cancel,
             )
             .await?;
@@ -3412,7 +3412,7 @@ impl ProviderService {
             .await
             .map_err(failure)?
         {
-            if matches!(use_, ConnectionUse::Store(_)) {
+            if matches!(use_, ConnectionUse::Authorized(_)) {
                 return Err(failure("Managed provider unavailable"));
             }
             let lookup = provider_id.to_owned();
@@ -3635,31 +3635,31 @@ impl ProviderService {
         {
             return Err(failure("Managed account or model route changed"));
         }
-        let store = if let ConnectionUse::Store(identity) = use_ {
+        let permit = if let ConnectionUse::Authorized(authorization) = use_ {
             let target = dim_agent_types::ModelId {
                 provider_id: provider_id.into(),
                 model_id: model_id.into(),
             };
             self.oauth
-                .authorize_store_execution(&lease, &target, identity, cancel)
+                .authorize_execution(&lease, &target, authorization, cancel)
                 .await
-                .map_err(store_error)?;
+                .map_err(authorization_error)?;
             self.check(cancel)?;
-            Some(Arc::new(StorePermit {
-                identity: identity.clone(),
+            Some(Arc::new(ExecutionPermit {
+                authorization: authorization.clone(),
                 first: true.into(),
             }))
         } else {
             None
         };
         let failure_policy = (provider_id == "dimcode-api-oauth"
-            && matches!(use_, ConnectionUse::Chat(_) | ConnectionUse::Store(_)))
+            && matches!(use_, ConnectionUse::Chat(_) | ConnectionUse::Authorized(_)))
         .then(|| Arc::new(DimRelayPlanRecovery) as Arc<dyn ModelFailurePolicy>);
         let protocol = lease.protocol;
         let recovered = plugin_connection(
             self.clone(),
             lease,
-            store,
+            permit,
             match provider_id {
                 crate::managed_provider::chatgpt::ID => Some(crate::managed_provider::chatgpt::ID),
                 crate::managed_oauth::google::ID => Some(crate::managed_oauth::google::ID),
@@ -4067,7 +4067,7 @@ impl RecoverModelConnection for ManagedRecovery {
     }
 }
 
-fn store_error(error: crate::managed_provider::ManagedProviderError) -> HostError {
+fn authorization_error(error: crate::managed_provider::ManagedProviderError) -> HostError {
     match error.code {
         "execution_authorization_denied"
         | "account_changed"
@@ -4080,13 +4080,13 @@ fn store_error(error: crate::managed_provider::ManagedProviderError) -> HostErro
     }
 }
 
-struct StorePermit {
-    identity: crate::managed_provider::StoreExecutionIdentity,
+struct ExecutionPermit {
+    authorization: crate::managed_provider::ExecutionAuthorization,
     first: std::sync::atomic::AtomicBool,
 }
 
 struct PluginRecovery {
-    store: Option<Arc<StorePermit>>,
+    permit: Option<Arc<ExecutionPermit>>,
     owner: Arc<ProviderService>,
     lease: CredentialLease,
     preset: Option<&'static str>,
@@ -4094,7 +4094,7 @@ struct PluginRecovery {
 fn plugin_connection(
     owner: Arc<ProviderService>,
     lease: CredentialLease,
-    store: Option<Arc<StorePermit>>,
+    permit: Option<Arc<ExecutionPermit>>,
     preset: Option<&'static str>,
 ) -> RecoveredModelConnection {
     RecoveredModelConnection {
@@ -4108,7 +4108,7 @@ fn plugin_connection(
             preset: preset.map(str::to_owned),
         }),
         recovery: Arc::new(PluginRecovery {
-            store,
+            permit,
             owner,
             lease,
             preset,
@@ -4121,14 +4121,14 @@ impl RecoverModelConnection for PluginRecovery {
         request: &'a ModelRequest,
         cancel: CancellationToken,
     ) -> Option<HostFuture<'a, ()>> {
-        let permit = self.store.as_ref()?;
+        let permit = self.permit.as_ref()?;
         if permit
             .first
             .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             return None;
         }
-        let identity = &permit.identity;
+        let authorization = &permit.authorization;
         Some(Box::pin(async move {
             let target = dim_agent_types::ModelId {
                 provider_id: request.provider_id.clone(),
@@ -4136,9 +4136,9 @@ impl RecoverModelConnection for PluginRecovery {
             };
             self.owner
                 .oauth
-                .authorize_store_execution(&self.lease, &target, identity, &cancel)
+                .authorize_execution(&self.lease, &target, authorization, &cancel)
                 .await
-                .map_err(store_error)
+                .map_err(authorization_error)
         }))
     }
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
@@ -4163,7 +4163,7 @@ impl RecoverModelConnection for PluginRecovery {
             Ok(plugin_connection(
                 self.owner.clone(),
                 lease,
-                self.store.clone(),
+                self.permit.clone(),
                 self.preset,
             ))
         })

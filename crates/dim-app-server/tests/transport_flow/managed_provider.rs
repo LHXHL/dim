@@ -44,6 +44,7 @@ enum Limited {
 }
 
 struct Fixture {
+    bound_writes: bool,
     base_url: String,
     account: StdMutex<AccountSnapshot>,
     limited: StdMutex<Limited>,
@@ -75,6 +76,9 @@ fn ready<T: Send + 'static>(value: Result<T, ManagedError>) -> ManagedFuture<T> 
     Box::pin(async move { value })
 }
 impl ManagedProvider for Provider {
+    fn supports_execution_authorization(&self, provider: &str) -> bool {
+        self.0.bound_writes && provider == "managed-fixture"
+    }
     fn providers(&self) -> Vec<ProviderDescriptor> {
         vec![ProviderDescriptor {
             provider_id: "managed-fixture".into(),
@@ -320,15 +324,41 @@ impl Plugin for FixturePlugin {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn managed_model_writes_expose_typed_catalog_recovery() {
-    let home = std::env::temp_dir().join(format!(
-        "dm-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
-    std::fs::create_dir_all(&home).unwrap();
-    let home = home.canonicalize().unwrap();
+pub(super) async fn bound_client(server: &RunningServer) -> Client {
+    let mut restricted = open_local(server).await;
+    let hello=restricted.rpc("hello",json!({"protocolVersion":4,"clientKind":"other","features":["session.submit.authorization"],"submissionAuthorization":{"providerId":"managed-fixture","claims":{}}})).await;
+    assert_ok(&hello);
+    assert!(
+        hello["result"]["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.submit.authorization")),
+        "{hello}"
+    );
+    restricted
+}
+
+async fn open_local(server: &RunningServer) -> Client {
+    Client {
+        transport: Transport::Unix(BufReader::new(
+            UnixStream::connect(server.unix_path.as_ref().unwrap())
+                .await
+                .unwrap(),
+        )),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    }
+}
+
+pub(super) fn approval_provider() -> ManagedProviderRow {
+    fixture_row(true).1
+}
+
+fn fixture_row(bound_writes: bool) -> (Arc<Fixture>, ManagedProviderRow) {
     let fixture = Arc::new(Fixture {
+        bound_writes,
         base_url: "http://127.0.0.1:1/v1".into(),
         account: StdMutex::new(
             serde_json::from_value(json!({
@@ -344,24 +374,67 @@ async fn managed_model_writes_expose_typed_catalog_recovery() {
         watch: watch::channel(Some(true)).0,
     });
     let provider = fixture.clone();
+    (
+        fixture,
+        ManagedProviderRow(Arc::new(move |builtins, _| {
+            let provider = provider.clone();
+            builtins
+                .builtins
+                .register::<Value, _, _>("ManagedFixture", move |_| {
+                    Ok(FixturePlugin(provider.clone()))
+                });
+            "ManagedFixture".to_owned()
+        })),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_model_writes_expose_typed_catalog_recovery() {
+    let home = std::env::temp_dir().join(format!(
+        "dm-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let (fixture, row) = fixture_row(false);
     let server = launch(
         Arc::new(MockTools),
         ServerConfig {
             product_home: Some(home.clone()),
             target_home: Some(home.join("rust")),
-            managed_provider: Some(ManagedProviderRow(Arc::new(move |builtins, _| {
-                let provider = provider.clone();
-                builtins
-                    .builtins
-                    .register::<Value, _, _>("ManagedFixture", move |_| {
-                        Ok(FixturePlugin(provider.clone()))
-                    });
-                "ManagedFixture".to_owned()
-            }))),
+            managed_provider: Some(row),
             ..Default::default()
         },
     )
     .await;
+    let mut restricted = open_local(&server).await;
+    let auth = json!({"providerId":"managed-fixture","claims":{}});
+    let hello = restricted
+        .rpc(
+            "hello",
+            json!({
+                "protocolVersion": 4, "clientKind": "other",
+                "features": [
+                    "session.submit.authorization",
+                    "session.submit.authorization.binding",
+                    "session.model.update.expectedModel"
+                ],
+                "submissionAuthorization": auth
+            }),
+        )
+        .await;
+    assert_ok(&hello);
+    let features = hello["result"]["features"].as_array().unwrap();
+    assert!(features.contains(&json!("session.history")));
+    assert!(features.contains(&json!("session.submit.authorization.binding")));
+    assert!(!features.contains(&json!("session.model.update.expectedModel")));
+    assert!(!features.contains(&json!("session.submit.authorization")));
+    let denied = restricted.rpc("session.submit",json!({"sessionId":"missing","branchId":"main",
+        "submissionId":uuid::Uuid::new_v4().to_string(),"mode":"queue","text":"denied","authorization":auth})).await;
+    assert_eq!(
+        denied["error"]["data"]["appError"], "unknown_method",
+        "{denied}"
+    );
     let mut client = Client::new_version(&server, false, 3).await;
     let refreshed = client
         .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
@@ -479,6 +552,7 @@ async fn an_injected_managed_provider_serves_accounts_and_recovers_credentials()
     }));
     let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let fixture = Arc::new(Fixture {
+        bound_writes: false,
         base_url: base,
         account: StdMutex::new(AccountSnapshot {
             credential_epoch: "epoch".into(),
@@ -1067,6 +1141,7 @@ async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_li
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     let home = home.canonicalize().unwrap();
     let fixture = Arc::new(Fixture {
+        bound_writes: false,
         base_url: "http://127.0.0.1:1/v1".into(),
         account: StdMutex::new(AccountSnapshot {
             credential_epoch: "epoch".into(),
@@ -1255,6 +1330,7 @@ async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
     std::fs::create_dir_all(&home).unwrap();
     let home = home.canonicalize().unwrap();
     let fixture = Arc::new(Fixture {
+        bound_writes: false,
         base_url: "http://127.0.0.1:1/v1".into(),
         account: StdMutex::new(
             serde_json::from_value(json!({
@@ -1528,6 +1604,7 @@ async fn a_limits_only_override_does_not_freeze_refreshed_capabilities() {
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     let home = home.canonicalize().unwrap();
     let fixture = Arc::new(Fixture {
+        bound_writes: false,
         base_url: "http://127.0.0.1:1/v1".into(),
         account: StdMutex::new(AccountSnapshot {
             credential_epoch: "epoch".into(),
@@ -1663,6 +1740,7 @@ async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     let home = home.canonicalize().unwrap();
     let fixture = Arc::new(Fixture {
+        bound_writes: false,
         base_url: "http://127.0.0.1:1/v1".into(),
         account: StdMutex::new(AccountSnapshot {
             credential_epoch: "epoch".into(),
@@ -1752,6 +1830,7 @@ async fn an_explicit_capability_edit_survives_a_same_account_refresh() {
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     let home = home.canonicalize().unwrap();
     let fixture = Arc::new(Fixture {
+        bound_writes: false,
         base_url: "http://127.0.0.1:1/v1".into(),
         account: StdMutex::new(AccountSnapshot {
             credential_epoch: "epoch".into(),
@@ -1862,6 +1941,7 @@ async fn override_fixture() -> (RunningServer, Arc<Fixture>, std::path::PathBuf)
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     let home = home.canonicalize().unwrap();
     let fixture = Arc::new(Fixture {
+        bound_writes: false,
         base_url: "http://127.0.0.1:1/v1".into(),
         account: StdMutex::new(AccountSnapshot {
             credential_epoch: "epoch".into(),

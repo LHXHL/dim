@@ -8,23 +8,18 @@ import (
 func probeMobileBackend(ctx context.Context, endpoint string) (bool, bool) {
 	probe, cancel := context.WithTimeout(ctx, accountCheckTimeout)
 	defer cancel()
-	backend, err := openMobileBackend(probe, mobileBackendDialer(probe, endpoint))
+	backend, err := openMobileBackend(probe, mobileBackendDialer(probe, endpoint), nil)
 	if err != nil {
 		return false, false
 	}
 	backend.conn.Close()
-	return true, backend.mobileRead && backend.modelQuery
+	return true, backend.mobileRead
 }
 
 func mountMobileHostTicket(lifetime, startup context.Context, dir, owner string, t accountTicket, login accountOwner, peers *accountPeers, plugin *mobileHostProcess) error {
-	var checkPolicy mobilePolicyCheck
+	source := ordinarySource
 	if t.ClientPolicy != nil {
-		checkPolicy = func(ctx context.Context) (accountIOSEligibility, error) {
-			return readIOSMobileEligibility(ctx, dir, owner, t)
-		}
-		if _, err := checkPolicy(startup); err != nil {
-			return err
-		}
+		source = restrictedSource
 	}
 	key, err := deviceExchangeKey(dir)
 	if err != nil {
@@ -63,24 +58,32 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, owner string,
 		}, func(open context.Context) (*mobileRelayBusiness, error) {
 			return plugin.open(open, ctx, mobilePluginOpen{
 				AccountID: t.AccountID, ComputerID: t.ComputerID, DeviceID: t.ClientDeviceID,
-				GrantID: t.AuthorizedClientID, Generation: t.Generation, Input: mobile.pairedInput,
+				GrantID: t.AuthorizedClientID, Generation: t.Generation, Source: source, Input: mobile.pairedInput,
 				Controls: mobile.pairedControls,
 			}, func(check context.Context, write bool) (mobileAdmissionReply, error) {
 				if err := ctx.Err(); err != nil {
 					return mobileAdmissionReply{}, err
 				}
-				if write {
-					check, cancel := context.WithCancel(check)
-					defer cancel()
-					stop := context.AfterFunc(ctx, cancel)
-					defer stop()
-					return mobileAdmissionReply{}, authorize(check, true)
+				check, cancel := context.WithCancel(check)
+				defer cancel()
+				stop := context.AfterFunc(ctx, cancel)
+				defer stop()
+				if err := authorize(check, true); err != nil {
+					return mobileAdmissionReply{}, err
 				}
-				if checkPolicy == nil {
+				if t.ClientPolicy == nil {
 					return mobileAdmissionReply{}, nil
 				}
-				eligible, err := checkPolicy(check)
-				return mobileAdmissionReply{Eligibility: &eligible}, err
+				if write {
+					eligible, err := readIOSMobileEligibility(check, dir, owner, t)
+					if err != nil {
+						return mobileAdmissionReply{}, err
+					}
+					return mobileAdmissionReply{Eligibility: &eligible}, nil
+				}
+				return mobileAdmissionReply{Eligibility: &accountIOSEligibility{
+					Owner: owner, ProviderID: iosProviderID, ClientPolicy: *t.ClientPolicy, AllowedModels: []string{},
+				}}, nil
 			})
 		}, func(firstPing func() error) error {
 			return peers.promote(t.AuthorizedClientID, peer, firstPing)
