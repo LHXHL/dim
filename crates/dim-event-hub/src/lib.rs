@@ -179,7 +179,6 @@ impl DynPlugin for EventHubPlugin {
                 tasks: TaskTracker::new(),
             });
             ctx.provide_as::<EventHub>(Arc::new(EventHub::new(shared.clone())))?;
-            methods::register_management(&methods, ctx, shared.clone())?;
             {
                 let shared = shared.clone();
                 let reconciliation = tokio::spawn(publish::reconcile(shared.clone()));
@@ -194,6 +193,7 @@ impl DynPlugin for EventHubPlugin {
                     Ok(())
                 })?;
             }
+            methods::register_management(&methods, ctx, shared.clone())?;
             {
                 let shared = shared.clone();
                 ctx.listen::<dim_app_server::SessionDeleted>()

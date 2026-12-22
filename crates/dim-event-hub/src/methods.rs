@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use dim_agent_capabilities::methods::{
-    Caller, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params,
+    Caller, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply,
 };
 use dim_agent_types::InputMode;
 use dim_app_server::methods::ManagementMethods;
@@ -58,10 +58,6 @@ impl From<EventHubError> for RpcError {
     fn from(error: EventHubError) -> Self {
         RpcError::service(error.code(), error.message())
     }
-}
-
-fn reply<T: Serialize>(value: T) -> Result<Value, RpcError> {
-    serde_json::to_value(value).map_err(|error| RpcError::service("failed", error.to_string()))
 }
 
 fn require_caller(caller: Option<Caller>) -> Result<Caller, RpcError> {
