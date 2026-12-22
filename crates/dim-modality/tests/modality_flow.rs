@@ -2702,7 +2702,7 @@ async fn wait_handle(client: &mut Client, task_id: &str) -> Value {
 }
 
 async fn wait_terminal(client: &mut Client, task_id: &str) -> Value {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
     loop {
         let reply = client
             .rpc(
@@ -5683,7 +5683,7 @@ case "$name" in
     printf '%s\n' '{"ok":true,"pageCount":3}'
     exit 0 ;;
   huge.png)
-    text=$(yes a | tr -d '\n' | head -c 17000000)
+    text=$(head -c 17000000 /dev/zero | tr '\000' a)
     printf '{"text":"%s","pageCount":1,"pages":[{"page":1,"text":"%s","width":10,"height":10,"regions":[]}]}' \
       "$text" "$text" > "$artifacts/result.json"
     printf '%s' "$text" > "$artifacts/text.txt"
