@@ -2646,6 +2646,7 @@ impl Connection {
         if let Some(mode) = params.tool_mode {
             config.tool_mode = mode;
         }
+        let held;
         let (session, worktree, auto_compact_window_elevation, owned_envs) = if let Some(driver) =
             host.driver.as_ref()
         {
@@ -2726,7 +2727,7 @@ impl Connection {
                     finish,
                 )
                 .await;
-            let (session, worktree) = match created {
+            let (session, held_guard, worktree) = match created {
                 Ok(created) => created,
                 Err(error) => {
                     let guard = provision_slot.lock().unwrap().take();
@@ -2747,6 +2748,7 @@ impl Connection {
                     return Err(error.into());
                 }
             };
+            held = Some(held_guard);
             (session, worktree, None, owned_envs)
         } else if let Some(startup) = params.startup {
             let preferences = params.model_preferences.unwrap_or_default();
@@ -2895,7 +2897,8 @@ impl Connection {
                         }
                         return Err(RpcError::reloading());
                     }
-                    let (session, worktree) = pending.adopt();
+                    let (session, held_guard, worktree) = pending.adopt();
+                    held = Some(held_guard);
                     (
                         session,
                         worktree,
@@ -3070,7 +3073,7 @@ impl Connection {
                     finish,
                 )
                 .await;
-            let (session, worktree) = match created {
+            let (session, held_guard, worktree) = match created {
                 Ok(created) => created,
                 Err(error) => {
                     let guard = provision_slot.lock().unwrap().take();
@@ -3091,9 +3094,10 @@ impl Connection {
                     return Err(error.into());
                 }
             };
+            held = Some(held_guard);
             (session, worktree, None, owned_envs)
         };
-        let _session_use = rpc.index.acquire(session.id()).await?;
+        let _session_use = held;
         if !owned_envs.is_empty()
             && let Some(e2b) = rpc.ctx.get::<crate::e2b_environment::E2bEnvironments>()
         {

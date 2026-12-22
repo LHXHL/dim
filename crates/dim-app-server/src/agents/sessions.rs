@@ -815,7 +815,7 @@ impl AgentIndex {
                     });
                 }
             };
-            let (session, worktree) = match created {
+            let (session, _held, worktree) = match created {
                 Ok(created) => created,
                 Err(error) => return Err(launch_error(error)),
             };
