@@ -261,9 +261,13 @@ jobs:
           "$key=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           if ($env:RUNNER_ARCH -eq 'ARM64') {
             Get-Command clang-cl -ErrorAction Stop
-            'CC_aarch64_pc_windows_msvc=clang-cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            'CXX_aarch64_pc_windows_msvc=clang-cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            $compiler = 'clang-cl'
+          } else {
+            $compiler = 'cl.exe'
           }
+          $target = $env:DIM_BUILD_TARGET.Replace('-', '_')
+          "CC_$target=$compiler" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CXX_$target=$compiler" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Provision portable Windows x64 build tools
         if: matrix.platform == 'windows-x64'
         shell: powershell

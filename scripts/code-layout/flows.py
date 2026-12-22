@@ -6,6 +6,7 @@ import os
 import socketserver
 import subprocess
 import threading
+import time
 
 _TOOL_MARKER = "layout-probe-marker"
 _UNSET = ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "DIM_LAYOUT_SAMPLE", "DIM_LAYOUT_EXIT_SAMPLE")
@@ -144,30 +145,36 @@ def configure(server, port):
 
 def conversation(binary, home, model):
     """Run one real read tool through the CLI against the loopback fixture."""
-    (home / "marker.txt").write_text(_TOOL_MARKER + "\n")
+    workspace = home.with_name(home.name + "-workspace")
+    workspace.mkdir(mode=0o700)
+    (workspace / "marker.txt").write_text(_TOOL_MARKER + "\n")
+    model.tool_seen.clear()
+    started = time.monotonic()
     result = subprocess.run(
         [
             str(binary),
             "--home",
             str(home),
             "--cwd",
-            str(home),
+            str(workspace),
             "exec",
             "--prompt",
             "Read marker.txt and report completion.",
         ],
-        cwd=home,
+        cwd=workspace,
         env=environment(home),
         capture_output=True,
         text=True,
         timeout=120,
     )
+    elapsed = time.monotonic() - started
     if (
         result.returncode
         or "layout-probe-complete" not in result.stdout
         or not model.tool_seen.is_set()
     ):
         raise RuntimeError(f"tool conversation failed: {result.stdout}\n{result.stderr}")
+    return elapsed
 
 
 def tui_pty(binary, home, stack, env, terminate, begin=None, sample=None):
@@ -180,7 +187,6 @@ def tui_pty(binary, home, stack, env, terminate, begin=None, sample=None):
     import struct
     import subprocess
     import termios
-    import time
 
     master, slave = pty.openpty()
     stack.callback(os.close, master)
