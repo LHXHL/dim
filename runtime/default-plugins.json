@@ -6,7 +6,8 @@
   },
   "optional": {
     "light-ocr": "plugins/light-ocr",
-    "codex": "plugins/codex"
+    "codex": "plugins/codex",
+    "claude-code": "plugins/claude-code"
   },
   "locked": ["PluginManager", "Rpc", "Transport"],
   "runtimes": {

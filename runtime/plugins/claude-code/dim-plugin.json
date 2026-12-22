@@ -1,0 +1,20 @@
+{
+  "name": "claude-code",
+  "description": "Anthropic Claude Code CLI external agent driver",
+  "version": "0.1.0",
+  "code": {
+    "entry": "index.mts",
+    "isolated": true,
+    "inject": ["externalTurnSink"],
+    "provides": {
+      "externalAgent@claude-code": {
+        "describe": "async",
+        "probe": "async",
+        "turnRun": "async",
+        "sessionClose": "async",
+        "configList": "async",
+        "configPatch": "async"
+      }
+    }
+  }
+}
