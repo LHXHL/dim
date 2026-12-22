@@ -458,7 +458,7 @@ jobs:
           # The TypeScript test tool runs plugins on a real rutis-host; the
           # tests run from the repository root, so name it explicitly.
           export RUTIS_HOST="$PWD/runtime/node_modules/.bin/rutis-host"
-          node --test runtime/plugin-sdk.test.mjs runtime/light-ocr-*.test.mjs
+          node --test runtime/plugin-sdk.test.mjs runtime/light-ocr-*.test.mjs runtime/codex-driver.test.mjs
           export DIM_TEST_NODE="$(command -v node)"
           export DIM_TEST_JS_RUNTIME="$PWD/runtime/node_modules/@arcships/rutis-runtime"
           export DIM_TEST_RUTIS_SDK="$PWD/runtime/node_modules/@arcships/rutis/src/index.mjs"

@@ -4412,3 +4412,89 @@ async fn portable_export_excludes_driver_cursor_and_import_checks_driver_prior_h
     server.shutdown();
     server.join().await.expect("server shutdown");
 }
+
+struct DelayedLoadingExternalAgentPlugin {
+    service_name: String,
+    state: Arc<MockDriverState>,
+    provided: Arc<Notify>,
+    release_loading: Arc<Notify>,
+}
+
+impl DynPlugin for DelayedLoadingExternalAgentPlugin {
+    fn name(&self) -> &str {
+        &self.service_name
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![host_key(SERVICE_EXTERNAL_TURN_SINK).erase()]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        let service_name = self.service_name.clone();
+        let state = self.state.clone();
+        let provided = self.provided.clone();
+        let release_loading = self.release_loading.clone();
+        Box::pin(async move {
+            let service: Arc<dyn HostDispatch> = Arc::new(MockExternalAgentService {
+                ctx: ctx.clone(),
+                state,
+            });
+            ctx.provide_at(host_key(&service_name), service)?;
+            provided.notify_waiters();
+            release_loading.notified().await;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_loading_driver_registers_when_provider_becomes_active() {
+    let (_dir, server) = start_server(false).await;
+    let mut client = RpcClient::connect_local(&server).await;
+
+    let state = MockDriverState::new(
+        "delayed",
+        MockTurnBehavior::SimpleText {
+            text: "ok".into(),
+            resume_token: None,
+        },
+    );
+    let provided = Arc::new(Notify::new());
+    let release_loading = Arc::new(Notify::new());
+    let provided_wait = provided.notified();
+    tokio::pin!(provided_wait);
+    provided_wait.as_mut().enable();
+
+    let plugin = server.root().plugin(DelayedLoadingExternalAgentPlugin {
+        service_name: "externalAgent@delayed".into(),
+        state: state.clone(),
+        provided: provided.clone(),
+        release_loading: release_loading.clone(),
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), provided_wait)
+        .await
+        .expect("delayed plugin provided service while loading");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    release_loading.notify_waiters();
+
+    let agent = wait_for_agent(&mut client, "external:delayed", true)
+        .await
+        .expect("delayed driver must register once provider fiber becomes active");
+    assert_eq!(agent["driver"]["driverId"], "delayed");
+
+    let probe = client
+        .rpc(
+            "agent.driver.probe",
+            json!({ "agentId": "external:delayed" }),
+        )
+        .await;
+    assert_ok(&probe);
+    assert_eq!(probe["result"]["availability"], "ready");
+
+    plugin.dispose().await.expect("dispose delayed plugin");
+    wait_for_agent(&mut client, "external:delayed", false).await;
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
