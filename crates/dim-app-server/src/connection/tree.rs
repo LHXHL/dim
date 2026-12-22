@@ -1088,18 +1088,19 @@ impl Connection {
         params: BranchCreate,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
-        let parent_line = if params.creation_key.is_none() {
+        let tree = crate::session_tree::tree(&session)?;
+        let accepted = params.creation_key.as_deref().is_some_and(|key| {
+            tree.directory()
+                .lines
+                .iter()
+                .any(|entry| entry.info.creation_key.as_deref() == Some(key))
+        });
+        let parent_line = if accepted {
+            None
+        } else {
             let line = self.line_ended_aware(&session, &params.parent_branch_id)?;
             line.context().state().map_err(RpcError::from)?;
             Some(line)
-        } else {
-            match self.line(&session, &params.parent_branch_id) {
-                Ok(line) => {
-                    line.context().state().map_err(RpcError::from)?;
-                    Some(line)
-                }
-                Err(_) => None,
-            }
         };
         if params.prompt.trim().is_empty() {
             return Err(RpcError::invalid("Branch prompt must not be empty"));
@@ -1144,8 +1145,7 @@ impl Connection {
             boundary.map_err(RpcError::invalid)?;
         }
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
-            let adopted = session
-                .session_service::<TimelineTree>()?
+            let adopted = tree
                 .adopted_configuration(params.parent_branch_id.clone(), Some(params.at))
                 .await?
                 .configuration;
@@ -1155,37 +1155,40 @@ impl Connection {
             };
             provider.scoped_connection_owner(&self.id, metadata, false)?;
         }
-        let checked = self
-            .submit_check(
-                rpc,
-                &session,
-                SubmitCheckRequest {
-                    entry: SubmitEntry::Branch,
-                    branch_id: params.parent_branch_id.clone(),
-                    user: Some(UserInput {
-                        content: vec![ContentBlock::Text {
-                            text: params.prompt.clone(),
-                        }],
-                    }),
-                    mode: InputMode::Queue,
-                    references: Vec::new(),
-                },
-            )
-            .await?;
-        let thread_ref = self.thread_ref_input();
-        let warnings = checked
-            .warnings
-            .into_iter()
-            .filter(|_| self.protocol_version() >= 3)
-            .map(|warning| {
-                if thread_ref {
-                    warning
-                } else {
-                    warning.without_code()
-                }
-            })
-            .collect();
-        let tree = crate::session_tree::tree(&session)?;
+        let warnings = if accepted {
+            Vec::new()
+        } else {
+            let checked = self
+                .submit_check(
+                    rpc,
+                    &session,
+                    SubmitCheckRequest {
+                        entry: SubmitEntry::Branch,
+                        branch_id: params.parent_branch_id.clone(),
+                        user: Some(UserInput {
+                            content: vec![ContentBlock::Text {
+                                text: params.prompt.clone(),
+                            }],
+                        }),
+                        mode: InputMode::Queue,
+                        references: Vec::new(),
+                    },
+                )
+                .await?;
+            let thread_ref = self.thread_ref_input();
+            checked
+                .warnings
+                .into_iter()
+                .filter(|_| self.protocol_version() >= 3)
+                .map(|warning| {
+                    if thread_ref {
+                        warning
+                    } else {
+                        warning.without_code()
+                    }
+                })
+                .collect()
+        };
         let id = tree
             .create(
                 dim_agent_capabilities::timeline_tree::CreateLine {

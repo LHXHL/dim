@@ -188,6 +188,17 @@ async fn launch(
     (server, agent, model)
 }
 
+async fn branch_through(client: &mut Client, session: &str, branch: &str) -> u64 {
+    let page = client
+        .rpc(
+            "session.history",
+            json!({"sessionId": session, "branchId": branch, "after": 0, "limit": 256}),
+        )
+        .await;
+    assert_ok(&page);
+    page["result"]["through"].as_u64().unwrap()
+}
+
 async fn inputs(session: &dim_agent_runtime::Session) -> Vec<InputMessageData> {
     branch_events(session, "main", ..)
         .await
@@ -782,6 +793,132 @@ async fn concurrent_duplicates_report_warnings_once_for_the_committed_write() {
         warned, 1,
         "exactly the reply whose write committed carries warnings: {first} {second}"
     );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_blocking_prompt_hook_does_not_block_recovery_of_an_accepted_keyed_branch() {
+    let check = Arc::new(TestCheck::default());
+    let (server, agent, _) = launch(check.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": std::env::temp_dir(), "tools": ["branch"]}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let at = branch_through(&mut client, &id, "main").await;
+    let parent = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": at,
+                "prompt": "parent work",
+                "creationKey": "77777777-7777-4777-8777-777777777777"
+            }),
+        )
+        .await;
+    assert_ok(&parent);
+    let parent_id = parent["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&parent_id).await.unwrap();
+    let child_at = branch_through(&mut client, &id, &parent_id).await;
+    let child_params = json!({
+        "sessionId": id,
+        "parentBranchId": parent_id,
+        "at": child_at,
+        "prompt": "child work",
+        "creationKey": "88888888-8888-4888-8888-888888888888"
+    });
+    let child = client
+        .rpc("session.branch_create", child_params.clone())
+        .await;
+    assert_ok(&child);
+    let child_id = child["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child_id).await.unwrap();
+    assert_eq!(check.requests.lock().unwrap().len(), 2);
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": id, "branchId": parent_id}),
+            )
+            .await,
+    );
+
+    check.set(Answer::Block("quota exhausted".into()));
+    let recovered = client
+        .rpc("session.branch_create", child_params.clone())
+        .await;
+    assert_ok(&recovered);
+    assert_eq!(recovered["result"]["branch"]["branchId"], child_id);
+    assert_eq!(
+        check.requests.lock().unwrap().len(),
+        2,
+        "recovering an accepted creation skips prompt hooks"
+    );
+
+    let fresh_at = branch_through(&mut client, &id, "main").await;
+    let fresh_params = json!({
+        "sessionId": id,
+        "parentBranchId": "main",
+        "at": fresh_at,
+        "prompt": "fresh work",
+        "creationKey": "99999999-9999-4999-8999-999999999999"
+    });
+    let blocked = client
+        .rpc("session.branch_create", fresh_params.clone())
+        .await;
+    assert_eq!(
+        blocked["error"]["data"]["appError"], "input_blocked",
+        "{blocked}"
+    );
+    assert_eq!(check.requests.lock().unwrap().len(), 3);
+
+    check.set(Answer::Proceed);
+    let fresh = client
+        .rpc("session.branch_create", fresh_params.clone())
+        .await;
+    assert_ok(&fresh);
+    let fresh_id = fresh["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&fresh_id).await.unwrap();
+    assert_eq!(check.requests.lock().unwrap().len(), 4);
+
+    let ended_parent = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": parent_id,
+                "at": child_at,
+                "prompt": "new under ended",
+                "creationKey": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+            }),
+        )
+        .await;
+    assert_eq!(
+        ended_parent["error"]["data"]["appError"], "branch_ended",
+        "{ended_parent}"
+    );
+    assert_eq!(check.requests.lock().unwrap().len(), 4);
+
+    drop(client);
+    drop(agent);
     server.shutdown();
     server.join().await.unwrap();
 }
