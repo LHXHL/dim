@@ -598,52 +598,17 @@ async fn a_progressing_migration_reports_until_it_finishes() {
     make_v61_store(&database, 6000).await;
 
     let external = ExternalProgress::testing();
-    let probe = external.clone();
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    let sampler = std::thread::spawn(move || {
-        let mut samples: Vec<Option<tokio::time::Instant>> = Vec::new();
-        loop {
-            samples.push(probe.last());
-            match stop_rx.recv_timeout(Duration::from_millis(100)) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        samples
-    });
-    struct SamplerJoin(
-        std::sync::mpsc::Sender<()>,
-        Option<std::thread::JoinHandle<Vec<Option<tokio::time::Instant>>>>,
-    );
-    impl SamplerJoin {
-        fn finish(mut self) -> Vec<Option<tokio::time::Instant>> {
-            let _ = self.0.send(());
-            self.1.take().unwrap().join().unwrap()
-        }
-    }
-    impl Drop for SamplerJoin {
-        fn drop(&mut self) {
-            let _ = self.0.send(());
-            if let Some(sampler) = self.1.take() {
-                let _ = sampler.join();
-            }
-        }
-    }
-    let sampler = SamplerJoin(stop_tx, Some(sampler));
-
     dim_app_server::storage::migrate_store_prepare_with_fault(
         database.clone(),
         None,
-        Some(external),
+        Some(external.clone()),
     )
     .unwrap();
     let finished = tokio::time::Instant::now();
-    let samples = sampler.finish();
 
-    let distinct: Vec<tokio::time::Instant> = samples
-        .iter()
-        .flatten()
-        .copied()
+    let distinct: Vec<tokio::time::Instant> = external
+        .reports()
+        .into_iter()
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
