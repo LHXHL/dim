@@ -670,22 +670,20 @@ impl Shared {
             if state.closed {
                 return Err(SchedulerError::service_reloading("Scheduler is closing"));
             }
-            if caller.is_closed() {
+            if caller.is_closed() || state.entries.contains_key(&connection_id) {
                 return Ok(SubscribeReply { seq: state.seq });
             }
             let entry_id = state.next_entry;
             state.next_entry = state.next_entry.wrapping_add(1);
             let replaced = CancellationToken::new();
-            if let Some(previous) = state.entries.insert(
+            state.entries.insert(
                 connection_id.clone(),
                 SubscriberEntry {
                     entry_id,
                     caller: caller.clone(),
                     replaced: replaced.clone(),
                 },
-            ) {
-                previous.replaced.cancel();
-            }
+            );
             (state.seq, entry_id, replaced)
         };
         let owner = self.clone();

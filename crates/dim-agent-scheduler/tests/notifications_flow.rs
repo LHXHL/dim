@@ -385,3 +385,103 @@ async fn plugin_disable_and_enable_emits_reset_and_allows_recovery_on_long_lived
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_subscriptions_on_one_connection_preserve_monotonic_ordering() {
+    let home = home();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut watcher = connect(&server).await;
+    let mut controller = connect(&server).await;
+
+    let first_id = watcher.send("schedule.subscribe", json!({})).await.unwrap();
+    let second_id = watcher.send("schedule.subscribe", json!({})).await.unwrap();
+    let third_id = watcher.send("schedule.subscribe", json!({})).await.unwrap();
+
+    let saved: Value = controller
+        .typed(
+            "schedule.save",
+            json!({"job": {
+                "name": "overlap",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "Overlap check.",
+                "target": {"kind": "launch", "cwd": home.path()}
+            }}),
+        )
+        .await
+        .unwrap();
+    let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
+
+    let mut baselines = Vec::new();
+    let mut seen_seqs = Vec::new();
+    let mut pending_ids = vec![first_id, second_id, third_id];
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !pending_ids.is_empty() {
+            match watcher.next().await.expect("watcher stream open") {
+                Message::Response { id, result } => {
+                    let pos = pending_ids
+                        .iter()
+                        .position(|pending| *pending == id)
+                        .unwrap_or_else(|| panic!("unexpected response id {id}"));
+                    pending_ids.remove(pos);
+                    let reply = result.expect("overlapping subscribe succeeds");
+                    baselines.push(reply["seq"].as_u64().unwrap());
+                }
+                Message::Notice { method, params } if method == "schedule.changed" => {
+                    seen_seqs.push(params["seq"].as_u64().unwrap());
+                }
+                Message::Notice { .. } => {}
+            }
+        }
+    })
+    .await
+    .expect("all overlapping subscribe replies arrive");
+
+    assert_eq!(baselines.len(), 3);
+    assert!(
+        seen_seqs.windows(2).all(|pair| pair[0] < pair[1]),
+        "notices during overlapping subscribe must strictly increase: {seen_seqs:?}"
+    );
+
+    controller
+        .typed::<Value>(
+            "schedule.set_enabled",
+            json!({"job_id": job_id, "enabled": false}),
+        )
+        .await
+        .unwrap();
+
+    let mut last_seq = seen_seqs.last().copied().unwrap_or(0);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while last_seq < 2 {
+            let notice = next_schedule_changed(&mut watcher).await;
+            assert_eq!(notice["kind"], json!("jobs"), "{notice}");
+            let seq = notice["seq"].as_u64().unwrap();
+            assert!(
+                seq > last_seq,
+                "post-overlap notices must strictly increase: prev={last_seq}, notice={notice}"
+            );
+            last_seq = seq;
+        }
+    })
+    .await
+    .expect("post-overlap mutation delivers notification");
+    assert_eq!(last_seq, 2);
+    assert_no_schedule_changed(&mut watcher, "overlapping subscribes stay deduplicated").await;
+
+    let unsub: Value = watcher
+        .typed("schedule.unsubscribe", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(unsub, json!({"unsubscribed": true}));
+    controller
+        .typed::<Value>(
+            "schedule.set_enabled",
+            json!({"job_id": job_id, "enabled": true}),
+        )
+        .await
+        .unwrap();
+    assert_no_schedule_changed(&mut watcher, "single unsubscribe clears overlapped sub").await;
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
