@@ -1581,6 +1581,7 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
     let branch = record(
         6,
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Sequence { sequence: 2 },
             source: BranchSource::Host {
                 operation_id: "fork".into(),
@@ -2908,6 +2909,7 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
             record(
                 2,
                 EventKind::BranchCreate(BranchCreateData {
+                    creation_key: None,
                     at: BranchCreateAt::Create {},
                     source: BranchSource::Tool {
                         turn_id: "turn".into(),
@@ -3089,6 +3091,7 @@ async fn tree_read_keeps_batch_cutoff_and_rejects_sqlite_sequence_gaps() {
             record(
                 3,
                 EventKind::BranchCreate(BranchCreateData {
+                    creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: 1 },
                     source,
                     branch: "child".into(),
@@ -3613,6 +3616,7 @@ fn request_history() -> Vec<(&'static str, StoredEvent)> {
     };
     let created = |branch: &str, at| {
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at,
             source: BranchSource::Host {
                 operation_id: branch.into(),
@@ -4564,6 +4568,7 @@ async fn failed_session_rolls_back_directory_and_does_not_block_other_sessions()
     let bad_event = record(
         2,
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Create {},
             source: BranchSource::Host {
                 operation_id: "fork".into(),
@@ -5218,6 +5223,7 @@ async fn invalid_ancestor_directory_rejects_only_its_session() {
         vec![record(
             1,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
                     operation_id: "first".into(),
@@ -5233,6 +5239,7 @@ async fn invalid_ancestor_directory_rejects_only_its_session() {
     let mut nested = record(
         1,
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Create {},
             source: BranchSource::Host {
                 operation_id: "second".into(),
@@ -7924,6 +7931,7 @@ async fn nested_branches_read_fixed_ancestor_checkpoints_after_their_parents_clo
             vec![record(
                 sequence,
                 EventKind::BranchCreate(BranchCreateData {
+                    creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: cut },
                     source: BranchSource::Host {
                         operation_id: branch.into(),
@@ -7997,6 +8005,7 @@ async fn nested_branches_read_fixed_ancestor_checkpoints_after_their_parents_clo
     child
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 2 },
                 source: BranchSource::Host {
                     operation_id: "grandchild".into(),
@@ -8117,6 +8126,7 @@ async fn failed_branch_cuts_remain_readable_as_original_durable_facts() {
         let created = timeline
             .append(
                 EventKind::BranchCreate(BranchCreateData {
+                    creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: 2 },
                     source: BranchSource::Host {
                         operation_id: "cut-check".into(),
@@ -8752,6 +8762,7 @@ async fn native_continuation_survives_sqlite_checkpoint_request_and_child_restor
                 record(
                     9,
                     EventKind::BranchCreate(BranchCreateData {
+                        creation_key: None,
                         at: BranchCreateAt::Sequence { sequence: 8 },
                         source: BranchSource::Host {
                             operation_id: "child".into(),
@@ -8882,6 +8893,7 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
         record(
             sequence,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
                     operation_id: "op".into(),
@@ -10497,6 +10509,7 @@ async fn query_histories(store: Arc<dyn TimelineStore>) -> (Timeline, Timeline) 
             3,
             "main-3",
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 2 },
                 source: BranchSource::Host {
                     operation_id: "query".into(),
@@ -10607,6 +10620,7 @@ async fn tall_chain_histories(
             5,
             "main-5",
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 5 },
                 source: BranchSource::Host {
                     operation_id: "tall".into(),
@@ -11102,6 +11116,7 @@ async fn a_fork_copies_the_root_and_its_default_branch_is_the_root() {
         (
             1,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Tool {
                     turn_id: "turn".into(),
@@ -11232,6 +11247,7 @@ async fn the_writer_thread_keeps_recent_activity_on_the_default_branch() {
         vec![record(
             3,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Tool {
                     turn_id: "turn".into(),
@@ -11317,6 +11333,7 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
         vec![record(
             1,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::User {
                     operation_id: "open".into(),
@@ -11843,6 +11860,7 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
             record(
                 2,
                 EventKind::BranchCreate(BranchCreateData {
+                    creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: 1 },
                     source: BranchSource::Host {
                         operation_id: "open".into(),

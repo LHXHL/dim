@@ -1000,6 +1000,7 @@ async fn v62_fts_watermarks_partition_completeness_bounded_catchup_and_two_phase
     let create_child = record(
         8,
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Sequence { sequence: 7 },
             source: BranchSource::Host {
                 operation_id: "child".into(),

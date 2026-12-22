@@ -1414,6 +1414,7 @@ async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_
     let host_branch = tree
         .create(
             CreateLine {
+                creation_key: None,
                 parent: "main".into(),
                 at: operator_event.sequence,
                 options: BranchOptions {
@@ -1434,6 +1435,7 @@ async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_
     let user_branch = tree
         .create(
             CreateLine {
+                creation_key: None,
                 parent: "main".into(),
                 at: operator_event.sequence,
                 options: BranchOptions {

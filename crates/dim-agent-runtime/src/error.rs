@@ -135,6 +135,7 @@ pub enum BranchRefusal {
     CannotEnd,
     NotOpener,
     LimitReached,
+    CreationConflict,
 }
 
 impl BranchRefusal {
@@ -146,6 +147,7 @@ impl BranchRefusal {
             Self::CannotEnd => "branch_cannot_end",
             Self::NotOpener => "branch_not_opener",
             Self::LimitReached => "branch_limit_reached",
+            Self::CreationConflict => "branch_creation_conflict",
         }
     }
 }

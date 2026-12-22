@@ -9,6 +9,7 @@ pub const DIM_OAUTH_ID: &str = "dimcode-api-oauth";
 pub const ACCOUNT_NAMESPACE: &str = "account";
 
 pub const BRANCH_CREATE_TITLE_FEATURE: &str = "session.branch_create.title";
+pub const BRANCH_CREATE_KEY_FEATURE: &str = "session.branch_create.creation";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DraftPart {

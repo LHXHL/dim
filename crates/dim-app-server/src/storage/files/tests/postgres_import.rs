@@ -140,6 +140,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         &main,
         vec![(
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 130 },
                 source: BranchSource::Host {
                     operation_id: "fork".into(),
@@ -178,6 +179,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         &fixture.timeline,
         &main,
         vec![EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Sequence { sequence: 131 },
             source: BranchSource::Host {
                 operation_id: "titled".into(),
@@ -472,6 +474,7 @@ fn untitled_create(at: u64, branch: &str, prompt: &str) -> EventKind {
 
 fn create_line(at: u64, branch: &str, prompt: &str, title: Option<&str>) -> EventKind {
     EventKind::BranchCreate(BranchCreateData {
+        creation_key: None,
         at: BranchCreateAt::Sequence { sequence: at },
         source: BranchSource::Host {
             operation_id: "fork".into(),
@@ -917,6 +920,7 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
         &upgraded,
         &main,
         vec![EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Sequence { sequence: head },
             source: BranchSource::Host {
                 operation_id: "titled".into(),

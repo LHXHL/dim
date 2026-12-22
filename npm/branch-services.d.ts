@@ -1970,6 +1970,7 @@ export type CreateLine = {
   at: number | bigint
   options: BranchOptions
   open?: ToolOpening | null
+  creationKey?: string | null
 }
 
 export type BranchEndData = {
@@ -2378,6 +2379,7 @@ export type BranchRefusal =
   | "cannot_end"
   | "not_opener"
   | "limit_reached"
+  | "creation_conflict"
 
 export type SessionFault =
   | { invalidInput: string }

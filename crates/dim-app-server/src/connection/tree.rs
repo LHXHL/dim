@@ -1178,6 +1178,7 @@ impl Connection {
         let id = tree
             .create(
                 dim_agent_capabilities::timeline_tree::CreateLine {
+                    creation_key: params.creation_key,
                     parent: params.parent_branch_id,
                     at: params.at,
                     options: BranchOptions {

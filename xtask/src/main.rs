@@ -327,6 +327,7 @@ async fn graph() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
             .create(
                 dim_agent_capabilities::timeline_tree::CreateLine {
+                    creation_key: None,
                     parent: "main".into(),
                     at: 0,
                     options: BranchOptions {
@@ -396,6 +397,7 @@ async fn measure() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
                     .create(
                         dim_agent_capabilities::timeline_tree::CreateLine {
+                            creation_key: None,
                             parent: "main".into(),
                             at: 0,
                             options: BranchOptions {

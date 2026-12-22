@@ -380,6 +380,7 @@ pub const LOCAL_EXECUTION_METHODS: [&str; 12] = [
 ];
 
 pub const BRANCH_CREATE_TITLE_FEATURE: &str = "session.branch_create.title";
+pub const BRANCH_CREATE_KEY_FEATURE: &str = "session.branch_create.creation";
 pub const SESSION_ENV_PROVISION_E2B_FEATURE: &str = "session.env.provision.e2b";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1041,7 +1042,7 @@ pub struct Attach {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Submit {
     pub session_id: String,
-    #[serde(default, deserialize_with = "optional_submission_id")]
+    #[serde(default, deserialize_with = "optional_uuid_string")]
     pub submission_id: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub branch_id: Option<String>,
@@ -1064,7 +1065,7 @@ pub(crate) const STORE_SUBMIT_ATTACHMENTS_FEATURE: &str = "session.submit.store.
 struct StoreSubmit {
     session_id: String,
     branch_id: String,
-    #[serde(deserialize_with = "submission_id")]
+    #[serde(deserialize_with = "uuid_string")]
     submission_id: String,
     #[serde(default, deserialize_with = "optional_non_null")]
     text: Option<String>,
@@ -1079,7 +1080,7 @@ pub struct InputLookup {
     pub session_id: String,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub branch_id: Option<String>,
-    #[serde(deserialize_with = "submission_id")]
+    #[serde(deserialize_with = "uuid_string")]
     pub submission_id: String,
 }
 #[derive(Debug, Deserialize)]
@@ -1209,6 +1210,8 @@ pub struct BranchCreate {
     pub prompt: String,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub title: Option<String>,
+    #[serde(default, deserialize_with = "optional_uuid_string")]
+    pub creation_key: Option<String>,
 }
 
 const BUILTIN_METHODS: [&str; 54] = [
@@ -2133,16 +2136,16 @@ fn optional_page_limit<'de, D: serde::Deserializer<'de>>(
     page_limit(deserializer).map(Some)
 }
 
-fn submission_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+fn uuid_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     let value = String::deserialize(deserializer)?;
     uuid::Uuid::parse_str(&value).map_err(serde::de::Error::custom)?;
     Ok(value)
 }
 
-fn optional_submission_id<'de, D: serde::Deserializer<'de>>(
+fn optional_uuid_string<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
-    submission_id(deserializer).map(Some)
+    uuid_string(deserializer).map(Some)
 }
 
 fn optional_cursor<'de, D: serde::Deserializer<'de>>(

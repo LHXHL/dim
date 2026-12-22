@@ -265,6 +265,7 @@ async fn grow(
                 .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
                 .create(
                     dim_agent_capabilities::timeline_tree::CreateLine {
+                        creation_key: None,
                         parent: "main".into(),
                         at,
                         options: BranchOptions {

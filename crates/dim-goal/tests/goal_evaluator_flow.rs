@@ -1812,6 +1812,7 @@ async fn deferred_conclusion(env: Env, cancelled: bool) -> (Env, u64) {
     let create = seed.append(
         "main",
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Sequence {
                 sequence: end.sequence,
             },

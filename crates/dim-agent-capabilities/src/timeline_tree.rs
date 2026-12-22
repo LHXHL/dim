@@ -306,6 +306,19 @@ struct EndedLine {
     info: TimelineInfo,
     end_event: Option<u64>,
 }
+struct CreationContent<'a> {
+    parent: &'a str,
+    at: u64,
+    prompt: &'a str,
+    title: Option<&'a str>,
+    source: &'a BranchSource,
+}
+struct RecordedCreation {
+    prompt: String,
+    title: Option<String>,
+    source: BranchSource,
+    creation_key: Option<String>,
+}
 struct PendingEnd {
     sequence: u64,
     data: BranchEndData,
@@ -371,6 +384,8 @@ pub struct CreateLine {
     pub options: BranchOptions,
     #[serde(default)]
     pub open: Option<ToolOpening>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_key: Option<String>,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -579,7 +594,14 @@ impl TimelineTree {
             },
             max_open_lines: usize::try_from(open.max_open_lines).unwrap_or(usize::MAX),
         });
-        let created = self.create_child(line.parent, line.at, line.options, admission, open);
+        let created = self.create_child(
+            line.parent,
+            line.at,
+            line.options,
+            line.creation_key,
+            admission,
+            open,
+        );
         tokio::pin!(created);
         let created = tokio::select! {
             result = &mut created => result,
@@ -589,7 +611,7 @@ impl TimelineTree {
             }
         };
         cancel_on_drop.disarm();
-        Ok(created?.id().to_owned())
+        created
     }
     pub async fn display(
         &self,
@@ -607,6 +629,25 @@ impl TimelineTree {
         through: Option<u64>,
     ) -> std::result::Result<read::AdoptedConfiguration, AgentError> {
         read::adopted_configuration(self, id, through).await
+    }
+}
+fn same_creation_source(a: &BranchSource, b: &BranchSource) -> bool {
+    match (a, b) {
+        (BranchSource::Host { .. }, BranchSource::Host { .. })
+        | (BranchSource::User { .. }, BranchSource::User { .. }) => true,
+        (
+            BranchSource::Tool {
+                turn_id: at,
+                request_id: ar,
+                call_id: ac,
+            },
+            BranchSource::Tool {
+                turn_id: bt,
+                request_id: br,
+                call_id: bc,
+            },
+        ) => at == bt && ar == br && ac == bc,
+        _ => false,
     }
 }
 fn contiguous_page(
@@ -2559,15 +2600,190 @@ impl TimelineTree {
         let write = context.face().input(data).await?;
         Self::published(timeline, write.event.sequence).await
     }
+    fn find_creation(state: &TreeState, key: &str) -> Option<(TimelineInfo, Option<ReadyWait>)> {
+        if let Some(node) = state
+            .nodes
+            .values()
+            .find(|node| node.info.creation_key.as_deref() == Some(key))
+        {
+            return Some((node.info.clone(), Some(node.ready.subscribe())));
+        }
+        state
+            .ended
+            .values()
+            .find(|ended| ended.info.creation_key.as_deref() == Some(key))
+            .map(|ended| (ended.info.clone(), None))
+    }
+    fn creation_by_key(&self, key: &str) -> Option<(TimelineInfo, Option<ReadyWait>)> {
+        let state = self.state.lock().unwrap();
+        Self::find_creation(&state, key)
+    }
+    async fn resolve_creation(
+        &self,
+        existing: (TimelineInfo, Option<ReadyWait>),
+        content: &CreationContent<'_>,
+        admission: &CancellationToken,
+    ) -> Result<String> {
+        let (info, ready) = existing;
+        let parent = info
+            .parent
+            .as_deref()
+            .ok_or_else(|| AgentError::fault("TimelineTree", "keyed line has no parent"))?;
+        let anchor = info.create_anchor.ok_or_else(|| {
+            AgentError::fault("TimelineTree", "keyed line has no creation anchor")
+        })?;
+        let recorded = self
+            .recorded_creation(parent, &info.id, anchor)
+            .await?
+            .ok_or_else(|| AgentError::Storage("branch creation event is missing".into()))?;
+        if info.parent.as_deref() != Some(content.parent)
+            || info.branch_point != Some(content.at)
+            || recorded.prompt != content.prompt
+            || recorded.title.as_deref() != content.title
+            || !same_creation_source(&recorded.source, content.source)
+        {
+            return Err(AgentError::refused(
+                BranchRefusal::CreationConflict,
+                "the creation key was already used for a different line",
+            ));
+        }
+        if let Some(ready) = ready {
+            tokio::select! {
+                result = Self::await_branch(ready) => Ok(result?.id().to_owned()),
+                _ = admission.cancelled() => Err(AgentError::Cancelled(
+                    "stopped waiting; the branch creation continues".into(),
+                )),
+            }
+        } else {
+            Ok(info.id)
+        }
+    }
+    async fn recorded_creation(
+        &self,
+        parent: &str,
+        child: &str,
+        anchor: u64,
+    ) -> Result<Option<RecordedCreation>> {
+        let scope = self.stored_scope(parent, anchor, anchor);
+        let reply = self
+            .store
+            .query(
+                &scope,
+                &QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["branch/create".into()],
+                            },
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "data.branch".into(),
+                                },
+                                values: vec![child.into()],
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec![
+                            "data.prompt".into(),
+                            "data.title".into(),
+                            "data.source".into(),
+                            "data.creation_key".into(),
+                        ],
+                    },
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                Some(&QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            )
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("field selection returns rows")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let [prompt, title, source, creation_key] = row.values.as_slice() else {
+            return Err(AgentError::Storage(
+                "branch/create carries no creation content".into(),
+            ));
+        };
+        let QueryValue::Value {
+            value: serde_json::Value::String(prompt),
+        } = prompt
+        else {
+            return Err(AgentError::Storage(
+                "branch/create carries no prompt".into(),
+            ));
+        };
+        let optional_text = |value: &QueryValue| -> Result<Option<String>> {
+            match value {
+                QueryValue::Missing => Ok(None),
+                QueryValue::Value {
+                    value: serde_json::Value::String(text),
+                } => Ok(Some(text.clone())),
+                _ => Err(AgentError::Storage(
+                    "branch/create carries an invalid text field".into(),
+                )),
+            }
+        };
+        let title = optional_text(title)?;
+        let creation_key = optional_text(creation_key)?;
+        let QueryValue::Value { value: source } = source else {
+            return Err(AgentError::Storage(
+                "branch/create carries no source".into(),
+            ));
+        };
+        let source = serde_json::from_value(source.clone()).map_err(|error| {
+            AgentError::Storage(format!("branch/create source is invalid: {error}"))
+        })?;
+        Ok(Some(RecordedCreation {
+            prompt: prompt.clone(),
+            title,
+            source,
+            creation_key,
+        }))
+    }
     fn create_child(
         &self,
         parent: String,
         at: u64,
         options: BranchOptions,
+        creation_key: Option<String>,
         admission: CancellationToken,
         open: Option<ToolOpen>,
-    ) -> BoxFuture<'_, Result<Arc<BranchRuntime>>> {
+    ) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
+            if creation_key.as_deref().is_some_and(str::is_empty) {
+                return Err(AgentError::InvalidInput(
+                    "creationKey must not be empty when present".into(),
+                ));
+            }
+            if let Some(existing) = creation_key
+                .as_deref()
+                .and_then(|key| self.creation_by_key(key))
+            {
+                return self
+                    .resolve_creation(
+                        existing,
+                        &CreationContent {
+                            parent: &parent,
+                            at,
+                            prompt: &options.prompt,
+                            title: options.title.as_deref(),
+                            source: &options.source,
+                        },
+                        &admission,
+                    )
+                    .await;
+            }
             if self.state.lock().unwrap().ended.contains_key(&parent) {
                 return Err(AgentError::BranchEnded(parent.clone()));
             }
@@ -2600,6 +2816,7 @@ impl TimelineTree {
                 branch: uuid::Uuid::new_v4().to_string(),
                 prompt: options.prompt,
                 title: options.title,
+                creation_key,
             };
             if parent_context.is_closing() {
                 return Err(AgentError::Closed(parent.clone()));
@@ -2617,6 +2834,28 @@ impl TimelineTree {
                     "branch title must be a single non-empty line of at most {} characters",
                     dim_agent_types::BRANCH_TITLE_LIMIT
                 )));
+            }
+            if let Some(existing) = {
+                let state = self.state.lock().unwrap();
+                original
+                    .creation_key
+                    .as_deref()
+                    .and_then(|key| Self::find_creation(&state, key))
+            } {
+                drop(operations);
+                return self
+                    .resolve_creation(
+                        existing,
+                        &CreationContent {
+                            parent: &parent,
+                            at,
+                            prompt: &original.prompt,
+                            title: original.title.as_deref(),
+                            source: &original.source,
+                        },
+                        &admission,
+                    )
+                    .await;
             }
             let ready = loop {
                 let mut state = self.state.lock().unwrap();
@@ -2664,6 +2903,7 @@ impl TimelineTree {
                             original.title.as_deref(),
                             &original.prompt,
                         )),
+                        creation_key: original.creation_key.clone(),
                     },
                     open.map_or(IdleNotice::Steer, |open| open.idle_notice),
                 )?;
@@ -2682,7 +2922,7 @@ impl TimelineTree {
             };
             drop(operations);
             tokio::select! {
-                result = Self::await_branch(ready) => result,
+                result = Self::await_branch(ready) => Ok(result?.id().to_owned()),
                 _ = admission.cancelled() => Err(AgentError::Cancelled(
                     "stopped waiting; the branch creation continues".into(),
                 )),
@@ -2997,6 +3237,7 @@ impl TimelineLifecycle for TimelineTree {
                         create_anchor: None,
                         source: None,
                         title: None,
+                        creation_key: None,
                     },
                     IdleNotice::Steer,
                 )?;
@@ -3080,6 +3321,18 @@ impl TimelineLifecycle for TimelineTree {
                     .expect("ordered branch directory")
                     .clone();
                 let mut next: TimelineInfo = stored.info.into();
+                let creation = if let (Some(parent), Some(anchor)) =
+                    (next.parent.clone(), next.create_anchor)
+                {
+                    let creation = self.recorded_creation(&parent, &next.id, anchor).await;
+                    self.step_finished().await;
+                    if let Ok(Some(recorded)) = &creation {
+                        next.creation_key = recorded.creation_key.clone();
+                    }
+                    creation
+                } else {
+                    Ok(None)
+                };
                 let terminal = if let Some(parent) = &next.parent {
                     let head = self.head(parent).unwrap_or(0);
                     let terminal = self.child_terminal(parent, &next.id, head).await?;
@@ -3218,14 +3471,11 @@ impl TimelineLifecycle for TimelineTree {
                             let error = AgentError::Build(
                                 "branch creation interrupted by process restart".into(),
                             );
-                            let source = {
-                                let parent =
-                                    next.parent.as_deref().expect("failed child has parent");
-                                let anchor = next.create_anchor.expect("child creation position");
-                                self.creation_source(parent, &next.id, anchor).await
-                            };
-                            self.step_finished().await;
-                            next.source = source.ok().flatten();
+                            next.source = creation
+                                .as_ref()
+                                .ok()
+                                .and_then(Option::as_ref)
+                                .map(|recorded| recorded.source.clone());
                             self.record_create_failed(&next, &error, CreationPhase::Recovery)?;
                         }
                         remaining.remove(&next.id);
@@ -3234,16 +3484,7 @@ impl TimelineLifecycle for TimelineTree {
                     }
                 }
                 self.ensure_title(&mut next).await?;
-                if let Some(parent) = &next.parent {
-                    next.source = self
-                        .creation_source(
-                            parent,
-                            &next.id,
-                            next.create_anchor.expect("child creation position"),
-                        )
-                        .await?;
-                    self.step_finished().await;
-                }
+                next.source = creation?.map(|recorded| recorded.source);
                 let ancestors = match &next.parent {
                     Some(parent) => {
                         let parent_context = self.owned_context(parent).expect("restored parent");
@@ -5547,6 +5788,7 @@ impl BranchTool {
             .tree
             .create(
                 CreateLine {
+                    creation_key: None,
                     parent: context.branch_id.clone(),
                     at,
                     options: BranchOptions {

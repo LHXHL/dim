@@ -3259,6 +3259,8 @@ impl Worker {
                     prompt: &'a str,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     title: Option<&'a str>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    creation_key: Option<String>,
                 }
                 #[derive(Deserialize)]
                 struct Opened {
@@ -3287,12 +3289,17 @@ impl Worker {
                     self.client
                         .offers(crate::model::session::BRANCH_CREATE_TITLE_FEATURE)
                 });
+                let creation_key = self
+                    .client
+                    .offers(crate::model::session::BRANCH_CREATE_KEY_FEATURE)
+                    .then(|| uuid::Uuid::new_v4().to_string());
                 let params = serde_json::to_value(BranchCreateParams {
                     session_id: &self.session_id,
                     parent_branch_id: &parent,
                     at,
                     prompt: &prompt,
                     title,
+                    creation_key,
                 })?;
                 let opened = self
                     .client

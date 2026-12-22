@@ -1017,6 +1017,7 @@ mod tests {
                 },
             }),
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Tool {
                     turn_id: "t1".into(),

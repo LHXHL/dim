@@ -716,6 +716,7 @@ mod tests {
             tags: None,
             parent_call_id: None,
             kind: EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
                     operation_id: "host".into(),
@@ -745,6 +746,7 @@ mod tests {
             tags: None,
             parent_call_id: None,
             kind: EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
                     operation_id: "host".into(),

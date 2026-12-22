@@ -419,6 +419,7 @@ async fn a_branch_default_round_dates_the_line_from_the_rounded_up_output_row() 
         vec![record(
             1,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 1 },
                 source: BranchSource::Host {
                     operation_id: "open".into(),

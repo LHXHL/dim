@@ -1777,6 +1777,7 @@ impl Owner {
             .tree
             .create(
                 dim_agent_capabilities::timeline_tree::CreateLine {
+                    creation_key: None,
                     parent: self.branch_id.clone(),
                     at: after,
                     options,
