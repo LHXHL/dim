@@ -1033,11 +1033,11 @@ fn tui_resume_esc_leaves_the_picker_while_the_delete_is_in_flight() {
     terminal.write(b"\x1b[B");
     terminal.until("Other session");
     terminal.write(b"\x18");
-    terminal.until("\"Other session\"? Enter confirm");
+    terminal.until_visible("\"Other session\"? Enter confirm");
     terminal.write(b"\r");
     delete_started.recv_timeout(PATIENCE).unwrap();
     terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.until_gone("Other session");
     release.send(()).unwrap();
     terminal.until("Deleted Other session.");
     terminal.leave_command_bar();
