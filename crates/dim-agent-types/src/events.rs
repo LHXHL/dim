@@ -1117,6 +1117,12 @@ pub struct BranchCreateData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub title: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub creation_key: Option<String>,
 }
 
 pub const BRANCH_TITLE_LIMIT: usize = 120;

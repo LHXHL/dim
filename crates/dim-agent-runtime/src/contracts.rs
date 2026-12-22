@@ -80,6 +80,14 @@ pub struct TimelineInfo {
         deserialize_with = "dim_agent_types::optional_non_null"
     )]
     pub title: Option<String>,
+    #[serde(skip)]
+    pub creation_key: Option<String>,
+    #[serde(skip)]
+    pub creation_source: Option<dim_agent_types::BranchSource>,
+    #[serde(skip)]
+    pub creation_prompt: Option<String>,
+    #[serde(skip)]
+    pub creation_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +116,10 @@ impl From<BranchRecord> for TimelineInfo {
             create_anchor: record.create_anchor,
             source: None,
             title: record.title,
+            creation_key: None,
+            creation_source: None,
+            creation_prompt: None,
+            creation_title: None,
         }
     }
 }

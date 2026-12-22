@@ -1856,6 +1856,25 @@ export type BranchDirectory = {
   lines: BranchDirectoryEntry[]
 }
 
+export type BranchOptions = {
+  prompt: string
+  source: BranchSource
+  title?: string
+}
+
+export type ToolOpening = {
+  idleNotice: boolean
+  maxOpenLines: number | bigint
+}
+
+export type CreateLine = {
+  parent: string
+  at: number | bigint
+  options: BranchOptions
+  open?: ToolOpening | null
+  creationKey?: string | null
+}
+
 export type TimelineQueryScope = "branch" | "chain"
 
 export type QueryOperand =
@@ -1954,24 +1973,6 @@ export type TimelineQueryReply = {
   next?: QueryCursor | null
 }
 
-export type BranchOptions = {
-  prompt: string
-  source: BranchSource
-  title?: string
-}
-
-export type ToolOpening = {
-  idleNotice: boolean
-  maxOpenLines: number | bigint
-}
-
-export type CreateLine = {
-  parent: string
-  at: number | bigint
-  options: BranchOptions
-  open?: ToolOpening | null
-}
-
 export type BranchEndData = {
   source: BranchSource
   ancestor?: string | null
@@ -1991,6 +1992,8 @@ export type AdoptedConfiguration = {
 
 export interface TimelineTree {
   directory(): Promise<BranchDirectory>
+  /** @throws {AgentErrorThrown} */
+  resolveExisting(line: CreateLine, cancelled: () => void | Promise<void>): Promise<string | null>
   /** @throws {AgentErrorThrown} */
   line(id: string): Promise<BranchDirectoryEntry>
   /** @throws {AgentErrorThrown} */
@@ -2378,6 +2381,7 @@ export type BranchRefusal =
   | "cannot_end"
   | "not_opener"
   | "limit_reached"
+  | "creation_conflict"
 
 export type SessionFault =
   | { invalidInput: string }
@@ -4869,7 +4873,7 @@ export type SessionFaces = {
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
   timelineStore: Omit<TimelineStoreFace, 'commits'>
-  timelineTree: Omit<TimelineTree, 'create'>
+  timelineTree: Omit<TimelineTree, 'create' | 'resolveExisting'>
   toolHost: Omit<ToolHost, 'execute' | 'resolveWrite'>
   toolRegistry: Omit<ToolRegistry, 'adopt' | 'claim' | 'register' | 'resolveWrite' | 'run'>
   toolSourcesView: Omit<ToolSourcesView, 'observe'>

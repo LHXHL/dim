@@ -863,6 +863,7 @@ impl Connection {
                                                 "session.methods",
                                                 "session.branch_create",
                                                 BRANCH_CREATE_TITLE_FEATURE,
+                                                crate::protocol::BRANCH_CREATE_KEY_FEATURE,
                                                 "session.branch_end",
                                                 "session.branch_set_default",
                                                 "session.create.origin",

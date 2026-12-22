@@ -8,7 +8,7 @@ import { ConnectionLost, RpcError } from "../rpc/client"
 import type { Goal, GoalCall } from "../goal"
 import { readLoops as readLoopsReply, readStartedLoop, type Loop } from "../loop"
 import { readSubmit, readUploadedImage } from "../rpc/read"
-import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type ContextUsage, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEnvironmentsReply, type SessionEvent, type SessionUsageSummary, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
+import { BRANCH_CREATE_KEY_FEATURE, BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type ContextUsage, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEnvironmentsReply, type SessionEvent, type SessionUsageSummary, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
 import { E2B_CONNECT_TIMEOUT_MS } from "../rpc/environments"
 import { readRevision, readRules } from "../rpc/general-settings"
 import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionEnvironments, readSessionMethods, readSessionUsageTotals, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
@@ -1136,6 +1136,7 @@ export const useChatStore = defineStore("chat", () => {
   const uploadedImages = new WeakMap<File, Map<string, ReturnType<typeof readUploadedImage>>>()
   const uploadedFiles = new WeakMap<File, { sessionId: string; file: ReturnType<typeof readUploadedFile> }>()
   const uploadedPastes = new Map<string, { submissionId: string; files: Map<number, ReturnType<typeof readUploadedFile>> }>()
+  const pendingCreationKeys = new Map<string, string>()
 
   function dropUploadedPastes(sessionId: string): void {
     const prefix = `${sessionId}\0`
@@ -1153,6 +1154,10 @@ export const useChatStore = defineStore("chat", () => {
     }
     delete views[sessionId]
     dropUploadedPastes(sessionId)
+    const prefix = `${sessionId}\0`
+    for (const key of pendingCreationKeys.keys()) {
+      if (key.startsWith(prefix)) pendingCreationKeys.delete(key)
+    }
   }
 
 
@@ -1284,9 +1289,19 @@ function uploadReason(body: string): string {
 
   async function createLine(sessionId: string, parentBranchId: string, at: number, prompt: string, title?: string): Promise<string> {
     const supportsTitle = useConnectionStore().supports(BRANCH_CREATE_TITLE_FEATURE)
+    const supportsKey = useConnectionStore().supports(BRANCH_CREATE_KEY_FEATURE)
     const prepared = supportsTitle ? prepareBranchTitle(title) : {}
     if (prepared.problem !== undefined) {
       throw new Error(`Branch title must be a single non-empty line of at most ${BRANCH_TITLE_LIMIT} characters`)
+    }
+    const scope = `${sessionId}\0${parentBranchId}\0${at}\0${JSON.stringify([prompt, prepared.title ?? null])}`
+    let creationKey: string | undefined
+    if (supportsKey) {
+      creationKey = pendingCreationKeys.get(scope)
+      if (creationKey === undefined) {
+        creationKey = randomId()
+        pendingCreationKeys.set(scope, creationKey)
+      }
     }
     const opened = await client().call("session.branch_create", {
       sessionId,
@@ -1294,7 +1309,9 @@ function uploadReason(body: string): string {
       at,
       prompt,
       ...(prepared.title === undefined ? {} : { title: prepared.title }),
+      ...(creationKey === undefined ? {} : { creationKey }),
     }, readBranchCreate)
+    if (creationKey !== undefined) pendingCreationKeys.delete(scope)
     return opened.branchId
   }
 

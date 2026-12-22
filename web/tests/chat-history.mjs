@@ -2591,9 +2591,10 @@ test("stopping from the web leaves the reason to the server", async t => {
   assert.deepEqual(stopped, { sessionId: "session", branchId: "worker" })
 })
 
-test("createLine sends title only when advertised, omits blank titles, and rejects invalid titles", async t => {
+test("createLine sends title and creation key only when advertised, omits blank titles, and rejects invalid titles", async t => {
   const calls = []
   let titleFeature = true
+  let keyFeature = true
   const chat = session(t, () => page([], 0), {
     "session.branch_create": params => {
       calls.push(params)
@@ -2602,10 +2603,13 @@ test("createLine sends title only when advertised, omits blank titles, and rejec
   })
   const baseSupports = globalThis.historyStores.connection.supports
   globalThis.historyStores.connection.supports = name =>
-    name === "session.branch_create.title" ? titleFeature : baseSupports(name)
+    name === "session.branch_create.title" ? titleFeature : name === "session.branch_create.creation" ? keyFeature : baseSupports(name)
 
+  const key = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
   await chat.createLine("session", "main", 4, "check cold start\nmore", "  CI watch  ")
-  assert.deepEqual(calls[0], {
+  assert.match(calls[0].creationKey, key)
+  const { creationKey: firstKey, ...first } = calls[0]
+  assert.deepEqual(first, {
     sessionId: "session",
     parentBranchId: "main",
     at: 4,
@@ -2615,7 +2619,9 @@ test("createLine sends title only when advertised, omits blank titles, and rejec
 
   await chat.createLine("session", "main", 4, "check cold start", "   ")
   assert.equal("title" in calls[1], false)
-  assert.deepEqual(calls[1], {
+  assert.match(calls[1].creationKey, key)
+  const { creationKey: secondKey, ...second } = calls[1]
+  assert.deepEqual(second, {
     sessionId: "session",
     parentBranchId: "main",
     at: 4,
@@ -2624,6 +2630,7 @@ test("createLine sends title only when advertised, omits blank titles, and rejec
 
   await chat.createLine("session", "main", 4, "check cold start")
   assert.equal("title" in calls[2], false)
+  assert.match(calls[2].creationKey, key)
 
   await assert.rejects(() => chat.createLine("session", "main", 4, "check cold start", "a".repeat(121)))
   await assert.rejects(() => chat.createLine("session", "main", 4, "check cold start", "first\nsecond"))
@@ -2632,6 +2639,34 @@ test("createLine sends title only when advertised, omits blank titles, and rejec
   titleFeature = false
   await chat.createLine("session", "main", 4, "check cold start", "CI watch")
   assert.equal("title" in calls[3], false)
+  assert.match(calls[3].creationKey, key)
+
+  keyFeature = false
+  await chat.createLine("session", "main", 4, "check cold start", "CI watch")
+  assert.equal("title" in calls[4], false)
+  assert.equal("creationKey" in calls[4], false)
+})
+
+test("createLine keeps the creation key for the same pending proposal", async t => {
+  const calls = []
+  let fail = true
+  const chat = session(t, () => page([], 0), {
+    "session.branch_create": params => {
+      calls.push(params)
+      if (fail) {
+        fail = false
+        throw new Error("lost reply")
+      }
+      return { branch: { branchId: "b-keyed", parentBranchId: params.parentBranchId, branchPoint: params.at } }
+    },
+  })
+  await assert.rejects(() => chat.createLine("session", "main", 4, "work", "title"))
+  await chat.createLine("session", "main", 4, "work", "title")
+  assert.equal(calls[0].creationKey, calls[1].creationKey)
+  await chat.createLine("session", "main", 4, "changed work", "title")
+  assert.notEqual(calls[2].creationKey, calls[1].creationKey)
+  await chat.createLine("session", "main", 4, "work", "title")
+  assert.notEqual(calls[3].creationKey, calls[1].creationKey)
 })
 
 test("createLine rejects titles with leading or trailing line separators without sending RPC", async t => {

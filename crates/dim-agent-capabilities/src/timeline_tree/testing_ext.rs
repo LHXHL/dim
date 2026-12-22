@@ -66,6 +66,7 @@ impl SessionTreeExt for Session {
             tree(self)?
                 .create(
                     CreateLine {
+                        creation_key: None,
                         parent,
                         at,
                         options,
@@ -221,6 +222,7 @@ impl TreeTestExt for TimelineTree {
             TimelineTree::create(
                 self,
                 CreateLine {
+                    creation_key: None,
                     parent,
                     at,
                     options,

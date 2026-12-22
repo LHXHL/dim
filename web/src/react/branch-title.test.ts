@@ -61,7 +61,7 @@ vi.hoisted(() => {
 import type { LineView } from "../lines"
 import { RpcError } from "../rpc/client"
 import { readHello } from "../rpc/read"
-import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
+import { BRANCH_CREATE_KEY_FEATURE, BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import type { SessionView } from "../stores/chat"
 import { Composer } from "./composer"
 import { readDelegationInventory } from "./delegations"
@@ -140,6 +140,7 @@ describe("workspace UI", () => {
     connection.hello = makeHello([
       "session.branch_create",
       BRANCH_CREATE_TITLE_FEATURE,
+      BRANCH_CREATE_KEY_FEATURE,
       "session.fork",
       "session.branches",
       "session.branch.get",
@@ -545,6 +546,7 @@ describe("workspace UI", () => {
       at: 0,
       prompt: rawPrompt,
       title: "CI watch",
+      creationKey: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
     })
     expect(openedBranches).toHaveLength(1)
 
@@ -578,6 +580,7 @@ describe("workspace UI", () => {
     const afterDowngrade = rpcCalls.filter((call) => call.method === "session.branch_create")
     expect(afterDowngrade).toHaveLength(4)
     expect("title" in afterDowngrade[3]!.params).toBe(false)
+    expect("creationKey" in afterDowngrade[3]!.params).toBe(false)
     expect(afterDowngrade[3]!.params.prompt).toBe(rawPrompt)
 
     await act(async () => {
@@ -723,6 +726,7 @@ describe("workspace UI", () => {
       at: 0,
       prompt: rawPrompt,
       title: "IME title",
+      creationKey: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
     })
     expect(openedBranches).toEqual(["b-ime"])
     expect(document.body.querySelector(".rw-conversation-action")).toBeNull()

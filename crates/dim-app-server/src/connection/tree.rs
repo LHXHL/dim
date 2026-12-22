@@ -1088,10 +1088,15 @@ impl Connection {
         params: BranchCreate,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
-        self.line_ended_aware(&session, &params.parent_branch_id)?
-            .context()
-            .state()
-            .map_err(RpcError::from)?;
+        let tree = crate::session_tree::tree(&session)?;
+        let keyed = params.creation_key.is_some();
+        let parent_line = if keyed {
+            None
+        } else {
+            let line = self.line_ended_aware(&session, &params.parent_branch_id)?;
+            line.context().state().map_err(RpcError::from)?;
+            Some(line)
+        };
         if params.prompt.trim().is_empty() {
             return Err(RpcError::invalid("Branch prompt must not be empty"));
         }
@@ -1125,24 +1130,51 @@ impl Connection {
         {
             return Err(RpcError::invalid("Branch tool is not enabled"));
         }
+        let line = dim_agent_capabilities::timeline_tree::CreateLine {
+            creation_key: params.creation_key.clone(),
+            parent: params.parent_branch_id.clone(),
+            at: params.at,
+            options: BranchOptions {
+                prompt: params.prompt.clone(),
+                source: BranchSource::User {
+                    operation_id: uuid::Uuid::new_v4().to_string(),
+                },
+                title: params.title.clone(),
+            },
+            open: None,
+        };
+        if keyed {
+            self.check_branch_provider(rpc, &session, &tree, &params)
+                .await?;
+            if let Some(id) = tree
+                .resolve_existing(
+                    line.clone(),
+                    dim_agent_capabilities::timeline_tree::never_cancelled(),
+                )
+                .await
+                .map_err(RpcError::from)?
+            {
+                return self.branch_create_reply(&tree, id, Vec::new());
+            }
+        }
+        let parent_line = match parent_line {
+            Some(line) => line,
+            None => {
+                let line = self.line_ended_aware(&session, &params.parent_branch_id)?;
+                line.context().state().map_err(RpcError::from)?;
+                line
+            }
+        };
         let boundary = dim_agent_capabilities::history::validate_context_boundary_at(
-            self.line(&session, &params.parent_branch_id)?.timeline(),
+            parent_line.timeline(),
             params.at,
         )
         .await
         .map_err(RpcError::from)?;
         boundary.map_err(RpcError::invalid)?;
-        if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
-            let adopted = session
-                .session_service::<TimelineTree>()?
-                .adopted_configuration(params.parent_branch_id.clone(), Some(params.at))
-                .await?
-                .configuration;
-            let metadata = match &adopted {
-                Some(model) => model.metadata.as_ref(),
-                None => session.config().model.metadata.as_ref(),
-            };
-            provider.scoped_connection_owner(&self.id, metadata, false)?;
+        if !keyed {
+            self.check_branch_provider(rpc, &session, &tree, &params)
+                .await?;
         }
         let checked = self
             .submit_check(
@@ -1174,25 +1206,41 @@ impl Connection {
                 }
             })
             .collect();
-        let tree = crate::session_tree::tree(&session)?;
         let id = tree
             .create(
-                dim_agent_capabilities::timeline_tree::CreateLine {
-                    parent: params.parent_branch_id,
-                    at: params.at,
-                    options: BranchOptions {
-                        prompt: params.prompt,
-                        source: BranchSource::User {
-                            operation_id: uuid::Uuid::new_v4().to_string(),
-                        },
-                        title: params.title,
-                    },
-                    open: None,
-                },
+                line,
                 dim_agent_capabilities::timeline_tree::never_cancelled(),
             )
             .await
             .map_err(RpcError::from)?;
+        self.branch_create_reply(&tree, id, warnings)
+    }
+    async fn check_branch_provider(
+        &self,
+        rpc: &RpcService,
+        session: &Session,
+        tree: &TimelineTree,
+        params: &BranchCreate,
+    ) -> Result<(), RpcError> {
+        if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
+            let adopted = tree
+                .adopted_configuration(params.parent_branch_id.clone(), Some(params.at))
+                .await?
+                .configuration;
+            let metadata = match &adopted {
+                Some(model) => model.metadata.as_ref(),
+                None => session.config().model.metadata.as_ref(),
+            };
+            provider.scoped_connection_owner(&self.id, metadata, false)?;
+        }
+        Ok(())
+    }
+    fn branch_create_reply(
+        &self,
+        tree: &TimelineTree,
+        id: String,
+        warnings: Vec<dim_agent_types::SubmitWarning>,
+    ) -> Result<Reply, RpcError> {
         let branch = tree
             .line(id)
             .map(|entry| entry.info)

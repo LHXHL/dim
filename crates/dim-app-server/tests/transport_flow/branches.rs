@@ -2059,3 +2059,191 @@ async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
         "the second restart writes no second failed-creation fact"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_create_creation_key_returns_the_same_line_across_retry_end_and_restart() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.branch_create.creation")),
+        "the creation key feature is advertised: {:?}",
+        client.features
+    );
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let at = through(&mut client, &id, "main").await;
+    let key = "33333333-3333-4333-8333-333333333333";
+    let params = json!({
+        "sessionId": id,
+        "parentBranchId": "main",
+        "at": at,
+        "prompt": "keyed work",
+        "creationKey": key
+    });
+    let first = client.rpc("session.branch_create", params.clone()).await;
+    assert_ok(&first);
+    let child = first["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    let retry = client.rpc("session.branch_create", params.clone()).await;
+    assert_ok(&retry);
+    assert_eq!(retry["result"]["branch"]["branchId"], child);
+    let conflict = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": at,
+                "prompt": "different work",
+                "creationKey": key
+            }),
+        )
+        .await;
+    assert_eq!(
+        conflict["error"]["data"]["appError"], "branch_creation_conflict",
+        "{conflict}"
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": id, "branchId": child}),
+            )
+            .await,
+    );
+    let after_end = client.rpc("session.branch_create", params.clone()).await;
+    assert_ok(&after_end);
+    assert_eq!(after_end["result"]["branch"]["branchId"], child);
+    assert_eq!(directory(&mut client, &id).await.len(), 2);
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let restored = client.rpc("session.branch_create", params).await;
+    assert_ok(&restored);
+    assert_eq!(restored["result"]["branch"]["branchId"], child);
+    assert_eq!(directory(&mut client, &id).await.len(), 2);
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_create_creation_key_recovers_children_after_parent_end_and_overlapping_calls() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+
+    let at = through(&mut client, &id, "main").await;
+    let parent_reply = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": at,
+                "prompt": "parent work",
+                "creationKey": "44444444-4444-4444-8444-444444444444"
+            }),
+        )
+        .await;
+    assert_ok(&parent_reply);
+    let parent = parent_reply["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&parent).await.unwrap();
+    let child_at = through(&mut client, &id, &parent).await;
+    let child_params = json!({
+        "sessionId": id,
+        "parentBranchId": parent,
+        "at": child_at,
+        "prompt": "child work",
+        "creationKey": "55555555-5555-4555-8555-555555555555"
+    });
+    let child_reply = client
+        .rpc("session.branch_create", child_params.clone())
+        .await;
+    assert_ok(&child_reply);
+    let child = child_reply["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": id, "branchId": parent}),
+            )
+            .await,
+    );
+    let recovered = client
+        .rpc("session.branch_create", child_params.clone())
+        .await;
+    assert_ok(&recovered);
+    assert_eq!(recovered["result"]["branch"]["branchId"], child);
+    let conflict = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": parent,
+                "at": child_at,
+                "prompt": "different child work",
+                "creationKey": "55555555-5555-4555-8555-555555555555"
+            }),
+        )
+        .await;
+    assert_eq!(
+        conflict["error"]["data"]["appError"], "branch_creation_conflict",
+        "{conflict}"
+    );
+
+    let mut other = Client::new_version(&server, false, 3).await;
+    let at = through(&mut client, &id, "main").await;
+    let overlap = json!({
+        "sessionId": id,
+        "parentBranchId": "main",
+        "at": at,
+        "prompt": "overlapping work",
+        "creationKey": "66666666-6666-4666-8666-666666666666"
+    });
+    let (first, second) = tokio::join!(
+        client.rpc("session.branch_create", overlap.clone()),
+        other.rpc("session.branch_create", overlap.clone())
+    );
+    assert_ok(&first);
+    assert_ok(&second);
+    let first_id = first["result"]["branch"]["branchId"].as_str().unwrap();
+    let second_id = second["result"]["branch"]["branchId"].as_str().unwrap();
+    assert_eq!(first_id, second_id, "{first} {second}");
+    session.idle(first_id).await.unwrap();
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    drop(other);
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
