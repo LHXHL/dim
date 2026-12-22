@@ -1,0 +1,20 @@
+{
+  "name": "gemini-cli",
+  "description": "Google Gemini CLI external agent driver",
+  "version": "0.1.0",
+  "code": {
+    "entry": "index.mts",
+    "isolated": true,
+    "inject": ["externalTurnSink"],
+    "provides": {
+      "externalAgent@gemini-cli": {
+        "describe": "async",
+        "probe": "async",
+        "turnRun": "async",
+        "sessionClose": "async",
+        "configList": "async",
+        "configPatch": "async"
+      }
+    }
+  }
+}

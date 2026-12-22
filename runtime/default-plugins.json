@@ -7,7 +7,8 @@
   "optional": {
     "light-ocr": "plugins/light-ocr",
     "codex": "plugins/codex",
-    "claude-code": "plugins/claude-code"
+    "claude-code": "plugins/claude-code",
+    "gemini-cli": "plugins/gemini-cli"
   },
   "locked": ["PluginManager", "Rpc", "Transport"],
   "runtimes": {

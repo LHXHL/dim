@@ -337,7 +337,7 @@ test('the default list stages its content and optional plugins and runs no npm c
   assert.equal(existsSync(log),false,'no default plugin needs npm ci');
   const record=JSON.parse(readFileSync(path.join(output,'.stage-plugins.json'),'utf8'));
   assert.equal(record.schemaVersion,1);
-  assert.deepEqual(Object.keys(record.plugins),['plugin-authoring','modality','compat-plugins','light-ocr','codex','claude-code']);
+  assert.deepEqual(Object.keys(record.plugins),['plugin-authoring','modality','compat-plugins','light-ocr','codex','claude-code','gemini-cli']);
   for (const name of ['scheduler']) {
     assert.equal(existsSync(path.join(output,'plugins',name)),false,name);
   }
@@ -346,10 +346,11 @@ test('the default list stages its content and optional plugins and runs no npm c
   assert(existsSync(path.join(output,'plugins/light-ocr/index.ts')));
   assert(existsSync(path.join(output,'plugins/codex/index.mts')));
   assert(existsSync(path.join(output,'plugins/claude-code/index.mts')));
+  assert(existsSync(path.join(output,'plugins/gemini-cli/index.mts')));
   assert.equal(existsSync(path.join(output,'plugins/light-ocr/node_modules')),false,'an optional plugin stages without dependencies');
   const defaults=JSON.parse(readFileSync(path.join(output,'default-plugins.json')));
   assert.deepEqual(Object.keys(defaults.plugins),['plugin-authoring','modality','compat-plugins']);
-  assert.deepEqual(Object.keys(defaults.optional),['light-ocr','codex','claude-code']);
+  assert.deepEqual(Object.keys(defaults.optional),['light-ocr','codex','claude-code','gemini-cli']);
 });
 
 test('staging a package plugin update is incremental and never leaves a half stage', {skip:process.platform==='win32'}, (t)=>{
@@ -930,7 +931,7 @@ test('the current default plugins pass the portable check', {skip:process.platfo
   assert.deepEqual(Object.keys(defaults.plugins),['plugin-authoring','modality','compat-plugins']);
   // The portable check covers default plugins only: the optional plugin
   // ships too, its platform packages are the install's business.
-  assert.deepEqual(readdirSync(path.join(output,'plugins')).sort(),['claude-code','codex','compat-plugins','light-ocr','modality','plugin-authoring']);
+  assert.deepEqual(readdirSync(path.join(output,'plugins')).sort(),['claude-code','codex','compat-plugins','gemini-cli','light-ocr','modality','plugin-authoring']);
 });
 
 /// The modality Skill ships as a default plugin of content: a manifest with
@@ -1060,7 +1061,7 @@ test('stages the default plugins beside bin/ in the native archive and the npm p
   writeFileSync(path.join(npmBin,'npm'),'#!/bin/bash\nmkdir -p "$PWD/node_modules/@arcships/rutis"\nexit 0\n',{mode:0o755});
   const selected=run('stage-plugins.mjs',[plugins],{PATH:`${npmBin}:${process.env.PATH}`});
   assert.equal(selected.status,0,selected.stderr);
-  assert.deepEqual(readdirSync(path.join(plugins,'plugins')).sort(),['claude-code','codex','compat-plugins','light-ocr','modality','plugin-authoring']);
+  assert.deepEqual(readdirSync(path.join(plugins,'plugins')).sort(),['claude-code','codex','compat-plugins','gemini-cli','light-ocr','modality','plugin-authoring']);
   assert.notEqual(run('stage-release.mjs',[bin,path.join(temporary,'empty'),version,commit,'--plugins',bin]).status,0);
   const stage=path.join(temporary,'stage');
   assert.notEqual(run('stage-release.mjs',[bin,stage,version,commit,'--plugins',plugins]).status,0);
