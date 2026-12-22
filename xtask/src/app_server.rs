@@ -498,6 +498,48 @@ pub fn write(out: &Path, graphs: &BTreeMap<&'static str, Value>) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn first_json_difference(left: &Value, right: &Value, path: &str) -> Option<String> {
+        match (left, right) {
+            (Value::Object(left), Value::Object(right)) => {
+                for key in left
+                    .keys()
+                    .chain(right.keys().filter(|key| !left.contains_key(*key)))
+                {
+                    match (left.get(key), right.get(key)) {
+                        (Some(left), Some(right)) => {
+                            if let Some(found) =
+                                first_json_difference(left, right, &format!("{path}.{key}"))
+                            {
+                                return Some(found);
+                            }
+                        }
+                        (left, right) => {
+                            return Some(format!("{path}.{key}: {left:?} vs {right:?}"));
+                        }
+                    }
+                }
+                None
+            }
+            (Value::Array(left), Value::Array(right)) => {
+                if left.len() != right.len() {
+                    return Some(format!(
+                        "{path}: {} entries vs {} entries",
+                        left.len(),
+                        right.len()
+                    ));
+                }
+                left.iter()
+                    .zip(right)
+                    .enumerate()
+                    .find_map(|(index, (left, right))| {
+                        first_json_difference(left, right, &format!("{path}[{index}]"))
+                    })
+            }
+            (left, right) if left != right => Some(format!("{path}: {left} vs {right}")),
+            _ => None,
+        }
+    }
+
     #[tokio::test]
     async fn product_three_layer_graph_unifies_ids_and_is_deterministic() {
         let dir_a = scratch("server-graph-a").unwrap();
@@ -547,16 +589,26 @@ mod tests {
 
         let json_a = serde_json::to_string_pretty(&graphs_a).unwrap();
         let json_b = serde_json::to_string_pretty(&graphs_b).unwrap();
+        if json_a != json_b {
+            let left: Value = serde_json::from_str(&json_a).unwrap();
+            let right: Value = serde_json::from_str(&json_b).unwrap();
+            panic!(
+                "product 3-layer JSON must be deterministic across isolated directories: {}",
+                first_json_difference(&left, &right, "$")
+                    .unwrap_or_else(|| "serialized text differs".into())
+            );
+        }
         let mermaid_a = crate::mermaid(&graphs_a);
         let mermaid_b = crate::mermaid(&graphs_b);
-        assert_eq!(
-            json_a, json_b,
-            "product 3-layer JSON must be deterministic across isolated directories"
-        );
-        assert_eq!(
-            mermaid_a, mermaid_b,
-            "product 3-layer Mermaid must be deterministic across isolated directories"
-        );
+        if mermaid_a != mermaid_b {
+            let line = mermaid_a
+                .lines()
+                .zip(mermaid_b.lines())
+                .position(|(left, right)| left != right);
+            panic!(
+                "product 3-layer Mermaid must be deterministic across isolated directories: first differing line {line:?}"
+            );
+        }
         assert!(
             json_a.contains("@session") && json_a.contains("@branch"),
             "session and branch scopes must be named in serialized service keys"
