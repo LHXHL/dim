@@ -729,7 +729,8 @@ pub(crate) async fn rpc_import(
         }
     };
 
-    let mut config = crate::agents::session_config(&host.profile, &rpc.config.session_defaults);
+    let profile = host.profile();
+    let mut config = crate::agents::session_config(&profile, &rpc.config.session_defaults);
     config.cwd = cwd.clone();
     if let Some(requested) = &params.permission_policy {
         if !requested.within(&config.permission_policy) {
@@ -803,7 +804,7 @@ pub(crate) async fn rpc_import(
     } else {
         rpc.session_model(
             &mut config,
-            &host.profile,
+            &profile,
             params.model.clone(),
             ModelPreferenceUpdate::default(),
             None,

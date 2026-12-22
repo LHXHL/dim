@@ -646,6 +646,50 @@ pub struct MethodDeclaration {
     pub mutating: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentGet {
+    pub agent_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentUpdate {
+    pub agent_id: String,
+    pub profile: AgentProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDelete {
+    pub agent_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInfo {
+    pub agent_id: String,
+    pub default: bool,
+    pub name: String,
+    pub description: String,
+    pub sessions: usize,
+    #[serde(default)]
+    pub driver: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDetail {
+    pub agent_id: String,
+    pub default: bool,
+    pub name: String,
+    pub description: String,
+    pub sessions: usize,
+    #[serde(default)]
+    pub driver: Option<Value>,
+    pub profile: AgentProfile,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,5 +941,67 @@ mod tests {
         .unwrap();
         assert_eq!(notice.branch_id, "b1");
         assert_eq!(notice.title, "Focused review");
+    }
+
+    #[test]
+    fn agent_crud_wire_types_round_trip() {
+        let get_json = serde_json::json!({"agentId": "a1"});
+        let get: AgentGet = serde_json::from_value(get_json.clone()).unwrap();
+        assert_eq!(get.agent_id, "a1");
+        assert_eq!(serde_json::to_value(&get).unwrap(), get_json);
+        assert!(
+            serde_json::from_value::<AgentGet>(serde_json::json!({"agentId": "a1", "extra": 1}))
+                .is_err()
+        );
+
+        let profile = AgentProfile {
+            name: "Reviewer".into(),
+            description: "Reviews code".into(),
+            system_prompt: "Check invariants.".into(),
+            tools: Some(vec!["read".into()]),
+            model: Some(ModelId {
+                provider_id: "p1".into(),
+                model_id: "m1".into(),
+            }),
+        };
+        let update_json = serde_json::json!({
+            "agentId": "a1",
+            "profile": {
+                "name": "Reviewer",
+                "description": "Reviews code",
+                "systemPrompt": "Check invariants.",
+                "tools": ["read"],
+                "model": {"providerId": "p1", "modelId": "m1"},
+            }
+        });
+        let update: AgentUpdate = serde_json::from_value(update_json.clone()).unwrap();
+        assert_eq!(update.agent_id, "a1");
+        assert_eq!(update.profile, profile);
+        assert_eq!(serde_json::to_value(&update).unwrap(), update_json);
+
+        let delete_json = serde_json::json!({"agentId": "a1"});
+        let delete: AgentDelete = serde_json::from_value(delete_json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&delete).unwrap(), delete_json);
+
+        let detail: AgentDetail = serde_json::from_value(serde_json::json!({
+            "agentId": "a1",
+            "default": false,
+            "name": "Reviewer",
+            "description": "Reviews code",
+            "sessions": 2,
+            "profile": {
+                "name": "Reviewer",
+                "description": "Reviews code",
+                "systemPrompt": "Check invariants.",
+                "tools": ["read"],
+                "model": {"providerId": "p1", "modelId": "m1"},
+            }
+        }))
+        .unwrap();
+        assert_eq!(detail.agent_id, "a1");
+        assert!(!detail.default);
+        assert_eq!(detail.sessions, 2);
+        assert_eq!(detail.driver, None);
+        assert_eq!(detail.profile, profile);
     }
 }

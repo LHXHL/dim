@@ -26,6 +26,13 @@ pub(crate) struct UnfinishedOwned {
     pub(crate) orphaned: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AgentDeleteOutcome {
+    Deleted,
+    InUse,
+    Missing,
+}
+
 impl SqliteStorage {
     pub(crate) async fn agents(self: &Arc<Self>) -> Result<Vec<AgentRecord>> {
         self.run_read(|connection| {
@@ -148,6 +155,56 @@ impl SqliteStorage {
                     Ok(())
                 }
             }
+        })
+        .await
+    }
+
+    pub(crate) async fn update_profile(
+        self: &Arc<Self>,
+        id: &str,
+        profile: &AgentProfile,
+    ) -> Result<bool> {
+        let id = id.to_owned();
+        let profile = serde_json::to_string(profile)
+            .map_err(|error| AgentError::Storage(error.to_string()))?;
+        self.run(move |connection| {
+            let changed = connection
+                .execute(
+                    "UPDATE agents SET profile = ?1 \
+                     WHERE agent_id = ?2 AND is_default = 0 AND owner_session_id IS NULL",
+                    rusqlite::params![profile, id],
+                )
+                .map_err(storage_error)?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    pub(crate) async fn delete_if_unused(self: &Arc<Self>, id: &str) -> Result<AgentDeleteOutcome> {
+        let id = id.to_owned();
+        self.run(move |connection| {
+            let in_use: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_owners WHERE agent_id = ?1)",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .map_err(storage_error)?;
+            if in_use {
+                return Ok(AgentDeleteOutcome::InUse);
+            }
+            let deleted = connection
+                .execute(
+                    "DELETE FROM agents \
+                     WHERE agent_id = ?1 AND is_default = 0 AND owner_session_id IS NULL",
+                    [&id],
+                )
+                .map_err(storage_error)?;
+            Ok(if deleted == 1 {
+                AgentDeleteOutcome::Deleted
+            } else {
+                AgentDeleteOutcome::Missing
+            })
         })
         .await
     }

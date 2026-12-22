@@ -553,8 +553,9 @@ impl Collaboration {
                 (host, true)
             }
         };
+        let host_profile = host.profile();
         let mut config =
-            crate::agents::session_config(&host.profile, self.index.session_defaults());
+            crate::agents::session_config(&host_profile, self.index.session_defaults());
         config.cwd = leader.config().cwd.clone();
         config.tool_mode = leader
             .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
@@ -567,7 +568,7 @@ impl Collaboration {
         } else if self.index.selects_models() {
             let explicit = match policy {
                 ModelPolicy::Fixed { model } => Some(model),
-                _ => host.profile.model.clone(),
+                _ => host_profile.model.clone(),
             };
             let selected = match self.index.provider_service() {
                 Some(selection) => selection
@@ -902,14 +903,14 @@ impl Collaboration {
                         Err(_) => false,
                     };
                     (
-                        host.profile.name.clone(),
+                        host.profile().name,
                         if working { "working" } else { "idle" },
                     )
                 }
                 _ => (
                     self.index
                         .host(Some(&agent_id))
-                        .map(|host| host.profile.name.clone())
+                        .map(|host| host.profile().name)
                         .unwrap_or_default(),
                     if self.index.session_available(&session_id) {
                         "idle"
@@ -1571,7 +1572,7 @@ impl CollaborationSession {
             None => false,
         };
         match host.filter(|_| addressable) {
-            Some(host) => success(json!({"agentId": agent_id, "profile": host.profile})),
+            Some(host) => success(json!({"agentId": agent_id, "profile": host.profile()})),
             None => refusal(Refusal::AgentNotFound, "no such agent is available to you"),
         }
     }
@@ -1793,7 +1794,7 @@ impl CollaborationSession {
                     "role": CollaborationRole::Leader,
                     "agentId": host.agent_id,
                     "sessionId": self.session_id,
-                    "name": host.profile.name,
+                    "name": host.profile().name,
                     "status": if status { "working" } else { "idle" },
                 }));
             }
@@ -1823,8 +1824,9 @@ impl CollaborationSession {
                 {
                     continue;
                 }
-                agents.push(json!({"agentId": host.agent_id, "name": host.profile.name,
-                    "description": host.profile.description}));
+                let profile = host.profile();
+                agents.push(json!({"agentId": host.agent_id, "name": profile.name,
+                    "description": profile.description}));
             }
             for entry in external_agents {
                 agents.push(json!({
@@ -2377,7 +2379,7 @@ impl CollaborationSession {
                             MemberCall::Message {
                                 leader_session_id: self.session_id.clone(),
                                 sender_agent_id: sender.agent_id.clone(),
-                                sender_name: sender.profile.name.clone(),
+                                sender_name: sender.profile().name,
                                 relation: self.message_relation(&data.session_id).to_owned(),
                                 agent_id: data.agent_id.clone(),
                                 session_id: data.session_id.clone(),
@@ -2925,7 +2927,7 @@ impl CollaborationSession {
             session_id: existing_session_id,
             cwd,
             sender_agent_id: sender.agent_id.clone(),
-            sender_name: sender.profile.name.clone(),
+            sender_name: sender.profile().name,
             prompt: data.prompt.clone(),
         };
         let cleanup_self = self.clone();
@@ -3686,10 +3688,11 @@ impl CollaborationSession {
         content: String,
         mode: InputMode,
     ) -> InputMessageData {
+        let sender_name = sender.profile().name;
         format_agent_message(
             sender.agent_id.as_str(),
             self.session_id.as_str(),
-            &sender.profile.name,
+            &sender_name,
             relation,
             &content,
             mode,

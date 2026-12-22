@@ -729,3 +729,397 @@ async fn product_session_model_priority_is_request_then_profile_then_default() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_agent_crud_persists_protects_and_preserves_existing_sessions() {
+    use super::deletion::Store;
+    use dim_agent_capabilities::{
+        adapters::DefaultPrepareModelPlugin,
+        history::HistoryRenderer,
+        host::{
+            CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost,
+            PrepareContextHost,
+        },
+    };
+
+    let store = Store::new();
+    let launch_recording = |model: Arc<RecordingModel>, mut config: ServerConfig| async move {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install(&mut builder);
+        builder
+            .session_value(Arc::new(HistoryRenderer::default()))
+            .process_value(Arc::new(ModelHost(model)))
+            .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+            .session_value(Arc::new(ContextModelHost(None)))
+            .session_value(Arc::new(CompactionStrategyHost(None)))
+            .require_feature(
+                Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                    Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+                }),
+            );
+        dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
+        let socket_dir = private_temp_dir("dim-agent-crud-test-");
+        config.unix_path = Some(socket_dir.path().join("server.sock"));
+        let server = serve(builder, config).await.unwrap();
+        hold_temp_dir(socket_dir);
+        server
+    };
+
+    let model = Arc::new(RecordingModel::default());
+    let server = launch_recording(model.clone(), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let features = client.features.as_array().unwrap();
+    for expected in ["agent.get", "agent.update", "agent.delete"] {
+        assert!(
+            features.contains(&json!(expected)),
+            "hello features missing {expected}: {features:?}"
+        );
+    }
+
+    let mut legacy = Client::new_version(&server, false, 2).await;
+    for (method, params) in [
+        ("agent.get", json!({"agentId": "any"})),
+        (
+            "agent.update",
+            json!({
+                "agentId": "any",
+                "profile": {
+                    "name": "v2",
+                    "description": "",
+                    "systemPrompt": "",
+                    "tools": []
+                }
+            }),
+        ),
+        ("agent.delete", json!({"agentId": "any"})),
+    ] {
+        let rejected = legacy.rpc(method, params).await;
+        assert_eq!(
+            rejected["error"]["data"]["appError"], "unknown_method",
+            "protocol v2 must reject {method}: {rejected}"
+        );
+    }
+    drop(legacy);
+
+    let default_id = client.rpc("agent.list", json!({})).await["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|info| info["default"] == true)
+        .unwrap()["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let default_detail = client
+        .rpc("agent.get", json!({"agentId": default_id}))
+        .await;
+    assert_ok(&default_detail);
+    assert_eq!(default_detail["result"]["default"], true);
+    assert_eq!(default_detail["result"]["profile"]["name"], "default");
+
+    let initial_profile = json!({
+        "name": "Reviewer",
+        "description": "Checks diffs",
+        "systemPrompt": "Initial review prompt.",
+        "tools": ["echo"],
+        "model": {"providerId": "mock", "modelId": "v1"}
+    });
+    let created = client
+        .rpc("agent.create", json!({"profile": initial_profile}))
+        .await;
+    assert_ok(&created);
+    let agent_id = created["result"]["agentId"].as_str().unwrap().to_owned();
+
+    let fetched = client.rpc("agent.get", json!({"agentId": agent_id})).await;
+    assert_ok(&fetched);
+    assert_eq!(fetched["result"]["agentId"], agent_id);
+    assert_eq!(fetched["result"]["default"], false);
+    assert_eq!(fetched["result"]["name"], "Reviewer");
+    assert_eq!(fetched["result"]["description"], "Checks diffs");
+    assert_eq!(fetched["result"]["sessions"], 0);
+    assert_eq!(fetched["result"]["profile"], initial_profile);
+
+    let update_default = client
+        .rpc(
+            "agent.update",
+            json!({"agentId": default_id, "profile": initial_profile}),
+        )
+        .await;
+    assert_eq!(update_default["error"]["data"]["appError"], "agent_default");
+    let delete_default = client
+        .rpc("agent.delete", json!({"agentId": default_id}))
+        .await;
+    assert_eq!(delete_default["error"]["data"]["appError"], "agent_default");
+
+    let unknown_get = client.rpc("agent.get", json!({"agentId": "missing"})).await;
+    assert_eq!(unknown_get["error"]["data"]["appError"], "agent_unknown");
+    let unknown_update = client
+        .rpc(
+            "agent.update",
+            json!({"agentId": "missing", "profile": initial_profile}),
+        )
+        .await;
+    assert_eq!(unknown_update["error"]["data"]["appError"], "agent_unknown");
+    let unknown_delete = client
+        .rpc("agent.delete", json!({"agentId": "missing"}))
+        .await;
+    assert_eq!(unknown_delete["error"]["data"]["appError"], "agent_unknown");
+
+    let duplicate_tools = client
+        .rpc(
+            "agent.update",
+            json!({
+                "agentId": agent_id,
+                "profile": {
+                    "name": "Bad",
+                    "description": "",
+                    "systemPrompt": "",
+                    "tools": ["echo", "echo"]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(duplicate_tools["error"]["code"], -32602);
+
+    let cwd = std::env::temp_dir();
+    let existing_session = client
+        .rpc("session.create", json!({"cwd": cwd, "agentId": agent_id}))
+        .await;
+    assert_ok(&existing_session);
+    let existing_sid = existing_session["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": existing_sid, "branchId": "main", "text": "before update"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": existing_sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let (system_before, tools_before, model_before) = model.last();
+    assert!(
+        system_before
+            .as_str()
+            .unwrap()
+            .starts_with("Initial review prompt."),
+        "{system_before:?}"
+    );
+    assert_eq!(tools_before, vec!["echo".to_string()]);
+    assert_eq!(model_before, "v1");
+
+    let updated_profile = json!({
+        "name": "Auditor",
+        "description": "Deep audit",
+        "systemPrompt": "Updated audit prompt.",
+        "tools": ["wait"],
+        "model": {"providerId": "mock", "modelId": "v2"}
+    });
+    let updated = client
+        .rpc(
+            "agent.update",
+            json!({"agentId": agent_id, "profile": updated_profile}),
+        )
+        .await;
+    assert_ok(&updated);
+    assert_eq!(updated["result"]["agentId"], agent_id);
+    assert_eq!(updated["result"]["name"], "Auditor");
+    assert_eq!(updated["result"]["description"], "Deep audit");
+    assert_eq!(updated["result"]["sessions"], 1);
+    assert_eq!(updated["result"]["profile"], updated_profile);
+
+    let listed = client.rpc("agent.list", json!({})).await;
+    let listed_entry = listed["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|info| info["agentId"] == agent_id)
+        .unwrap();
+    assert_eq!(listed_entry["name"], "Auditor");
+    assert_eq!(listed_entry["description"], "Deep audit");
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": existing_sid, "branchId": "main", "text": "still old"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": existing_sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let (system_existing, tools_existing, model_existing) = model.last();
+    assert!(
+        system_existing
+            .as_str()
+            .unwrap()
+            .starts_with("Initial review prompt."),
+        "existing Session must keep its adopted prompt: {system_existing:?}"
+    );
+    assert_eq!(tools_existing, vec!["echo".to_string()]);
+    assert_eq!(model_existing, "v1");
+
+    let new_session = client
+        .rpc("session.create", json!({"cwd": cwd, "agentId": agent_id}))
+        .await;
+    assert_ok(&new_session);
+    let new_sid = new_session["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(new_session["result"]["model"]["modelId"], "v2");
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": new_sid, "branchId": "main", "text": "uses updated"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": new_sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let (system_new, tools_new, model_new) = model.last();
+    assert!(
+        system_new
+            .as_str()
+            .unwrap()
+            .starts_with("Updated audit prompt."),
+        "new Session must observe updated profile: {system_new:?}"
+    );
+    assert_eq!(tools_new, vec!["wait".to_string()]);
+    assert_eq!(model_new, "v2");
+
+    let default_session = client.rpc("session.create", json!({"cwd": cwd})).await;
+    assert_ok(&default_session);
+    let default_sid = default_session["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let adopted = client
+        .rpc(
+            "session.agent.update",
+            json!({"sessionId": default_sid, "branchId": "main", "agentId": agent_id}),
+        )
+        .await;
+    assert_ok(&adopted);
+    assert_eq!(adopted["result"]["outcome"], "adopted");
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": default_sid, "branchId": "main", "text": "adopted updated"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": default_sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let (system_adopted, _, model_adopted) = model.last();
+    assert!(
+        system_adopted
+            .as_str()
+            .unwrap()
+            .starts_with("Updated audit prompt."),
+        "session.agent.update must adopt updated prompt: {system_adopted:?}"
+    );
+    assert_eq!(model_adopted, "v2");
+
+    let in_use_live = client
+        .rpc("agent.delete", json!({"agentId": agent_id}))
+        .await;
+    assert_eq!(in_use_live["error"]["data"]["appError"], "agent_in_use");
+
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": new_sid}))
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": default_sid}))
+            .await,
+    );
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let model_restarted = Arc::new(RecordingModel::default());
+    let server = launch_recording(model_restarted, store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let after_restart = client.rpc("agent.get", json!({"agentId": agent_id})).await;
+    assert_ok(&after_restart);
+    assert_eq!(after_restart["result"]["name"], "Auditor");
+    assert_eq!(after_restart["result"]["profile"], updated_profile);
+    assert_eq!(after_restart["result"]["sessions"], 0);
+
+    let in_use_stored = client
+        .rpc("agent.delete", json!({"agentId": agent_id}))
+        .await;
+    assert_eq!(
+        in_use_stored["error"]["data"]["appError"], "agent_in_use",
+        "unloaded stored session_owners reference must block deletion: {in_use_stored}"
+    );
+    assert_ok(&client.rpc("agent.get", json!({"agentId": agent_id})).await);
+
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": existing_sid}))
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc("agent.delete", json!({"agentId": agent_id}))
+            .await,
+    );
+    let gone = client.rpc("agent.get", json!({"agentId": agent_id})).await;
+    assert_eq!(gone["error"]["data"]["appError"], "agent_unknown");
+    let listed = client.rpc("agent.list", json!({})).await;
+    assert!(
+        listed["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|info| info["agentId"] != agent_id)
+    );
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = launch_recording(Arc::new(RecordingModel::default()), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let still_gone = client.rpc("agent.get", json!({"agentId": agent_id})).await;
+    assert_eq!(
+        still_gone["error"]["data"]["appError"], "agent_unknown",
+        "deleted custom Agent must not reappear after restart"
+    );
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

@@ -99,11 +99,12 @@ impl PeerMemberService {
             if host.owner.is_some() {
                 continue;
             }
+            let profile = host.profile();
             agents.push(MemberCatalogEntry {
                 agent_id: host.agent_id.clone(),
-                name: host.profile.name.clone(),
-                description: host.profile.description.clone(),
-                profile: host.profile.clone(),
+                name: profile.name.clone(),
+                description: profile.description.clone(),
+                profile,
             });
         }
         Ok(MemberReply::Catalog { agents })
@@ -122,7 +123,7 @@ impl PeerMemberService {
                         Err(_) => false,
                     };
                     (
-                        host.profile.name.clone(),
+                        host.profile().name,
                         if working {
                             MemberStatus::Working
                         } else {
@@ -133,7 +134,7 @@ impl PeerMemberService {
                 _ => (
                     self.index
                         .host(Some(&agent_id))
-                        .map(|host| host.profile.name.clone())
+                        .map(|host| host.profile().name)
                         .unwrap_or_default(),
                     if self.index.session_available(&session_id) {
                         MemberStatus::Idle
@@ -196,8 +197,9 @@ impl PeerMemberService {
                     .ok_or_else(|| MemberError::AgentNotFound {
                         message: format!("remote agent {agent_id:?} is not available"),
                     })?;
+                let profile = host.profile();
                 let mut config =
-                    crate::agents::session_config(&host.profile, self.index.session_defaults());
+                    crate::agents::session_config(&profile, self.index.session_defaults());
                 config.collaboration_role = CollaborationRole::Member;
                 config.interactive = false;
                 config.cwd = if !cwd.is_empty() && Path::new(&cwd).is_dir() {
@@ -214,7 +216,7 @@ impl PeerMemberService {
                             })?;
                     config.model = provider
                         .resolve(ResolveRequest {
-                            explicit: host.profile.model.clone(),
+                            explicit: profile.model.clone(),
                             cwd: Some(config.cwd.clone()),
                             reasoning_effort: None,
                         })
