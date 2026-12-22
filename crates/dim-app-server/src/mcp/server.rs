@@ -185,48 +185,57 @@ fn retry_delay(failures: u32) -> Duration {
 const UI_EXTENSION: &str = "io.modelcontextprotocol/ui";
 pub(super) const APP_MEDIA_TYPE: &str = "text/html;profile=mcp-app";
 
+const ORIGIN_BIND_WAIT: Duration = Duration::from_millis(50);
+
 #[derive(Default)]
 struct ActiveCalls {
     by_request: HashMap<RequestId, CallOrigin>,
     in_flight: Vec<(u64, CallOrigin)>,
     next_seq: u64,
+    bound: Arc<tokio::sync::Notify>,
 }
 
 struct ActiveCallGuard {
     calls: Arc<Mutex<ActiveCalls>>,
     seq: u64,
+    origin: CallOrigin,
     request_id: Option<RequestId>,
 }
 
 impl ActiveCallGuard {
-    fn register(calls: &Arc<Mutex<ActiveCalls>>, origin: CallOrigin) -> Self {
+    fn register(calls: &Arc<Mutex<ActiveCalls>>, mut origin: CallOrigin) -> Self {
+        origin.cancel = origin.cancel.child_token();
         let mut guard = calls.lock().unwrap();
         let seq = guard.next_seq;
         guard.next_seq = guard.next_seq.wrapping_add(1);
-        guard.in_flight.push((seq, origin));
+        guard.in_flight.push((seq, origin.clone()));
         Self {
             calls: calls.clone(),
             seq,
+            origin,
             request_id: None,
         }
     }
 
-    fn bind_request_id(&mut self, request_id: RequestId, origin: CallOrigin) {
+    fn bind_request_id(&mut self, request_id: RequestId) {
         let mut guard = self.calls.lock().unwrap();
         if let Some(previous) = self.request_id.replace(request_id.clone()) {
             guard.by_request.remove(&previous);
         }
-        guard.by_request.insert(request_id, origin);
+        guard.by_request.insert(request_id, self.origin.clone());
+        guard.bound.notify_waiters();
     }
 }
 
 impl Drop for ActiveCallGuard {
     fn drop(&mut self) {
+        self.origin.cancel.cancel();
         let mut guard = self.calls.lock().unwrap();
         guard.in_flight.retain(|(seq, _)| *seq != self.seq);
         if let Some(request_id) = self.request_id.take() {
             guard.by_request.remove(&request_id);
         }
+        guard.bound.notify_waiters();
     }
 }
 
@@ -238,7 +247,12 @@ async fn resolve_call_origin(
         Some(InboundStreamOrigin::OutboundRequest(id)) => Some(id.clone()),
         _ => None,
     };
-    for attempt in 0..2 {
+    let bound = active_calls.lock().unwrap().bound.clone();
+    let deadline = tokio::time::Instant::now() + ORIGIN_BIND_WAIT;
+    loop {
+        let notified = bound.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         {
             let calls = active_calls.lock().unwrap();
             if let Some(id) = &outbound_id
@@ -249,13 +263,16 @@ async fn resolve_call_origin(
             if calls.in_flight.len() == 1 {
                 return Some(calls.in_flight[0].1.clone());
             }
+            if outbound_id.is_none() || calls.in_flight.len() <= calls.by_request.len() {
+                return None;
+            }
         }
-        if outbound_id.is_none() || attempt == 1 {
-            break;
+        tokio::select! {
+            biased;
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => return None,
         }
-        tokio::task::yield_now().await;
     }
-    None
 }
 
 struct Notifications {
@@ -1229,9 +1246,8 @@ impl McpServer {
         let limit = request_limit(&request, self.tool_call_timeout);
         let deadline = tokio::time::Instant::now() + limit.limit;
         let mut retried = false;
-        let mut active_guard = origin
-            .as_ref()
-            .map(|origin| ActiveCallGuard::register(&self.active_calls, origin.clone()));
+        let mut active_guard =
+            origin.map(|origin| ActiveCallGuard::register(&self.active_calls, origin));
         loop {
             let (peer, generation) = self
                 .peer_with_generation(cancel)
@@ -1247,8 +1263,8 @@ impl McpServer {
                 .send_cancellable_request(request.clone(), PeerRequestOptions::no_options())
                 .await
                 .map_err(|_| ViewFailure::Refused(McpServerError::RequestFailed))?;
-            if let (Some(guard), Some(origin)) = (active_guard.as_mut(), origin.as_ref()) {
-                guard.bind_request_id(handle.id.clone(), origin.clone());
+            if let Some(guard) = active_guard.as_mut() {
+                guard.bind_request_id(handle.id.clone());
             }
             let failure = tokio::select! {
                 biased;
@@ -1278,6 +1294,7 @@ impl McpServer {
                 }
                 _ => "MCP operation cancelled".to_owned(),
             };
+            drop(active_guard);
             let _ = tokio::time::timeout(Duration::from_secs(5), handle.cancel(Some(notice))).await;
             return Err(ViewFailure::Unanswered(failure));
         }

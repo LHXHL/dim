@@ -116,17 +116,15 @@ struct ResolvedNotice {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PendingParams {
-    #[serde(rename = "sessionId")]
-    _session_id: String,
-    #[serde(default)]
+    session_id: String,
+    #[serde(default, deserialize_with = "dim_agent_types::optional_non_null")]
     branch_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RespondParams {
-    #[serde(rename = "sessionId")]
-    _session_id: String,
+    session_id: String,
     request_id: String,
     action: ElicitationDecision,
     #[serde(default)]
@@ -366,6 +364,9 @@ impl McpElicitation {
 
     fn pending(&self, value: Value) -> Result<Value, RpcError> {
         let input: PendingParams = params(value)?;
+        if input.session_id != self.session_id {
+            return Err(RpcError::invalid("sessionId must match the target Session"));
+        }
         let waiters = self.waiters.lock().unwrap();
         let mut requests: Vec<PendingElicitation> = waiters
             .table
@@ -391,6 +392,9 @@ impl McpElicitation {
 
     fn respond(&self, value: Value) -> Result<Value, RpcError> {
         let input: RespondParams = params(value)?;
+        if input.session_id != self.session_id {
+            return Err(RpcError::invalid("sessionId must match the target Session"));
+        }
         if input.action != ElicitationDecision::Accept && input.content.is_some() {
             return Err(RpcError::invalid(
                 "content is only valid when action is accept",
