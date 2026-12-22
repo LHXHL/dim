@@ -7,11 +7,13 @@ use dim_agent_capabilities::{
 };
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
-use dim_agent_runtime::{Feature, Names};
+use dim_agent_runtime::{Feature, Names, Timeline};
 use dim_agent_types::{ContentBlock, InputMessageData, MessageContent, MessagePart, ModelRequest};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const CONTEXT: &str = "<dim-hooks kind=\"prompt-submit\">check context</dim-hooks>";
@@ -140,8 +142,45 @@ impl Recording {
     }
 }
 
+#[derive(Default)]
+struct OpeningHold {
+    armed: AtomicBool,
+    entered: Notify,
+    release: Notify,
+}
+struct HoldOpening(Arc<OpeningHold>, Key<Timeline>);
+impl HoldOpening {
+    fn new(names: &dim_agent_runtime::Names<'_>, hold: Arc<OpeningHold>) -> rutis::Result<Self> {
+        Ok(Self(hold, names.key()?))
+    }
+}
+impl DynPlugin for HoldOpening {
+    fn name(&self) -> &str {
+        "test.hold-opening"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.1.erase()]
+    }
+    fn apply<'a>(&'a self, _: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            if self.0.armed.load(Ordering::SeqCst) {
+                self.0.entered.notify_one();
+                self.0.release.notified().await;
+            }
+            Ok(Effect::Done)
+        })
+    }
+}
+
 async fn launch(
     check: Arc<TestCheck>,
+) -> (RunningServer, dim_agent_runtime::Agent, Arc<Recording>) {
+    launch_with(check, None).await
+}
+
+async fn launch_with(
+    check: Arc<TestCheck>,
+    hold: Option<Arc<OpeningHold>>,
 ) -> (RunningServer, dim_agent_runtime::Agent, Arc<Recording>) {
     let model = Arc::new(Recording::default());
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -165,6 +204,13 @@ async fn launch(
             }))
         },
     ));
+    if let Some(hold) = hold {
+        builder.require_feature(
+            Feature::new("test.hold-opening").branch("test.hold-opening", move |names| {
+                Ok(Box::new(HoldOpening::new(names, hold.clone())?))
+            }),
+        );
+    }
     use std::os::unix::fs::PermissionsExt;
     let socket_dir = tempfile::Builder::new()
         .prefix("dim-server-test-")
@@ -917,6 +963,63 @@ async fn a_blocking_prompt_hook_does_not_block_recovery_of_an_accepted_keyed_bra
     );
     assert_eq!(check.requests.lock().unwrap().len(), 4);
 
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_during_opening_skips_prompt_hooks_for_the_committed_key() {
+    let check = Arc::new(TestCheck::default());
+    let hold = Arc::new(OpeningHold::default());
+    let (server, agent, _) = launch_with(check.clone(), Some(hold.clone())).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": std::env::temp_dir(), "tools": ["branch"]}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let at = branch_through(&mut client, &id, "main").await;
+    let params = json!({
+        "sessionId": id,
+        "parentBranchId": "main",
+        "at": at,
+        "prompt": "slow branch",
+        "creationKey": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    });
+    hold.armed.store(true, Ordering::SeqCst);
+    let first_id = client.send("session.branch_create", params.clone()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), hold.entered.notified())
+        .await
+        .expect("the branch opening is held after its creation committed");
+    assert_eq!(check.requests.lock().unwrap().len(), 1);
+
+    check.set(Answer::Block("quota exhausted".into()));
+    let mut other = Client::new_version(&server, false, 3).await;
+    let second_id = other.send("session.branch_create", params.clone()).await;
+    hold.release.notify_one();
+    let first = client.response(first_id).await;
+    let second = other.response(second_id).await;
+    assert_ok(&first);
+    assert_ok(&second);
+    let child = first["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(second["result"]["branch"]["branchId"], child);
+    assert_eq!(
+        check.requests.lock().unwrap().len(),
+        1,
+        "the retry of a committed key skips prompt hooks"
+    );
+    session.idle(&child).await.unwrap();
+    drop(other);
     drop(client);
     drop(agent);
     server.shutdown();

@@ -405,6 +405,10 @@ impl TimelineTree {
             lines: self.complete_directory(entries),
         }
     }
+    pub fn has_creation(&self, key: String) -> bool {
+        let state = self.state.lock().unwrap();
+        Self::find_creation(&state, &key).is_some()
+    }
     pub fn line(&self, id: String) -> std::result::Result<BranchDirectoryEntry, AgentError> {
         let entry = self
             .directory()

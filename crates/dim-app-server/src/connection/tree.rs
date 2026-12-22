@@ -1089,12 +1089,10 @@ impl Connection {
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
         let tree = crate::session_tree::tree(&session)?;
-        let accepted = params.creation_key.as_deref().is_some_and(|key| {
-            tree.directory()
-                .lines
-                .iter()
-                .any(|entry| entry.info.creation_key.as_deref() == Some(key))
-        });
+        let accepted = params
+            .creation_key
+            .as_ref()
+            .is_some_and(|key| tree.has_creation(key.clone()));
         let parent_line = if accepted {
             None
         } else {

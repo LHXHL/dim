@@ -1992,6 +1992,7 @@ export type AdoptedConfiguration = {
 
 export interface TimelineTree {
   directory(): Promise<BranchDirectory>
+  hasCreation(key: string): Promise<boolean>
   /** @throws {AgentErrorThrown} */
   line(id: string): Promise<BranchDirectoryEntry>
   /** @throws {AgentErrorThrown} */
