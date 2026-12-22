@@ -421,7 +421,6 @@ impl DynPlugin for SchedulerPlugin {
                         crate::engine::prune(owner).await;
                     });
                 }
-                let part_loops = loops.clone();
                 parts.register(
                     &apply_ctx,
                     PartScope::Session,
@@ -429,7 +428,6 @@ impl DynPlugin for SchedulerPlugin {
                     move |mount| {
                         Ok(Some(Box::new(crate::SchedulerSession::new(
                             mount.names,
-                            part_loops.clone(),
                             texts.description.clone(),
                         )?)))
                     },

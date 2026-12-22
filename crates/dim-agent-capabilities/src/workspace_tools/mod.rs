@@ -58,13 +58,8 @@ pub struct WorkspaceToolsConfig {
 pub use files::FileToolBoundary;
 
 pub fn install(builder: &mut AgentBuilder, config: WorkspaceToolsConfig) {
-    let coordinator = Arc::<FileWriteCoordinator>::default();
     builder.plugin(move |names| {
-        Ok(Box::new(WorkspaceToolsOwner::new(
-            names,
-            config.clone(),
-            coordinator.clone(),
-        )?) as Box<dyn DynPlugin>)
+        Ok(Box::new(WorkspaceToolsOwner::new(names, config.clone())?) as Box<dyn DynPlugin>)
     });
     builder.require_part("WorkspaceTools");
     builder.require_part("FileReads");
@@ -74,18 +69,12 @@ pub fn install(builder: &mut AgentBuilder, config: WorkspaceToolsConfig) {
 struct WorkspaceToolsOwner {
     parts: Key<PartRegistry>,
     config: WorkspaceToolsConfig,
-    coordinator: Arc<FileWriteCoordinator>,
 }
 impl WorkspaceToolsOwner {
-    fn new(
-        names: &Names<'_>,
-        config: WorkspaceToolsConfig,
-        coordinator: Arc<FileWriteCoordinator>,
-    ) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>, config: WorkspaceToolsConfig) -> rutis::Result<Self> {
         Ok(Self {
             parts: names.key()?,
             config,
-            coordinator,
         })
     }
 }
@@ -100,14 +89,13 @@ impl DynPlugin for WorkspaceToolsOwner {
         Box::pin(async move {
             let parts = ctx.require_at(&self.parts)?;
             ctx.provide_as::<mentions::MentionIndex>(Arc::new(mentions::MentionIndex::default()))?;
+            ctx.provide_as::<FileWriteCoordinator>(Arc::new(FileWriteCoordinator::default()))?;
             let config = self.config.clone();
-            let coordinator = self.coordinator.clone();
             parts.register(ctx, PartScope::Session, "WorkspaceTools", move |mount| {
-                Ok(Some(Box::new(WorkspaceToolsPlugin::new(
-                    mount.names,
-                    config.clone(),
-                    coordinator.clone(),
-                )?) as Box<dyn DynPlugin>))
+                Ok(Some(
+                    Box::new(WorkspaceToolsPlugin::new(mount.names, config.clone())?)
+                        as Box<dyn DynPlugin>,
+                ))
             })?;
             parts.register(ctx, PartScope::Branch, "FileReads", |mount| {
                 Ok(Some(
@@ -423,14 +411,10 @@ struct WorkspaceToolsPlugin {
     mentions: Key<mentions::MentionIndex>,
     environments: Option<Key<SessionEnvironments>>,
     config: WorkspaceToolsConfig,
-    coordinator: Arc<FileWriteCoordinator>,
+    coordinator: Key<FileWriteCoordinator>,
 }
 impl WorkspaceToolsPlugin {
-    fn new(
-        names: &Names<'_>,
-        config: WorkspaceToolsConfig,
-        coordinator: Arc<FileWriteCoordinator>,
-    ) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>, config: WorkspaceToolsConfig) -> rutis::Result<Self> {
         Ok(Self {
             facts: names.key()?,
             grants: names
@@ -449,7 +433,7 @@ impl WorkspaceToolsPlugin {
                 .then(|| names.key::<SessionEnvironments>())
                 .transpose()?,
             config,
-            coordinator,
+            coordinator: Key::of(),
         })
     }
 }
@@ -484,6 +468,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
             self.tree.erase(),
             self.methods.erase(),
             self.mentions.erase(),
+            self.coordinator.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -510,6 +495,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             let methods = ctx.require_at(&self.methods)?;
+            let coordinator = ctx.require_at(&self.coordinator)?;
             let cwd = PathBuf::from(&config.cwd);
             let output_dir = self.config.output_root.join(identity.session_id());
             let home = self.config.boundary.as_ref().map_or_else(
@@ -525,7 +511,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     cwd.clone(),
                     home,
                     output_dir.clone(),
-                    self.coordinator.clone(),
+                    coordinator,
                     self.config.boundary.clone(),
                 )
                 .with_fs_host_resolver({

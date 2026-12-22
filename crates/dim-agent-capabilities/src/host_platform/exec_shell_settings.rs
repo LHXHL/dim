@@ -2,7 +2,11 @@ use super::{ShellStatus, native, parse_preference, resolve_shell};
 use crate::file_storage::{Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{ffi::OsString, path::PathBuf, sync::Arc};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, serde::Serialize, thiserror::Error)]
@@ -75,6 +79,16 @@ fn optional_bytes(
         None => Ok(None),
         Some(data) => Ok(Some(data.decode()?)),
     }
+}
+
+fn settings_path(base: &str, relative: &Path) -> Result<String, ExecShellSettingsError> {
+    PathBuf::from(base)
+        .join(relative)
+        .into_os_string()
+        .into_string()
+        .map_err(|_| ExecShellSettingsError::Invalid {
+            message: "Execution shell settings path must be valid UTF-8".into(),
+        })
 }
 
 #[derive(Clone)]
@@ -153,13 +167,11 @@ impl ExecShellSettingsHost {
             .ok_or(ExecShellSettingsError::Unavailable)?;
         let (_cancel, _waiter) = Self::cancelled(cancelled);
         let base = storage.root_path(RootRef { root: *root }).await?;
+        let path = settings_path(&base.path, relative)?;
         let bytes = optional_bytes(
             storage
                 .read(ReadRequest {
-                    path: PathBuf::from(base.path)
-                        .join(relative)
-                        .to_string_lossy()
-                        .into_owned(),
+                    path,
                     offset: None,
                     length: None,
                 })
@@ -196,10 +208,7 @@ impl ExecShellSettingsHost {
         }
         let (cancel, _waiter) = Self::cancelled(cancelled);
         let base = storage.root_path(RootRef { root: *root }).await?;
-        let path = PathBuf::from(base.path)
-            .join(relative)
-            .to_string_lossy()
-            .into_owned();
+        let path = settings_path(&base.path, relative)?;
         let expected = request.expected_revision;
         let written = bytes.clone();
         FileStorage::update_with_cancel(storage, &cancel, UpdateRequest { path }, move |current| {

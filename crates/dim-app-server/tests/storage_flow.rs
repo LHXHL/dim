@@ -10062,6 +10062,22 @@ async fn session_grants_upsert_remove_survive_restart_and_are_not_forked() {
             mode: GrantMode::Write,
         }]
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = PathBuf::from(std::ffi::OsString::from_vec(b"/work/\xff".to_vec()));
+        assert!(matches!(
+            sessions
+                .add_grant("s", invalid.clone(), GrantKind::File, GrantMode::Read)
+                .await,
+            Err(AgentError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            sessions.remove_grant("s", invalid).await,
+            Err(AgentError::InvalidInput(_))
+        ));
+        assert_eq!(sessions.grants("s").await.unwrap().len(), 1);
+    }
 
     drop(sessions);
     store.close().await.unwrap();

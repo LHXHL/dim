@@ -118,7 +118,7 @@ fn declaration(description: &str) -> ToolDefinition {
 
 pub struct SchedulerSession {
     jobs: Key<ScheduleJobs>,
-    loops: Arc<Loops>,
+    loops: Key<Loops>,
     methods: Key<SessionMethods>,
     tools: Key<ToolRegistry>,
     guide: Key<GuideEntries>,
@@ -128,10 +128,10 @@ pub struct SchedulerSession {
 }
 
 impl SchedulerSession {
-    pub fn new(names: &Names<'_>, loops: Arc<Loops>, description: String) -> rutis::Result<Self> {
+    pub fn new(names: &Names<'_>, description: String) -> rutis::Result<Self> {
         Ok(Self {
             jobs: names.key()?,
-            loops,
+            loops: Key::of(),
             methods: names.key()?,
             tools: names.key()?,
             guide: names.key()?,
@@ -149,6 +149,7 @@ impl DynPlugin for SchedulerSession {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.jobs.erase(),
+            self.loops.erase(),
             self.methods.erase(),
             self.tools.erase(),
             self.guide.erase(),
@@ -159,7 +160,7 @@ impl DynPlugin for SchedulerSession {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let jobs = ctx.require_at(&self.jobs)?;
-            let loops = self.loops.clone();
+            let loops = ctx.require_at(&self.loops)?;
             let methods = ctx.require_at(&self.methods)?;
             let tools = ctx.require_at(&self.tools)?;
             let config = Arc::new(

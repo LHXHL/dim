@@ -1701,6 +1701,10 @@ impl ShellSession {
         if self.lifecycle.is_cancelled() {
             return Err("shell session closed".into());
         }
+        let output_path_text = output_path
+            .to_str()
+            .ok_or_else(|| "the job output path is not UTF-8".to_owned())?
+            .to_owned();
         let page = self
             .host
             .output(OutputRequest {
@@ -1725,7 +1729,7 @@ impl ShellSession {
                 host_task_id: command_id.to_owned(),
                 description: describe(command),
                 title: title.map(str::to_owned),
-                output_path: output_path.to_string_lossy().into_owned(),
+                output_path: output_path_text.clone(),
                 env: self.env_label(),
             })
             .await
@@ -1750,20 +1754,18 @@ impl ShellSession {
         let env = self.env_label();
         if let Some(env_name) = &env {
             text.push_str(&format!(
-                "Command is still running and occupies the shell.\nTask ID: {started}\nEnv: {env_name}\nOutput: {}",
-                output_path.display()
+                "Command is still running and occupies the shell.\nTask ID: {started}\nEnv: {env_name}\nOutput: {output_path_text}",
             ));
         } else {
             text.push_str(&format!(
-                "Command is still running and occupies the shell.\nTask ID: {started}\nOutput: {}",
-                output_path.display()
+                "Command is still running and occupies the shell.\nTask ID: {started}\nOutput: {output_path_text}",
             ));
         }
         let mut result = ToolResult::text(text);
         let mut fields = structured(json!({
             "type": "started",
             "taskId": started,
-            "outputPath": output_path.to_string_lossy(),
+            "outputPath": output_path_text,
         }));
         if let Some(env_name) = env {
             fields.insert("env".into(), env_name.into());
