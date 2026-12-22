@@ -375,6 +375,19 @@ pub(crate) enum DeleteOutcome {
     InUse(String),
 }
 
+pub(crate) enum ArchiveOutcome {
+    Archived { archived_at: u64, changed: bool },
+    InUse(String),
+    NotFound,
+    MemberRefused,
+}
+
+pub(crate) enum UnarchiveOutcome {
+    Unarchived { changed: bool },
+    NotFound,
+    MemberRefused,
+}
+
 struct Removed {
     deleted: bool,
     notices: Vec<DeletedNotice>,
@@ -408,6 +421,7 @@ struct Inner {
     pending: HashMap<(String, Option<u64>), Arc<AgentHost>>,
     closing: HashMap<(String, Option<u64>), Arc<AgentHost>>,
     versions: HashMap<String, (String, u32)>,
+    archived: HashMap<String, u64>,
     owners: HashMap<String, Owner>,
     loads: u64,
     instances: HashMap<(String, Option<u64>), FiberView>,
@@ -1796,6 +1810,14 @@ impl AgentIndex {
             },
             _ => (None, None),
         };
+        let archived_at = match (&self.session_store, version >= 3) {
+            (Some(store), true) => crate::storage::session_archived_at(store, session.id())
+                .await
+                .ok()
+                .flatten(),
+            (None, true) => self.archived_at_in_memory(session.id()),
+            _ => None,
+        };
         let default = default_line(session)?;
         let line = self.line(session.id(), &default)?;
         let state = line.context().state().ok();
@@ -1814,6 +1836,7 @@ impl AgentIndex {
                 agent_id: (version >= 3).then(|| host.agent_id.clone()),
                 origin,
                 parent_session_id,
+                archived_at,
                 title,
             },
             default_branch: crate::protocol::BranchCursor {
@@ -2514,6 +2537,129 @@ impl AgentIndex {
         .map_err(|_| AgentError::Reloading("process admission".into()))?
     }
 
+    pub(crate) fn archived_at_in_memory(&self, id: &str) -> Option<u64> {
+        self.directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .archived
+            .get(id)
+            .copied()
+    }
+
+    pub(crate) async fn archive_session(
+        &self,
+        id: &str,
+        require_inactive: bool,
+    ) -> dim_agent_runtime::Result<ArchiveOutcome> {
+        ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            dim_agent_runtime::check_session_id(id)?;
+            let slot = self.slot(id);
+            let gate = slot.gate.lock().await;
+            let outcome = if require_inactive && let Some(reason) = self.in_use_reason(id).await? {
+                ArchiveOutcome::InUse(reason)
+            } else {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                if let Some(store) = &self.session_store {
+                    match crate::storage::archive_session(store, id, now_ms).await? {
+                        crate::storage::ArchiveStoreOutcome::Archived {
+                            archived_at,
+                            changed,
+                        } => ArchiveOutcome::Archived {
+                            archived_at,
+                            changed,
+                        },
+                        crate::storage::ArchiveStoreOutcome::NotFound => ArchiveOutcome::NotFound,
+                        crate::storage::ArchiveStoreOutcome::MemberRefused => {
+                            ArchiveOutcome::MemberRefused
+                        }
+                    }
+                } else {
+                    match self.session(id) {
+                        Some((_, session))
+                            if session.config().collaboration_role == CollaborationRole::Member =>
+                        {
+                            ArchiveOutcome::MemberRefused
+                        }
+                        Some(_) => {
+                            let mut inner = self.directory.inner.lock().expect("agent index");
+                            if let Some(&existing) = inner.archived.get(id) {
+                                ArchiveOutcome::Archived {
+                                    archived_at: existing,
+                                    changed: false,
+                                }
+                            } else {
+                                inner.archived.insert(id.to_owned(), now_ms);
+                                ArchiveOutcome::Archived {
+                                    archived_at: now_ms,
+                                    changed: true,
+                                }
+                            }
+                        }
+                        None => ArchiveOutcome::NotFound,
+                    }
+                }
+            };
+            drop(gate);
+            drop(slot);
+            self.directory.inner.lock().expect("agent index").sweep();
+            Ok(outcome)
+        })
+        .await
+        .map_err(|_| AgentError::Reloading("process admission".into()))?
+    }
+
+    pub(crate) async fn unarchive_session(
+        &self,
+        id: &str,
+    ) -> dim_agent_runtime::Result<UnarchiveOutcome> {
+        ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            dim_agent_runtime::check_session_id(id)?;
+            let slot = self.slot(id);
+            let gate = slot.gate.lock().await;
+            let outcome = if let Some(store) = &self.session_store {
+                match crate::storage::unarchive_session(store, id).await? {
+                    crate::storage::UnarchiveStoreOutcome::Unarchived { changed } => {
+                        UnarchiveOutcome::Unarchived { changed }
+                    }
+                    crate::storage::UnarchiveStoreOutcome::NotFound => UnarchiveOutcome::NotFound,
+                    crate::storage::UnarchiveStoreOutcome::MemberRefused => {
+                        UnarchiveOutcome::MemberRefused
+                    }
+                }
+            } else {
+                match self.session(id) {
+                    Some((_, session))
+                        if session.config().collaboration_role == CollaborationRole::Member =>
+                    {
+                        UnarchiveOutcome::MemberRefused
+                    }
+                    Some(_) => {
+                        let changed = self
+                            .directory
+                            .inner
+                            .lock()
+                            .expect("agent index")
+                            .archived
+                            .remove(id)
+                            .is_some();
+                        UnarchiveOutcome::Unarchived { changed }
+                    }
+                    None => UnarchiveOutcome::NotFound,
+                }
+            };
+            drop(gate);
+            drop(slot);
+            self.directory.inner.lock().expect("agent index").sweep();
+            Ok(outcome)
+        })
+        .await
+        .map_err(|_| AgentError::Reloading("process admission".into()))?
+    }
+
     pub(crate) async fn delete_if_inactive(
         &self,
         id: &str,
@@ -2563,6 +2709,7 @@ impl AgentIndex {
             let owner = {
                 let mut inner = self.directory.inner.lock().expect("agent index");
                 let owner = inner.versions.remove(id);
+                inner.archived.remove(id);
                 inner.unavailable_sessions.remove(id);
                 slot.deleted.store(true, Ordering::Release);
                 owner

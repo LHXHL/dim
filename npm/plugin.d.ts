@@ -463,6 +463,7 @@ export type StoreCatalogRequest = {
   withAcpHistory?: boolean;
   withAutomationSessions?: boolean;
   includeClosed?: boolean;
+  archived?: 'exclude' | 'include' | 'only';
 };
 /** A stored Session row's fields (`protocol::SessionInfo`). The title fields are
  * one flattened group, all present or all absent. */
@@ -477,6 +478,7 @@ export type StoreSessionInfo = {
   agentId?: string;
   origin?: import('./branch-services.js').SessionOrigin;
   parentSessionId?: string;
+  archivedAt?: number | bigint;
 } & Partial<{
   title: string | null;
   titleSource: 'auto' | 'manual' | null;

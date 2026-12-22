@@ -646,6 +646,49 @@ pub struct MethodDeclaration {
     pub mutating: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchivedFilter {
+    Exclude,
+    Include,
+    Only,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionArchive {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_inactive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveResult {
+    pub session_id: String,
+    pub archived_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionUnarchive {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUnarchiveResult {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveChanged {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -897,5 +940,59 @@ mod tests {
         .unwrap();
         assert_eq!(notice.branch_id, "b1");
         assert_eq!(notice.title, "Focused review");
+    }
+
+    #[test]
+    fn session_archive_wire_types_round_trip() {
+        let req = serde_json::json!({
+            "sessionId": "s1",
+            "requireInactive": true,
+        });
+        let parsed: SessionArchive = serde_json::from_value(req.clone()).unwrap();
+        assert_eq!(parsed.session_id, "s1");
+        assert!(parsed.require_inactive);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), req);
+        assert!(
+            serde_json::from_value::<SessionArchive>(serde_json::json!({
+                "sessionId": "s1",
+                "extra": true
+            }))
+            .is_err()
+        );
+
+        let reply: SessionArchiveResult = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "archivedAt": 1700000000000u64,
+        }))
+        .unwrap();
+        assert_eq!(reply.archived_at, 1700000000000);
+
+        let unarchive: SessionUnarchive =
+            serde_json::from_value(serde_json::json!({"sessionId": "s1"})).unwrap();
+        assert_eq!(unarchive.session_id, "s1");
+
+        let archived_notice: SessionArchiveChanged = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "archivedAt": 1700000000000u64,
+        }))
+        .unwrap();
+        assert_eq!(archived_notice.archived_at, Some(1700000000000));
+
+        let unarchived_notice: SessionArchiveChanged =
+            serde_json::from_value(serde_json::json!({"sessionId": "s1"})).unwrap();
+        assert_eq!(unarchived_notice.archived_at, None);
+
+        for (raw, expected) in [
+            ("exclude", ArchivedFilter::Exclude),
+            ("include", ArchivedFilter::Include),
+            ("only", ArchivedFilter::Only),
+        ] {
+            let parsed: ArchivedFilter = serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(
+                serde_json::to_value(parsed).unwrap(),
+                serde_json::json!(raw)
+            );
+        }
     }
 }

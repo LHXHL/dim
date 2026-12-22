@@ -409,6 +409,7 @@ const AGENT_SESSIONS_V25: &str = "CREATE TABLE agent_sessions (session_id TEXT N
 const AGENT_SESSIONS_V27: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id))";
 const AGENT_SESSIONS_V30: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown')))";
 const AGENT_SESSIONS_V42: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')))";
+const AGENT_SESSIONS_V69: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')), archived_at_ms INTEGER CHECK (archived_at_ms IS NULL OR archived_at_ms >= 0))";
 const AGENTS_V25: &str = "CREATE TABLE agents(agent_id TEXT PRIMARY KEY, profile TEXT NOT NULL, is_default INTEGER NOT NULL CHECK(is_default IN (0, 1)))";
 const AGENTS_V27: &str = "CREATE TABLE agents(agent_id TEXT PRIMARY KEY, profile TEXT NOT NULL, is_default INTEGER NOT NULL CHECK(is_default IN (0, 1)), owner_session_id TEXT REFERENCES agent_sessions(session_id))";
 const V27_ADDITIONS: &[&str] = &[
@@ -797,6 +798,12 @@ fn downgrade_v62_to_v61(connection: &Connection) {
              CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
              INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
              DROP TABLE session_grants_v66;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
@@ -982,8 +989,10 @@ fn schema_of(version: u32) -> Vec<String> {
         .map(|sql| {
             if version < 42 {
                 sql
-            } else {
+            } else if version < 69 {
                 sql.replace(AGENT_SESSIONS_V30, AGENT_SESSIONS_V42)
+            } else {
+                sql.replace(AGENT_SESSIONS_V30, AGENT_SESSIONS_V69)
             }
         })
         .map(|sql| {
@@ -12352,16 +12361,24 @@ async fn sqlite_upgrades_format_64_to_65_as_pure_marker_and_persists_input_refer
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "DROP TABLE IF EXISTS workspace_grants;
+            "PRAGMA foreign_keys=OFF;
+             DROP TABLE IF EXISTS workspace_grants;
              PRAGMA legacy_alter_table=ON;
              ALTER TABLE session_grants RENAME TO session_grants_v66;
              CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
              INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
              DROP TABLE session_grants_v66;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 64));
-             INSERT INTO agent_store_format VALUES (64);",
+             INSERT INTO agent_store_format VALUES (64);
+             PRAGMA foreign_keys=ON;",
         )
         .unwrap();
     }
@@ -12437,16 +12454,24 @@ async fn sqlite_upgrades_format_65_to_66_and_persists_approval_denial_reason() {
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "PRAGMA legacy_alter_table=ON;
+            "PRAGMA foreign_keys=OFF;
+             PRAGMA legacy_alter_table=ON;
              DROP TABLE workspace_grants;
              ALTER TABLE session_grants RENAME TO session_grants_v67;
              CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
              INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v67;
              DROP TABLE session_grants_v67;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 65));
-             INSERT INTO agent_store_format VALUES (65);",
+             INSERT INTO agent_store_format VALUES (65);
+             PRAGMA foreign_keys=ON;",
         )
         .unwrap();
     }
@@ -12569,16 +12594,24 @@ async fn sqlite_upgrades_main_v66_to_v67_keeping_sessions_grants_and_denial_reas
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "PRAGMA legacy_alter_table=ON;
+            "PRAGMA foreign_keys=OFF;
+             PRAGMA legacy_alter_table=ON;
              DROP TABLE workspace_grants;
              ALTER TABLE session_grants RENAME TO session_grants_v67;
              CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
              INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v67;
              DROP TABLE session_grants_v67;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66));
-             INSERT INTO agent_store_format VALUES (66);",
+             INSERT INTO agent_store_format VALUES (66);
+             PRAGMA foreign_keys=ON;",
         )
         .unwrap();
     }
@@ -12731,9 +12764,19 @@ async fn sqlite_upgrades_v67_to_v68_and_persists_auto_review_facts() {
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "DROP TABLE agent_store_format;
+            "PRAGMA foreign_keys=OFF;
+             PRAGMA legacy_alter_table=ON;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
+             PRAGMA legacy_alter_table=OFF;
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 67));
-             INSERT INTO agent_store_format VALUES (67);",
+             INSERT INTO agent_store_format VALUES (67);
+             PRAGMA foreign_keys=ON;",
         )
         .unwrap();
     }
@@ -12816,4 +12859,84 @@ async fn sqlite_upgrades_v67_to_v68_and_persists_auto_review_facts() {
             )),
         "expected upfront newer-format rejection naming v{future} and v{STORE_FORMAT}: {note}"
     );
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_v68_to_v69_and_persists_session_archive_column() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v68-v69-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("native.sqlite");
+    let first = SqliteStorage::open(db_path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(first.clone());
+    store
+        .create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    first.close().await.unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             PRAGMA legacy_alter_table=ON;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
+             PRAGMA legacy_alter_table=OFF;
+             DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 68));
+             INSERT INTO agent_store_format VALUES (68);
+             PRAGMA foreign_keys=ON;",
+        )
+        .unwrap();
+    }
+
+    let upgraded = SqliteStorage::open(db_path.clone()).unwrap();
+    let conn = Connection::open(&db_path).unwrap();
+    let version: u32 = conn
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, STORE_FORMAT);
+    let initial: Option<i64> = conn
+        .query_row(
+            "SELECT archived_at_ms FROM agent_sessions WHERE session_id = 's1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(initial, None);
+    conn.execute(
+        "UPDATE agent_sessions SET archived_at_ms = 1700000000000 WHERE session_id = 's1'",
+        [],
+    )
+    .unwrap();
+    assert!(
+        conn.execute(
+            "UPDATE agent_sessions SET archived_at_ms = -1 WHERE session_id = 's1'",
+            [],
+        )
+        .is_err()
+    );
+    drop(conn);
+    upgraded.close().await.unwrap();
+
+    let reopened = SqliteStorage::open(db_path.clone()).unwrap();
+    let persisted: Option<i64> = Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT archived_at_ms FROM agent_sessions WHERE session_id = 's1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(persisted, Some(1_700_000_000_000));
+    reopened.close().await.unwrap();
 }
