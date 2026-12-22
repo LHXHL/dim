@@ -5683,7 +5683,11 @@ case "$name" in
     printf '%s\n' '{"ok":true,"pageCount":3}'
     exit 0 ;;
   huge.png)
-    text=$(head -c 17000000 /dev/zero | tr '\000' a)
+    text=$(yes a | tr -d '\n' | head -c 17000000)
+    if [ "${#text}" -ne 17000000 ]; then
+      echo "the huge fixture is ${#text} bytes" >&2
+      exit 1
+    fi
     printf '{"text":"%s","pageCount":1,"pages":[{"page":1,"text":"%s","width":10,"height":10,"regions":[]}]}' \
       "$text" "$text" > "$artifacts/result.json"
     printf '%s' "$text" > "$artifacts/text.txt"
