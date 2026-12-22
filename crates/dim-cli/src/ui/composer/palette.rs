@@ -85,10 +85,11 @@ pub struct Query<'a> {
 
 pub fn parse_query(query: &str) -> Query<'_> {
     let trimmed = query.strip_prefix('/').unwrap_or(query).trim_start();
-    match query
-        .strip_prefix('$')
-        .or_else(|| trimmed.strip_prefix("skill:"))
-    {
+    let namespace = dim_agent_types::skill_token::PREFIX.trim_start_matches('/');
+    match query.strip_prefix('$').or_else(|| {
+        let (prefix, rest) = trimmed.split_at_checked(namespace.len())?;
+        prefix.eq_ignore_ascii_case(namespace).then_some(rest)
+    }) {
         Some(rest) => Query {
             command: "\u{0}",
             skill: rest,
@@ -96,7 +97,14 @@ pub fn parse_query(query: &str) -> Query<'_> {
         },
         None => Query {
             command: trimmed,
-            skill: trimmed,
+            skill: if namespace
+                .get(..trimmed.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(trimmed))
+            {
+                ""
+            } else {
+                trimmed
+            },
             skills_only: false,
         },
     }
@@ -834,6 +842,28 @@ mod tests {
                 display_description: None,
             },
         ]
+    }
+
+    #[test]
+    fn typing_the_skill_namespace_keeps_skills_in_the_palette() {
+        let skills = sample_skills();
+        let labels = |query| {
+            rows_for(query, SCROLLBACK, &skills)
+                .into_iter()
+                .map(|row| row.label)
+                .collect::<Vec<_>>()
+        };
+        let all = ["/skill:claude-code-import", "/skill:codex-import"].map(String::from);
+        for query in ["/sk", "/ski", "/skil", "/skill", "/SKILL"] {
+            let rows = labels(query);
+            assert_eq!(rows[0], "/skills", "{query}");
+            assert!(rows.ends_with(&all), "{query}: {rows:?}");
+        }
+        assert_eq!(labels("/skill:"), all);
+        assert_eq!(labels("/SKILL:codex"), ["/skill:codex-import"]);
+        assert_eq!(labels("/skills")[0], "/skills");
+        assert!(labels("$sk").is_empty());
+        assert_eq!(labels("$codex"), ["codex-import"]);
     }
 
     #[test]

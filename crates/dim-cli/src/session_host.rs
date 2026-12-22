@@ -1061,6 +1061,14 @@ impl ContextUsage {
         tokens(self.context_window)
     }
 
+    fn reading(&self) -> ContextReading {
+        ContextReading {
+            input: self.input(),
+            window: self.window(),
+            threshold: tokens(self.threshold_tokens),
+        }
+    }
+
     fn describe(&self) -> String {
         let (input, window) = (self.input(), self.window());
         let percent = (input * 100).checked_div(window).unwrap_or(0);
@@ -4598,10 +4606,10 @@ impl Worker {
             }
             Command::WatchMember {
                 projection_id,
-                member_id,
+                member,
             } => {
                 if projection_id == self.projection_id {
-                    self.watch_member(member_id);
+                    self.watch_member(member);
                 }
             }
             Command::TaskHistory { projection_id } => {
@@ -7050,13 +7058,9 @@ impl Worker {
                     serde_json::from_value::<ContextUsage>(value)
                         .map_err(|error| format!("Invalid context usage reply: {error}"))
                 });
-            self.send(Update::Context(reading.as_ref().ok().map(|usage| {
-                ContextReading {
-                    input: usage.input(),
-                    window: usage.window(),
-                    threshold: tokens(usage.threshold_tokens),
-                }
-            })));
+            self.send(Update::Context(
+                reading.as_ref().ok().map(ContextUsage::reading),
+            ));
             if report {
                 match reading {
                     Ok(usage) => {

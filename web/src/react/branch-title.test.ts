@@ -56,6 +56,7 @@ vi.hoisted(() => {
 })
 
 import type { LineView } from "../lines"
+import { RpcError } from "../rpc/client"
 import { readHello } from "../rpc/read"
 import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import type { SessionView } from "../stores/chat"
@@ -712,6 +713,52 @@ describe("workspace UI", () => {
     expect(filteredButtons.map((button) => button.textContent?.trim())).toEqual(["CI watch"])
   })
 
+  it("tracks only the visible running member line and ignores replies after switching or stopping", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+    const reply = { contextWindow: 1000, thresholdTokens: 0, estimatedInputTokens: 996, outputTokens: 0, baselineSource: "model" }
+    const pending = deferred<typeof reply>()
+    const usage = vi.spyOn(chat, "usage").mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new RpcError(-1, "unavailable", "context_usage_unavailable"))
+      .mockResolvedValueOnce({ ...reply, contextWindow: 0 }).mockResolvedValue(reply)
+    const line = {
+      sessionId: "s-1", defaultBranchId: ROOT_BRANCH_ID, running: true, stopping: false, sessionRunning: true,
+      status: "ready", error: "", model: undefined, permission: undefined, permissionVersion: undefined,
+      toolMode: undefined, environments: undefined, goal: undefined, retry: undefined, lastTurnEnd: undefined,
+      historyError: undefined, rows: [], queued: [], earlier: false, loadingEarlier: false, lines: [], branches: {},
+      approvals: [], questions: [], methods: ["session.context.usage"], delegationRevision: 0,
+    } satisfies SessionView
+    chat.views["s-1"] = { ...line, lines: [
+      { id: "other", parentId: ROOT_BRANCH_ID, purpose: "Another", rawPurpose: false, state: { kind: "working" }, cut: null, depth: 1 },
+    ], branches: { other: line } }
+    const pane = (branch: string, memberParentId?: string) => render(createElement(SessionPane, {
+      id: "s-1", branch, active: true, readOnly: true, connected: true, memberParentId, sessionDirectoryError: "",
+      openSession() {}, openMember() {}, openBranch() {}, newSession() {}, scheduled() {}, openSettings() {},
+    }))
+    const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    const meter = () => container.querySelector(".rw-member-usage")
+    await pane(ROOT_BRANCH_ID)
+    await advance(30_000)
+    expect(usage).not.toHaveBeenCalled()
+    await pane(ROOT_BRANCH_ID, "leader")
+    await advance(60_000)
+    expect(usage.mock.calls).toEqual([["s-1", ROOT_BRANCH_ID]])
+    await pane("other", "leader")
+    await advance(0)
+    await act(async () => { pending.resolve(reply) })
+    expect(usage).toHaveBeenLastCalledWith("s-1", "other")
+    expect(meter()?.textContent).toContain("waiting for the next model request")
+    await advance(30_000)
+    expect(meter()?.textContent).toBe("Context · unavailable")
+    await advance(30_000)
+    expect(meter()?.textContent).toContain("Context 996 / 1,000 (99%)")
+    expect(meter()?.getAttribute("data-warning")).toBe("false")
+    await act(async () => { chat.views["s-1"] = { ...chat.views["s-1"]!, branches: { other: { ...line, running: false } } } })
+    await advance(60_000)
+    expect(usage).toHaveBeenCalledTimes(4)
+    expect(meter()).toBeNull()
+  })
+
   it("shows line titles across timeline cross-line notices, overview, header, scheduled reminders, and real delegation panels", async () => {
     const rawExpected = "🎉".repeat(116)
     const lines: LineView[] = [
@@ -763,6 +810,11 @@ describe("workspace UI", () => {
     const scheduleLoaded = deferred()
     const collabDone = deferred()
     const execDone = deferred()
+    const assignment = {
+      eventId: "t-collab-purpose-1", startedAt: 2, request: { title: "Purpose subagent", prompt: "Inspect trace" },
+      delivery: { status: "ok", agent_id: "native", session_id: "member" },
+    }
+    let finished = false
     vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
       if (method === "session.attach") return read ? read({ model: { providerId: "p", modelId: "m" } }) : { model: { providerId: "p", modelId: "m" } }
       if (method === "session.methods") {
@@ -878,12 +930,7 @@ describe("workspace UI", () => {
           const reply = {
             through: 1,
             next: "page-2",
-            requests: [{
-              eventId: "t-collab-purpose-1",
-              startedAt: 2,
-              request: { title: "Purpose subagent", prompt: "Inspect trace" },
-              delivery: { status: "ok", agent_id: "a:p1" },
-            }],
+            requests: finished ? [] : [assignment],
           }
           return read ? read(reply) : reply
         }
@@ -917,7 +964,9 @@ describe("workspace UI", () => {
       }
       if (method === "session.collaboration.finished") {
         if (params.branchId === "b-unknown") collabDone.resolve()
-        return read ? read({ requests: [] }) : { requests: [] }
+        const reply = { requests: finished && params.branchId === "b-purpose"
+          ? [{ start: assignment, endedAt: 5, result: { status: "completed", text: "Inspection finished" } }] : [] }
+        return read ? read(reply) : reply
       }
       if (method === "session.exec.pending") {
         const tasks = params.branchId === "b-titled"
@@ -1003,11 +1052,44 @@ describe("workspace UI", () => {
     expect(subagentTexts.some((text) => text.includes("Purpose subagent") && text.includes("Known purpose line"))).toBe(true)
     expect(subagentTexts.some((text) => text.includes("Purpose follow-up") && text.includes("Known purpose line"))).toBe(true)
     expect(subagentTexts.some((text) => text.includes("Unknown subagent") && text.includes("b-unknown"))).toBe(true)
+    const usage = vi.spyOn(chat, "usage").mockResolvedValue({
+      contextWindow: 100000, thresholdTokens: 80000, estimatedInputTokens: 71999.9, outputTokens: 0, baselineSource: "model",
+    })
+    sessions.summaries = [{
+      sessionId: "member", origin: "internal", parentSessionId: "s-1", running: true,
+      model: { providerId: "p", modelId: "m" }, sequence: 1, cwd: "/", createdAt: 0, updatedAt: 1,
+      title: null, titleRevision: 0, titleSource: null,
+      branches: { defaultBranchId: "member-line", branchCount: 2, openBranchCount: 2, hasBranches: true },
+    }]
     const taskRow = subagentRows.find((button) => button.textContent?.includes("Purpose subagent"))!
     await act(async () => {
       taskRow.click()
     })
     expect(document.body.querySelector(".rw-delegation-list .rw-muted")?.textContent).toContain("Known purpose line")
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(usage.mock.calls).toEqual([["member", "member-line"]])
+    const meter = () => document.body.querySelector(".rw-member-usage")
+    expect(meter()?.textContent).toContain("(72%) · near the compaction threshold")
+    expect(meter()?.getAttribute("data-warning")).toBe("true")
+    usage.mockRejectedValueOnce(new RpcError(-1, "not configured", "context_not_configured"))
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000) })
+    expect(meter()?.textContent).toContain("the model has not answered yet")
+    await act(async () => { sessions.summaries = [{ ...sessions.summaries[0]!, closed: true }] })
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(meter()).toBeNull()
+    expect(usage).toHaveBeenCalledTimes(2)
+    await act(async () => { sessions.summaries = [{ ...sessions.summaries[0]!, closed: false }] })
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(usage).toHaveBeenCalledTimes(3)
+    finished = true
+    await act(async () => { chat.views["s-1"]!.delegationRevision++ })
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(document.body.textContent).toContain("Inspection finished")
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(meter()).toBeNull()
+    expect(usage).toHaveBeenCalledTimes(3)
+    finished = false
 
     const backgroundTrigger = [...container.querySelectorAll<HTMLButtonElement>(".rw-dock-chip")]
       .find((button) => button.textContent?.includes("Background Tasks"))!

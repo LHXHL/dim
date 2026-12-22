@@ -715,7 +715,7 @@ test("a loaded tool start drops a stale progress tail instead of reopening the t
   assert.equal(thoughts[0].streaming, false)
 })
 
-test("a request timeout leaves the socket usable and reports a failure rather than a disconnect", async t => {
+function connectedClient(t) {
   const NativeSocket = globalThis.WebSocket
   const nativeLocation = globalThis.location
   let socket
@@ -724,17 +724,47 @@ test("a request timeout leaves the socket usable and reports a failure rather th
     static OPEN = 1
     readyState = 1
     constructor() { socket = this }
-    send() {}
+    requests = []
+    send(frame) { this.requests.push(JSON.parse(frame)) }
     close() {}
   }
   t.after(() => { globalThis.WebSocket = NativeSocket; globalThis.location = nativeLocation })
   const client = new RpcClient({ phase() {}, ready() {}, notification() {}, invalid() {} })
   client.start()
+  t.after(() => client.stop())
+  return { client, socket }
+}
+
+test("a request timeout leaves the socket usable and reports a failure rather than a disconnect", async t => {
+  const { client, socket } = connectedClient(t)
   await assert.rejects(client.call("session.history", {}, x => x, 1), error => !(error instanceof ConnectionLost) && /timed out/.test(error.message))
   const next = client.call("daemon.ping", {}, x => x, 1000)
   socket.onmessage({ data: JSON.stringify({ jsonrpc: "2.0", id: 2, result: { ok: true } }) })
   assert.deepEqual(await next, { ok: true })
-  client.stop()
+})
+
+test("manual compaction can outlast a normal request but still times out after five minutes", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const { client, socket } = connectedClient(t)
+  setActivePinia(createPinia())
+  globalThis.historyStores = { connection: { client } }
+  const chat = useChatStore()
+  t.after(() => chat.$dispose())
+
+  const usage = assert.rejects(chat.usage("session", "worker"), /session.context.usage timed out/)
+  t.mock.timers.tick(30_000)
+  await usage
+
+  const compact = chat.compact("session", "worker")
+  t.mock.timers.tick(299_999)
+  const requests = socket.requests.filter(request => request.method === "session.context.compact")
+  assert.deepEqual(requests.map(request => request.params), [{ sessionId: "session", branchId: "worker" }])
+  socket.onmessage({ data: JSON.stringify({ jsonrpc: "2.0", id: requests[0].id, result: { status: "completed" } }) })
+  assert.deepEqual(await compact, { status: "completed" })
+
+  const stalled = assert.rejects(chat.compact("session"), /session.context.compact timed out; the outcome is unknown/)
+  t.mock.timers.tick(300_000)
+  await stalled
 })
 
 test("panel activity includes stopping siblings and excludes ended branches", async t => {

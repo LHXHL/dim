@@ -148,6 +148,7 @@ type Channel = {
 }
 
 const HISTORY_TIMEOUT_MS = 60_000
+const COMPACT_TIMEOUT_MS = 300_000
 /** Snapshots go out one frame after the first change, however fast events arrive. */
 const PUBLISH_INTERVAL_MS = 16
 
@@ -1391,7 +1392,7 @@ function uploadReason(body: string): string {
 
   /** Compacts `branchId`'s context, or the centre's when no line is named. */
   async function compact(sessionId: string, branchId = defaultBranch(sessionId)) {
-    return client().call("session.context.compact", { sessionId, branchId }, readCompactResult)
+    return client().call("session.context.compact", { sessionId, branchId }, readCompactResult, COMPACT_TIMEOUT_MS)
   }
 
   function readLineGoal(sessionId: string, branchId: string): Promise<Goal | undefined> {

@@ -811,6 +811,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "Kompresi konteks dilewati",
         "Context compaction failed" => "Kompresi konteks gagal",
         "Context compaction cancelled" => "Kompresi konteks dibatalkan",
+        "Context" => "Konteks",
+        "Context unavailable until the model answers" => {
+            "Konteks belum tersedia hingga model menjawab"
+        }
+        "Context available after the next model request" => {
+            "Konteks tersedia setelah permintaan berikutnya ke model"
+        }
+        "Context usage unavailable" => "Penggunaan konteks tidak tersedia",
         "near the compaction threshold" => "mendekati ambang kompresi",
         "This daemon does not support context compaction" => {
             "Daemon ini tidak mendukung kompresi konteks"

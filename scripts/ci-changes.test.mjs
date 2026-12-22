@@ -78,6 +78,17 @@ test('source areas select their groups',()=>{
   assert.deepEqual(classify(['docs/notes.md','crates/dim-cli/src/notes.rs']),only('rust','windows','static'));
 });
 
+test('native sharing follows the shutdown fixture and CLI sharing sources',()=>{
+  assert.deepEqual(classify(['crates/dim-app-server/tests/fixtures/sharing_shutdown.rs']),only('rust','node','sharing'));
+  for (const file of [
+    'crates/dim-cli/src/sharing.rs',
+    'crates/dim-cli/src/sharing/account.rs',
+    'crates/dim-cli/src/ui/remote_access.rs',
+  ]) assert.deepEqual(classify([file]),only('rust','windows','sharing'),file);
+  assert.deepEqual(classify(['crates/dim-app-server/tests/fixtures/launch_server.rs']),only('rust','node'));
+  assert.deepEqual(classify(['crates/dim-cli/src/ui/remote_access/tests.rs']),only('rust','windows','debug'));
+});
+
 test('Windows-native flows follow their storage, host and named pipe paths',()=>{
   for (const file of [
     'crates/dim-agent-capabilities/src/file_storage.rs',

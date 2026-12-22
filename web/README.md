@@ -2,6 +2,8 @@
 
 The React 19 and HeroUI frontend opened by `dimcode web`. Vite builds the app, which talks to the App Server over protocol v4 JSON-RPC on `/ws`. See [clients and interaction requirements](../docs/requirements/clients-and-interaction.md#2-web-workspace-timeline-ui-and-client-ui-extensions) for the Web workspace product contract.
 
+See the [Markdown renderer evaluation](deps/README.md) for the Words pin and native KaTeX trade-offs.
+
 Use the Node version in [`.node-version`](../.node-version) and npm.
 
 ## Develop against a running entry

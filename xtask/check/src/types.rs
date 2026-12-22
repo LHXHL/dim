@@ -1295,16 +1295,30 @@ pub fn write(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn check(root: &Path) -> Result<()> {
-    let path = file(root);
-    let written = std::fs::read_to_string(&path).unwrap_or_default();
-    if written != declarations(root)? {
+fn normalize_crlf(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+fn check_declarations_match(path: &Path, written: &str, expected: &str) -> Result<()> {
+    if normalize_crlf(written) != normalize_crlf(expected) {
         return Err(format!(
             "{}: service declarations are stale; run `cargo run -p xtask -- types`",
             path.display()
         )
         .into());
     }
+    Ok(())
+}
+
+pub fn check(root: &Path) -> Result<()> {
+    let path = file(root);
+    let written = std::fs::read_to_string(&path).unwrap_or_default();
+    let expected = declarations(root)?;
+    check_declarations_match(&path, &written, &expected)?;
     check_service_crates(root, &written)?;
     let plugin_sdk = std::fs::read_to_string(plugin_sdk_file(root))?;
     check_plugin_sdk(&written, &plugin_sdk)?;
@@ -1516,5 +1530,41 @@ export interface Sessions {
             .is_ok()
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn declaration_comparison_accepts_crlf_without_hiding_trailing_newline_or_type_diffs() {
+        let path = Path::new("npm/branch-services.d.ts");
+        let lf = "export interface Demo {\n  ping(id: string): Promise<void>\n}\n\nexport interface Services {\n  demo: Demo\n}\n";
+        let crlf = lf.replace('\n', "\r\n");
+
+        assert!(check_declarations_match(path, lf, lf).is_ok());
+        assert!(check_declarations_match(path, &crlf, lf).is_ok());
+
+        let missing_trailing_newline = crlf.trim_end_matches("\r\n");
+        let newline_err = check_declarations_match(path, missing_trailing_newline, lf)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            newline_err.contains("service declarations are stale"),
+            "{newline_err}"
+        );
+
+        let mutated_param = crlf.replace("id: string", "id: number");
+        let mutated_err = check_declarations_match(path, &mutated_param, lf)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            mutated_err.contains("service declarations are stale"),
+            "{mutated_err}"
+        );
+
+        let crlf_sdk = "export type { Demo } from './branch-services.js';\r\n";
+        assert!(check_plugin_sdk(&crlf, crlf_sdk).is_ok());
+        let missing_sdk = "export type {} from './branch-services.js';\r\n";
+        let sdk_err = check_plugin_sdk(&crlf, missing_sdk)
+            .unwrap_err()
+            .to_string();
+        assert!(sdk_err.contains("Demo"), "{sdk_err}");
     }
 }
