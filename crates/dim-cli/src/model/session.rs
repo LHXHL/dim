@@ -293,7 +293,7 @@ pub enum Command {
     },
     WatchMember {
         projection_id: u64,
-        member_id: Option<String>,
+        member: Option<(String, TaskTarget)>,
     },
     TaskHistory {
         projection_id: u64,
@@ -1061,6 +1061,20 @@ pub struct ContextReading {
     pub threshold: u64,
 }
 
+impl ContextReading {
+    pub fn near_threshold(self) -> bool {
+        self.threshold > 0 && u128::from(self.input) * 100 >= u128::from(self.threshold) * 90
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberContext {
+    Reading(ContextReading),
+    Unanswered,
+    Waiting,
+    Unavailable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompactReply {
     Failed(String),
@@ -1213,9 +1227,11 @@ pub enum Update {
     MemberConversation {
         projection_id: u64,
         session_id: String,
+        target: TaskTarget,
         snapshot: Box<ViewSnapshot>,
         state: MemberConversationState,
         model: Option<String>,
+        context: Option<MemberContext>,
     },
     #[expect(
         dead_code,

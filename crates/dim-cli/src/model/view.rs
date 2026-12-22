@@ -306,7 +306,7 @@ impl TaskFinish {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct TaskTarget {
     pub branch_id: String,
     pub task_id: String,

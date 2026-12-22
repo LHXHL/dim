@@ -24,7 +24,7 @@ import { CommandPalette, useCommandPalette, type CommandName, type SkillChoice }
 import { ModelPicker, type PickerHandle } from "./composer-controls"
 import { DiagnosticsSettings } from "./diagnostics-settings"
 import { NewSessionEnvPicker } from "./env-picker"
-import { readDelegationInventory, useDelegations, type TaskReference } from "./delegations"
+import { MemberUsage, readDelegationInventory, useDelegations, type TaskReference } from "./delegations"
 import { ErrorReport, type ErrorReportTarget } from "./error-report"
 import { ExtensionMenu, ExtensionPanel, useExtensionDirectory } from "./extensions"
 import { FileMentions, projectFileSearch, useFileMentions } from "./file-mentions"
@@ -663,6 +663,10 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
   const center = branch ?? view?.defaultBranchId ?? ROOT_BRANCH_ID
   const centerLine = view?.lines.find(({ id }) => id === center)
   const centerExists = center === ROOT_BRANCH_ID || center === view?.defaultBranchId || centerLine !== undefined
+  const visible = center === view?.defaultBranchId ? view : view?.branches[center]
+  const showMemberUsage = readOnly && memberParentId && active && connected && centerExists && visible?.status === "ready"
+    && visible.running && (!centerLine || centerLine.state.kind === ROOT_BRANCH_ID || centerLine.state.kind === "working")
+    && view?.methods.includes("session.context.usage")
   const parentBranch = centerLine?.parentId
   const centerName = center === ROOT_BRANCH_ID
     ? view && view.defaultBranchId !== ROOT_BRANCH_ID ? translate("lines.rootBranch") : undefined
@@ -752,6 +756,7 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
                 : <p className="rw-centered-line" title={centerName}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span></p>)}
               {(parent || readOnly || sessionDirectoryError || compactDetails && showDetails) && <div className="rw-conversation-header rw-conversation-tools">
                 {parent && <ParentSessionLink {...parent} open={openSession} />}
+                {showMemberUsage && <MemberUsage sessionId={id} branchId={center} />}
                 {readOnly && <span className="rw-muted rw-member-readonly">{text("Read-only", "只读")}</span>}
                 {sessionDirectoryError && <span className="rw-extension-error">
                   <small className="rw-error" role="alert">{text("Could not load the session directory", "无法加载会话目录")}: {sessionDirectoryError}</small>

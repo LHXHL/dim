@@ -769,6 +769,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "컨텍스트 압축을 건너뜀",
         "Context compaction failed" => "컨텍스트 압축 실패",
         "Context compaction cancelled" => "컨텍스트 압축 취소됨",
+        "Context" => "컨텍스트",
+        "Context unavailable until the model answers" => {
+            "모델이 응답하면 컨텍스트 사용량이 표시됩니다"
+        }
+        "Context available after the next model request" => {
+            "다음 모델 요청 후 컨텍스트 사용량이 표시됩니다"
+        }
+        "Context usage unavailable" => "컨텍스트 사용량을 확인할 수 없습니다",
         "near the compaction threshold" => "압축 임계값에 근접",
         "This daemon does not support context compaction" => {
             "이 데몬은 컨텍스트 압축을 지원하지 않습니다"

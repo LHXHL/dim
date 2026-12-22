@@ -3491,6 +3491,7 @@ const scenarios = [
         describe: 'the assignment in the member model request',
       });
       await terminal.waitFor('member working line.');
+      await terminal.waitFor(/Context (?:[\d.KM]+ \/ 128K \(\d+%\)|unavailable until the model answers|available after the next model request)/);
       terminal.key('Escape');
       await terminal.waitFor('╭─ Background tasks');
       terminal.key('x');
