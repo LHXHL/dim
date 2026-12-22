@@ -897,6 +897,10 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
         ...(cancelled === undefined ? {} : { cancelled }),
       }
     }
+    case "display/compaction":
+      return { kind: "context-compacted" }
+    case "context/compaction":
+      return data.status === "completed" ? { kind: "context-compacted" } : { kind: "other" }
     case "context/configured": {
       const tools = data.tools === undefined || data.tools === null
         ? undefined

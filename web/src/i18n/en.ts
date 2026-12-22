@@ -125,6 +125,8 @@ const en = {
   "queue.remove": "Remove",
   "queue.steer": "Steer",
   "queue.title": "Queued messages",
+  "composer.contextUsage": "Context: {input} / {window} tokens",
+  "composer.nearCompaction": "near the compaction threshold",
   "command.usage": "Context: {input} / {window} tokens ({percent}%), {basis} · output up to {output} · compacts at {threshold}",
   "command.usageTotal": "Session total: {total} tokens ({input} in · {output} out)",
   "command.usageBreakdownConversation": "conversation {tokens}",

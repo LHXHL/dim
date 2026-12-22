@@ -69,7 +69,9 @@ function event(type, name, data, sequence = 1) {
 test("branch facts are decoded with their line and cut", () => {
   const summary = event("display", "compaction", { strategy: "summary" }, 2)
   const display = readDisplayHistory({ items: [summary], through: 2, nextAfter: 2, nextBefore: 2, done: true })
-  assert.deepEqual(display.events[0], { id: "e2", sequence: 2, createAt: 1002, content: { kind: "other" } })
+  assert.deepEqual(display.events[0], { id: "e2", sequence: 2, createAt: 1002, content: { kind: "context-compacted" } })
+  assert.deepEqual(page(event("context", "compaction", { status: "completed" })).events[0].content, display.events[0].content)
+  assert.deepEqual(page(event("context", "compaction", { status: "skipped" })).events[0].content, { kind: "other" })
   assert.deepEqual(readNotification("session.display", { sessionId: "s", branchId: "main", item: summary }), {
     method: "session.display", sessionId: "s", branchId: "main", event: display.events[0],
   })

@@ -62,6 +62,31 @@ export function DraftImage({ source, label }: { source: File | string; label: st
   </span>
 }
 
+function compactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${Math.floor(tokens / 100_000) / 10}M`
+  if (tokens >= 1_000) return `${Math.floor(tokens / 100) / 10}K`
+  return String(tokens)
+}
+
+function ContextMeter({ sessionId, branchId, reading }: {
+  sessionId: string
+  branchId: string
+  reading: SessionView["contextUsage"]
+}) {
+  useEffect(() => chat.watchUsage(sessionId, branchId), [sessionId, branchId])
+  if (!reading) return null
+  const input = Math.round(reading.estimatedInputTokens)
+  const window = Math.round(reading.contextWindow)
+  const threshold = Math.round(reading.thresholdTokens)
+  const near = threshold > 0 && input * 100 >= threshold * 90
+  const label = translate("composer.contextUsage", { input: input.toLocaleString(), window: window.toLocaleString() })
+  return <span className="rw-context-meter" data-warning={near} title={label}>
+    <span className="sr-only">{label}</span>
+    <span aria-hidden="true">{compactTokens(input)} / {compactTokens(window)}</span>
+    {near && ` · ${translate("composer.nearCompaction")}`}
+  </span>
+}
+
 export function Composer({ session, connected, branchId, active = true, readOnly = false, actions, revealCitation, taskChips, ref }: {
   session: SessionView
   connected: boolean
@@ -535,6 +560,8 @@ export function Composer({ session, connected, branchId, active = true, readOnly
           ? <ModelPicker ref={modelPicker} model={branch?.model} disabled={!enabled} efforts={efforts} chooseEffort={setEffort}
               choose={(model) => chat.setModel(session.sessionId, model, branchId)} />
           : branch?.model && <span className="rw-model">{branch.model.modelId}</span>}
+        {active && enabled && branch.model && session.methods.includes("session.context.usage") &&
+          <ContextMeter sessionId={session.sessionId} branchId={branchId} reading={branch.contextUsage} />}
         <div className="rw-send-actions">
           {!branch?.running && focused && hasDraft && !busy && !composing && !menuOpen && !mentions.open &&
             <span className="rw-compose-hint">{translate("composer.newlineHint")}</span>}
