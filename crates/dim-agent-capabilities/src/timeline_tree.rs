@@ -405,9 +405,45 @@ impl TimelineTree {
             lines: self.complete_directory(entries),
         }
     }
-    pub fn has_creation(&self, key: String) -> bool {
-        let state = self.state.lock().unwrap();
-        Self::find_creation(&state, &key).is_some()
+    pub async fn resolve_existing(
+        &self,
+        line: CreateLine,
+        cancelled: Arc<
+            dyn Fn() -> BoxFuture<'static, std::result::Result<(), Error>> + Send + Sync,
+        >,
+    ) -> std::result::Result<Option<String>, AgentError> {
+        let Some(key) = line.creation_key.as_deref() else {
+            return Ok(None);
+        };
+        if key.is_empty() {
+            return Err(AgentError::InvalidInput(
+                "creationKey must not be empty when present".into(),
+            ));
+        }
+        let Some(existing) = self.creation_by_key(key) else {
+            return Ok(None);
+        };
+        let admission = CancellationToken::new();
+        let cancel_on_drop = admission.clone().drop_guard();
+        let caller = admission.clone();
+        let content = CreationContent {
+            parent: &line.parent,
+            at: line.at,
+            prompt: &line.options.prompt,
+            title: line.options.title.as_deref(),
+            source: &line.options.source,
+        };
+        let resolved = self.resolve_creation(existing, &content, &admission);
+        tokio::pin!(resolved);
+        let resolved = tokio::select! {
+            result = &mut resolved => result,
+            _ = cancelled() => {
+                caller.cancel();
+                resolved.await
+            }
+        };
+        cancel_on_drop.disarm();
+        resolved.map(Some)
     }
     pub fn line(&self, id: String) -> std::result::Result<BranchDirectoryEntry, AgentError> {
         let entry = self
