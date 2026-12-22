@@ -4260,3 +4260,127 @@ async fn remote_exec_large_output_preserves_absent_host_path_and_preview() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_settings_follow_the_default_environment_without_fallback() {
+    use dim_agent_capabilities::prompt::testing::instruction_reads;
+    async fn request(
+        client: &mut Client,
+        model: &CapturingScriptedModel,
+        id: &str,
+        text: &str,
+    ) -> Arc<ModelRequest> {
+        let before = model.requests.lock().unwrap().len();
+        model.push_turn(vec![vec![]]);
+        run_turn(client, id, text).await;
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            before + 1,
+            "missing or extra request for {id} {text}"
+        );
+        let request = &requests[before];
+        assert_eq!(
+            request.metadata.as_ref().unwrap().session_id.as_deref(),
+            Some(id)
+        );
+        request.clone()
+    }
+
+    let home = Home::new();
+    let project = home.worker_a().join("AGENTS.md");
+    let user = home.worker_b().join("AGENTS.md");
+    let local = home.local_dir().join("AGENTS.md");
+    std::fs::write(&project, "REMOTE_PROJECT_RULE").unwrap();
+    std::fs::write(&user, "REMOTE_USER_RULE").unwrap();
+    std::fs::write(&local, [0xff]).unwrap();
+    let local_user = home.0.join("user/AGENTS.md");
+    std::fs::create_dir_all(local_user.parent().unwrap()).unwrap();
+    std::fs::write(&local_user, "LOCAL_USER_RULE").unwrap();
+    let (model, _) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model.clone(), false).await;
+    let (view, task) = mount_remote_with_home(
+        &server,
+        "remote",
+        vec![home.worker_a(), home.worker_b()],
+        home.worker_b(),
+    )
+    .await;
+    let mut client = Client::connect(&server).await;
+    let mut create = json!({"cwd":home.local_dir(),
+        "envs":["local",{"target":"remote","cwd":home.worker_a()}],
+        "defaultEnv":"remote","projectInstructions":"off"});
+    let session = client.rpc("session.create", create.clone()).await;
+    let id = session["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{session}"));
+    let mut previous = request(&mut client, &model, id, "remote user").await;
+    let first = serde_json::to_string(&previous.messages).unwrap();
+    assert!(first.contains("REMOTE_USER_RULE") && !first.contains("REMOTE_PROJECT_RULE"));
+    assert_eq!(
+        (instruction_reads(&project), instruction_reads(&user)),
+        (0, 1)
+    );
+    for (target, expected, absent) in [
+        ("local", "LOCAL_USER_RULE", "REMOTE_USER_RULE"),
+        ("remote", "REMOTE_USER_RULE", "LOCAL_USER_RULE"),
+    ] {
+        let switched = client
+            .rpc(
+                "session.env.set_default",
+                json!({"sessionId":id,"target":target}),
+            )
+            .await;
+        assert_eq!(switched["result"]["defaultEnv"], target, "{switched}");
+        let current = request(&mut client, &model, id, &format!("switched to {target}")).await;
+        let delta = serde_json::to_string(&current.messages[previous.messages.len()..]).unwrap();
+        assert!(
+            delta.contains(expected) && !delta.contains(absent),
+            "{delta}"
+        );
+        assert!(!delta.contains("REMOTE_PROJECT_RULE"));
+        previous = current;
+    }
+    assert_eq!(
+        (instruction_reads(&local), instruction_reads(&project)),
+        (0, 0)
+    );
+    let before = instruction_reads(&user);
+    create["projectInstructions"] = json!("auto");
+    create["userInstructions"] = json!("off");
+    let second = client.rpc("session.create", create).await;
+    let second_id = second["result"]["sessionId"].as_str().unwrap();
+    let project_request = request(&mut client, &model, second_id, "remote project").await;
+    let body = serde_json::to_string(&project_request.messages).unwrap();
+    assert!(body.contains("REMOTE_PROJECT_RULE") && !body.contains("REMOTE_USER_RULE"));
+    assert_eq!(
+        (instruction_reads(&project), instruction_reads(&user)),
+        (1, before)
+    );
+    for field in ["projectInstructions", "userInstructions"] {
+        let before = instruction_reads(&user);
+        let alias = client
+            .rpc(
+                "session.create",
+                json!({
+                    "envs":[{"target":"remote","cwd":home.worker_b()}],
+                    "defaultEnv":"remote",field:"off"
+                }),
+            )
+            .await;
+        assert!(alias.get("error").is_none(), "{alias}");
+        let alias_id = alias["result"]["sessionId"].as_str().unwrap();
+        let shared = request(&mut client, &model, alias_id, "shared path").await;
+        assert!(
+            serde_json::to_string(&shared.messages)
+                .unwrap()
+                .contains("REMOTE_USER_RULE"),
+            "{field} off left the enabled source unread"
+        );
+        assert_eq!(instruction_reads(&user), before + 1, "{field}");
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+}

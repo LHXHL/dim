@@ -828,3 +828,114 @@ async fn an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_repla
     .await
     .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compaction_keeps_only_enabled_instructions() {
+    let provider = Arc::new(Provider::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(completion))
+        .with_state(provider.clone());
+    let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let work = root.join("work");
+    std::fs::create_dir(&work).unwrap();
+    std::os::unix::fs::symlink("/dev/stdin", work.join("AGENTS.md")).unwrap();
+    std::fs::write(root.join("AGENTS.md"), "COMPACT_USER_2986").unwrap();
+    let config = root.join("models.json");
+    let settings = json!({
+        "defaultModel":{"providerId":"local","modelId":"small"},
+        "providers":[{
+            "id":"local","kind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),
+            "models":[{"id":"small","contextWindow":16000,"maxOutputTokens":200,
+                "config":{"maxTokens":200}}]
+        }]
+    });
+    std::fs::write(&config, settings.to_string()).unwrap();
+    let socket = root.join("ipc/server.sock");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .arg("--model-config")
+        .arg(&config)
+        .arg("--unix")
+        .arg(&socket)
+        .arg("--no-ws")
+        .arg("--home")
+        .arg(root.join("state"))
+        .env("HOME", &root)
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).await.unwrap();
+    assert!(!line.is_empty(), "server startup failed");
+    let project = "COMPACT_PROJECT_2986";
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(project.as_bytes())
+        .await
+        .unwrap();
+    let mut server = Server { child, socket };
+    let mut client = connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":work,"tools":[],"projectInstructions":"off"}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = &created["result"]["sessionId"];
+    let requests = || provider.requests.lock().unwrap().len();
+    let new_request = |before: usize| {
+        let captured = provider.requests.lock().unwrap();
+        assert_eq!(captured.len(), before + 1);
+        captured[before].to_string()
+    };
+    let before = requests();
+    turn(&mut client, sid, "initial").await;
+    let first = new_request(before);
+    assert!(!first.contains(project) && first.contains("COMPACT_USER_2986"));
+    for n in 0..5 {
+        turn(&mut client, sid, &big(n, 1200.)).await;
+    }
+    let compact = client
+        .rpc(
+            "session.context.compact",
+            json!({"sessionId":sid,"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(compact["result"]["status"], "completed", "{compact}");
+    let before = requests();
+    turn(&mut client, sid, "after compaction").await;
+    let final_request = new_request(before);
+    assert!(final_request.contains("SUMMARY OF EARLIER TURNS"));
+    assert!(final_request.contains("COMPACT_USER_2986"));
+    assert!(!final_request.contains(project));
+    let enabled = client
+        .rpc("session.create", json!({"cwd":work,"tools":[]}))
+        .await;
+    assert_ok(&enabled);
+    let before = requests();
+    turn(
+        &mut client,
+        &enabled["result"]["sessionId"],
+        "read enabled project",
+    )
+    .await;
+    assert!(
+        new_request(before).contains(project),
+        "the disabled Session consumed the project instruction pipe"
+    );
+    assert_ok(&client.rpc("daemon.shutdown", json!({"force":true})).await);
+    settled("server shutdown", server.child.wait())
+        .await
+        .unwrap();
+    http.abort();
+}

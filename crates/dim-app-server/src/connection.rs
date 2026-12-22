@@ -94,6 +94,8 @@ struct CreateLaunchFingerprint<'a> {
     startup: Option<CreateStartupFingerprint>,
     system_prompt_sha256: Option<String>,
     append_system_prompt_sha256: Option<String>,
+    #[serde(flatten)]
+    instructions: dim_agent_runtime::InstructionSources,
     tools: &'a Option<Vec<String>>,
     permission_policy: &'a Option<PermissionPolicy>,
     agent_id: &'a Option<String>,
@@ -123,6 +125,15 @@ struct CreateConnectionFingerprint {
     api_key_sha256: Option<String>,
     auth_token_sha256: Option<String>,
     headers_sha256: String,
+}
+
+impl Create {
+    fn instructions(&self) -> dim_agent_runtime::InstructionSources {
+        dim_agent_runtime::InstructionSources {
+            project_instructions: self.project_instructions.unwrap_or_default(),
+            user_instructions: self.user_instructions.unwrap_or_default(),
+        }
+    }
 }
 
 pub(crate) fn create_launch_fingerprint(
@@ -161,6 +172,7 @@ pub(crate) fn create_launch_fingerprint(
         startup,
         system_prompt_sha256: params.system_prompt.as_deref().map(sha256_hex),
         append_system_prompt_sha256: params.append_system_prompt.as_deref().map(sha256_hex),
+        instructions: params.instructions(),
         tools: &params.tools,
         permission_policy: &params.permission_policy,
         agent_id: &params.agent_id,
@@ -973,6 +985,7 @@ impl Connection {
                                                 }
                                             }
                                             features.extend(LOCAL_EXECUTION_METHODS);
+                                            features.push(HOST_INSTRUCTIONS_FEATURE);
                                         }
                                         if local {
                                             if params.protocol_version == PROTOCOL_VERSION
@@ -1400,6 +1413,8 @@ impl Connection {
                 startup: None,
                 system_prompt: None,
                 append_system_prompt: None,
+                project_instructions: None,
+                user_instructions: None,
                 tools: None,
                 permission_policy: None,
                 agent_id: None,
@@ -1589,7 +1604,10 @@ impl Connection {
             }
             return Ok(());
         }
-        if call.is_execution_session() {
+        if call.is_execution_session()
+            || matches!(call, Call::Create(p)
+                if p.project_instructions.is_some() || p.user_instructions.is_some())
+        {
             let available = rpc.config.local_execution();
             if self.protocol_version() < 3 || !available {
                 return Err(RpcError::app(
@@ -2063,9 +2081,10 @@ impl Connection {
                 );
                 Reply::McpAppCall(outcome.map_err(mcp::app_error)?)
             }
-            Call::HostConfigGet(_) => {
-                Reply::HostConfig(host_config::get(&rpc.index, session).await?)
-            }
+            Call::HostConfigGet(_) => Reply::HostConfig(
+                host_config::get(&rpc.index, session, self.offers(HOST_INSTRUCTIONS_FEATURE))
+                    .await?,
+            ),
             Call::HostConfigUpdate(p) => {
                 Reply::HostConfig(host_config::update(&rpc.index, session, p).await?)
             }
@@ -2687,6 +2706,7 @@ impl Connection {
         let envs_plan = plan_create_environments(rpc, &params).await?;
         let mut config = crate::agents::session_config(&host.profile, &rpc.config.session_defaults);
         config.cwd = envs_plan.pre_provision_cwd();
+        config.instructions = params.instructions();
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;
         }
