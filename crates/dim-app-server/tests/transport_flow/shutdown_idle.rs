@@ -593,31 +593,31 @@ async fn process_activity_and_reserved_methods_wire_parity() {
     .unwrap_err();
     assert_eq!(reserved_err.code(), Some("reserved"));
 
-    let shutdown_task = {
-        let ctx = ctx.clone();
-        tokio::spawn(async move {
-            rutis_bridge::session::call_service::<dim_app_server::ShutdownReply>(
-                &ctx,
-                "processActivity",
-                "shutdown",
-                (dim_app_server::ShutdownRequest { force: false },),
-            )
-            .await
-        })
+    let (first, second) = tokio::join!(
+        rutis_bridge::session::call_service::<dim_app_server::ShutdownReply>(
+            ctx,
+            "processActivity",
+            "shutdown",
+            (dim_app_server::ShutdownRequest { force: false },),
+        ),
+        rutis_bridge::session::call_service::<dim_app_server::ShutdownReply>(
+            ctx,
+            "processActivity",
+            "shutdown",
+            (dim_app_server::ShutdownRequest { force: false },),
+        ),
+    );
+    let (reply, conflict) = match (first, second) {
+        (Ok(reply), Err(conflict)) | (Err(conflict), Ok(reply)) => (reply, conflict),
+        (Ok(_), Ok(_)) => panic!("two shutdown requests must not both succeed"),
+        (Err(first), Err(second)) => {
+            panic!("one shutdown request must succeed: {first:?} {second:?}")
+        }
     };
-    activity.closing().await;
-    let conflict = rutis_bridge::session::call_service::<dim_app_server::ShutdownReply>(
-        ctx,
-        "processActivity",
-        "shutdown",
-        (dim_app_server::ShutdownRequest { force: false },),
-    )
-    .await
-    .unwrap_err();
     assert_eq!(conflict.code(), Some("conflict"));
+    activity.closing().await;
 
     assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
-    let reply = shutdown_task.await.unwrap().unwrap();
     assert!(reply.success);
 }
 
