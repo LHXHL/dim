@@ -1300,7 +1300,7 @@ async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_
     let tools = Arc::new(ProbeTools::default());
     let first_provider = MockReviewerProvider::new(vec![], vec![]);
     let db = SqliteStorage::open(db_path.clone()).unwrap();
-    let store: Arc<dyn TimelineStore> = SqliteTimelineStore::new(db);
+    let store: Arc<dyn TimelineStore> = SqliteTimelineStore::new(db.clone());
     let test = start_host_with_store(
         tools.clone(),
         first_provider,
@@ -1455,6 +1455,7 @@ async fn operator_intent_excludes_imports_and_preserves_user_branch_and_runtime_
     drop(main);
     drop(session);
     test.host.close().await.unwrap();
+    db.close().await.unwrap();
 
     let provider = MockReviewerProvider::new(
         vec![

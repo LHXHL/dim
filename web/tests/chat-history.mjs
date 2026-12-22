@@ -2190,7 +2190,7 @@ test("a resync failure a move overtook does not fail the centre the move install
   assert.equal(chat.views.session.status, "ready", "the resync's late failure does not fail the centre the move installed")
   assert.equal(chat.views.session.error, "")
   receive(chat, "worker", input(2, "on the worker live"))
-  await flush()
+  await until(() => chat.views.session.rows.length === 2)
   assert.deepEqual(chat.views.session.rows.map(row => row.text), ["on worker", "on the worker live"], "the moved centre keeps consuming its live events")
 })
 

@@ -419,7 +419,7 @@ impl CollaborationSession {
             },
         );
         self.deny_member(&route.descriptor).await;
-        if let Err(error) = self
+        let withdrawn = self
             .scope
             .line_call(LineCall::new(
                 branch_id.to_owned(),
@@ -434,7 +434,9 @@ impl CollaborationSession {
                     .expect("a withdrawal is data"),
                 ],
             ))
-            .await
+            .await;
+        if let Err(error) = withdrawn
+            && !self.closing_route_error(branch_id, &error).await
         {
             dispatcher.fail(dim_agent_runtime::SessionFault::from(AgentError::from(
                 error,

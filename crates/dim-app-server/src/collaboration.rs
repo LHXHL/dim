@@ -3550,7 +3550,10 @@ impl CollaborationSession {
             Err(AgentError::BranchEnded(_) | AgentError::Closed(_)) => return Some(true),
             Err(_) => None,
         };
-        if line.as_ref().is_some_and(|line| line.ended()) {
+        if line
+            .as_ref()
+            .is_some_and(|line| line.ended() || line.is_closing())
+        {
             return Some(true);
         }
         let reply = self
@@ -3565,6 +3568,21 @@ impl CollaborationSession {
             .ok()??;
         let status = serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply).ok()?;
         Some(status.closed || line.is_some_and(|line| line.ended()))
+    }
+
+    async fn closing_route_error(&self, branch_id: &str, error: &RouteError) -> bool {
+        match error {
+            RouteError::NoSession(_) | RouteError::SessionClosing(_) => true,
+            RouteError::NoLine { .. } | RouteError::LineEnded { .. } => {
+                self.line_closed(branch_id).await == Some(true)
+            }
+            RouteError::Owner {
+                code: Some(code), ..
+            } if matches!(code.as_str(), "Closed" | "closed" | "BranchEnded") => {
+                self.line_closed(branch_id).await == Some(true)
+            }
+            _ => false,
+        }
     }
 
     async fn adopt(
@@ -3634,19 +3652,7 @@ impl CollaborationSession {
             .await;
         match written {
             Ok(_) => Ok(()),
-            Err(RouteError::SessionClosing(_)) => Ok(()),
-            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. })
-                if self.line_closed(branch_id).await == Some(true) =>
-            {
-                Ok(())
-            }
-            Err(RouteError::Owner {
-                code: Some(code), ..
-            }) if matches!(code.as_str(), "Closed" | "closed" | "BranchEnded")
-                && self.line_closed(branch_id).await == Some(true) =>
-            {
-                Ok(())
-            }
+            Err(error) if self.closing_route_error(branch_id, &error).await => Ok(()),
             Err(error) => Err(AgentError::from(error)),
         }
     }
@@ -5243,7 +5249,7 @@ async fn restore(
             }
             let result = async {
                 for input_id in stale_inputs {
-                    service
+                    let withdrawn = service
                         .scope
                         .line_call(LineCall::new(
                             branch_id.clone(),
@@ -5258,8 +5264,12 @@ async fn restore(
                                 .expect("a withdrawal is data"),
                             ],
                         ))
-                        .await
-                        .map_err(AgentError::from)?;
+                        .await;
+                    if let Err(error) = withdrawn
+                        && !service.closing_route_error(&branch_id, &error).await
+                    {
+                        return Err(AgentError::from(error));
+                    }
                 }
                 Ok::<_, AgentError>(())
             }

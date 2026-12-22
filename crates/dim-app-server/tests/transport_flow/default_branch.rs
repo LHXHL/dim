@@ -394,6 +394,7 @@ async fn attach_keeps_the_root_sequence_beside_the_default_cursor() {
     );
     session.idle("main").await.unwrap();
     assert_ok(&switch(&mut client, &id, &b).await);
+    wait_notes(&mut client, &id, &b, 1).await;
     let root_before = through(&mut client, &id, "main").await;
     let line_before = through(&mut client, &id, &b).await;
     let attached = client.rpc("session.attach", json!({"sessionId":id})).await;

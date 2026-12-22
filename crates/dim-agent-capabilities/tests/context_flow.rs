@@ -392,6 +392,20 @@ async fn a_steer_during_a_model_call_continues_on_the_next_request_in_the_same_t
             .submit("STEER-MARKER".into(), InputMode::Steer, "main")
             .await
             .unwrap();
+        let deadline = tokio::time::Instant::now() + FLOW_GUARD;
+        loop {
+            let applied = chain_events(&session, "main", ..).await.unwrap();
+            if applied.iter().any(|event| {
+                matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == steer.id)
+            }) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the steer must be applied while the model call is held"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         model.release.notify_one();
         session.idle("main").await.unwrap();
         let requests = model.requests.lock().unwrap().clone();
