@@ -4534,7 +4534,7 @@ async fn agent_persistent_shell_filters_host_environment_with_sandbox_off() {
     assert_eq!(terminal.status, WaitStatus::Exited);
     let page = platform
         .output(OutputRequest {
-            task_id: "agent-env-shell".into(),
+            task_id: "agent-env-shell-cmd".into(),
             cursor: None,
             limit: Some(64 * 1024),
         })
@@ -4919,7 +4919,7 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
     let terminal = platform
         .wait(
             WaitRequest {
-                task_id: cmd_id,
+                task_id: cmd_id.clone(),
                 timeout_ms: Some(15_000),
             },
             never_cancelled(),
@@ -4929,7 +4929,7 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
     assert_eq!(terminal.status, WaitStatus::Exited, "{terminal:?}");
     let page = platform
         .output(OutputRequest {
-            task_id: task_id.clone(),
+            task_id: cmd_id.clone(),
             cursor: None,
             limit: Some(64 * 1024),
         })
@@ -4942,14 +4942,11 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
         .await
         .unwrap();
     platform.settle(TaskRequest { task_id }).await.unwrap();
-    let normalized = page.text.replace('\r', "");
-    let after_start = normalized
-        .split_once("__DIM_START_11112222_33334444__\n")
-        .map_or(normalized.as_str(), |(_, rest)| rest);
-    after_start
-        .split_once("__DIM_END_55556666_77778888__")
-        .map_or(after_start, |(body, _)| body)
-        .to_owned()
+    platform
+        .settle(TaskRequest { task_id: cmd_id })
+        .await
+        .unwrap();
+    page.text
 }
 
 #[cfg(unix)]
