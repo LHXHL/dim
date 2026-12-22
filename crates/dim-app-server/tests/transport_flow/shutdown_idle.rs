@@ -985,6 +985,43 @@ async fn drain_shutdown_refuses_new_work_and_waits_for_a_running_turn_to_finish(
     assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
 }
 
+#[derive(Clone, Default)]
+struct InterruptibleHold {
+    entered: Arc<tokio::sync::Notify>,
+}
+impl ToolDriver for InterruptibleHold {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions = MockTools.definitions();
+        definitions.push(ToolDefinition {
+            risk: Some("session".into()),
+            ..dim_agent_capabilities::tool_registry::definition(
+                "hold",
+                "Signal that the call started, then wait until cancelled",
+                json!({"type":"object","additionalProperties":false,"properties":{}}),
+            )
+        });
+        definitions
+    }
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        if call.name != "hold" {
+            return MockTools.execute(call, context, cancel);
+        }
+        let entered = self.entered.clone();
+        Box::pin(async move {
+            entered.notify_one();
+            cancel.cancelled().await;
+            Err(dim_agent_capabilities::host::HostError::Cancelled(
+                "Wait cancelled".into(),
+            ))
+        })
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drain_shutdown_interrupts_gracefully_after_deadline_with_complete_facts() {
     let dir = tempfile::tempdir().unwrap();
@@ -993,9 +1030,19 @@ async fn drain_shutdown_interrupts_gracefully_after_deadline_with_complete_facts
         database_path: Some(db.clone()),
         ..ServerConfig::default()
     };
-    let server = launch(Arc::new(MockTools), config.clone()).await;
+    let tools = InterruptibleHold::default();
+    let server = launch(Arc::new(tools.clone()), config.clone()).await;
     let mut viewer = Client::new_version(&server, false, 3).await;
-    let created = viewer.rpc("session.create", create(json!(["wait"]))).await;
+    let created = viewer
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["wait", "hold"],
+                "permissionPolicy": {"allowedTools": ["echo", "wait", "hold"]},
+            }),
+        )
+        .await;
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
     assert_ok(
@@ -1007,22 +1054,13 @@ async fn drain_shutdown_interrupts_gracefully_after_deadline_with_complete_facts
         &viewer
             .rpc(
                 "session.submit",
-                json!({"sessionId": sid, "branchId": "main", "text": "tool:wait {\"millis\":60000,\"text\":\"too late\"}"}),
+                json!({"sessionId": sid, "branchId": "main", "text": "tool:hold {}"}),
             )
             .await,
     );
+    settled("the held tool starts", tools.entered.notified()).await;
 
     let mut requester = Client::new_version(&server, false, 3).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let listed = requester.rpc("session.summaries", json!({})).await;
-        if listed["result"][0]["running"] == json!(true) {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "{listed}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
     let started = tokio::time::Instant::now();
     assert_ok(
         &requester
@@ -1034,7 +1072,7 @@ async fn drain_shutdown_interrupts_gracefully_after_deadline_with_complete_facts
     );
     assert!(
         started.elapsed() < Duration::from_secs(10),
-        "drain should settle after its deadline instead of waiting for the 60s tool"
+        "drain should settle after its deadline instead of waiting for the held tool"
     );
     assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
 

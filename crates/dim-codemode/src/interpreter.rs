@@ -246,6 +246,13 @@ pub(crate) async fn run_program(
     gate_after.close().await;
     let effects = gate_after.effects();
 
+    let result = match result {
+        Some(Ok(outcome)) => Some(outcome),
+        Some(Err(_)) if cancel_after.is_cancelled() || instant_passed(deadline) => None,
+        Some(Err(error)) => Some(Err(job_error(&context_handle, &error).await)),
+        None => None,
+    };
+
     match result {
         Some(Ok(output)) => Ok(if output.len() > output_limit {
             let warn = calls_after.load(Ordering::SeqCst) > 0 || !effects.is_empty();
@@ -886,6 +893,20 @@ fn parse_options(
 
 fn js_error(error: rquickjs::Error) -> String {
     error.to_string()
+}
+
+async fn job_error(context: &AsyncContext, error: &rquickjs::JobError) -> String {
+    context
+        .with(|ctx| match error.into_value(&ctx) {
+            Ok(value) => value
+                .as_object()
+                .and_then(|object| Exception::from_object(object.clone()))
+                .map(rquickjs::CaughtError::Exception)
+                .unwrap_or(rquickjs::CaughtError::Value(value))
+                .to_string(),
+            Err(_) => error.to_string(),
+        })
+        .await
 }
 
 fn append_schema_reminder(result: &mut ToolResult, tool_name: &str) {
