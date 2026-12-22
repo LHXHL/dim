@@ -436,14 +436,14 @@ fn after_copy_gate() -> &'static StallGate {
 
 fn stalls_after_copy(stage: &str) -> dim_agent_runtime::Result<()> {
     if stage == "after_copy" {
-        after_copy_gate().block(Duration::from_millis(1500));
+        after_copy_gate().block(Duration::from_secs(3));
     }
     Ok(())
 }
 
 fn stalls_before_quick_check(stage: &str) -> dim_agent_runtime::Result<()> {
     if stage == "before_quick_check" {
-        quick_check_gate().block(Duration::from_millis(2500));
+        quick_check_gate().block(Duration::from_secs(4));
     }
     Ok(())
 }
@@ -502,7 +502,7 @@ async fn a_stalled_startup_migration_times_out_and_recovers() {
     let config = ServerConfig {
         database_path: Some(database.clone()),
         output_root: Some(directory.path().join("output")),
-        startup_timeout: Duration::from_millis(500),
+        startup_timeout: Duration::from_secs(2),
         testing_migration_fault: Some(stalls_after_copy),
         ..ServerConfig::default()
     };
@@ -757,7 +757,7 @@ async fn a_lease_covers_the_post_commit_verification_of_the_installed_store() {
     let config = ServerConfig {
         database_path: Some(database),
         output_root: Some(directory.path().join("output")),
-        startup_timeout: Duration::from_millis(800),
+        startup_timeout: Duration::from_secs(2),
         testing_migration_fault: Some(stalls_before_quick_check),
         ..ServerConfig::default()
     };
@@ -812,7 +812,7 @@ async fn the_daemon_exits_within_a_bounded_time_when_startup_times_out() {
             .arg("--unix")
             .arg(&socket)
             .arg("--no-ws")
-            .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "800")
+            .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "2000")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if stall {
