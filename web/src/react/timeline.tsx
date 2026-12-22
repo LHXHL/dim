@@ -133,7 +133,7 @@ type TimelineProps = {
   children: ReactNode
 }
 
-export type TimelineHandle = { revealCitation: (target: CitationTarget) => boolean }
+export type TimelineHandle = { revealCitation: (target: CitationTarget) => boolean; readHistory: () => Promise<void> }
 
 export function Timeline({ ref, sessionId, lines, rows, queued, active, working, earlier, loadingEarlier, historyError, connected, readOnly = false, loadEarlier, actions, retry, children }: TimelineProps) {
   const planUsage = usePlanRecoveryUsage(rows, active && connected && !readOnly)
@@ -265,7 +265,7 @@ export function Timeline({ ref, sessionId, lines, rows, queued, active, working,
     setCitation(citationJump.current)
     return true
   }, [active, folds, sources])
-  useImperativeHandle(ref, () => ({ revealCitation }), [revealCitation])
+  useImperativeHandle(ref, () => ({ revealCitation, readHistory }))
 
   const citationKey = citation && sources.get(citation.id)
   const citationIndex = citationKey === undefined ? undefined : itemIndices.get(citationKey)

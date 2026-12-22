@@ -1,22 +1,117 @@
 import { Kbd, ListBox } from "@heroui/react"
 import { useEffect, useId, useRef, useState } from "react"
+import en from "../i18n/en"
+import { readSkills } from "../rpc/general-settings"
+import { readAck } from "../rpc/read"
+import { useToastStore } from "../stores/toast"
 import { goalCall, goalObjective, parseGoalRequest } from "../goal"
 import { translate } from "./i18n"
 import { intervalSeconds, loopReport, parseLoopRequest } from "../loop"
 import { namesSkillToken, SKILL_TOKEN_PREFIX, skillCommandQuery } from "../skill-token"
 import { candidateListProps, renderCandidate } from "./composer-controls"
 import type { PromptSelection } from "./prompt-editor"
-import { chat } from "./stores"
+import { chat, connection } from "./stores"
 
-export const commandOrder = [
-  "new", "models", "compact", "usage", "effort", "permissions", "branch", "fork", "goal", "loop", "scheduled",
-] as const
-export type CommandName = typeof commandOrder[number]
-export type SkillChoice = { name: string; description: string }
-export type CommandChoice = { name: CommandName; skill?: false } | { name: string; skill: true; description: string }
+type Session = {
+  sessionId: string
+  branchId: string
+  methods: readonly string[]
+  efforts?: readonly string[]
+  setEffort: (value: string) => Promise<void>
+}
 
-export function takesWords(name: CommandName): boolean {
-  return name === "branch" || name === "goal" || name === "loop" || name === "effort"
+type Picker = (onApply: () => void) => void
+export type SessionActions = {
+  newSession: () => void
+  branch?: (words: string) => Promise<void>
+  fork?: Picker
+  lines?: () => void
+  earlier?: () => Promise<void>
+}
+type Context = Partial<SessionActions> & {
+  session?: Session
+  models?: Picker
+  permissions?: Picker
+  settings: (path: string) => void
+  scheduled?: () => void
+  reload?: () => Promise<void>
+}
+
+type Handler = (words: string, apply: () => void) => void | "pending" | Promise<string | void>
+type Binding = (context: Context) => Handler | undefined
+function command<Name extends string>(name: Name, bind: Binding, aliases: string[] = [], argument?: "required" | "optional" | "inline") {
+  return { name, bind, aliases, argument }
+}
+
+function picker(open?: Picker): Handler | undefined {
+  return open && ((_, apply) => { open(apply); return "pending" })
+}
+
+function page(path: string, method?: string): Binding {
+  return ({ settings }) => !method || connection.supports(method) ? () => settings(path) : undefined
+}
+
+function onLine(method: string, run: (session: Session, words: string) => Promise<string>): Binding {
+  return ({ session }) => session?.methods.includes(method) ? words => run(session, words) : undefined
+}
+
+export const commands = [
+  command("new", context => context.newSession),
+  command("models", context => picker(context.models)),
+  command("compact", onLine("session.context.compact", session => contextCommand("compact", session))),
+  command("usage", onLine("session.context.usage", session => contextCommand("usage", session))),
+  command("effort", ({ session, models }) => {
+    const efforts = session?.efforts
+    if (!session || !models || !efforts?.length) return
+    return async words => {
+      if (!words) return translate("command.effortChoices", { choices: efforts.join(", ") })
+      if (!efforts.includes(words)) throw new Error(translate(/\s/.test(words) ? "command.effortUsage" : "command.effortUnknown"))
+      await session.setEffort(words)
+    }
+  }, ["reasoning"], "inline"),
+  command("permissions", context => picker(context.permissions), ["approvals", "approval"]),
+  command("settings", page("/settings")),
+  command("branch", context => context.branch, [], "required"),
+  command("fork", context => picker(context.fork)),
+  command("lines", context => context.lines),
+  command("earlier", context => context.earlier),
+  command("goal", onLine("session.goal.get", goalCommand), [], "optional"),
+  command("loop", onLine("session.loop.list", loopCommand), [], "optional"),
+  command("connect", page("/settings/providers", "provider.management.list"), ["provider"]),
+  command("login", ({ settings }) => connection.supports("provider.management.list") && connection.supports("account.providers")
+    && (connection.supports("account.login.begin") || connection.supports("account.login.browser.begin")) ? () => settings("/settings/account") : undefined),
+  command("skills", page("/settings/skills", "skills.catalog")),
+  command("reload-skills", context => connection.supports("skills.refresh") ? context.reload : undefined),
+  command("mcp", page("/settings/mcp", "mcp.catalog")),
+  command("plugins", page("/settings/plugins", "plugin.list"), ["plugin"]),
+  command("scheduled", context => connection.supports("schedule.list") ? context.scheduled : undefined, ["schedule"]),
+  command("theme", page("/settings/appearance")),
+  command("language", page("/settings/appearance"), ["lang", "locale"]),
+]
+
+type Command = typeof commands[number]
+export type CommandName = Command["name"]
+type SkillChoice = { name: string; description: string }
+type CommandChoice = { name: CommandName; skill?: false } | { name: string; skill: true; description: string }
+
+function namedCommand(name: string) {
+  return commands.find(command => command.name === name || command.aliases.includes(name))
+}
+
+function rank({ name, aliases }: Command, query: string): number | undefined {
+  if (name === query) return 0
+  if (name.startsWith(query)) return 1
+  if (aliases.some(alias => alias.startsWith(query))) return 2
+  if (name.split(/[-:]/).slice(1).some(part => part.startsWith(query))) return 3
+  if (name.includes(query) || aliases.some(alias => alias.includes(query))) return 4
+  const key = `composer.command.${name}` as const
+  const localized = translate(key).toLowerCase()
+  const described = (text: string) => text.split(/[^\p{L}\p{N}]+/u).some(word => word.startsWith(query))
+  if (described(en[key].toLowerCase()) || described(localized) || (/[^\x00-\x7f]/.test(query) && localized.includes(query))) return 5
+  if (query.length < 3 || query[0] !== name[0]) return
+  let index = 0
+  for (const letter of name) if (letter === query[index]) index++
+  if (index === query.length) return 6
 }
 
 export function commandChoices(draft: string, available: ReadonlySet<CommandName>, skills: readonly SkillChoice[]): CommandChoice[] {
@@ -26,20 +121,67 @@ export function commandChoices(draft: string, available: ReadonlySet<CommandName
     return matches.sort((a, b) => Number(b.name.toLowerCase().startsWith(query)) - Number(a.name.toLowerCase().startsWith(query)))
       .map((skill) => ({ ...skill, skill: true }))
   }
-  if (!/^\/[A-Za-z0-9_.-]*(?::[A-Za-z0-9_.-]*)?$/.test(draft)) return []
+  if (!/^\/[\p{L}\p{N}_.-]*(?::[\w.-]*)?$/u.test(draft)) return []
   const { name, skillsOnly } = skillCommandQuery(draft)
-  const commands = skillsOnly ? [] : commandOrder.filter((command) => available.has(command) && command.startsWith(name))
+  const exact = !skillsOnly && namedCommand(name)
+  if (exact && !available.has(exact.name)) return []
+  const matches = skillsOnly ? [] : commands.flatMap(command => {
+    const score = available.has(command.name) ? rank(command, name) : undefined
+    return score === undefined ? [] : [{ name: command.name, score }]
+  }).sort((a, b) => a.score - b.score)
   const skillNamePrefix = SKILL_TOKEN_PREFIX.startsWith(draft.toLowerCase()) ? "" : name
   return [
-    ...commands.map((name) => ({ name } as const)),
+    ...matches.map(({ name }) => ({ name } as const)),
     ...skills.filter((skill) => namesSkillToken(skill.name) && skill.name.toLowerCase().startsWith(skillNamePrefix))
       .map((skill) => ({ ...skill, skill: true } as const)),
   ]
 }
 
-export function useCommandPalette(draft: string, enabled: boolean, slash: boolean, available: ReadonlySet<CommandName>,
-  skills: readonly SkillChoice[], skillsAvailable: boolean, replace: (from: number, to: number, text: string) => void,
-  select: (choice: CommandChoice, complete: boolean) => void) {
+function useCommandSkills(cwd: string | undefined, session: Session | undefined, focused: boolean, online: boolean) {
+  const sessionId = session?.sessionId
+  const branchId = session?.branchId
+  const available = online && (session ? connection.supports("session.skills") : !!cwd && connection.supports("skills.catalog"))
+  const scope = available ? JSON.stringify([cwd, sessionId, branchId]) : undefined
+  const [catalog, setCatalog] = useState<{ scope: string; skills: SkillChoice[] }>()
+  const request = useRef(0)
+  const skills = scope && catalog?.scope === scope ? catalog.skills : undefined
+
+  async function load(refresh: boolean) {
+    if (!scope) return
+    const id = ++request.current
+    if (refresh) await connection.client.call("skills.refresh", { cwd }, readAck)
+    if (id !== request.current) return
+    const items = sessionId !== undefined
+      ? (await chat.sessionSkills(sessionId, branchId)).filter(skill => skill.userInvocable)
+      : (await connection.client.call("skills.catalog", { cwd }, readSkills)).entries
+        .filter(skill => skill.enabled && skill.userInvocable && skill.shadowedBy === undefined)
+    if (id === request.current) setCatalog({ scope, skills: items })
+  }
+
+  const loadOnOpen = sessionId !== undefined || focused
+  useEffect(() => {
+    if (!scope) setCatalog(undefined)
+    return () => { request.current++ }
+  }, [scope])
+  useEffect(() => {
+    if (scope && !skills && loadOnOpen) void load(false).catch(() => {})
+  }, [scope, skills, loadOnOpen])
+  return { skills: skills ?? [], available, reload: available && cwd ? () => load(true) : undefined }
+}
+
+type PaletteOptions = Context & {
+  cwd?: string
+  online: boolean
+  focused: boolean
+  replace: (from: number, to: number, text: string) => void
+  fill: (text: string) => void
+  apply: () => void
+  operate: (action: () => Promise<void>) => Promise<void>
+}
+
+export function useCommandPalette(draft: string, enabled: boolean, slash: boolean, options: PaletteOptions) {
+  const { skills, available: skillsAvailable, reload } = useCommandSkills(options.cwd, options.session, options.focused, options.online)
+  const context = { ...options, reload }
   const id = useId()
   const [selection, setSelection] = useState<PromptSelection>()
   const [dismissed, setDismissed] = useState<string>()
@@ -48,20 +190,54 @@ export function useCommandPalette(draft: string, enabled: boolean, slash: boolea
   const skill = token && selection ? { text: token, from: selection.at - token.length, to: selection.at + Number(selection.spaceAfter) } : undefined
   const query = skill?.text ?? draft
   const key = skill ? `${skill.from}:${query}` : query
-  const choices = enabled && selection && key !== dismissed && (skill || (slash && draft.startsWith("/"))) ? commandChoices(query, available, skills) : []
+  const visible = enabled && selection && key !== dismissed && (skill || (slash && draft.startsWith("/")))
+  const choices = visible ? commandChoices(query, new Set(commands.filter(command => command.bind(context)).map(command => command.name)), skills) : []
   const open = enabled && selection !== undefined && key !== dismissed && (skill !== undefined || choices.length > 0)
   const selected = Math.min(position?.query === key ? position.index : 0, choices.length - 1)
+
+  function dispatch(command: Command, words: string) {
+    void options.operate(async () => {
+      const run = command.bind(context)
+      if (!run) throw new Error(translate(command.name === "effort" ? "command.effortUnavailable"
+        : command.name === "branch" ? "composer.branchUnavailable" : "command.unavailable"))
+      if (words && !command.argument) throw new Error(translate("command.noArguments"))
+      if (!words && command.argument === "required") return options.fill(`/${command.name} `)
+      const result = run(words, options.apply)
+      if (result === "pending") return
+      const title = await result
+      if (title) useToastStore().push({ tone: "info", title, persistent: true })
+      options.apply()
+    })
+  }
+
+  function submit(): boolean {
+    if (!slash) return false
+    const match = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(draft)
+    if (!match) return false
+    const command = namedCommand(match[1]!.toLowerCase())
+    if (!command) return false
+    if (enabled) dispatch(command, match[2]?.trim() ?? "")
+    return true
+  }
 
   function choose(index: number, complete = false) {
     const choice = choices[index]
     if (!choice) return
-    if (skill && choice.skill) replace(skill.from, skill.to, `${SKILL_TOKEN_PREFIX}${choice.name} `)
-    else select(choice, complete)
+    if (choice.skill) {
+      const text = `${SKILL_TOKEN_PREFIX}${choice.name} `
+      if (skill) options.replace(skill.from, skill.to, text)
+      else options.fill(text)
+      return
+    }
+    const command = namedCommand(choice.name)!
+    const space = command.argument !== undefined
+    if (complete || space) options.fill(`/${command.name}${space ? " " : ""}`)
+    else dispatch(command, "")
   }
 
-  function keyDown(event: KeyboardEvent, dismissSlash = false) {
+  function keyDown(event: KeyboardEvent) {
     if (!open) return false
-    if (event.key === "Escape" && (skill || dismissSlash)) {
+    if (event.key === "Escape" && skill) {
       setDismissed(key)
       event.stopPropagation()
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -80,7 +256,7 @@ export function useCommandPalette(draft: string, enabled: boolean, slash: boolea
     }
   }
 
-  return { open, id, choices, selected, skillsOnly: skill !== undefined, choose, keyDown, update,
+  return { open, id, choices, selected, skillsOnly: skill !== undefined, choose, keyDown, update, submit,
     activeOption: selected < 0 ? undefined : `${id}-${selected}` }
 }
 
@@ -111,7 +287,7 @@ export function CommandPalette({ id, choices, selected, skillsOnly, choose }: {
   </div>
 }
 
-export async function contextCommand(name: "compact" | "usage", sessionId: string, branchId: string): Promise<string> {
+async function contextCommand(name: "compact" | "usage", { sessionId, branchId }: Session): Promise<string> {
   if (name === "compact") {
     const result = await chat.compact(sessionId, branchId)
     return result.status === "completed" ? translate("command.compacted") : `${translate("command.compactSkipped")} · ${result.reason}`
@@ -156,12 +332,13 @@ export async function contextCommand(name: "compact" | "usage", sessionId: strin
   return `${contextLine}\n${totalLine}`
 }
 
-export async function goalCommand(sessionId: string, branchId: string, words: string): Promise<string> {
+async function goalCommand({ sessionId, branchId, methods }: Session, words: string): Promise<string> {
   const request = parseGoalRequest(words)
   if (request === undefined) return translate("goal.usage")
   const current = await chat.readLineGoal(sessionId, branchId)
   const call = goalCall(request, current)
   if (call !== undefined) {
+    if (!methods.includes(`session.goal.${call}`)) throw new Error(translate("command.unavailable"))
     await chat.writeGoal(sessionId, call, goalObjective(request), branchId)
     return translate("goal.sent", { action: translate(`goal.action.${call}`) })
   }
@@ -171,10 +348,11 @@ export async function goalCommand(sessionId: string, branchId: string, words: st
   return `${translate("goal.line", { status: label })}${evaluator ? ` · ${translate("goal.evaluator")}` : ""}\n${objective}`
 }
 
-export async function loopCommand(sessionId: string, branchId: string, words: string): Promise<string> {
+async function loopCommand({ sessionId, branchId, methods }: Session, words: string): Promise<string> {
   const request = parseLoopRequest(words)
   if (request === undefined) return translate("loop.usage")
   if (request.form === "show") return loopReport(await chat.readLoops(sessionId, branchId)).join("\n")
+  if (!methods.includes(`session.loop.${request.form}`)) throw new Error(translate("command.unavailable"))
   if (request.form === "start") {
     const interval = request.interval === undefined ? undefined : intervalSeconds(request.interval)
     const id = await chat.startLoop(sessionId, request.prompt, interval, branchId)

@@ -12,17 +12,16 @@ import { emptyDraft, useComposerDraft, type Draft } from "./composer-draft"
 import { editStash, mergeStashedDraft, stashDraft, type StashedDraft } from "./composer-stash"
 import { StashPanel } from "./composer-stash-panel"
 import { type ApprovalRequest, type AskQuestion, type MemberApprovalDescriptor, type PendingQuestion, type QueuedInput, type QuestionAnswer, type SubmitMode } from "../rpc/protocol"
-import { SKILL_TOKEN_PREFIX } from "../skill-token"
 import type { SessionView } from "../stores/chat"
 import { useComposerStore } from "../stores/composer"
 import { useModels } from "../stores/models"
 import { useToastStore } from "../stores/toast"
 import { FileMentions, useFileMentions } from "./file-mentions"
-import { CommandPalette, commandOrder, contextCommand, goalCommand, loopCommand, takesWords, useCommandPalette, type CommandChoice, type CommandName, type SkillChoice } from "./composer-commands"
+import { CommandPalette, useCommandPalette, type SessionActions } from "./composer-commands"
 import { ModelPicker, PermissionPicker, type PickerHandle } from "./composer-controls"
 import { SessionEnvPicker } from "./env-picker"
 import { PromptEditor, type PromptEditorHandle } from "./prompt-editor"
-import { chat, connection, errorMessage, readFixedModelConfig, useStoreValue } from "./stores"
+import { chat, connection, errorMessage, readFixedModelConfig, sessions, useStoreValue } from "./stores"
 import { randomId } from "../uuid"
 
 const composerSettings = useComposerStore()
@@ -71,20 +70,13 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   readOnly?: boolean
   taskChips?: React.ReactNode
   revealCitation?: (origin: CitationTarget) => boolean
-  actions: {
-    newSession: () => void
-    scheduled: () => void
-    branch?: (words: string) => Promise<void>
-    fork?: (onApply: () => void) => void
-    settings?: (path: string) => void
-  }
+  actions: SessionActions & { scheduled: () => void; settings: (path: string) => void }
   ref?: Ref<ComposerHandle>
 }) {
   const [{ draft, files, pastes, restored, mentions: fileMentions, quotes, literalSlash, uploadProgress, busy }, store] = useComposerDraft(session.sessionId, branchId)
   const [stopping, setStopping] = useState(false)
   const [focused, setFocused] = useState(false)
   const [composing, setComposing] = useState(false)
-  const [skills, setSkills] = useState<readonly SkillChoice[]>([])
   const [stash, setStash] = useState<StashedDraft[]>([])
   const [stashOpen, setStashOpen] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
@@ -118,7 +110,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   const canChooseModel = branchId === session.defaultBranchId && connection.supports("provider.models.query") && connection.supports("session.model.update")
   const permission = branchId === session.defaultBranchId && connection.supports("session.permission.get") && connection.supports("session.permission.update")
     ? session.permission : undefined
-  const canReadSkills = enabled && connection.supports("session.skills")
+  const cwd = useStoreValue(useCallback(() => sessions.byId.get(session.sessionId)?.cwd, [session.sessionId]))
   const [models] = useState(useModels)
   const currentModel = branch?.model
   const efforts = useStoreValue(useCallback(() => models.providers?.find(({ providerId }) => providerId === currentModel?.providerId)
@@ -128,28 +120,15 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     void models.load(currentModel)
     return () => models.clear()
   }, [enabled, canChooseModel, models, currentModel])
-  useEffect(() => {
-    if (!canReadSkills) return
-    let current = true
-    void chat.sessionSkills(session.sessionId, branchId).then((items) => {
-      if (current) setSkills(items.filter(({ userInvocable }) => userInvocable))
-    }, () => { if (current) setSkills([]) })
-    return () => { current = false }
-  }, [canReadSkills, session.sessionId, branchId])
-  const available = new Set<CommandName>(["new"])
-  if (canChooseModel) available.add("models")
-  if (permission !== undefined) available.add("permissions")
-  if (actions.branch) available.add("branch")
-  if (actions.fork) available.add("fork")
-  if (connection.supports("schedule.list")) available.add("scheduled")
-  if (canChooseModel && efforts?.length) available.add("effort")
-  if (session.methods.includes("session.context.compact")) available.add("compact")
-  if (session.methods.includes("session.context.usage")) available.add("usage")
-  if (session.methods.includes("session.goal.set")) available.add("goal")
-  if (session.methods.includes("session.loop.start")) available.add("loop")
-  const palette = useCommandPalette(draft, enabled && active && !composing && !prompt && !readOnly && !busy, !literalSlash,
-    available, canReadSkills ? skills : [], canReadSkills,
-    (from, to, text) => messageField.current?.insertMention(from, to, text), selectCommand)
+  const palette = useCommandPalette(draft, enabled && active && !composing && !prompt && !readOnly && !busy, !literalSlash, {
+    ...actions, cwd, online: enabled, focused, operate,
+    session: { sessionId: session.sessionId, branchId, methods: session.methods, efforts, setEffort },
+    models: canChooseModel ? apply => modelPicker.current?.open(apply, focusComposer) : undefined,
+    permissions: permission ? apply => permissionPicker.current?.open(apply, focusComposer) : undefined,
+    replace: (from, to, text) => messageField.current?.insertMention(from, to, text),
+    fill: text => { updateDraft(text); focusComposer() },
+    apply: () => { if (store.read().draft === draft) updateDraft("") },
+  })
   const menuOpen = palette.open
 
   function updateDraft(text: string, mention?: FileMention, quotes?: DraftCitation[]) {
@@ -311,71 +290,6 @@ export function Composer({ session, connected, branchId, active = true, readOnly
     if (kept.length > 0) store.write({ files: [...files, ...kept] })
   }
 
-  function commandApplied() {
-    if (store.read().draft === draft) updateDraft("")
-  }
-
-  async function runCommand(name: CommandName, words: string): Promise<void> {
-    if (!available.has(name)) {
-      throw new Error(translate(name === "effort" ? "command.effortUnavailable"
-        : name === "branch" ? "composer.branchUnavailable" : "command.failed"))
-    }
-    switch (name) {
-      case "new": actions.newSession(); break
-      case "scheduled": actions.scheduled(); break
-      case "fork": actions.fork?.(commandApplied); return
-      case "models": modelPicker.current?.open(commandApplied, focusComposer); return
-      case "permissions": permissionPicker.current?.open(commandApplied, focusComposer); return
-      case "branch": await actions.branch?.(words); break
-      case "compact":
-      case "usage":
-      case "goal":
-      case "loop": {
-        const title = name === "goal" ? await goalCommand(session.sessionId, branchId, words)
-          : name === "loop" ? await loopCommand(session.sessionId, branchId, words)
-          : await contextCommand(name, session.sessionId, branchId)
-        useToastStore().push({ tone: "info", title, persistent: true })
-        break
-      }
-      case "effort": {
-        if (!words) useToastStore().push({ tone: "info", title: translate("command.effortChoices", { choices: efforts?.join(", ") ?? "" }), persistent: true })
-        else if (efforts?.includes(words)) await setEffort(words)
-        else throw new Error(translate(/\s/.test(words) ? "command.effortUsage" : "command.effortUnknown"))
-        break
-      }
-    }
-    updateDraft("")
-  }
-
-  function selectCommand(choice: CommandChoice, complete: boolean) {
-    if (choice.skill || complete || takesWords(choice.name)) {
-      const prefix = choice.skill ? SKILL_TOKEN_PREFIX : "/"
-      const space = choice.skill || takesWords(choice.name) ? " " : ""
-      updateDraft(`${prefix}${choice.name}${space}`)
-      messageField.current?.focus()
-    } else void operate(() => runCommand(choice.name, ""))
-  }
-
-  function handleCommand(): boolean {
-    if (literalSlash || composing) return false
-    const match = /^\/([a-z]+)(?:\s+([\s\S]*))?$/i.exec(draft)
-    if (!match) return false
-    const input = match[1]!.toLowerCase()
-    const name = commandOrder.find((command) => command === input || (command === "scheduled" && input === "schedule"))
-    if (name === undefined) return false
-    const words = match[2]?.trim() ?? ""
-    if (name === "branch" && words === "" && available.has(name)) {
-      selectCommand({ name }, true)
-      return true
-    }
-    if (words !== "" && !takesWords(name)) {
-      reportComposerError(translate("command.failed"))
-      return true
-    }
-    void operate(() => runCommand(name, words))
-    return true
-  }
-
   async function submitDraft(text: string, images: RecalledImage[], mode: SubmitMode, draftQuotes: Draft["quotes"]) {
     if (!text.trim() && files.length === 0 && pastes.length === 0 && images.length === 0) return
     let cursor = 0
@@ -413,7 +327,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   }
 
   function submit(mode: SubmitMode) {
-    if (enabled && !prompt && !readOnly && hasDraft && !store.read().busy && !composing && !handleCommand()) {
+    if (enabled && !prompt && !readOnly && hasDraft && !store.read().busy && !composing && !palette.submit()) {
       void operate(() => submitDraft(draft, restored, mode, quotes))
     }
   }
@@ -428,7 +342,7 @@ export function Composer({ session, connected, branchId, active = true, readOnly
   }
 
   function sendNow() {
-    if (!canSendNow) return
+    if (!canSendNow || composing || palette.submit()) return
     void operate(async () => {
       const batch = restored.reduce((latest, image) => Math.max(latest, image.batch), 0) + 1
       let next = { draft, images: restored, next: 0 }
