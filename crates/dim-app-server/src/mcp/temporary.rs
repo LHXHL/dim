@@ -1,9 +1,9 @@
 use super::{
-    McpConnection,
+    McpConnection, McpSession,
     config::{self, McpServerSettings},
     daemon_environment,
     server::{McpServer, McpServerError, McpServerPlugin},
-    session::contribution,
+    session::{self, contribution},
 };
 use dim_agent_capabilities::{
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
@@ -95,6 +95,7 @@ pub(super) struct TemporaryMcp {
     config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
     lifecycle: Key<SessionLifecycle>,
+    mcp: Key<McpSession>,
 }
 impl TemporaryMcp {
     pub(super) fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -106,6 +107,7 @@ impl TemporaryMcp {
             config: names.key()?,
             tools: names.key()?,
             lifecycle: names.key()?,
+            mcp: names.key()?,
         })
     }
 }
@@ -208,8 +210,12 @@ impl DynPlugin for TemporaryMcp {
                 })?;
             let files = ctx.get_at(&self.files);
             let context = ctx.clone();
-            let (session, tools, lifecycle) =
-                (self.session, self.tools.clone(), self.lifecycle.clone());
+            let (session, tools, lifecycle, mcp) = (
+                self.session,
+                self.tools.clone(),
+                self.lifecycle.clone(),
+                self.mcp.clone(),
+            );
             SessionMethods::register_handler(
                 &methods,
                 ctx,
@@ -229,7 +235,7 @@ impl DynPlugin for TemporaryMcp {
                         origin,
                     } = call;
                     let caller = origin.caller;
-                    let (bindings, changed, mutation, ctx, cwd, tools, lifecycle) = (
+                    let (bindings, changed, mutation, ctx, cwd, tools, lifecycle, mcp) = (
                         bindings.clone(),
                         changed.clone(),
                         mutation.clone(),
@@ -237,6 +243,7 @@ impl DynPlugin for TemporaryMcp {
                         config.cwd.clone(),
                         tools.clone(),
                         lifecycle.clone(),
+                        mcp.clone(),
                     );
                     Box::pin(async move {
                         if method.ends_with(".attach") {
@@ -303,6 +310,7 @@ impl DynPlugin for TemporaryMcp {
                                         servers: input.servers.clone(),
                                         tools,
                                         lifecycle,
+                                        mcp,
                                         ready,
                                         changed: changed.clone(),
                                         owner: owner.clone(),
@@ -391,6 +399,7 @@ struct BindingPlugin {
     servers: BTreeMap<String, McpServerSettings>,
     tools: Key<ToolRegistry>,
     lifecycle: Key<SessionLifecycle>,
+    mcp: Key<McpSession>,
     ready: watch::Sender<Option<Result<(), RpcError>>>,
     changed: Arc<Notify>,
     owner: McpBindingOwner,
@@ -418,13 +427,18 @@ impl DynPlugin for BindingPlugin {
             let prefix = format!("temporary_mcp_{}", self.id.simple());
             let sets = Arc::new(Mutex::new(Vec::new()));
             ToolRegistry::register_source(&registry, ctx, &prefix, Arc::new(Tools(sets.clone())))?;
+            let elicitation = ctx.get_at(&self.mcp).and_then(|mcp| {
+                let elicitation = session::elicitation(&mcp);
+                elicitation.is_enabled().then(|| elicitation.clone())
+            });
             let mut connections = Vec::new();
             for (name, configuration) in &self.servers {
                 let id = format!("temporary:{}:{name}", self.id);
                 let key = Key::<McpServer>::dynamic(id.clone()).instance(self.session);
                 let expanded = temporary_expansion(configuration);
                 let plugin = McpServerPlugin::new(&id, expanded, key.clone())
-                    .map_err(|_| ErrorKind::PluginFailed("Invalid temporary MCP server".into()))?;
+                    .map_err(|_| ErrorKind::PluginFailed("Invalid temporary MCP server".into()))?
+                    .with_elicitation(elicitation.clone());
                 let view = ctx.plugin(plugin);
                 (&view).await.map_err(|_| {
                     ErrorKind::PluginFailed("Temporary MCP server failed to load".into())

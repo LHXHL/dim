@@ -3,6 +3,7 @@ mod stdio;
 
 use super::auth::{Credential, McpAuth, Refusal, credential_key};
 use super::config::{BearerAuth, McpServerSettings, RemoteTransport};
+use super::elicitation::{CallOrigin, McpElicitation};
 use dim_agent_capabilities::host_platform::HostPlatform;
 use dim_agent_runtime::StateCell;
 use dim_agent_types::{
@@ -14,15 +15,17 @@ use reqwest_mcp::{
     header::{HeaderName, HeaderValue},
 };
 use rmcp::{
-    ClientHandler, Peer, RoleClient, ServiceExt,
+    ClientHandler, ErrorData, Peer, RoleClient, ServiceExt,
     model::{
         CallToolRequest, CallToolRequestParams, ClientCapabilities, ClientConfig,
-        ClientJsonRpcMessage, ClientRequest, Implementation, ListToolsRequest,
-        PaginatedRequestParams, ReadResourceRequest, ReadResourceRequestParams, ServerResult,
+        ClientJsonRpcMessage, ClientRequest, ElicitRequestParams, ElicitResult, ElicitationAction,
+        ElicitationCapability, FormElicitationCapability, Implementation, ListToolsRequest,
+        PaginatedRequestParams, ReadResourceRequest, ReadResourceRequestParams, RequestId,
+        ServerResult, UrlElicitationCapability,
     },
     service::{
-        NotificationContext, PeerRequestOptions, RunningService, RxJsonRpcMessage, ServiceError,
-        TxJsonRpcMessage,
+        InboundStreamOrigin, NotificationContext, PeerRequestOptions, RequestContext,
+        RunningService, RxJsonRpcMessage, ServiceError, TxJsonRpcMessage,
     },
     transport::{
         StreamableHttpClientTransport, Transport,
@@ -182,13 +185,99 @@ fn retry_delay(failures: u32) -> Duration {
 const UI_EXTENSION: &str = "io.modelcontextprotocol/ui";
 pub(super) const APP_MEDIA_TYPE: &str = "text/html;profile=mcp-app";
 
-struct Notifications(StateCell<u64>);
+#[derive(Default)]
+struct ActiveCalls {
+    by_request: HashMap<RequestId, CallOrigin>,
+    in_flight: Vec<(u64, CallOrigin)>,
+    next_seq: u64,
+}
+
+struct ActiveCallGuard {
+    calls: Arc<Mutex<ActiveCalls>>,
+    seq: u64,
+    request_id: Option<RequestId>,
+}
+
+impl ActiveCallGuard {
+    fn register(calls: &Arc<Mutex<ActiveCalls>>, origin: CallOrigin) -> Self {
+        let mut guard = calls.lock().unwrap();
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.wrapping_add(1);
+        guard.in_flight.push((seq, origin));
+        Self {
+            calls: calls.clone(),
+            seq,
+            request_id: None,
+        }
+    }
+
+    fn bind_request_id(&mut self, request_id: RequestId, origin: CallOrigin) {
+        let mut guard = self.calls.lock().unwrap();
+        if let Some(previous) = self.request_id.replace(request_id.clone()) {
+            guard.by_request.remove(&previous);
+        }
+        guard.by_request.insert(request_id, origin);
+    }
+}
+
+impl Drop for ActiveCallGuard {
+    fn drop(&mut self) {
+        let mut guard = self.calls.lock().unwrap();
+        guard.in_flight.retain(|(seq, _)| *seq != self.seq);
+        if let Some(request_id) = self.request_id.take() {
+            guard.by_request.remove(&request_id);
+        }
+    }
+}
+
+async fn resolve_call_origin(
+    active_calls: &Arc<Mutex<ActiveCalls>>,
+    context: &RequestContext<RoleClient>,
+) -> Option<CallOrigin> {
+    let outbound_id = match context.extensions.get::<InboundStreamOrigin>() {
+        Some(InboundStreamOrigin::OutboundRequest(id)) => Some(id.clone()),
+        _ => None,
+    };
+    for attempt in 0..2 {
+        {
+            let calls = active_calls.lock().unwrap();
+            if let Some(id) = &outbound_id
+                && let Some(origin) = calls.by_request.get(id)
+            {
+                return Some(origin.clone());
+            }
+            if calls.in_flight.len() == 1 {
+                return Some(calls.in_flight[0].1.clone());
+            }
+        }
+        if outbound_id.is_none() || attempt == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    None
+}
+
+struct Notifications {
+    server_id: String,
+    tool_changes: StateCell<u64>,
+    elicitation: Option<Arc<McpElicitation>>,
+    active_calls: Arc<Mutex<ActiveCalls>>,
+    stopping: CancellationToken,
+}
 impl ClientHandler for Notifications {
     fn get_info(&self) -> ClientConfig {
         let mut extension = JsonObject::new();
         extension.insert("mimeTypes".to_owned(), serde_json::json!([APP_MEDIA_TYPE]));
         let mut capabilities = ClientCapabilities::default();
         capabilities.extensions = Some([(UI_EXTENSION.to_owned(), extension)].into());
+        if self.elicitation.is_some() {
+            capabilities.elicitation = Some(
+                ElicitationCapability::new()
+                    .with_form(FormElicitationCapability::new().with_schema_validation(true))
+                    .with_url(UrlElicitationCapability::new()),
+            );
+        }
         ClientConfig::new(
             capabilities,
             Implementation::new(
@@ -198,7 +287,26 @@ impl ClientHandler for Notifications {
         )
     }
     async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
-        self.0.update(|revision| *revision += 1);
+        self.tool_changes.update(|revision| *revision += 1);
+    }
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        context: RequestContext<RoleClient>,
+    ) -> std::result::Result<ElicitResult, ErrorData> {
+        let Some(elicitation) = self.elicitation.clone() else {
+            return Ok(ElicitResult::new(ElicitationAction::Decline));
+        };
+        let origin = resolve_call_origin(&self.active_calls, &context).await;
+        elicitation
+            .elicit(
+                self.server_id.clone(),
+                origin,
+                request,
+                context.ct,
+                self.stopping.clone(),
+            )
+            .await
     }
 }
 
@@ -537,10 +645,13 @@ fn request_limit(request: &ClientRequest, entry: Option<Duration>) -> RequestLim
 }
 
 pub struct McpServer {
+    server_id: String,
     transport: TransportConfig,
     platform: Option<Arc<HostPlatform>>,
     tool_call_timeout: Option<Duration>,
     authorization: Option<Authorization>,
+    elicitation: Option<Arc<McpElicitation>>,
+    active_calls: Arc<Mutex<ActiveCalls>>,
     state: StateCell<McpServerState>,
     tool_changes: StateCell<u64>,
     discovered_tools: Mutex<Option<Vec<McpTool>>>,
@@ -729,8 +840,28 @@ impl McpServer {
         arguments: JsonObject,
         cancel: &CancellationToken,
     ) -> Result<ToolResult> {
+        self.call_inner(name, arguments, None, cancel).await
+    }
+
+    pub(super) async fn call_with_origin(
+        self: &Arc<Self>,
+        name: String,
+        arguments: JsonObject,
+        origin: CallOrigin,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult> {
+        self.call_inner(name, arguments, Some(origin), cancel).await
+    }
+
+    async fn call_inner(
+        self: &Arc<Self>,
+        name: String,
+        arguments: JsonObject,
+        origin: Option<CallOrigin>,
+        cancel: &CancellationToken,
+    ) -> Result<ToolResult> {
         let mut answer = self
-            .call_result(name, arguments, cancel)
+            .call_result_inner(name, arguments, origin, cancel)
             .await
             .map_err(ViewFailure::error)?;
         if let Some(structured) = &answer.structured_content {
@@ -752,12 +883,23 @@ impl McpServer {
         arguments: JsonObject,
         cancel: &CancellationToken,
     ) -> std::result::Result<McpCall, ViewFailure> {
+        self.call_result_inner(name, arguments, None, cancel).await
+    }
+
+    async fn call_result_inner(
+        self: &Arc<Self>,
+        name: String,
+        arguments: JsonObject,
+        origin: Option<CallOrigin>,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<McpCall, ViewFailure> {
         let owner = self.clone();
         self.run_view(cancel, move |cancel| async move {
             let mut params = CallToolRequestParams::new(name);
             params.arguments = Some(arguments);
             let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-            let ServerResult::CallToolResult(result) = owner.exchange(request, &cancel).await?
+            let ServerResult::CallToolResult(result) =
+                owner.exchange(request, origin, &cancel).await?
             else {
                 return Err(ViewFailure::Unanswered(McpServerError::InvalidResponse(
                     "tools/call returned an unexpected result".into(),
@@ -809,7 +951,8 @@ impl McpServer {
             let request = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
                 ReadResourceRequestParams::new(uri.clone()),
             ));
-            let ServerResult::ReadResourceResult(result) = owner.exchange(request, &cancel).await?
+            let ServerResult::ReadResourceResult(result) =
+                owner.exchange(request, None, &cancel).await?
             else {
                 return Err(ViewFailure::Unanswered(McpServerError::InvalidResponse(
                     "resources/read returned an unexpected result".into(),
@@ -1001,8 +1144,14 @@ impl McpServer {
             abandoned: abandoned.clone(),
         };
         let lifetime = CancellationToken::new();
-        let initialize =
-            Notifications(self.tool_changes.clone()).serve_with_ct(transport, lifetime.clone());
+        let initialize = Notifications {
+            server_id: self.server_id.clone(),
+            tool_changes: self.tool_changes.clone(),
+            elicitation: self.elicitation.clone(),
+            active_calls: self.active_calls.clone(),
+            stopping: self.stopping.clone(),
+        }
+        .serve_with_ct(transport, lifetime.clone());
         tokio::pin!(initialize);
         let failure = tokio::select! {
             biased;
@@ -1053,7 +1202,7 @@ impl McpServer {
         request: ClientRequest,
         cancel: &CancellationToken,
     ) -> Result<ServerResult> {
-        self.exchange(request, cancel)
+        self.exchange(request, None, cancel)
             .await
             .map_err(ViewFailure::error)
     }
@@ -1074,11 +1223,15 @@ impl McpServer {
     async fn exchange(
         &self,
         request: ClientRequest,
+        origin: Option<CallOrigin>,
         cancel: &CancellationToken,
     ) -> std::result::Result<ServerResult, ViewFailure> {
         let limit = request_limit(&request, self.tool_call_timeout);
         let deadline = tokio::time::Instant::now() + limit.limit;
         let mut retried = false;
+        let mut active_guard = origin
+            .as_ref()
+            .map(|origin| ActiveCallGuard::register(&self.active_calls, origin.clone()));
         loop {
             let (peer, generation) = self
                 .peer_with_generation(cancel)
@@ -1094,6 +1247,9 @@ impl McpServer {
                 .send_cancellable_request(request.clone(), PeerRequestOptions::no_options())
                 .await
                 .map_err(|_| ViewFailure::Refused(McpServerError::RequestFailed))?;
+            if let (Some(guard), Some(origin)) = (active_guard.as_mut(), origin.as_ref()) {
+                guard.bind_request_id(handle.id.clone(), origin.clone());
+            }
             let failure = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => McpServerError::Cancelled,
@@ -1279,9 +1435,11 @@ fn http_client() -> Result<Client> {
 
 pub(super) struct McpServerPlugin {
     pub key: Key<McpServer>,
+    server_id: String,
     transport: TransportConfig,
     tool_call_timeout: Option<Duration>,
     oauth: Option<(super::auth::CredentialKey, reqwest_mcp::Url)>,
+    elicitation: Option<Arc<McpElicitation>>,
 }
 impl McpServerPlugin {
     pub fn new(id: &str, configuration: McpServerSettings, key: Key<McpServer>) -> Result<Self> {
@@ -1311,10 +1469,17 @@ impl McpServerPlugin {
         };
         Ok(Self {
             key,
+            server_id: id.to_owned(),
             transport,
             tool_call_timeout,
             oauth,
+            elicitation: None,
         })
+    }
+
+    pub fn with_elicitation(mut self, elicitation: Option<Arc<McpElicitation>>) -> Self {
+        self.elicitation = elicitation;
+        self
     }
 }
 impl Plugin for McpServerPlugin {
@@ -1325,6 +1490,7 @@ impl Plugin for McpServerPlugin {
     async fn apply(&self, ctx: &Ctx, auth: Arc<McpAuth>) -> rutis::Result {
         let state = StateCell::new(McpServerState::Disconnected);
         let service = Arc::new(McpServer {
+            server_id: self.server_id.clone(),
             transport: self.transport.clone(),
             platform: ctx.get_at(&Key::<HostPlatform>::of()),
             tool_call_timeout: self.tool_call_timeout,
@@ -1333,6 +1499,8 @@ impl Plugin for McpServerPlugin {
                 server,
                 state: state.clone(),
             }),
+            elicitation: self.elicitation.clone(),
+            active_calls: Arc::new(Mutex::new(ActiveCalls::default())),
             state,
             tool_changes: StateCell::new(0),
             discovered_tools: Mutex::new(None),

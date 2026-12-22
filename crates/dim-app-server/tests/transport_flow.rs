@@ -115,6 +115,8 @@ impl std::io::Write for Capture {
 mod approval;
 #[path = "transport_flow/call_channel.rs"]
 mod call_channel;
+#[path = "transport_flow/mcp_elicitation.rs"]
+mod mcp_elicitation;
 #[path = "transport_flow/mcp_identity.rs"]
 mod mcp_identity;
 

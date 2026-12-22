@@ -9,6 +9,10 @@ impl SessionAttention {
             .session_service::<dim_agent_questions::Questions>()
             .map(|owner| owner.pending_summary())
             .unwrap_or_default();
+        let elicitations = session
+            .session_service::<crate::mcp::McpSession>()
+            .map(|owner| crate::mcp::pending_elicitation_summary(&owner))
+            .unwrap_or_default();
         let approvals = lines(session)
             .unwrap_or_default()
             .into_iter()
@@ -19,16 +23,22 @@ impl SessionAttention {
                     .ok()
                     .map(|owner| owner.pending_summary())
             });
-        Self::from_pending(questions, approvals)
+        Self::from_pending(questions, elicitations, approvals)
     }
 
     fn from_pending(
         questions: PendingRequestSummary,
+        elicitations: PendingRequestSummary,
         approvals: impl IntoIterator<Item = PendingRequestSummary>,
     ) -> Self {
         let mut attention = Self {
             pending_question_count: questions.count,
-            last_attention_at: questions.oldest_at,
+            pending_elicitation_count: elicitations.count,
+            last_attention_at: questions
+                .oldest_at
+                .into_iter()
+                .chain(elicitations.oldest_at)
+                .min(),
             ..Self::default()
         };
         for branch in approvals {
@@ -97,6 +107,10 @@ impl AgentIndex {
                 .session_service::<dim_agent_questions::Questions>()
                 .map(|questions| questions.pending_by_branch())
                 .unwrap_or_default();
+            let elicitations = session
+                .session_service::<crate::mcp::McpSession>()
+                .map(|owner| crate::mcp::pending_elicitation_by_branch(&owner))
+                .unwrap_or_default();
             let mut lines = lines(&session).unwrap_or_default();
             lines.sort_unstable_by(|a, b| a.id.cmp(&b.id));
             for branch in lines {
@@ -108,12 +122,16 @@ impl AgentIndex {
                     continue;
                 }
                 let asked = questions.get(&key.branch_id).copied().unwrap_or_default();
+                let elicited = elicitations
+                    .get(&key.branch_id)
+                    .copied()
+                    .unwrap_or_default();
                 let approvals = session
                     .line(&key.branch_id)
                     .and_then(|owner| owner.service::<Approval>())
                     .map(|a| a.pending_summary())
                     .unwrap_or_default();
-                if asked.count + approvals.count == 0 {
+                if asked.count + elicited.count + approvals.count == 0 {
                     continue;
                 }
                 if branches.len() == limit {
@@ -124,7 +142,7 @@ impl AgentIndex {
                 }
                 branches.push(BranchAttention {
                     key,
-                    attention: SessionAttention::from_pending(asked, [approvals]),
+                    attention: SessionAttention::from_pending(asked, elicited, [approvals]),
                 });
             }
         }

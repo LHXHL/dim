@@ -1336,7 +1336,10 @@ impl Connection {
         if self.hub.is_draining()
             && !matches!(
                 method.as_str(),
-                "session.question.respond" | "shell.stop" | "session.input.withdraw"
+                "session.question.respond"
+                    | "session.mcp_elicitation.respond"
+                    | "shell.stop"
+                    | "session.input.withdraw"
             )
             && crate::methods::session_is_mutating(&usage.session, &method)
         {

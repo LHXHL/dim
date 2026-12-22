@@ -1,12 +1,18 @@
 mod auth;
 pub mod config;
 mod discovery;
+mod elicitation;
 mod import;
 pub(crate) mod management;
 mod publication;
 #[cfg(feature = "testing")]
 pub use auth::testing;
 pub use auth::{McpAuth, McpAuthError};
+pub use elicitation::{
+    ELICITATION_NAMESPACE, ELICITATION_NOTICE_SOURCE, ELICITATION_PENDING,
+    ELICITATION_REQUESTED_KIND, ELICITATION_RESOLVED_KIND, ELICITATION_RESPOND,
+    ElicitationDecision, ElicitationPrompt, McpElicitation, PendingElicitation,
+};
 #[cfg(feature = "testing")]
 pub use import::testing as import_testing;
 pub mod server;
@@ -316,6 +322,17 @@ impl McpConnection {
     ) -> server::Result<dim_agent_types::ToolResult> {
         self.service.call(name, arguments, cancel).await
     }
+    async fn call_with_origin(
+        &self,
+        name: String,
+        arguments: dim_agent_types::JsonObject,
+        origin: elicitation::CallOrigin,
+        cancel: &CancellationToken,
+    ) -> server::Result<dim_agent_types::ToolResult> {
+        self.service
+            .call_with_origin(name, arguments, origin, cancel)
+            .await
+    }
     pub async fn call_result(
         &self,
         name: String,
@@ -400,6 +417,18 @@ pub struct McpService {
     gate: Mutex<()>,
     tasks: TaskTracker,
 }
+pub(crate) fn pending_elicitation_summary(
+    session: &McpSession,
+) -> dim_agent_types::PendingRequestSummary {
+    session::elicitation(session).pending_summary()
+}
+
+pub(crate) fn pending_elicitation_by_branch(
+    session: &McpSession,
+) -> BTreeMap<String, dim_agent_types::PendingRequestSummary> {
+    session::elicitation(session).pending_by_branch()
+}
+
 pub fn management_key() -> Key<McpOperations> {
     Key::named("dim/mcp/management")
 }
