@@ -578,6 +578,35 @@ pub struct BranchEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BranchRename {
+    pub session_id: String,
+    pub branch_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchInfo {
+    pub branch_id: String,
+    #[serde(default)]
+    pub parent_branch_id: Option<String>,
+    #[serde(default)]
+    pub branch_point: Option<u64>,
+    #[serde(default)]
+    pub create_event: Option<u64>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchTitleNotice {
+    pub branch_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovalRespond {
     pub session_id: String,
     #[serde(
@@ -823,5 +852,50 @@ mod tests {
             resolved_reason.reason.as_deref(),
             Some("do not edit migration files")
         );
+    }
+
+    #[test]
+    fn branch_rename_wire_types_round_trip() {
+        let request = serde_json::json!({
+            "sessionId": "s1",
+            "branchId": "b1",
+            "title": "Focused review",
+        });
+        let parsed: BranchRename = serde_json::from_value(request.clone()).unwrap();
+        assert_eq!(parsed.session_id, "s1");
+        assert_eq!(parsed.branch_id, "b1");
+        assert_eq!(parsed.title, "Focused review");
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), request);
+        assert!(
+            serde_json::from_value::<BranchRename>(serde_json::json!({
+                "sessionId": "s1",
+                "branchId": "b1",
+                "title": "Focused review",
+                "extra": true,
+            }))
+            .is_err()
+        );
+
+        let info: BranchInfo = serde_json::from_value(serde_json::json!({
+            "branchId": "b1",
+            "parentBranchId": "main",
+            "branchPoint": 2,
+            "createEvent": 3,
+            "title": "Focused review",
+        }))
+        .unwrap();
+        assert_eq!(info.branch_id, "b1");
+        assert_eq!(info.parent_branch_id.as_deref(), Some("main"));
+        assert_eq!(info.branch_point, Some(2));
+        assert_eq!(info.create_event, Some(3));
+        assert_eq!(info.title.as_deref(), Some("Focused review"));
+
+        let notice: BranchTitleNotice = serde_json::from_value(serde_json::json!({
+            "branchId": "b1",
+            "title": "Focused review",
+        }))
+        .unwrap();
+        assert_eq!(notice.branch_id, "b1");
+        assert_eq!(notice.title, "Focused review");
     }
 }

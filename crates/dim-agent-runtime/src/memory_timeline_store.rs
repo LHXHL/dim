@@ -294,6 +294,25 @@ impl TimelineStore for MemoryTimelineStore {
                 }))
         })
     }
+    fn set_branch_title<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        title: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            crate::validate_branch_title_update(&key.branch_id, title)?;
+            let mut sessions = self.0.write().unwrap();
+            let session = sessions.get_mut(&key.session_id).ok_or_else(|| {
+                AgentError::Storage(format!("unknown session {}", key.session_id))
+            })?;
+            let branch = session
+                .branches
+                .get_mut(&key.branch_id)
+                .ok_or_else(|| AgentError::UnknownBranch(key.branch_id.clone()))?;
+            branch.info.title = Some(title.to_owned());
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -478,5 +497,74 @@ mod tests {
         );
         assert!(published.try_recv().is_err());
         assert_eq!(store.head(&key()).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn set_branch_title_updates_branch_metadata_and_validates_inputs() {
+        let store = MemoryTimelineStore::default();
+        session(&store).await;
+        let create_event = StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "ev-create".into(),
+                sequence: 1,
+                create_at: 1,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                    at: BranchCreateAt::Create {},
+                    source: dim_agent_types::BranchSource::User {
+                        operation_id: "op-1".into(),
+                    },
+                    branch: "child".into(),
+                    prompt: "initial work".into(),
+                    title: Some("initial".into()),
+                    creation_key: None,
+                }),
+            }),
+            trace: None,
+            batch_end: 1,
+        };
+        store
+            .append(key(), vec![create_event], Box::new(|r| r.unwrap()))
+            .unwrap();
+
+        let child_key = TimelineKey {
+            session_id: "session".into(),
+            branch_id: "child".into(),
+        };
+        store
+            .set_branch_title(&child_key, "renamed child")
+            .await
+            .unwrap();
+
+        let branches = store.branches("session").await.unwrap();
+        let child = branches.iter().find(|b| b.info.id == "child").unwrap();
+        assert_eq!(child.info.title.as_deref(), Some("renamed child"));
+        let events = read_events(&store, 1..=1).await;
+        let EventKind::BranchCreate(data) = &events[0].kind else {
+            panic!("expected branch/create");
+        };
+        assert_eq!(data.title.as_deref(), Some("initial"));
+
+        assert!(matches!(
+            store.set_branch_title(&key(), "nope").await,
+            Err(AgentError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .set_branch_title(
+                    &TimelineKey {
+                        session_id: "session".into(),
+                        branch_id: "missing".into(),
+                    },
+                    "valid"
+                )
+                .await,
+            Err(AgentError::UnknownBranch(_))
+        ));
+        assert!(matches!(
+            store.set_branch_title(&child_key, "   ").await,
+            Err(AgentError::InvalidInput(_))
+        ));
     }
 }

@@ -186,6 +186,7 @@ pub enum Call {
     BranchSetDefault(BranchSetDefault),
     Branches(Branches),
     BranchGet(BranchRequest),
+    BranchRename(BranchRename),
     AgentCreate(AgentCreate),
     AgentList,
     AgentClose(AgentClose),
@@ -1242,6 +1243,14 @@ pub struct Branches {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BranchRename {
+    pub session_id: String,
+    pub branch_id: String,
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BranchCreate {
     pub session_id: String,
     pub parent_branch_id: String,
@@ -1254,7 +1263,7 @@ pub struct BranchCreate {
     pub creation_key: Option<String>,
 }
 
-const BUILTIN_METHODS: [&str; 53] = [
+const BUILTIN_METHODS: [&str; 54] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1301,6 +1310,7 @@ const BUILTIN_METHODS: [&str; 53] = [
     "session.branch_set_default",
     "session.branches",
     "session.branch.get",
+    "session.branch.rename",
     "agent.create",
     "agent.list",
     "agent.close",
@@ -1435,6 +1445,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.branch_set_default" => Call::BranchSetDefault(params(raw_params)?),
             "session.branches" => Call::Branches(params(raw_params)?),
             "session.branch.get" => Call::BranchGet(params(raw_params)?),
+            "session.branch.rename" => Call::BranchRename(params(raw_params)?),
             "agent.create" => Call::AgentCreate(params(raw_params)?),
             "agent.list" => {
                 let _: Empty = params(raw_params)?;
@@ -1955,6 +1966,7 @@ pub enum Reply {
     HistoryDetail(Box<serde_json::value::RawValue>),
     Branches(crate::tree_protocol::BranchesResult),
     BranchGet(crate::tree_protocol::BranchDirectoryView),
+    BranchRename(crate::tree_protocol::BranchInfo),
     Keys(crate::tree_protocol::KeysResult),
     BranchCreate(crate::tree_protocol::CreateResult),
     BranchSetDefault(crate::tree_protocol::SetDefaultResult),

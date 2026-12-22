@@ -5101,6 +5101,49 @@ impl TimelineStore for SqliteTimelineStore {
                 .await
         })
     }
+    fn set_branch_title<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        title: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            dim_agent_runtime::validate_branch_title_update(&key.branch_id, title)?;
+            let key = key.clone();
+            let title = title.to_owned();
+            self.db
+                .run(move |connection| {
+                    let tx = connection
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(error)?;
+                    let raw: Option<String> = tx
+                        .prepare_cached(
+                            "SELECT info FROM timeline_branches WHERE session_id = ?1 AND branch_id = ?2",
+                        )
+                        .map_err(error)?
+                        .query_row(params![key.session_id, key.branch_id], |row| row.get(0))
+                        .optional()
+                        .map_err(error)?;
+                    let Some(raw) = raw else {
+                        return Err(AgentError::UnknownBranch(key.branch_id));
+                    };
+                    let mut info: BranchRecord = serde_json::from_str(&raw).map_err(error)?;
+                    if info.id != key.branch_id {
+                        return Err(error("branch directory identity mismatch"));
+                    }
+                    info.title = Some(title);
+                    let encoded = serde_json::to_string(&info).map_err(error)?;
+                    tx.prepare_cached(
+                        "UPDATE timeline_branches SET info = ?3 WHERE session_id = ?1 AND branch_id = ?2",
+                    )
+                    .map_err(error)?
+                    .execute(params![key.session_id, key.branch_id, encoded])
+                    .map_err(error)?;
+                    tx.commit().map_err(error)?;
+                    Ok(())
+                })
+                .await
+        })
+    }
 }
 
 fn directory_rows(connection: &Connection, session: &str) -> Result<Vec<StoredBranch>> {

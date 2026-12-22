@@ -376,6 +376,16 @@ pub struct TimelineTree {
     settling: TaskTracker,
     admitted: tokio::sync::Notify,
 }
+pub const BRANCH_TITLE_NOTICE_SOURCE: &str = "TimelineTree";
+pub const BRANCH_TITLE_NOTICE_KIND: &str = "branchTitle";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchTitleNotice {
+    pub branch_id: String,
+    pub title: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateLine {
@@ -482,6 +492,13 @@ impl TimelineTree {
         source: BranchSource,
     ) -> std::result::Result<String, AgentError> {
         self.set_default_branch(&id, source).await
+    }
+    pub async fn rename(
+        &self,
+        id: String,
+        title: String,
+    ) -> std::result::Result<BranchDirectoryEntry, AgentError> {
+        self.rename_branch(&id, &title).await
     }
     pub async fn read(
         &self,
@@ -2267,6 +2284,52 @@ impl TimelineTree {
         wait.await
             .map_err(|_| AgentError::Closed("TimelineTree settling".into()))?
     }
+    async fn rename_branch(&self, id: &str, title: &str) -> Result<BranchDirectoryEntry> {
+        dim_agent_runtime::validate_branch_title_update(id, title)?;
+        let _operations = self.operations.lock().await;
+        let _admitted = self.admit()?;
+        {
+            let state = self.state.lock().unwrap();
+            let exists = state.ended.contains_key(id)
+                || state
+                    .nodes
+                    .get(id)
+                    .is_some_and(|node| matches!(&*node.ready.borrow(), Some(Ok(_))));
+            if !exists {
+                return Err(AgentError::UnknownBranch(id.to_owned()));
+            }
+        }
+        let key = TimelineKey {
+            session_id: self.session_id.clone(),
+            branch_id: id.to_owned(),
+        };
+        self.store.set_branch_title(&key, title).await?;
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(node) = state.nodes.get_mut(id) {
+                node.info.title = Some(title.to_owned());
+            } else if let Some(ended) = state.ended.get_mut(id) {
+                ended.info.title = Some(title.to_owned());
+            } else {
+                return Err(AgentError::UnknownBranch(id.to_owned()));
+            }
+        }
+        let entry = self.line(id.to_owned())?;
+        crate::session_broadcast::notify(
+            &self.ctx,
+            &self.session_id,
+            crate::session_broadcast::SessionNotice {
+                source: BRANCH_TITLE_NOTICE_SOURCE.into(),
+                kind: BRANCH_TITLE_NOTICE_KIND.into(),
+                data: serde_json::to_value(BranchTitleNotice {
+                    branch_id: id.to_owned(),
+                    title: title.to_owned(),
+                })
+                .expect("branch title notice is JSON"),
+            },
+        );
+        Ok(entry)
+    }
     fn settle<T: Send + 'static>(
         &self,
         operations: tokio::sync::OwnedMutexGuard<()>,
@@ -2603,12 +2666,12 @@ impl TimelineTree {
             let mut state = self.state.lock().unwrap();
             state.pending.remove(id);
             state.undelivered.remove(id);
-            state.nodes.remove(id);
+            let info = state.nodes.remove(id).map_or(info, |node| node.info);
             state.ended.insert(
                 id.into(),
                 EndedLine {
                     head,
-                    info: info.clone(),
+                    info,
                     end_event: Some(end_event),
                 },
             );

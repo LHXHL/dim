@@ -915,6 +915,25 @@ impl Connection {
         Ok(Reply::BranchGet(entry))
     }
 
+    pub(super) async fn branch_rename(
+        &self,
+        rpc: &RpcService,
+        params: BranchRename,
+    ) -> Result<Reply, RpcError> {
+        if !dim_agent_types::is_valid_branch_title(&params.title) {
+            return Err(RpcError::invalid(format!(
+                "Branch title must be a single non-empty line of at most {} characters",
+                dim_agent_types::BRANCH_TITLE_LIMIT
+            )));
+        }
+        let session = self.session(rpc, &params.session_id)?;
+        let entry = crate::session_tree::tree(&session)?
+            .rename(params.branch_id, params.title)
+            .await
+            .map_err(RpcError::from)?;
+        Ok(Reply::BranchRename(entry.info.into()))
+    }
+
     pub(super) async fn model_get(
         &self,
         rpc: &RpcService,

@@ -2760,3 +2760,109 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn set_branch_title_matches_sqlite_and_preserves_branch_create_event() {
+    let url_file = PathBuf::from(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
+    );
+    let home = tempfile::tempdir().unwrap();
+    let postgres = PostgresStorage::open_url_file(&url_file).await.unwrap();
+    postgres.set_output_root(home.path().to_owned()).unwrap();
+    let pg = PostgresTimelineStore::new(postgres);
+    let sqlite = SqliteStorage::open(home.path().join("comparison.sqlite")).unwrap();
+    let local = SqliteTimelineStore::new(sqlite);
+    let session_id = Uuid::new_v4().to_string();
+    let main_key = TimelineKey {
+        session_id: session_id.clone(),
+        branch_id: "main".into(),
+    };
+    let child_key = TimelineKey {
+        session_id: session_id.clone(),
+        branch_id: "child-1".into(),
+    };
+    let create = StoredEvent {
+        event: Arc::new(AgentEvent {
+            id: Uuid::now_v7().to_string(),
+            sequence: 1,
+            create_at: 1,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                at: dim_agent_types::BranchCreateAt::Create {},
+                source: BranchSource::User {
+                    operation_id: "op-create".into(),
+                },
+                branch: "child-1".into(),
+                prompt: "initial prompt".into(),
+                title: Some("initial title".into()),
+                creation_key: None,
+            }),
+        }),
+        batch_end: 1,
+        trace: None,
+    };
+
+    for store in [pg.as_ref() as &dyn TimelineStore, local.as_ref()] {
+        store
+            .create_session(&session_id, &SessionConfig::default())
+            .await
+            .unwrap();
+        publish(store, &main_key, std::slice::from_ref(&create))
+            .await
+            .unwrap();
+        store
+            .set_branch_title(&child_key, "updated title")
+            .await
+            .unwrap();
+
+        let branches = store.branches(&session_id).await.unwrap();
+        let child = branches.iter().find(|b| b.info.id == "child-1").unwrap();
+        assert_eq!(child.info.title.as_deref(), Some("updated title"));
+        assert!(matches!(
+            store.set_branch_title(&main_key, "root").await,
+            Err(AgentError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .set_branch_title(
+                    &TimelineKey {
+                        session_id: session_id.clone(),
+                        branch_id: "unknown".into(),
+                    },
+                    "valid"
+                )
+                .await,
+            Err(AgentError::UnknownBranch(_))
+        ));
+
+        let read = store
+            .query(
+                &TimelineReadScope {
+                    key: main_key.clone(),
+                    through: 1,
+                    segments: vec![TimelineReadSegment {
+                        branch_id: "main".into(),
+                        from: 1,
+                        through: 1,
+                        stored_through: 1,
+                        tail: vec![],
+                    }],
+                },
+                &query(None),
+                None,
+            )
+            .await
+            .unwrap();
+        let QueryOutput::Events { events } = read.result else {
+            panic!("expected events");
+        };
+        let EventKind::BranchCreate(data) = &events[0].event.kind else {
+            panic!("expected branch/create");
+        };
+        assert_eq!(data.title.as_deref(), Some("initial title"));
+    }
+
+    pg.shutdown().await.unwrap();
+}

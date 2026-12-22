@@ -2003,6 +2003,8 @@ export interface TimelineTree {
   /** @throws {AgentErrorThrown} */
   setDefault(id: string, source: BranchSource): Promise<string>
   /** @throws {AgentErrorThrown} */
+  rename(id: string, title: string): Promise<BranchDirectoryEntry>
+  /** @throws {AgentErrorThrown} */
   read(line: string, query: TimelineQuery): Promise<TimelineQueryReply>
   /** @throws {AgentErrorThrown} */
   pageEnd(id: string, after: number | bigint, limit: number | bigint, through: number | bigint): Promise<number | bigint>
@@ -2719,6 +2721,12 @@ export type Snapshot = {
   interpreter: string
 }
 
+export type SetBranchTitle = {
+  sessionId: string
+  branchId: string
+  title: string
+}
+
 export interface TimelineStoreFace {
   /** @throws {StoreFaultThrown} */
   append(request: TimelineAppend): Promise<void>
@@ -2750,6 +2758,8 @@ export interface TimelineStoreFace {
   batchEndAt(request: TimelinePositionRequest): Promise<number | bigint>
   /** @throws {StoreFaultThrown} */
   latestSnapshot(request: Snapshot): Promise<import('./plugin.js').TimelineRecoverySnapshot | null>
+  /** @throws {StoreFaultThrown} */
+  setBranchTitle(request: SetBranchTitle): Promise<void>
 }
 
 export type JobListRequest = {

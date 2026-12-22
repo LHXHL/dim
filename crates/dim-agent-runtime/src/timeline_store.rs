@@ -96,6 +96,26 @@ pub struct StoredBranch {
 
 pub type PublishCallback = Box<dyn FnOnce(Result<()>) + Send + 'static>;
 
+pub fn validate_branch_title_update(branch_id: &str, title: &str) -> Result<()> {
+    if branch_id.is_empty() {
+        return Err(crate::AgentError::InvalidInput(
+            "branchId must not be empty".into(),
+        ));
+    }
+    if branch_id == dim_agent_types::ROOT_BRANCH_ID {
+        return Err(crate::AgentError::InvalidInput(
+            "`main` cannot be renamed; session title owns the root session title".into(),
+        ));
+    }
+    if !dim_agent_types::is_valid_branch_title(title) {
+        return Err(crate::AgentError::InvalidInput(format!(
+            "Branch title must be a single non-empty line of at most {} characters",
+            dim_agent_types::BRANCH_TITLE_LIMIT
+        )));
+    }
+    Ok(())
+}
+
 pub trait TimelineStore: Send + Sync + 'static {
     fn query<'a>(
         &'a self,
@@ -163,5 +183,16 @@ pub trait TimelineStore: Send + Sync + 'static {
         _interpreter: &'a str,
     ) -> BoxFuture<'a, Result<Option<RecoverySnapshot>>> {
         Box::pin(async { Ok(None) })
+    }
+    fn set_branch_title<'a>(
+        &'a self,
+        _key: &'a TimelineKey,
+        _title: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async {
+            Err(crate::AgentError::Storage(
+                "branch title update is unsupported".into(),
+            ))
+        })
     }
 }
