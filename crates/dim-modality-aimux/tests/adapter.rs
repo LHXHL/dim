@@ -39,12 +39,14 @@ impl Recorded {
 
 struct Reply {
     status: StatusCode,
+    headers: HeaderMap,
     body: Vec<u8>,
 }
 
 fn ok_json(body: Value) -> Reply {
     Reply {
         status: StatusCode::OK,
+        headers: HeaderMap::new(),
         body: serde_json::to_vec(&body).unwrap(),
     }
 }
@@ -52,13 +54,36 @@ fn ok_json(body: Value) -> Reply {
 fn ok_bytes(body: impl Into<Vec<u8>>) -> Reply {
     Reply {
         status: StatusCode::OK,
+        headers: HeaderMap::new(),
         body: body.into(),
+    }
+}
+
+fn ok_sse(body: impl Into<Vec<u8>>) -> Reply {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/event-stream"),
+    );
+    Reply {
+        status: StatusCode::OK,
+        headers,
+        body: body.into(),
+    }
+}
+
+fn server_error() -> Reply {
+    Reply {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        headers: HeaderMap::new(),
+        body: br#"{"error":{"message":"upstream failure"}}"#.to_vec(),
     }
 }
 
 fn unauthorized() -> Reply {
     Reply {
         status: StatusCode::UNAUTHORIZED,
+        headers: HeaderMap::new(),
         body: format!(
             r#"{{"error":{{"message":"unauthorized: the key {CREDENTIAL} is not valid for https://api.example.test/v1?key={CREDENTIAL}","detail":"BODY-MARKER-7731"}}}}"#
         )
@@ -98,7 +123,7 @@ where
         };
         Ok(FetchResponse::from_bytes(
             reply.status,
-            HeaderMap::new(),
+            reply.headers,
             request.url,
             Bytes::from(reply.body),
         ))
@@ -1247,6 +1272,7 @@ async fn video_stores_the_operation_and_downloads_the_result() {
         if *count == 1 {
             Reply {
                 status: StatusCode::ACCEPTED,
+                headers: HeaderMap::new(),
                 body: br#"{"status":"pending","progress":0.5}"#.to_vec(),
             }
         } else {
@@ -1766,6 +1792,7 @@ async fn a_compatible_family_speech_and_transcription_stay_on_the_openai_package
         if request.url.ends_with("/audio/speech") {
             return Reply {
                 status: StatusCode::OK,
+                headers: HeaderMap::new(),
                 body: b"fake-mp3-audio".to_vec(),
             };
         }
@@ -2202,6 +2229,7 @@ async fn a_strict_gpt_image_endpoint_never_sees_response_format() {
         if body.get("response_format").is_some() {
             return Reply {
                 status: StatusCode::BAD_REQUEST,
+                headers: HeaderMap::new(),
                 body: br#"{"error":{"message":"Unrecognized request argument: response_format"}}"#
                     .to_vec(),
             };
@@ -3547,4 +3575,646 @@ async fn the_image_schema_follows_the_route_the_model_resolves_to() {
         relay_edit["properties"]["n"]["maximum"], 4,
         "the relay edit schema keeps the generic n range: {relay_edit}"
     );
+}
+
+fn codex_connection(
+    base_url: &str,
+    model: &str,
+    headers: std::collections::HashMap<String, String>,
+    recovery: Option<Arc<dyn dim_agent_capabilities::host::RecoverModelConnection>>,
+) -> ModalityConnection {
+    ModalityConnection {
+        resolved: ResolvedModelConnection {
+            connection: ModelConnection::Http(HttpModelConnection {
+                protocol: ModelProtocol::OpenaiResponses,
+                base_url: base_url.to_owned(),
+                network: ModelNetwork::default(),
+                headers,
+                bearer: Some(CREDENTIAL.to_owned()),
+                api_key: None,
+                preset: Some("openai-codex".to_owned()),
+            }),
+            failure_policy: None,
+            recovery,
+        },
+        protocol: ModelProtocol::OpenaiResponses,
+        model: model.to_owned(),
+        realtime: None,
+    }
+}
+
+async fn run_with_connection(
+    adapter: &MediaAdapter,
+    task: Job,
+    connection: ModalityConnection,
+) -> Result<dim_modality::AdapterOutput, dim_modality::AdapterError> {
+    let id = task.task_id.clone();
+    let submitted = adapter
+        .submit(
+            task,
+            ModalityConnection {
+                resolved: connection.resolved.clone(),
+                protocol: connection.protocol,
+                model: connection.model.clone(),
+                realtime: connection.realtime.clone(),
+            },
+            CancellationToken::new(),
+        )
+        .await?;
+    adapter
+        .wait(
+            &id,
+            submitted.remote_handle.as_deref(),
+            connection,
+            ProgressSink::none(),
+            CancellationToken::new(),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn the_openai_codex_row_serves_only_its_five_image_models() {
+    use dim_modality_aimux::vendor::{Operation, Package, binding};
+    let adapter = MediaAdapter::new();
+    let codex_images = [
+        "gpt-image-2",
+        "gpt-image-2.5-flare",
+        "gpt-image-2.5-flare-2026-09-08",
+        "gpt-image-2.5-sunburst",
+        "gpt-image-2.5-sunburst-2026-09-08",
+    ];
+    for model_id in codex_images {
+        for protocol in [Some(ModelProtocol::OpenaiResponses), None] {
+            let resolved = binding("openai-codex", model_id, protocol, Operation::Image)
+                .unwrap_or_else(|error| panic!("openai-codex/{model_id} ({protocol:?}): {error}"));
+            assert_eq!(resolved.package, Package::Codex);
+            assert!(resolved.no_retry);
+            assert!(resolved.image_edit);
+            assert_eq!(resolved.format, None);
+
+            let operations = adapter.operations(
+                &ModelId {
+                    provider_id: "openai-codex".into(),
+                    model_id: model_id.into(),
+                },
+                protocol,
+            );
+            let names: Vec<String> = operations
+                .iter()
+                .map(|operation| format!("{}.{}", operation.category, operation.operation))
+                .collect();
+            assert_eq!(
+                names,
+                ["realtime.voice", "image.generate", "image.edit"],
+                "openai-codex/{model_id} ({protocol:?}) lists image generate and edit"
+            );
+            for op in ["generate", "edit"] {
+                let schema = &operations
+                    .iter()
+                    .find(|candidate| candidate.category == "image" && candidate.operation == op)
+                    .unwrap()
+                    .params_schema;
+                let mut keys: Vec<&str> = schema["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                keys.sort_unstable();
+                let expected: &[&str] = if model_id == "gpt-image-2" {
+                    &["n", "outputFormat", "prompt"]
+                } else {
+                    &["n", "outputFormat", "prompt", "size"]
+                };
+                assert_eq!(keys, expected, "{model_id} image.{op}: {schema}");
+                assert_eq!(schema["required"], json!(["prompt"]));
+                assert_eq!(
+                    schema["properties"]["n"],
+                    json!({"type": "integer", "enum": [1]})
+                );
+            }
+        }
+        for operation in [
+            Operation::Video,
+            Operation::Speech,
+            Operation::Transcription,
+        ] {
+            assert!(
+                binding(
+                    "openai-codex",
+                    model_id,
+                    Some(ModelProtocol::OpenaiResponses),
+                    operation
+                )
+                .is_err(),
+                "openai-codex serves no {operation:?}"
+            );
+        }
+    }
+
+    let (scripted_adapter, requests) = scripted(|_| ok_json(json!({})));
+    let dir = work_dir("codex-non-image");
+    for model_id in ["gpt-5.5", "gpt-5.6-luna", "vendor-media", "gpt-image-1"] {
+        for protocol in [
+            Some(ModelProtocol::OpenaiResponses),
+            Some(ModelProtocol::OpenaiCompatible),
+            None,
+        ] {
+            let names = operation_names(
+                &adapter,
+                &ModelId {
+                    provider_id: "openai-codex".into(),
+                    model_id: model_id.into(),
+                },
+                protocol,
+            );
+            assert_eq!(
+                names,
+                vec!["realtime.voice"],
+                "openai-codex/{model_id} ({protocol:?}) serves no image operation"
+            );
+        }
+        let error = scripted_adapter
+            .submit(
+                job(
+                    "openai-codex",
+                    model_id,
+                    "image",
+                    "generate",
+                    json!({"prompt": "a cat"}),
+                    Vec::new(),
+                    &dir,
+                ),
+                codex_connection(
+                    "https://codex.example.test/backend-api/codex",
+                    model_id,
+                    Default::default(),
+                    None,
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, AdapterErrorCode::Unavailable);
+    }
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn openai_codex_gpt_image_2_generates_and_edits_with_account_headers() {
+    let dir = work_dir("codex-gpt-image-2");
+    let (adapter, requests) =
+        scripted(|_| ok_json(json!({"created": 1, "data": [{"b64_json": base64(PNG_HEADER)}]})));
+    let mut headers = std::collections::HashMap::new();
+    headers.insert("ChatGPT-Account-ID".to_owned(), "acct-codex-1".to_owned());
+    headers.insert("originator".to_owned(), "codex-tui".to_owned());
+    headers.insert("OAI-Product-Sku".to_owned(), "codex".to_owned());
+    headers.insert("X-Custom-Trace".to_owned(), "trace-9".to_owned());
+    let base = "https://codex.example.test/backend-api/codex";
+
+    let output = run_with_connection(
+        &adapter,
+        job(
+            "openai-codex",
+            "gpt-image-2",
+            "image",
+            "generate",
+            json!({"prompt": "a paper crane", "outputFormat": "png"}),
+            Vec::new(),
+            &dir,
+        ),
+        codex_connection(base, "gpt-image-2", headers.clone(), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output.files.len(), 1);
+    assert_eq!(output.files[0].media_type, "image/png");
+
+    let reference = input(&dir, "ref.png", "image/png", PNG_HEADER);
+    let edited = run_with_connection(
+        &adapter,
+        job(
+            "openai-codex",
+            "gpt-image-2",
+            "image",
+            "edit",
+            json!({"prompt": "fold it blue"}),
+            vec![reference],
+            &dir,
+        ),
+        codex_connection(base, "gpt-image-2", headers, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edited.files.len(), 1);
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[0].url,
+        "https://codex.example.test/backend-api/codex/images/generations"
+    );
+    assert_eq!(
+        requests[1].url,
+        "https://codex.example.test/backend-api/codex/images/edits"
+    );
+    for request in requests.iter() {
+        assert_eq!(
+            request.header("authorization"),
+            Some("Bearer test-credential")
+        );
+        assert_eq!(request.header("chatgpt-account-id"), Some("acct-codex-1"));
+        assert_eq!(request.header("originator"), Some("codex-tui"));
+        assert_eq!(request.header("oai-product-sku"), Some("codex"));
+        assert_eq!(request.header("x-custom-trace"), Some("trace-9"));
+        for header_name in ["authorization", "chatgpt-account-id", "originator"] {
+            let count = request
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(header_name))
+                .count();
+            assert_eq!(
+                count, 1,
+                "expected one {header_name} header: {:?}",
+                request.headers
+            );
+        }
+    }
+    let generate_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(generate_body["model"], "gpt-image-2");
+    assert_eq!(generate_body["prompt"], "a paper crane");
+    let edit_body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(edit_body["model"], "gpt-image-2");
+    assert_eq!(edit_body["prompt"], "fold it blue");
+    assert!(
+        edit_body["images"][0]["image_url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("data:image/png;base64,")),
+        "edit sends inline data URL: {edit_body}"
+    );
+}
+
+#[tokio::test]
+async fn openai_codex_gpt_image_2_5_streams_responses_tool_for_generate_and_edit() {
+    let dir = work_dir("codex-gpt-image-2-5");
+    let sse_payload = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "image_generation_call",
+                "status": "completed",
+                "result": base64(PNG_HEADER),
+            }
+        }),
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_img_1",
+                "status": "completed",
+                "output": [],
+            }
+        }),
+    );
+    let (adapter, requests) = scripted(move |_| ok_sse(sse_payload.clone().into_bytes()));
+    let mut headers = std::collections::HashMap::new();
+    headers.insert("ChatGPT-Account-ID".to_owned(), "acct-codex-2".to_owned());
+    headers.insert("originator".to_owned(), "codex-tui".to_owned());
+    headers.insert("X-Custom-Trace".to_owned(), "trace-25".to_owned());
+    let base = "https://codex.example.test/backend-api/codex";
+
+    let generated = run_with_connection(
+        &adapter,
+        job(
+            "openai-codex",
+            "gpt-image-2.5-flare",
+            "image",
+            "generate",
+            json!({"prompt": "a glowing lantern", "size": "1024x1024"}),
+            Vec::new(),
+            &dir,
+        ),
+        codex_connection(base, "gpt-image-2.5-flare", headers.clone(), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(generated.files.len(), 1);
+    assert_eq!(generated.files[0].media_type, "image/png");
+
+    let reference = input(&dir, "ref.png", "image/png", PNG_HEADER);
+    let edited = run_with_connection(
+        &adapter,
+        job(
+            "openai-codex",
+            "gpt-image-2.5-sunburst-2026-09-08",
+            "image",
+            "edit",
+            json!({"prompt": "add warm dusk light"}),
+            vec![reference],
+            &dir,
+        ),
+        codex_connection(base, "gpt-image-2.5-sunburst-2026-09-08", headers, None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(edited.files.len(), 1);
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert_eq!(
+            request.url,
+            "https://codex.example.test/backend-api/codex/responses"
+        );
+        assert_eq!(request.header("accept"), Some("text/event-stream"));
+        assert_eq!(
+            request.header("authorization"),
+            Some("Bearer test-credential")
+        );
+        assert_eq!(request.header("chatgpt-account-id"), Some("acct-codex-2"));
+        assert_eq!(request.header("originator"), Some("codex-tui"));
+        assert_eq!(request.header("x-custom-trace"), Some("trace-25"));
+    }
+    let generate_body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(generate_body["stream"], true);
+    assert_eq!(generate_body["store"], false);
+    assert_eq!(generate_body["tools"][0]["type"], "image_generation");
+    assert_eq!(generate_body["tools"][0]["model"], "gpt-image-2.5-flare");
+    assert_eq!(generate_body["tools"][0]["action"], "generate");
+    assert_eq!(generate_body["tools"][0]["size"], "1024x1024");
+
+    let edit_body: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(
+        edit_body["tools"][0]["model"],
+        "gpt-image-2.5-sunburst-2026-09-08"
+    );
+    assert_eq!(edit_body["tools"][0]["action"], "edit");
+    assert!(
+        edit_body["input"][0]["content"][1]["image_url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("data:image/png;base64,")),
+        "responses edit carries input image data URL: {edit_body}"
+    );
+}
+
+#[derive(Default)]
+struct RecordingRecovery {
+    rejections: Mutex<Vec<(dim_agent_capabilities::host::HostErrorKind, Option<u16>)>>,
+    recover_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl dim_agent_capabilities::host::RecoverModelConnection for RecordingRecovery {
+    fn rejection(
+        &self,
+        error: &dim_agent_capabilities::host::HostError,
+        phase: dim_agent_capabilities::host::CredentialRecoveryPhase,
+    ) -> dim_agent_capabilities::host::CredentialRejection {
+        use dim_agent_capabilities::host::{
+            CredentialRecoveryPhase, CredentialRejection, HostError, HostErrorKind,
+        };
+        if let HostError::Failed { kind, model, .. } = error {
+            self.rejections.lock().unwrap().push((
+                kind.clone(),
+                model.as_deref().and_then(|facts| facts.status),
+            ));
+            if matches!(
+                kind,
+                HostErrorKind::Http {
+                    status: Some(401),
+                    ..
+                }
+            ) {
+                return match phase {
+                    CredentialRecoveryPhase::Initial => CredentialRejection::Recoverable,
+                    CredentialRecoveryPhase::Recovered => CredentialRejection::Terminal,
+                };
+            }
+        }
+        CredentialRejection::Unrelated
+    }
+
+    fn recover(
+        &self,
+        _cancel: CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<
+        '_,
+        dim_agent_capabilities::host::RecoveredModelConnection,
+    > {
+        self.recover_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            Err(dim_agent_capabilities::host::HostError::failed(
+                "recovered in test",
+            ))
+        })
+    }
+
+    fn finish_rejected(
+        &self,
+        _cancel: CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn openai_codex_401_triggers_managed_recovery_without_resubmitting() {
+    use dim_agent_capabilities::host::HostErrorKind;
+    let dir = work_dir("codex-401-recovery");
+    for model_id in ["gpt-image-2", "gpt-image-2.5-flare"] {
+        let (adapter, requests) = scripted(|_| unauthorized());
+        let recovery = Arc::new(RecordingRecovery::default());
+        let error = run_with_connection(
+            &adapter,
+            job(
+                "openai-codex",
+                model_id,
+                "image",
+                "generate",
+                json!({"prompt": "a cat"}),
+                Vec::new(),
+                &dir,
+            ),
+            codex_connection(
+                "https://codex.example.test/backend-api/codex",
+                model_id,
+                Default::default(),
+                Some(recovery.clone()),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, AdapterErrorCode::ProviderError);
+        assert!(
+            !error.message.contains(CREDENTIAL)
+                && !error.message.contains("BODY-MARKER-7731")
+                && !error.message.contains("http"),
+            "{model_id} redacts secret and URL: {}",
+            error.message
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "{model_id} must not resubmit on 401"
+        );
+        let rejections = recovery.rejections.lock().unwrap();
+        assert_eq!(
+            rejections.as_slice(),
+            &[(
+                HostErrorKind::Http {
+                    status: Some(401),
+                    code: None,
+                },
+                Some(401),
+            )],
+            "{model_id} classifies TokenExpired as HTTP 401 for managed recovery"
+        );
+        assert_eq!(
+            recovery
+                .recover_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{model_id} invokes managed lease recovery on 401"
+        );
+    }
+}
+
+struct TimeoutFetch {
+    requests: Arc<Mutex<Vec<Recorded>>>,
+}
+
+#[async_trait]
+impl Fetch for TimeoutFetch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.requests.lock().unwrap().push(Recorded {
+            method: request.method.clone(),
+            url: request.url.to_string(),
+            headers: request
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        name.as_str().to_owned(),
+                        value.to_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect(),
+            body: request.body.to_vec(),
+        });
+        Err(FetchError::Timeout)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn openai_codex_never_resubmits_on_5xx_or_timeout() {
+    let dir = work_dir("codex-no-retry");
+    for model_id in ["gpt-image-2", "gpt-image-2.5-flare"] {
+        let (adapter, requests) = scripted(|_| server_error());
+        let recovery = Arc::new(RecordingRecovery::default());
+        let error = run_with_connection(
+            &adapter,
+            job(
+                "openai-codex",
+                model_id,
+                "image",
+                "generate",
+                json!({"prompt": "a cat"}),
+                Vec::new(),
+                &dir,
+            ),
+            codex_connection(
+                "https://codex.example.test/backend-api/codex",
+                model_id,
+                Default::default(),
+                Some(recovery.clone()),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, AdapterErrorCode::ProviderError);
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "{model_id} must not retry on 5xx"
+        );
+        assert_eq!(
+            recovery
+                .recover_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{model_id} does not trigger recovery on 5xx"
+        );
+
+        let timeout_requests = Arc::new(Mutex::new(Vec::new()));
+        let timeout_adapter = Arc::new(MediaAdapter::scripted(Arc::new(TimeoutFetch {
+            requests: timeout_requests.clone(),
+        })));
+        let timeout_recovery = Arc::new(RecordingRecovery::default());
+        let timeout_error = run_with_connection(
+            &timeout_adapter,
+            job(
+                "openai-codex",
+                model_id,
+                "image",
+                "generate",
+                json!({"prompt": "a cat"}),
+                Vec::new(),
+                &dir,
+            ),
+            codex_connection(
+                "https://codex.example.test/backend-api/codex",
+                model_id,
+                Default::default(),
+                Some(timeout_recovery.clone()),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timeout_error.code, AdapterErrorCode::ProviderError);
+        assert_eq!(
+            timeout_requests.lock().unwrap().len(),
+            1,
+            "{model_id} must not retry on timeout"
+        );
+        assert_eq!(
+            timeout_recovery
+                .recover_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{model_id} does not trigger recovery on timeout"
+        );
+    }
+
+    let stalled_requests = Arc::new(Mutex::new(Vec::new()));
+    let stalled_adapter = Arc::new(MediaAdapter::scripted(Arc::new(Scripted {
+        requests: stalled_requests.clone(),
+        respond: |_: &Recorded| None,
+    })));
+    let stalled_error = run_with_connection(
+        &stalled_adapter,
+        job(
+            "openai-codex",
+            "gpt-image-2",
+            "image",
+            "generate",
+            json!({"prompt": "a cat"}),
+            Vec::new(),
+            &dir,
+        ),
+        codex_connection(
+            "https://codex.example.test/backend-api/codex",
+            "gpt-image-2",
+            Default::default(),
+            None,
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stalled_error.code, AdapterErrorCode::ProviderError);
+    assert_eq!(
+        stalled_requests.lock().unwrap().len(),
+        1,
+        "gpt-image-2 must not retry when the direct exchange timeout fires"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

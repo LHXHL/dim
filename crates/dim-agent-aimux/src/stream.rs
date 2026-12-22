@@ -857,18 +857,23 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
                 AiMuxError::NoSuchModel { .. } | AiMuxError::NoSuchProvider { .. } => {
                     (ModelFailureKind::NotFound, HostErrorKind::Other)
                 }
-                AiMuxError::TokenExpired(_) => {
-                    (ModelFailureKind::AuthRejected, HostErrorKind::Other)
-                }
+                AiMuxError::TokenExpired(_) => (
+                    ModelFailureKind::AuthRejected,
+                    HostErrorKind::Http {
+                        status: Some(401),
+                        code: None,
+                    },
+                ),
                 AiMuxError::Timeout(_) => (ModelFailureKind::Unknown, HostErrorKind::Transport),
                 AiMuxError::Other { .. } => (ModelFailureKind::Unknown, HostErrorKind::Transport),
                 _ => (ModelFailureKind::Unknown, HostErrorKind::Other),
             };
+            let http_401 = matches!(failure, AiMuxError::TokenExpired(_));
             let facts = ModelFailureFacts {
-                http_rejection: false,
+                http_rejection: http_401,
                 kind,
                 reason: reason_of(failure),
-                status: None,
+                status: failure.status_code(),
                 provider_code: None,
                 request_id: None,
                 cause: Vec::new(),
@@ -913,7 +918,9 @@ fn reason_of(failure: &AiMuxError) -> Option<String> {
         AiMuxError::TypeValidation { message, cause, .. } => {
             error_message_detail(message).or_else(|| cause.as_ref().and_then(source_diagnosis))
         }
-        AiMuxError::Timeout(message) => one_line(message, FAILURE_REASON_CHARS),
+        AiMuxError::TokenExpired(message) | AiMuxError::Timeout(message) => {
+            one_line(message, FAILURE_REASON_CHARS)
+        }
         AiMuxError::Other {
             cause: Some(ErrorCause::AiMux(error)),
             ..
