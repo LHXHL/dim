@@ -3093,6 +3093,7 @@ impl Connection {
             };
             (session, worktree, None, owned_envs)
         };
+        let _session_use = rpc.index.acquire(session.id()).await?;
         if !owned_envs.is_empty()
             && let Some(e2b) = rpc.ctx.get::<crate::e2b_environment::E2bEnvironments>()
         {
