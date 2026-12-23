@@ -1,4 +1,4 @@
-use crate::host::{HostError, SessionFiles};
+use crate::host::{HostError, HostErrorKind, SessionFiles};
 use crate::images::{ImageDestination, RequestImageBudget};
 use crate::images::{
     REQUEST_IMAGE_FORMATS, image_reference, image_reference_or_placeholder, takes_image_format,
@@ -181,10 +181,17 @@ impl ImageRoute<'_> {
             .as_ref()
             .is_none_or(|snapshot| snapshot.capabilities.vision);
         let resolved = if source.source_type == ImageSourceType::File && sendable(source) {
-            Some(
-                crate::session_files::resolve(self.request, self.files, source, self.cancel)
-                    .await?,
-            )
+            match crate::session_files::resolve(self.request, self.files, source, self.cancel).await
+            {
+                Ok(resolved) => Some(resolved),
+                Err(HostError::Failed {
+                    kind: HostErrorKind::FileMissing,
+                    ..
+                }) if !required => {
+                    return Ok(Routed::Text(crate::images::MISSING_STORED_FILE.into()));
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -243,23 +250,62 @@ fn sendable(source: &ImageSource) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::{SessionFileError, SessionFilesService, StoredSessionFile};
+    use crate::host::{
+        SessionFileError, SessionFileErrorCode, SessionFilesService, StoredSessionFile,
+    };
+    use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::pin::Pin;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Files {
         opened: AtomicUsize,
+        failures: Mutex<HashMap<String, SessionFileErrorCode>>,
+        empty: Mutex<HashSet<String>>,
+    }
+
+    impl Files {
+        fn new() -> Self {
+            Self {
+                opened: AtomicUsize::new(0),
+                failures: Mutex::new(HashMap::new()),
+                empty: Mutex::new(HashSet::new()),
+            }
+        }
+        fn failing(self, id: &str, code: SessionFileErrorCode) -> Self {
+            self.failures.lock().unwrap().insert(id.into(), code);
+            self
+        }
+        fn empty_file(self, id: &str) -> Self {
+            self.empty.lock().unwrap().insert(id.into());
+            self
+        }
     }
 
     impl SessionFilesService for Files {
         fn read(
             &self,
             _: String,
-            _: String,
+            file_id: String,
             offset: u64,
             _: CancellationToken,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SessionFileError>> + Send + '_>> {
+            if let Some(&code) = self.failures.lock().unwrap().get(&file_id) {
+                return Box::pin(async move {
+                    Err(SessionFileError {
+                        code,
+                        message: match code {
+                            SessionFileErrorCode::NotFound => "Session file not found".into(),
+                            SessionFileErrorCode::Missing => "Session file is missing".into(),
+                            _ => "the stored file is unavailable".into(),
+                        },
+                    })
+                });
+            }
+            if self.empty.lock().unwrap().contains(&file_id) && offset == 0 {
+                return Box::pin(async move { Ok(Vec::new()) });
+            }
             if offset == 0 {
                 self.opened.fetch_add(1, Ordering::SeqCst);
             }
@@ -318,11 +364,31 @@ mod tests {
         }
     }
 
+    fn session_request(messages: Vec<Message>, turn_input: Option<TurnInput>) -> Arc<ModelRequest> {
+        let mut request = ModelRequest::new("provider", "model", messages);
+        request.capability_snapshot = Some(ModelCapabilitySnapshot {
+            target: ModelId {
+                provider_id: request.provider_id.clone(),
+                model_id: request.model_id.clone(),
+            },
+            capabilities: ModelCapabilities {
+                vision: true,
+                ..ModelCapabilities::with_limits(32_000, 4096)
+            },
+            reasoning: None,
+            service_tier: None,
+        });
+        request.metadata = Some(RequestMetadata {
+            session_id: Some("owner".into()),
+            turn_input,
+            ..Default::default()
+        });
+        Arc::new(request)
+    }
+
     #[tokio::test]
     async fn the_encoded_image_budget_stops_adaptation_before_the_remaining_images() {
-        let opened = Arc::new(Files {
-            opened: AtomicUsize::new(0),
-        });
+        let opened = Arc::new(Files::new());
         let files = SessionFiles(opened.clone());
         let mut request = ModelRequest::new(
             "provider",
@@ -377,6 +443,252 @@ mod tests {
             opened.opened.load(Ordering::SeqCst),
             1,
             "adaptation stops before the remaining image is read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_historical_image_becomes_placeholder_text() {
+        let files = Arc::new(Files::new().failing("lost", SessionFileErrorCode::Missing));
+        let request = session_request(
+            vec![
+                Message {
+                    role: Role::User,
+                    content: MessageContent::Parts(vec![
+                        MessagePart::Image {
+                            source: file_image("kept"),
+                        },
+                        MessagePart::Image {
+                            source: file_image("lost"),
+                        },
+                    ]),
+                    response_output: None,
+                },
+                Message {
+                    role: Role::User,
+                    content: MessageContent::Parts(vec![MessagePart::Text {
+                        provider_metadata: None,
+                        text: "operator text".into(),
+                        start_time: None,
+                        end_time: None,
+                    }]),
+                    response_output: None,
+                },
+            ],
+            Some(TurnInput::Operator(1)),
+        );
+        let adapted = adapt(
+            &request,
+            Some(&SessionFiles(files)),
+            ImageDestination::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("a lost historical image is omitted, not fatal");
+        let MessageContent::Parts(parts) = &adapted.messages[0].content else {
+            panic!("the adapted message keeps parts")
+        };
+        assert!(matches!(&parts[0], MessagePart::Image { .. }));
+        match &parts[1] {
+            MessagePart::Text { text, .. } => assert_eq!(text, crate::images::MISSING_STORED_FILE),
+            part => panic!("the lost image became {part:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_tool_result_image_becomes_placeholder_text() {
+        let files = Arc::new(Files::new().failing("lost", SessionFileErrorCode::Missing));
+        let request = session_request(
+            vec![
+                Message {
+                    role: Role::User,
+                    content: MessageContent::Parts(vec![MessagePart::ToolResult {
+                        tool_use_id: "tool-1".into(),
+                        content: ToolContent::Blocks(vec![
+                            ToolContentBlock::Image {
+                                source: file_image("kept"),
+                            },
+                            ToolContentBlock::Image {
+                                source: file_image("lost"),
+                            },
+                        ]),
+                        structured_content: None,
+                        is_error: None,
+                    }]),
+                    response_output: None,
+                },
+                Message {
+                    role: Role::User,
+                    content: MessageContent::Parts(vec![MessagePart::Text {
+                        provider_metadata: None,
+                        text: "operator text".into(),
+                        start_time: None,
+                        end_time: None,
+                    }]),
+                    response_output: None,
+                },
+            ],
+            Some(TurnInput::Operator(1)),
+        );
+        let adapted = adapt(
+            &request,
+            Some(&SessionFiles(files)),
+            ImageDestination::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("a lost tool image is omitted, not fatal");
+        let MessageContent::Parts(parts) = &adapted.messages[0].content else {
+            panic!("the adapted message keeps parts")
+        };
+        let MessagePart::ToolResult {
+            content: ToolContent::Blocks(blocks),
+            ..
+        } = &parts[0]
+        else {
+            panic!("the tool result keeps blocks")
+        };
+        assert!(matches!(&blocks[0], ToolContentBlock::Image { .. }));
+        match &blocks[1] {
+            ToolContentBlock::Text { text } => assert_eq!(text, crate::images::MISSING_STORED_FILE),
+            block => panic!("the lost tool image became {block:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lost_current_input_image_fails_naming_the_attachment() {
+        let files = Arc::new(Files::new().failing("lost", SessionFileErrorCode::Missing));
+        let request = session_request(
+            vec![Message {
+                role: Role::User,
+                content: MessageContent::Parts(vec![MessagePart::Image {
+                    source: file_image("lost"),
+                }]),
+                response_output: None,
+            }],
+            Some(TurnInput::Operator(0)),
+        );
+        let error = adapt(
+            &request,
+            Some(&SessionFiles(files)),
+            ImageDestination::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("a lost image in the current input fails the request");
+        assert!(
+            error.to_string().contains("lost"),
+            "the failure names the attachment: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unowned_historical_image_keeps_failing_instead_of_being_omitted() {
+        let files = Arc::new(Files::new().failing("foreign", SessionFileErrorCode::NotFound));
+        let request = session_request(
+            vec![
+                Message {
+                    role: Role::User,
+                    content: MessageContent::Parts(vec![MessagePart::Image {
+                        source: file_image("foreign"),
+                    }]),
+                    response_output: None,
+                },
+                Message {
+                    role: Role::User,
+                    content: MessageContent::Parts(vec![MessagePart::Text {
+                        provider_metadata: None,
+                        text: "operator text".into(),
+                        start_time: None,
+                        end_time: None,
+                    }]),
+                    response_output: None,
+                },
+            ],
+            Some(TurnInput::Operator(1)),
+        );
+        let error = adapt(
+            &request,
+            Some(&SessionFiles(files)),
+            ImageDestination::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("a file the Session does not own fails the request");
+        assert_eq!(
+            error.to_string(),
+            "Session file not found",
+            "the file message is the stored one, without the id: {error}"
+        );
+        assert!(!error.to_string().contains("[Image omitted"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_io_error_keeps_failing_instead_of_omitting_the_image() {
+        let files = Arc::new(Files::new().failing("broken", SessionFileErrorCode::Storage));
+        let request = session_request(
+            vec![
+                Message {
+                    role: Role::User,
+                    content: MessageContent::Parts(vec![MessagePart::Image {
+                        source: file_image("broken"),
+                    }]),
+                    response_output: None,
+                },
+                Message {
+                    role: Role::User,
+                    content: MessageContent::Parts(vec![MessagePart::Text {
+                        provider_metadata: None,
+                        text: "operator text".into(),
+                        start_time: None,
+                        end_time: None,
+                    }]),
+                    response_output: None,
+                },
+            ],
+            Some(TurnInput::Operator(1)),
+        );
+        let error = adapt(
+            &request,
+            Some(&SessionFiles(files)),
+            ImageDestination::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("an I/O error still fails the request");
+        assert!(error.to_string().contains("unavailable"), "{error}");
+        assert!(!error.to_string().contains("[Image omitted"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn an_empty_stored_image_becomes_the_existing_placeholder() {
+        let files = Arc::new(Files::new().empty_file("empty"));
+        let request = session_request(
+            vec![Message {
+                role: Role::User,
+                content: MessageContent::Parts(vec![MessagePart::Image {
+                    source: file_image("empty"),
+                }]),
+                response_output: None,
+            }],
+            None,
+        );
+        let adapted = adapt(
+            &request,
+            Some(&SessionFiles(files)),
+            ImageDestination::default(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("an empty image is omitted, not fatal");
+        let MessageContent::Parts(parts) = &adapted.messages[0].content else {
+            panic!("the adapted message keeps parts")
+        };
+        let MessagePart::Text { text, .. } = &parts[0] else {
+            panic!("the empty image became {parts:?}")
+        };
+        assert_eq!(
+            text,
+            "[Image omitted: the image cannot be sent to this model.]"
         );
     }
 }
