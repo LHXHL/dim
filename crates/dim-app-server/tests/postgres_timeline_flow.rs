@@ -74,6 +74,24 @@ fn query(filter: Option<QueryFilter>) -> QuerySpec {
         }],
     }
 }
+fn query_ascending(filter: Option<QueryFilter>) -> QuerySpec {
+    QuerySpec {
+        filter,
+        select: QuerySelect::Events,
+        group_by: vec![],
+        pick: None,
+        order_by: vec![QueryOrder {
+            key: QueryOrderKey::Position,
+            direction: TimelineQueryDirection::Ascending,
+        }],
+    }
+}
+fn page(limit: u64) -> QueryPage {
+    QueryPage {
+        limit: NonZeroU64::new(limit).unwrap(),
+        after: None,
+    }
+}
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
 async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
@@ -92,7 +110,21 @@ async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
         branch_id: "main".into(),
     };
     let rows = [
-        event(1, 2, Uuid::now_v7().to_string(), "alpha"),
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: Uuid::now_v7().to_string(),
+                sequence: 1,
+                create_at: 1,
+                tags: Some(vec!["日\0志".into()]),
+                parent_call_id: Some("parent".into()),
+                kind: EventKind::ModelStart(ModelStartData {
+                    request_id: "request".into(),
+                    turn_id: "t".into(),
+                }),
+            }),
+            batch_end: 2,
+            trace: None,
+        },
         event(2, 2, "event-2".into(), "beta"),
         event(3, 3, "historical-Δ".into(), "needle"),
         event(4, 4, Uuid::new_v4().to_string(), "alpha"),
@@ -235,6 +267,16 @@ async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
     );
     assert_eq!(
         json!(pg.latest_snapshot(&key, 2, "test").await.unwrap().unwrap()),
+        json!(snapshot)
+    );
+    assert_eq!(
+        json!(
+            local
+                .latest_snapshot(&key, 2, "test")
+                .await
+                .unwrap()
+                .unwrap()
+        ),
         json!(snapshot)
     );
     publish(pg.as_ref(), &key, &rows[..2]).await.unwrap();
@@ -2039,8 +2081,8 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
                     tail: vec![],
                 }],
             },
-            &query(None),
-            None,
+            &query_ascending(None),
+            Some(&page(1)),
         )
         .await
         .unwrap();
@@ -2595,8 +2637,8 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
                     tail: vec![],
                 }],
             },
-            &query(None),
-            None,
+            &query_ascending(None),
+            Some(&page(2)),
         )
         .await
         .unwrap();
@@ -2742,8 +2784,8 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
                     tail: vec![],
                 }],
             },
-            &query(None),
-            None,
+            &query_ascending(None),
+            Some(&page(4)),
         )
         .await
         .unwrap();
@@ -2853,8 +2895,8 @@ async fn set_branch_title_matches_sqlite_and_preserves_branch_create_event() {
                         tail: vec![],
                     }],
                 },
-                &query(None),
-                None,
+                &query_ascending(None),
+                Some(&page(1)),
             )
             .await
             .unwrap();
