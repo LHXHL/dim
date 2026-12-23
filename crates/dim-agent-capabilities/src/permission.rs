@@ -9,7 +9,10 @@ use crate::{
     tool_binding::ToolBinding,
     workspace_tools::{
         REQUEST_RESOURCE_ACCESS_TOOL,
-        files::{Access, PathFailure, canonical_prefix, resolve_path_failure, scope_failure_text},
+        files::{
+            Access, PathFailure, PathSpelling, canonical_prefix, local_path_spelling,
+            resolve_path_failure, scope_failure_text, windows_path,
+        },
         is_human_required_tool, resource_request,
     },
 };
@@ -212,7 +215,6 @@ pub struct Permission {
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
     grants: Option<Key<SessionGrantsHost>>,
-    storage: Option<Key<crate::file_storage::FileStorage>>,
     platform: Key<HostPlatform>,
     binding: Key<ToolBinding>,
     environments: Key<crate::environment::SessionEnvironments>,
@@ -560,9 +562,10 @@ impl Permission {
                 "Approval call has no grantable path",
             ));
         };
+        let spelling = local_path_spelling(&self.ctx);
         let task = tokio::task::spawn_blocking(move || {
             let workspace = canonical_prefix(local_cwd.clone()).unwrap_or(local_cwd);
-            let resolved = resolve_grant_path(&workspace, &raw_path)?;
+            let resolved = resolve_grant_path(&workspace, spelling, &raw_path)?;
             Ok::<_, String>((workspace, resolved))
         });
         let resolved = tokio::select! {
@@ -1210,9 +1213,10 @@ impl Permission {
             })
             .unwrap_or_else(|| self.cwd.clone());
         let raw_path = request.path.clone();
+        let spelling = local_path_spelling(&self.ctx);
         let resolved_task = tokio::task::spawn_blocking(move || {
             let workspace_root = canonical_prefix(cwd.clone()).unwrap_or(cwd);
-            let resolved = resolve_grant_path(&workspace_root, &raw_path)?;
+            let resolved = resolve_grant_path(&workspace_root, spelling, &raw_path)?;
             Ok::<_, String>((workspace_root, resolved))
         });
         let (workspace_root, resolved) = tokio::select! {
@@ -1347,37 +1351,27 @@ impl Permission {
                 .unwrap_or_else(|| self.cwd.clone()),
             path.to_owned(),
         );
-        let bounded = self
-            .ctx
-            .get_at(&self.platform)
-            .is_some_and(|platform| platform.has_strict_boundary())
-            || self
-                .storage
-                .as_ref()
-                .and_then(|storage| self.ctx.get_at(storage))
-                .is_some_and(|storage| {
-                    !matches!(
-                        crate::file_storage::verify_pinned_boundary(&storage),
-                        Ok(None)
-                    )
-                });
-        let search = matches!(call.name.as_str(), "grep" | "glob") && !bounded;
+        let spelling = local_path_spelling(&self.ctx);
+        let search =
+            matches!(call.name.as_str(), "grep" | "glob") && spelling == PathSpelling::Normalized;
         let target = tokio::task::spawn_blocking(move || {
             let workspace = std::fs::canonicalize(&cwd).map_err(|error| {
                 format!("Failed to resolve workspace {}: {error}", cwd.display())
             })?;
             let target: Result<PathBuf, String> = match &home {
-                Some(home) => match resolve_path_failure(&cwd, home, None, Access::Write, &path) {
-                    Ok(target) => Ok(target),
-                    Err(PathFailure::Failed { path, error })
-                    | Err(PathFailure::Cannot { path, error })
-                        if search =>
-                    {
-                        Err(scope_failure_text(&error, &path, &cwd))
+                Some(home) => {
+                    match resolve_path_failure(&cwd, home, None, spelling, Access::Write, &path) {
+                        Ok(target) => Ok(target),
+                        Err(PathFailure::Failed { path, error })
+                        | Err(PathFailure::Cannot { path, error })
+                            if search =>
+                        {
+                            Err(scope_failure_text(&error, &path, &cwd))
+                        }
+                        Err(failure) => Err(failure.to_string()),
                     }
-                    Err(failure) => Err(failure.to_string()),
-                },
-                None => canonical_prefix(PathBuf::from(&path)),
+                }
+                None => windows_path(&path, spelling).and_then(canonical_prefix),
             };
             target.map(|target| (workspace, target))
         });
@@ -1586,7 +1580,6 @@ pub struct PermissionPlugin {
     rules: Key<PermissionRules>,
     facts: Key<FileAccessFacts>,
     grants: Option<Key<SessionGrantsHost>>,
-    storage: Option<Key<crate::file_storage::FileStorage>>,
     identity: Key<SessionScope>,
     branch_lifecycle: Key<BranchLifecycle>,
     session_lifecycle: Key<SessionLifecycle>,
@@ -1608,7 +1601,6 @@ impl PermissionPlugin {
                 .registered::<SessionGrantsHost>()
                 .then(|| names.key::<SessionGrantsHost>())
                 .transpose()?,
-            storage: names.key::<crate::file_storage::FileStorage>().ok(),
             identity: names.key()?,
             branch_lifecycle: names.key()?,
             session_lifecycle: names.key()?,
@@ -1664,7 +1656,6 @@ impl DynPlugin for PermissionPlugin {
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
                 grants: self.grants.clone(),
-                storage: self.storage.clone(),
                 platform: self.platform.clone(),
                 binding: self.binding.clone(),
                 environments: self.environments.clone(),

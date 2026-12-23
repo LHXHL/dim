@@ -5161,6 +5161,8 @@ async fn exec_describes_background_execution_and_command_titles() {
     );
 }
 
+#[cfg(target_os = "windows")]
+use dim_agent_capabilities::approval::{Approval, DecideRequest};
 use dim_agent_capabilities::{
     defaults,
     file_storage::FileStoragePlugin,
@@ -5179,6 +5181,8 @@ use dim_agent_runtime::{
     AgentBuilder, AgentConfig, Session, SessionConfig, SessionLines,
     testing::{MinimalHost, chain_events},
 };
+#[cfg(target_os = "windows")]
+use dim_agent_types::{ApprovalDecision, ApprovalRequestData};
 use dim_agent_types::{EventKind, InputMode, PermissionPolicy, PermissionPreset};
 
 struct EmptyGrants;
@@ -5484,8 +5488,10 @@ async fn bounded_sessions_keep_the_previous_permission_failure_text() {
         write_roots: vec![workspace.clone()],
         read_only_roots: Vec::new(),
     };
+    let vanish = root.join("vanish");
+    let mut with_vanish = boundary.clone();
+    with_vanish.read_only_roots.push(vanish.clone());
     let strict = testing::with_strict_boundary(testing::platform_with(facts(&workspace)));
-    let plain = testing::platform_with(facts(&workspace));
     for (name, platform, tools, storage) in [
         (
             "the App Server assembly",
@@ -5493,7 +5499,24 @@ async fn bounded_sessions_keep_the_previous_permission_failure_text() {
             Some(boundary.clone()),
             Some(boundary.clone()),
         ),
-        ("a storage-only boundary", plain, None, Some(boundary)),
+        (
+            "a storage-only boundary",
+            testing::platform_with(facts(&workspace)),
+            None,
+            Some(boundary.clone()),
+        ),
+        (
+            "a tools-only boundary",
+            testing::platform_with(facts(&workspace)),
+            Some(boundary.clone()),
+            None,
+        ),
+        (
+            "a storage-only boundary whose pinned root is gone",
+            testing::platform_with(facts(&workspace)),
+            None,
+            Some(with_vanish),
+        ),
     ] {
         bounded_keeps_previous_text(&root, &workspace, platform, tools, storage, name).await;
     }
@@ -5518,7 +5541,9 @@ async fn bounded_keeps_previous_text(
     storage: Option<FileToolBoundary>,
     name: &str,
 ) {
+    std::fs::create_dir_all(root.join("vanish")).unwrap();
     let agent = agent(root, workspace, platform, tools.clone(), storage).await;
+    let _ = std::fs::remove_dir_all(root.join("vanish"));
     let cases = cases(workspace);
     let session = open_session(&agent, workspace, PermissionPreset::WorkspaceWrite)
         .await
@@ -5583,4 +5608,222 @@ async fn bounded_keeps_previous_text(
         }
         full.close().await.unwrap();
     }
+}
+
+#[cfg(target_os = "windows")]
+async fn next_approval(session: &Session, after: usize) -> ApprovalRequestData {
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let events = chain_events(session, "main", ..).await.unwrap();
+            let mut approvals = events.iter().filter_map(|event| match &event.kind {
+                EventKind::ApprovalRequest(data) => Some(data.clone()),
+                _ => None,
+            });
+            if let Some(request) = approvals.nth(after) {
+                return request;
+            }
+            if published.changed().await.is_err() {
+                panic!("the branch closed before approval {after}");
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("approval {after} was never requested"))
+}
+
+#[cfg(target_os = "windows")]
+async fn approvals(session: &Session) -> usize {
+    chain_events(session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ApprovalRequest(_)))
+        .count()
+}
+
+#[cfg(target_os = "windows")]
+async fn submit_and_approve(
+    session: &Session,
+    approval: &Approval,
+    requested: &mut usize,
+    tool: &str,
+    input: serde_json::Value,
+) -> (ApprovalRequestData, ToolResult) {
+    let before = results(session).await.len();
+    session
+        .submit(format!("tool:{tool} {input}"), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let request = next_approval(session, *requested).await;
+    *requested += 1;
+    approval
+        .decide(DecideRequest::new(
+            request.approval_id.clone(),
+            ApprovalDecision::Allow,
+        ))
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let after = results(session).await;
+    assert_eq!(
+        after.len(),
+        before + 1,
+        "{tool} {input} settles exactly one result"
+    );
+    (request, after.into_iter().last().unwrap())
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounded_windows_session_resolves_the_same_target_for_approval_and_execution() {
+    let base = std::env::temp_dir().join(format!("dim-windows-bounded-{}", uuid::Uuid::new_v4()));
+    for dir in ["workspace", "readonly", "home", "outside"] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    std::fs::write(base.join("workspace/notes.txt"), "needle").unwrap();
+    std::fs::write(base.join("readonly/facts.txt"), "facts").unwrap();
+    std::fs::write(base.join("outside/stray.txt"), "stray").unwrap();
+    let base = base.canonicalize().unwrap();
+    let workspace = base.join("workspace");
+    let readonly = base.join("readonly");
+    let outside = base.join("outside");
+    let canonical = workspace.to_string_lossy().into_owned();
+    let stripped = canonical
+        .strip_prefix(r"\\?\")
+        .expect("the workspace is a verbatim drive path");
+    let drive = &stripped[..1];
+    let letter = drive.to_ascii_lowercase();
+    let tail = stripped[2..].trim_start_matches('\\');
+    let base_tail = stripped
+        .strip_suffix("\\workspace")
+        .map(|path| path.trim_start_matches('\\').to_owned())
+        .expect("the workspace sits directly under the fixture root");
+    let mixed_root = PathBuf::from(format!(r"{drive}:\cygdrive\{letter}\{base_tail}"));
+    let boundary = FileToolBoundary {
+        workspace: workspace.clone(),
+        home: base.join("home"),
+        write_roots: Vec::new(),
+        read_only_roots: vec![readonly.clone(), mixed_root],
+    };
+    let platform = testing::with_strict_boundary(testing::platform_with(facts(&workspace)));
+    let agent = agent(&base, &workspace, platform, None, Some(boundary)).await;
+    let session = agent
+        .create_session(
+            SessionConfig {
+                cwd: workspace.to_string_lossy().into_owned(),
+                tools: Some(vec!["glob".into(), "read".into()]),
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
+    let mut requested = 0;
+
+    let readonly_display = readonly.to_string_lossy().into_owned();
+    let (request, result) = submit_and_approve(
+        &session,
+        &approval,
+        &mut requested,
+        "glob",
+        json!({ "pattern": "*.txt", "path": readonly_display }),
+    )
+    .await;
+    assert!(
+        request.reason.contains(&readonly_display),
+        "the read-only root approval names its target: {request:?}"
+    );
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let listing = text(&result);
+    assert!(listing.contains("facts.txt"), "{listing}");
+    assert!(!listing.contains("notes.txt"), "{listing}");
+
+    let outside_display = outside.to_string_lossy().into_owned();
+    let approvals_before = approvals(&session).await;
+    let before = results(&session).await.len();
+    session
+        .submit(
+            format!(
+                "tool:glob {}",
+                json!({ "pattern": "*.txt", "path": outside_display })
+            ),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        approvals(&session).await,
+        approvals_before,
+        "a target outside every root is refused without asking"
+    );
+    let settled = results(&session).await;
+    assert_eq!(
+        settled.len(),
+        before + 1,
+        "the refusal settles exactly once"
+    );
+    let result = settled.into_iter().last().unwrap();
+    assert!(
+        text(&result).contains("File access facts could not be read"),
+        "{}",
+        text(&result)
+    );
+    assert!(
+        text(&result).contains(&outside_display),
+        "{}",
+        text(&result)
+    );
+    assert!(
+        result.structured_content.is_none(),
+        "the refusal carries no structured tool result: {result:?}"
+    );
+
+    let spelling = format!("/cygdrive/{letter}\\{tail}\\notes.txt");
+    let expected = format!(r"\\?\{drive}:\cygdrive\{letter}\{tail}\notes.txt");
+    for tool in ["read", "glob"] {
+        let input = if tool == "read" {
+            json!({ "path": spelling })
+        } else {
+            json!({ "pattern": "*.txt", "path": spelling })
+        };
+        let (request, result) =
+            submit_and_approve(&session, &approval, &mut requested, tool, input).await;
+        assert!(
+            request.reason.contains(&expected),
+            "{tool} approval names the executed target: {request:?}"
+        );
+        assert!(
+            text(&result).contains(&expected),
+            "{tool}: {}",
+            text(&result)
+        );
+        if tool == "read" {
+            assert_eq!(
+                text(&result),
+                format!("Path is outside the configured file roots: {expected}")
+            );
+        } else {
+            assert!(
+                text(&result).starts_with("Search path is missing or unreadable: "),
+                "{tool}: {}",
+                text(&result)
+            );
+        }
+    }
+    session.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(&base);
 }

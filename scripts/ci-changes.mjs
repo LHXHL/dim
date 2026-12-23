@@ -24,6 +24,8 @@ const cargoManifest=/(?:^|\/)Cargo\.toml$/;
 const windowsNative=[
   /^crates\/dim-agent-capabilities\/src\/(?:file_storage\.rs|file_storage\/|host_platform\.rs|host_platform\/)/,
   /^crates\/dim-agent-capabilities\/src\/workspace_tools\/files(?:\.rs|\/(?:edit|read|search|write)\.rs)$/,
+  /^crates\/dim-agent-capabilities\/src\/(?:permission|session_grants)\.rs$/,
+  /^crates\/dim-agent-capabilities\/src\/workspace_tools\/(?:mod|resource_request)\.rs$/,
   /^crates\/dim-agent-capabilities\/tests\/(?:capabilities_flow|file_storage_flow|host_platform_windows_flow|workspace_files)\.rs$/,
   /^crates\/dim-app-server\/src\/(?:lib|transport|pipe_client|cli|worktrees)\.rs$/,
   /^crates\/dim-app-server\/src\/storage\/(?:migrate|timeline)\.rs$/,

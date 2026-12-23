@@ -21,6 +21,7 @@ export const flows = [
     'workspace_files::atomic_mutations_preserve_native_security',
     'workspace_files::bounded_paths_keep_the_previous_windows_spelling_rules',
     'workspace_files::session_search_failures_keep_the_tool_diagnostics_across_presets',
+    'workspace_files::bounded_windows_session_resolves_the_same_target_for_approval_and_execution',
     'workspace_files::windows_path_spellings_resolve_existing_targets_in_every_file_tool',
     'workspace_files::windows_drive_relative_paths_are_rejected_by_every_file_tool',
     'workspace_files::windows_search_reports_missing_and_locked_paths_separately',

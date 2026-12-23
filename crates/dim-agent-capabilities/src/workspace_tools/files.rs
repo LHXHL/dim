@@ -66,6 +66,7 @@ fn creation_umask() -> Option<u32> {
 pub struct WorkspaceFs {
     home: PathBuf,
     boundary: Option<FileToolBoundary>,
+    spelling: PathSpelling,
     locks: Arc<FileWriteCoordinator>,
     #[cfg(test)]
     before_lock: Option<ResolveHook>,
@@ -100,6 +101,15 @@ impl WorkspaceFs {
         self.boundary.as_ref()
     }
 
+    pub(crate) fn spelling(&self) -> PathSpelling {
+        self.spelling
+    }
+
+    pub(crate) fn with_spelling(mut self, spelling: PathSpelling) -> Self {
+        self.spelling = spelling;
+        self
+    }
+
     pub fn with_locks(
         home: PathBuf,
         locks: Arc<FileWriteCoordinator>,
@@ -107,6 +117,7 @@ impl WorkspaceFs {
     ) -> Self {
         Self {
             home,
+            spelling: PathSpelling::for_boundary(boundary.is_some()),
             boundary,
             locks,
             #[cfg(test)]
@@ -495,6 +506,11 @@ impl FileTools {
         }
     }
 
+    pub(crate) fn with_spelling(mut self, spelling: PathSpelling) -> Self {
+        self.fs = self.fs.with_spelling(spelling);
+        self
+    }
+
     pub fn with_fs_host(mut self, fs_host: Option<FsHost>) -> Self {
         self.fs_host = fs_host;
         self
@@ -548,7 +564,8 @@ impl FileTools {
             self.home().to_owned(),
             input_path.to_owned(),
         );
-        blocking(move || resolve_path(&cwd, &home, None, Access::Write, &path))
+        let spelling = self.spelling();
+        blocking(move || resolve_path(&cwd, &home, None, spelling, Access::Write, &path))
             .await
             .map_err(|error| PathError::Message(error.to_string()))?
     }
@@ -705,12 +722,15 @@ pub(crate) fn resolve_path(
     cwd: &Path,
     home: &Path,
     boundary: Option<&FileToolBoundary>,
+    spelling: PathSpelling,
     access: Access,
     input: &str,
 ) -> Result<PathBuf, PathError> {
-    resolve_path_failure(cwd, home, boundary, access, input).map_err(|failure| match failure {
-        PathFailure::Refused(path) => PathError::Refused(path),
-        failure => PathError::Message(failure.to_string()),
+    resolve_path_failure(cwd, home, boundary, spelling, access, input).map_err(|failure| {
+        match failure {
+            PathFailure::Refused(path) => PathError::Refused(path),
+            failure => PathError::Message(failure.to_string()),
+        }
     })
 }
 
@@ -747,12 +767,14 @@ pub(crate) fn resolve_path_failure(
     cwd: &Path,
     home: &Path,
     boundary: Option<&FileToolBoundary>,
+    spelling: PathSpelling,
     access: Access,
     input: &str,
 ) -> Result<PathBuf, PathFailure> {
+    debug_assert!(boundary.is_none() || spelling == PathSpelling::Legacy);
     let expanded = match expand_tilde(input, home) {
         Some(path) => path,
-        None => windows_path(input, boundary.is_some()).map_err(PathFailure::Message)?,
+        None => windows_path(input, spelling).map_err(PathFailure::Message)?,
     };
     match canonical_prefix_typed(lexical(&cwd.join(expanded))) {
         Ok(path) if boundary.is_some_and(|boundary| !inside(boundary, &path, access)) => {
@@ -967,9 +989,37 @@ fn normalize_windows_path(input: &str) -> String {
     input.to_owned()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSpelling {
+    Normalized,
+    Legacy,
+}
+impl PathSpelling {
+    pub(crate) fn for_boundary(bounded: bool) -> Self {
+        if bounded {
+            Self::Legacy
+        } else {
+            Self::Normalized
+        }
+    }
+}
+
+pub fn local_path_spelling(ctx: &rutis::Ctx) -> PathSpelling {
+    let platform = ctx
+        .get::<crate::host_platform::HostPlatform>()
+        .is_some_and(|platform| platform.has_strict_boundary());
+    let storage = ctx
+        .get::<crate::file_storage::FileStorage>()
+        .is_some_and(|storage| crate::file_storage::has_pinned_boundary(&storage));
+    let tools = ctx
+        .get::<crate::workspace_tools::ConfiguredToolBoundary>()
+        .is_some_and(|boundary| boundary.0);
+    PathSpelling::for_boundary(platform || storage || tools)
+}
+
 #[cfg(windows)]
-fn windows_path(input: &str, bounded: bool) -> Result<PathBuf, String> {
-    if bounded {
+pub(crate) fn windows_path(input: &str, spelling: PathSpelling) -> Result<PathBuf, String> {
+    if spelling == PathSpelling::Legacy {
         return legacy_windows_path(input);
     }
     let corrected = normalize_windows_path(input);
@@ -987,7 +1037,7 @@ fn windows_path(input: &str, bounded: bool) -> Result<PathBuf, String> {
     Ok(PathBuf::from(corrected))
 }
 #[cfg(not(windows))]
-fn windows_path(input: &str, _bounded: bool) -> Result<PathBuf, String> {
+pub(crate) fn windows_path(input: &str, _spelling: PathSpelling) -> Result<PathBuf, String> {
     Ok(PathBuf::from(input))
 }
 
