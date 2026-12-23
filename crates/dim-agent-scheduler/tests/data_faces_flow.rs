@@ -314,6 +314,9 @@ async fn the_schedule_jobs_face_answers_the_native_operations_over_a_bridge() {
         .await;
     assert!(run["run_id"].is_string(), "{run}");
 
+    let mut control = crate::support::connect(&rig.server).await;
+    crate::support::settled(&mut control, &id, run["run_id"].as_str().unwrap()).await;
+
     let history = rig
         .call_read("scheduleJobs", "history", json!({"jobId":id}))
         .await;
