@@ -16,6 +16,8 @@ const SCHEDULE_METHODS: &[&str] = &[
     "schedule.unsubscribe",
 ];
 
+const LOOP_METHODS: &[&str] = &["loop.list"];
+
 struct ScheduleMethods(Key<ManagementMethods>);
 impl DynPlugin for ScheduleMethods {
     fn name(&self) -> &str {
@@ -35,6 +37,20 @@ impl DynPlugin for ScheduleMethods {
                     .iter()
                     .copied()
                     .chain(["schedule.unreviewed"])
+                    .map(|method| MethodDecl::new(method, false, Interruption::Report))
+                    .collect(),
+                Arc::new(|MethodCall { method, params, .. }, _, _| {
+                    Box::pin(async move { Ok(json!({"method":method,"params":params})) })
+                }),
+            )?;
+            ManagementMethods::register_handler(
+                &methods,
+                ctx,
+                "loop",
+                LOOP_METHODS
+                    .iter()
+                    .copied()
+                    .chain(["loop.unreviewed"])
                     .map(|method| MethodDecl::new(method, false, Interruption::Report))
                     .collect(),
                 Arc::new(|MethodCall { method, params, .. }, _, _| {
@@ -494,10 +510,11 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
         "modality.task.submit",
         "modality.task.export",
         "schedule.unreviewed",
+        "loop.unreviewed",
     ] {
         assert!(!features.contains(&json!(method)), "{method}");
     }
-    for method in SCHEDULE_METHODS {
+    for method in SCHEDULE_METHODS.iter().chain(LOOP_METHODS) {
         assert!(features.contains(&json!(method)), "{method}");
     }
     for method in SCHEDULE_METHODS {
@@ -506,6 +523,18 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
         assert_ok(&reply);
         assert_eq!(reply["result"], json!({"method":method,"params":params}));
     }
+    for method in LOOP_METHODS {
+        let params = json!({"liveOnly":true,"limit":10});
+        let reply = web.rpc(method, params.clone()).await;
+        assert_ok(&reply);
+        assert_eq!(reply["result"], json!({"method":method,"params":params}));
+    }
+    let unreviewed_loop = local.rpc("loop.unreviewed", json!({})).await;
+    assert_ok(&unreviewed_loop);
+    assert_eq!(
+        web.rpc("loop.unreviewed", json!({})).await["error"]["data"]["appError"],
+        "unknown_method"
+    );
     let unreviewed = local.rpc("schedule.unreviewed", json!({})).await;
     assert_ok(&unreviewed);
     let created = web

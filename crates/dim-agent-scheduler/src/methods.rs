@@ -4,13 +4,13 @@ use crate::{
         Job, JobView, MAX_TOOL_JOBS_PER_SESSION, Mode, Origin, Schedule, ScheduleDocument, Target,
         canonical_instant,
     },
-    loops::Lookup,
+    loops::{Lookup, LoopView, Loops, wire_loop},
     runs::{self, Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
 };
 use dim_agent_capabilities::{
     methods::{
         Caller as RpcCaller, Handler, Interruption, MethodCall, MethodDecl, NotifyError, RpcError,
-        params,
+        params, reply,
     },
     settings::SettingsScope,
 };
@@ -38,6 +38,7 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const NAMESPACE: &str = "schedule";
 const CHANGED_NOTIFICATION: &str = "schedule.changed";
+const LOOP_NAMESPACE: &str = "loop";
 const DEFAULT_HISTORY_LIMIT: u32 = 20;
 const MAX_HISTORY_LIMIT: u32 = 50;
 
@@ -447,6 +448,13 @@ impl DynPlugin for SchedulerPlugin {
                         MethodDecl::new("schedule.unsubscribe", false, Interruption::Drain),
                     ],
                     handler(shared.clone()),
+                )?;
+                ManagementMethods::register_handler(
+                    &methods,
+                    &apply_ctx,
+                    LOOP_NAMESPACE,
+                    vec![MethodDecl::new("loop.list", false, Interruption::Report)],
+                    loop_handler(loops.clone()),
                 )?;
                 let jobs_notifier = shared.clone();
                 let settings_disposer = apply_ctx
@@ -885,6 +893,37 @@ fn handler(shared: Arc<Shared>) -> Handler {
     })
 }
 
+fn loop_handler(loops: Arc<Loops>) -> Handler {
+    Arc::new(move |call, cancel, _progress| {
+        let MethodCall {
+            method,
+            params: value,
+            ..
+        } = call;
+        let loops = loops.clone();
+        Box::pin(async move {
+            match method.as_str() {
+                "loop.list" => {
+                    let input: LoopListAllParams = params(value)?;
+                    let page = loops
+                        .list_all(
+                            input.cursor.as_deref(),
+                            input.limit,
+                            input.live_only,
+                            &cancel,
+                        )
+                        .await?;
+                    reply(LoopListAllReply {
+                        loops: page.loops.iter().map(wire_loop).collect(),
+                        next_cursor: page.next_cursor,
+                    })
+                }
+                _ => Err(RpcError::unknown_method()),
+            }
+        })
+    })
+}
+
 impl From<SchedulerError> for RpcError {
     fn from(error: SchedulerError) -> Self {
         RpcError::service(error.code(), error.message())
@@ -1027,6 +1066,25 @@ async fn dispatch(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListParams {}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LoopListAllParams {
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+    #[serde(default)]
+    live_only: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoopListAllReply {
+    loops: Vec<LoopView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
