@@ -8,25 +8,35 @@ use axum::{
     routing::post,
 };
 use dim_agent_capabilities::mcp_names;
+use dim_agent_types::{MCP_ELICITATION_FORM_FEATURE, MCP_ELICITATION_URL_FEATURE};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::AtomicI64;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
+
+const BOTH_ELICITATION_FEATURES: &[&str] =
+    &[MCP_ELICITATION_FORM_FEATURE, MCP_ELICITATION_URL_FEATURE];
 
 struct MockMcp {
     init_capabilities: std::sync::Mutex<Vec<Value>>,
     elicit_responses: std::sync::Mutex<Vec<Value>>,
     pending: std::sync::Mutex<HashMap<i64, oneshot::Sender<Value>>>,
+    get_streams: std::sync::Mutex<Vec<mpsc::UnboundedSender<String>>>,
+    get_connected: Notify,
+    stop: CancellationToken,
     next_id: AtomicI64,
     sessions: AtomicUsize,
 }
 
 impl MockMcp {
-    fn new() -> Arc<Self> {
+    fn new(stop: CancellationToken) -> Arc<Self> {
         Arc::new(Self {
             init_capabilities: std::sync::Mutex::default(),
             elicit_responses: std::sync::Mutex::default(),
             pending: std::sync::Mutex::default(),
+            get_streams: std::sync::Mutex::default(),
+            get_connected: Notify::new(),
+            stop,
             next_id: AtomicI64::new(100),
             sessions: AtomicUsize::new(0),
         })
@@ -39,6 +49,73 @@ impl MockMcp {
     fn elicit_responses(&self) -> Vec<Value> {
         self.elicit_responses.lock().unwrap().clone()
     }
+
+    async fn wait_for_get_stream(&self) {
+        settled("MCP standalone GET SSE stream connects", async {
+            loop {
+                let notified = self.get_connected.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.get_streams.lock().unwrap().is_empty() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+
+    fn send_get_elicitation(&self, params: Value) -> oneshot::Receiver<Value> {
+        let elicit_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(elicit_id, tx);
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": elicit_id,
+            "method": "elicitation/create",
+            "params": params
+        })
+        .to_string();
+        let streams = self.get_streams.lock().unwrap();
+        let stream = streams
+            .last()
+            .expect("standalone GET SSE stream must be connected");
+        stream
+            .send(payload)
+            .expect("standalone GET SSE stream open");
+        rx
+    }
+}
+
+async fn mock_mcp_get(State(mcp): State<Arc<MockMcp>>, headers: HeaderMap) -> Response {
+    let session = headers
+        .get("mcp-session-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    mcp.get_streams.lock().unwrap().push(tx);
+    mcp.get_connected.notify_waiters();
+    let stop = mcp.stop.clone();
+    let stream = futures_util::stream::unfold((rx, stop), |(mut rx, stop)| async move {
+        tokio::select! {
+            _ = stop.cancelled() => None,
+            payload = rx.recv() => {
+                payload.map(|payload| {
+                    (
+                        Ok::<Event, Infallible>(Event::default().data(payload)),
+                        (rx, stop),
+                    )
+                })
+            }
+        }
+    });
+    let mut response = Sse::new(stream).into_response();
+    if let Some(sid) = session {
+        response
+            .headers_mut()
+            .insert("mcp-session-id", sid.parse().unwrap());
+    }
+    response
 }
 
 async fn mock_mcp_post(
@@ -199,14 +276,16 @@ async fn mock_mcp_post(
 }
 
 async fn start_mock_mcp() -> (Arc<MockMcp>, String, CancellationToken) {
-    let mcp = MockMcp::new();
+    let stop = CancellationToken::new();
+    let mcp = MockMcp::new(stop.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let stop = CancellationToken::new();
     let app = Router::new()
         .route(
             "/mcp",
-            post(mock_mcp_post).delete(|| async { StatusCode::NO_CONTENT }),
+            post(mock_mcp_post)
+                .get(mock_mcp_get)
+                .delete(|| async { StatusCode::NO_CONTENT }),
         )
         .with_state(mcp.clone());
     tokio::spawn(
@@ -340,9 +419,20 @@ async fn form_accept_decline_cancel_validation_and_attention() {
     let store = Store::new();
     let (server, _home) = launch_with_mcp(&store, &url).await;
 
-    let mut worker = Client::new_version(&server, false, 4).await;
+    let mut worker =
+        Client::new_version_offering(&server, false, 4, BOTH_ELICITATION_FEATURES).await;
     let mut watcher = Client::new_version(&server, false, 4).await;
     assert_ok(&watcher.rpc("session.attention.watch", json!({})).await);
+
+    let hello_features = worker.features.as_array().unwrap();
+    assert!(
+        hello_features.contains(&json!(MCP_ELICITATION_FORM_FEATURE)),
+        "server hello must advertise form elicitation feature: {hello_features:?}"
+    );
+    assert!(
+        hello_features.contains(&json!(MCP_ELICITATION_URL_FEATURE)),
+        "server hello must advertise url elicitation feature: {hello_features:?}"
+    );
 
     let sid = create_mcp_session(&mut worker, true).await;
 
@@ -585,7 +675,8 @@ async fn url_mode_and_unsafe_scheme_rejection() {
     let (mcp, url, stop_mcp) = start_mock_mcp().await;
     let store = Store::new();
     let (server, _home) = launch_with_mcp(&store, &url).await;
-    let mut client = Client::new_version(&server, false, 4).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, BOTH_ELICITATION_FEATURES).await;
     let sid = create_mcp_session(&mut client, true).await;
 
     let url_tool = mcp_names::mint("docs", "docs", "ask_url");
@@ -761,8 +852,10 @@ async fn detached_interactive_session_declines_and_last_responder_leaving_cancel
         responses[0]
     );
 
-    let mut responder_a = Client::new_version(&server, false, 4).await;
-    let mut responder_b = Client::new_version(&server, false, 4).await;
+    let mut responder_a =
+        Client::new_version_offering(&server, false, 4, BOTH_ELICITATION_FEATURES).await;
+    let mut responder_b =
+        Client::new_version_offering(&server, false, 4, BOTH_ELICITATION_FEATURES).await;
     assert_ok(
         &responder_a
             .rpc("session.attach", json!({"sessionId": sid}))
@@ -840,7 +933,8 @@ async fn second_branch_attributes_and_cancels_elicitation_independently() {
     let store = Store::new();
     let (server, _home) = launch_with_mcp(&store, &url).await;
 
-    let mut client = Client::new_version(&server, false, 4).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, BOTH_ELICITATION_FEATURES).await;
     let sid = create_mcp_session(&mut client, true).await;
 
     assert_ok(
@@ -928,6 +1022,265 @@ async fn second_branch_attributes_and_cancels_elicitation_independently() {
     let responses = mcp.elicit_responses();
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0]["result"]["action"], "cancel");
+
+    stop_mcp.cancel();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn responder_feature_gating_declines_incapable_clients_and_cancels_by_mode() {
+    let (mcp, url, stop_mcp) = start_mock_mcp().await;
+    let store = Store::new();
+    let (server, _home) = launch_with_mcp(&store, &url).await;
+
+    let mut passive_viewer = Client::new_version_offering(&server, false, 4, &[]).await;
+    let sid = create_mcp_session(&mut passive_viewer, true).await;
+
+    let form_tool = mcp_names::mint("docs", "docs", "ask_form");
+    let url_tool = mcp_names::mint("docs", "docs", "ask_url");
+
+    for tool in [&form_tool, &url_tool] {
+        assert_ok(
+            &passive_viewer
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId": sid, "branchId": "main", "text": format!("tool:{tool} {{}}")}),
+                )
+                .await,
+        );
+        assert_ok(
+            &passive_viewer
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId": sid, "branchId": "main"}),
+                )
+                .await,
+        );
+    }
+    let responses = mcp.elicit_responses();
+    assert_eq!(responses.len(), 2);
+    assert_eq!(
+        responses[0]["result"]["action"], "decline",
+        "passive viewer without elicitation features must decline form prompt: {:?}",
+        responses[0]
+    );
+    assert_eq!(
+        responses[1]["result"]["action"], "decline",
+        "passive viewer without elicitation features must decline url prompt: {:?}",
+        responses[1]
+    );
+
+    let mut form_only =
+        Client::new_version_offering(&server, false, 4, &[MCP_ELICITATION_FORM_FEATURE]).await;
+    assert_ok(
+        &form_only
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    assert_ok(
+        &form_only
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": format!("tool:{url_tool} {{}}")}),
+            )
+            .await,
+    );
+    assert_ok(
+        &form_only
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let responses = mcp.elicit_responses();
+    assert_eq!(responses.len(), 3);
+    assert_eq!(
+        responses[2]["result"]["action"], "decline",
+        "form-only responder must decline url prompt: {:?}",
+        responses[2]
+    );
+
+    let mut both = Client::new_version_offering(&server, false, 4, BOTH_ELICITATION_FEATURES).await;
+    assert_ok(&both.rpc("session.attach", json!({"sessionId": sid})).await);
+
+    let history = both
+        .rpc(
+            "session.history",
+            json!({"sessionId": sid, "branchId": "main", "after": 0, "limit": 256}),
+        )
+        .await;
+    assert_ok(&history);
+    let cut = history["result"]["through"].as_u64().unwrap();
+
+    assert_ok(
+        &both
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": format!("tool:{url_tool} {{}}")}),
+            )
+            .await,
+    );
+    let url_req = next_elicitation_notice(&mut both, "elicitationRequested").await;
+    assert_eq!(url_req["mode"], "url");
+
+    let side_created = both
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": sid,
+                "parentBranchId": "main",
+                "at": cut,
+                "prompt": format!("tool:{form_tool} {{}}")
+            }),
+        )
+        .await;
+    assert_ok(&side_created);
+    let side = side_created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let form_req = next_elicitation_notice(&mut both, "elicitationRequested").await;
+    assert_eq!(form_req["mode"], "form");
+    let form_req_id = form_req["requestId"].as_str().unwrap().to_owned();
+
+    assert_ok(&both.rpc("session.detach", json!({"sessionId": sid})).await);
+    assert_ok(
+        &form_only
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let pending_after_url_left = form_only
+        .rpc("session.mcp_elicitation.pending", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&pending_after_url_left);
+    let remaining = pending_after_url_left["result"]["requests"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        remaining.len(),
+        1,
+        "form prompt must remain pending when form-only responder is still attached: {pending_after_url_left}"
+    );
+    assert_eq!(remaining[0]["requestId"], form_req_id);
+
+    assert_ok(
+        &form_only
+            .rpc("session.detach", json!({"sessionId": sid}))
+            .await,
+    );
+    assert_ok(
+        &passive_viewer
+            .rpc("session.idle", json!({"sessionId": sid, "branchId": side}))
+            .await,
+    );
+    let pending_after_all_capable_left = passive_viewer
+        .rpc("session.mcp_elicitation.pending", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&pending_after_all_capable_left);
+    assert_eq!(
+        pending_after_all_capable_left["result"]["requests"],
+        json!([]),
+        "passive viewer must not keep pending elicitation alive after capable responders detach"
+    );
+    let responses = mcp.elicit_responses();
+    assert_eq!(responses.len(), 5);
+    assert_eq!(responses[3]["result"]["action"], "cancel");
+    assert_eq!(responses[4]["result"]["action"], "cancel");
+
+    stop_mcp.cancel();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unassociated_http_get_stream_declines_while_post_stream_stays_attributed() {
+    let (mcp, url, stop_mcp) = start_mock_mcp().await;
+    let store = Store::new();
+    let (server, _home) = launch_with_mcp(&store, &url).await;
+
+    let mut client =
+        Client::new_version_offering(&server, false, 4, BOTH_ELICITATION_FEATURES).await;
+    let sid = create_mcp_session(&mut client, true).await;
+    mcp.wait_for_get_stream().await;
+
+    let form_tool = mcp_names::mint("docs", "docs", "ask_form");
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": format!("tool:{form_tool} {{}}")}),
+            )
+            .await,
+    );
+    let post_requested = next_elicitation_notice(&mut client, "elicitationRequested").await;
+    let post_request_id = post_requested["requestId"].as_str().unwrap().to_owned();
+    assert_eq!(post_requested["toolName"], "ask_form");
+
+    let get_reply_rx = mcp.send_get_elicitation(json!({
+        "mode": "form",
+        "message": "Unrelated GET stream prompt",
+        "requestedSchema": {
+            "type": "object",
+            "properties": {
+                "note": { "type": "string" }
+            }
+        }
+    }));
+    let get_reply = tokio::time::timeout(Duration::from_secs(10), get_reply_rx)
+        .await
+        .expect("unassociated GET elicitation receives timely reply")
+        .expect("GET elicitation oneshot resolved");
+    assert_eq!(
+        get_reply["result"]["action"], "decline",
+        "unassociated HTTP GET stream elicitation must decline instead of borrowing active call: {get_reply}"
+    );
+
+    let pending = client
+        .rpc("session.mcp_elicitation.pending", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&pending);
+    let requests = pending["result"]["requests"].as_array().unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "only the POST-stream elicitation should remain pending: {pending}"
+    );
+    assert_eq!(requests[0]["requestId"], post_request_id);
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.mcp_elicitation.respond",
+                json!({
+                    "sessionId": sid,
+                    "requestId": post_request_id,
+                    "action": "accept",
+                    "content": {"env": "prod", "confirm": true}
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let responses = mcp.elicit_responses();
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[0]["result"]["action"], "decline");
+    assert_eq!(responses[1]["result"]["action"], "accept");
+    assert_eq!(
+        responses[1]["result"]["content"],
+        json!({"env": "prod", "confirm": true})
+    );
 
     stop_mcp.cancel();
     server.shutdown();

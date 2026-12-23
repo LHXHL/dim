@@ -24,15 +24,32 @@ pub const ELICITATION_NOTICE_SOURCE: &str = "mcpElicitation";
 pub const ELICITATION_REQUESTED_KIND: &str = "elicitationRequested";
 pub const ELICITATION_RESOLVED_KIND: &str = "elicitationResolved";
 
-pub(crate) struct ElicitationResponders(Arc<dyn Fn(&str) -> bool + Send + Sync>);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ElicitationMode {
+    Form,
+    Url,
+}
+
+impl ElicitationMode {
+    pub(crate) fn feature(self) -> &'static str {
+        match self {
+            Self::Form => dim_agent_types::MCP_ELICITATION_FORM_FEATURE,
+            Self::Url => dim_agent_types::MCP_ELICITATION_URL_FEATURE,
+        }
+    }
+}
+
+type ResponderCheck = dyn Fn(&str, ElicitationMode) -> bool + Send + Sync;
+
+pub(crate) struct ElicitationResponders(Arc<ResponderCheck>);
 
 impl ElicitationResponders {
-    pub(crate) fn new(check: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Self {
+    pub(crate) fn new(check: Arc<ResponderCheck>) -> Self {
         Self(check)
     }
 
-    pub(crate) fn has_responder(&self, session_id: &str) -> bool {
-        (self.0)(session_id)
+    pub(crate) fn has_responder(&self, session_id: &str, mode: ElicitationMode) -> bool {
+        (self.0)(session_id, mode)
     }
 }
 
@@ -76,6 +93,15 @@ pub enum ElicitationPrompt {
         #[serde(rename = "elicitationId", skip_serializing_if = "Option::is_none")]
         elicitation_id: Option<String>,
     },
+}
+
+impl ElicitationPrompt {
+    pub(crate) fn mode(&self) -> ElicitationMode {
+        match self {
+            Self::Form { .. } => ElicitationMode::Form,
+            Self::Url { .. } => ElicitationMode::Url,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -212,19 +238,34 @@ impl McpElicitation {
         self.enabled
     }
 
-    pub(super) fn has_responder(&self) -> bool {
+    pub(super) fn has_responder(&self, mode: ElicitationMode) -> bool {
         self.responders
             .as_ref()
-            .is_some_and(|responders| responders.has_responder(&self.session_id))
+            .is_some_and(|responders| responders.has_responder(&self.session_id, mode))
     }
 
-    pub(super) fn cancel_pending(&self) {
+    pub(super) fn cancel_unanswered(&self) {
+        let form_supported = self.has_responder(ElicitationMode::Form);
+        let url_supported = self.has_responder(ElicitationMode::Url);
+        if form_supported && url_supported {
+            return;
+        }
         let drained: Vec<PendingElicitation> = {
             let mut waiters = self.waiters.lock().unwrap();
-            waiters
+            let remove_ids: Vec<String> = waiters
                 .table
-                .drain()
-                .map(|(_, waiter)| waiter.entry)
+                .iter()
+                .filter_map(|(id, waiter)| {
+                    let supported = match waiter.entry.prompt.mode() {
+                        ElicitationMode::Form => form_supported,
+                        ElicitationMode::Url => url_supported,
+                    };
+                    (!supported).then(|| id.clone())
+                })
+                .collect();
+            remove_ids
+                .into_iter()
+                .filter_map(|id| waiters.table.remove(&id).map(|waiter| waiter.entry))
                 .collect()
         };
         if drained.is_empty() {
@@ -310,7 +351,7 @@ impl McpElicitation {
         request_cancel: CancellationToken,
         server_stopping: CancellationToken,
     ) -> std::result::Result<ElicitResult, ErrorData> {
-        if !self.enabled || !self.has_responder() {
+        if !self.enabled {
             return Ok(ElicitResult::new(ElicitationAction::Decline));
         }
         let Some(origin) = origin else {
@@ -320,6 +361,10 @@ impl McpElicitation {
             Some(parsed) => parsed,
             None => return Ok(ElicitResult::new(ElicitationAction::Decline)),
         };
+        let mode = prompt.mode();
+        if !self.has_responder(mode) {
+            return Ok(ElicitResult::new(ElicitationAction::Decline));
+        }
         let origin_cancel = origin.cancel;
         if request_cancel.is_cancelled()
             || server_stopping.is_cancelled()
@@ -353,7 +398,7 @@ impl McpElicitation {
                 },
             );
         }
-        if !self.has_responder() {
+        if !self.has_responder(mode) {
             let removed = self.waiters.lock().unwrap().table.remove(&request_id);
             return Ok(ElicitResult::new(if removed.is_some() {
                 ElicitationAction::Decline

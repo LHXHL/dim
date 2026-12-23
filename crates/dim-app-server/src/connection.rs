@@ -907,6 +907,8 @@ impl Connection {
                                                     "session.history.detail",
                                                     dim_agent_types::MCP_IDENTITY_FEATURE,
                                                     dim_agent_types::APPROVAL_TOOL_FEATURE,
+                                                    dim_agent_types::MCP_ELICITATION_FORM_FEATURE,
+                                                    dim_agent_types::MCP_ELICITATION_URL_FEATURE,
                                                 ]);
                                             }
                                             if trusted {
@@ -4143,8 +4145,13 @@ impl ConnectionHub {
             })
             .collect()
     }
-    pub(crate) fn has_elicitation_responder(&self, session: &str) -> bool {
+    pub(crate) fn has_elicitation_responder(
+        &self,
+        session: &str,
+        mode: crate::mcp::ElicitationMode,
+    ) -> bool {
         let protected = self.config().protected_profile();
+        let feature = mode.feature();
         let connections: Vec<_> = self
             .connections
             .lock()
@@ -4159,6 +4166,7 @@ impl ConnectionHub {
                 && conn.version.get().is_some_and(|&version| version >= 3)
                 && conn.submission_authorization.get().is_none()
                 && !(conn.entry == Entry::Bare && protected)
+                && conn.offers(feature)
         })
     }
     pub(crate) async fn close(&self) {
@@ -4191,8 +4199,8 @@ fn hub_clients(hub: Arc<ConnectionHub>) -> dim_agent_capabilities::environment_c
     Connection::new(Arc::new(move |session_id| hub.client_presences(session_id)))
 }
 fn hub_elicitation_responders(hub: Arc<ConnectionHub>) -> crate::mcp::ElicitationResponders {
-    crate::mcp::ElicitationResponders::new(Arc::new(move |session_id| {
-        hub.has_elicitation_responder(session_id)
+    crate::mcp::ElicitationResponders::new(Arc::new(move |session_id, mode| {
+        hub.has_elicitation_responder(session_id, mode)
     }))
 }
 impl DynPlugin for ConnectionPlugin {

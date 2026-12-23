@@ -530,9 +530,7 @@ impl DynPlugin for McpSessionPlugin {
                     dim_agent_capabilities::environment_clients::clients_changes(&owner.session_id),
                 )
                 .on(move |_, _| {
-                    if !watcher.has_responder() {
-                        watcher.cancel_pending();
-                    }
+                    watcher.cancel_unanswered();
                     async { Ok(None) }
                 })?;
             let close_elicitation = elicitation;
