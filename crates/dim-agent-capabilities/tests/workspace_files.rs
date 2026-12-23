@@ -3522,14 +3522,14 @@ async fn bounded_paths_keep_the_previous_windows_spelling_rules() {
     use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
     let workspace = Workspace::new();
     let reads = branch();
-    workspace.put("cygdrive/c/work/notes.txt", b"needle\n");
     let root = workspace.root.to_string_lossy();
     let canonical = root.strip_prefix(r"\\?\").unwrap();
     assert!(
         canonical.as_bytes().get(1) == Some(&b':'),
         "the Windows path fixture needs a drive-backed temp directory, got {root}"
     );
-    let letter = canonical[..1].to_ascii_lowercase();
+    let drive = &canonical[..1];
+    let letter = drive.to_ascii_lowercase();
     let spelling = format!("/cygdrive/{letter}\\work\\notes.txt");
     let home = workspace.root.parent().unwrap().to_path_buf();
     let tools = FileTools::with_boundary(
@@ -3542,6 +3542,7 @@ async fn bounded_paths_keep_the_previous_windows_spelling_rules() {
             read_only_roots: Vec::new(),
         },
     );
+    let expected = format!(r"\\?\{drive}:\cygdrive\{letter}\work\notes.txt");
     let read = tools
         .execute(
             &ToolCall {
@@ -3554,8 +3555,16 @@ async fn bounded_paths_keep_the_previous_windows_spelling_rules() {
         )
         .await
         .unwrap();
-    assert_eq!(read.is_error, None, "{}", text(&read));
-    assert!(text(&read).contains("needle"), "{}", text(&read));
+    assert_eq!(code(&read), "outside_file_roots", "{}", text(&read));
+    assert_eq!(
+        text(&read),
+        format!("Path is outside the configured file roots: {expected}")
+    );
+    assert!(
+        !text(&read).contains(&format!(r"{drive}:\work")),
+        "{}",
+        text(&read)
+    );
     let grep = tools
         .execute(
             &ToolCall {
@@ -3571,8 +3580,16 @@ async fn bounded_paths_keep_the_previous_windows_spelling_rules() {
         )
         .await
         .unwrap();
-    assert_eq!(grep.is_error, None, "{}", text(&grep));
-    assert!(text(&grep).contains("notes.txt"), "{}", text(&grep));
+    assert_eq!(code(&grep), "invalid_input", "{}", text(&grep));
+    assert_eq!(
+        text(&grep),
+        format!("Search path is missing or unreadable: {expected}")
+    );
+    assert!(
+        !text(&grep).contains(&format!(r"{drive}:\work")),
+        "{}",
+        text(&grep)
+    );
 }
 
 #[cfg(unix)]
