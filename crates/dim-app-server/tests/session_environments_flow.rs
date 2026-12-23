@@ -6341,15 +6341,16 @@ async fn a_store_cleared_mark_survives_default_switch_detach_and_attach() {
     let switched = client
         .rpc(
             "session.env.set_default",
-            json!({"sessionId": id, "target": "worker-a"}),
+            json!({"sessionId": id, "target": "local"}),
         )
         .await;
     assert!(switched.get("error").is_none(), "{switched}");
+    assert_eq!(switched["result"]["defaultEnv"], "local", "{switched}");
     assert!(
         stored_session_config(&store_path, &id)
             .get("onDemandEnvs")
             .is_none(),
-        "switching the default must not write a mark back"
+        "a default switch must keep the stored marks of names listed before and after"
     );
 
     let detached = client
@@ -6418,9 +6419,14 @@ async fn a_store_cleared_mark_survives_default_switch_detach_and_attach() {
     let state = client
         .rpc("session.env.get", json!({"sessionId": id}))
         .await;
-    let marked: Vec<_> = state["result"]["envs"]
-        .as_array()
-        .expect("environments")
+    let envs = state["result"]["envs"].as_array().expect("environments");
+    assert_eq!(state["result"]["defaultEnv"], "local", "{state}");
+    let worker = envs
+        .iter()
+        .find(|entry| entry["target"] == "worker-a")
+        .expect("worker-a stays listed");
+    assert_eq!(worker["onDemand"], false, "{state}");
+    let marked: Vec<_> = envs
         .iter()
         .filter(|entry| entry["onDemand"] == true)
         .map(|entry| entry["target"].clone())
@@ -6431,6 +6437,130 @@ async fn a_store_cleared_mark_survives_default_switch_detach_and_attach() {
             .get("onDemandEnvs")
             .is_none()
     );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_writer_does_not_fail_environment_writes() {
+    let home = Home::new();
+    let (model, _requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model, false).await;
+    let mut client = Client::connect(&server).await;
+    let plain = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [
+                    "local",
+                    {"target": "worker-a", "cwd": home.worker_a()}
+                ],
+                "defaultEnv": "worker-a"
+            }),
+        )
+        .await;
+    let plain = plain["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{plain}"))
+        .to_owned();
+    let marked = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [
+                    "local",
+                    {"target": "worker-b", "cwd": home.worker_b()}
+                ],
+                "defaultEnv": "worker-b"
+            }),
+        )
+        .await;
+    let marked = marked["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{marked}"))
+        .to_owned();
+    for session in [&plain, &marked] {
+        let attached = client
+            .rpc("session.attach", json!({"sessionId": session}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+    }
+
+    let store_path = home.0.join("native").join("dimcode.sqlite");
+    let holder = rusqlite::Connection::open(&store_path).expect("the raw store opens");
+    holder
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("the other connection holds the write lock");
+
+    let mut plain_client = Client::connect(&server).await;
+    let plain_id = plain.clone();
+    let default_switch = tokio::spawn(async move {
+        plain_client
+            .rpc(
+                "session.env.set_default",
+                json!({"sessionId": plain_id, "target": "local"}),
+            )
+            .await
+    });
+    let mut marked_client = Client::connect(&server).await;
+    let marked_id = marked.clone();
+    let attach_cwd = home.worker_a();
+    let mark_attach = tokio::spawn(async move {
+        marked_client
+            .rpc(
+                "session.env.attach",
+                json!({
+                    "sessionId": marked_id,
+                    "target": "worker-c",
+                    "cwd": attach_cwd,
+                    "onDemand": true
+                }),
+            )
+            .await
+    });
+
+    let mut default_switch = default_switch;
+    let mut mark_attach = mark_attach;
+    let early = tokio::time::timeout(Duration::from_millis(250), async {
+        (&mut default_switch).await.unwrap();
+        (&mut mark_attach).await.unwrap();
+    })
+    .await;
+    assert!(
+        early.is_err(),
+        "a request must wait for the writer instead of returning while the lock is held"
+    );
+
+    holder.execute_batch("COMMIT").expect("the writer releases");
+    drop(holder);
+
+    let (switched, attached) = tokio::join!(default_switch, mark_attach);
+    let switched = switched.expect("the default-switch request finishes");
+    let attached = attached.expect("the mark request finishes");
+    assert!(switched.get("error").is_none(), "{switched}");
+    assert_eq!(switched["result"]["defaultEnv"], "local", "{switched}");
+    let plain_envs = switched["result"]["envs"].as_array().expect("environments");
+    assert!(
+        plain_envs
+            .iter()
+            .all(|entry| entry["onDemand"].as_bool() == Some(false)),
+        "{switched}"
+    );
+    assert!(
+        plain_envs.iter().any(|entry| entry["target"] == "worker-a"),
+        "{switched}"
+    );
+    assert!(attached.get("error").is_none(), "{attached}");
+    let marked_envs = attached["result"]["envs"].as_array().expect("environments");
+    let marked_entries: Vec<_> = marked_envs
+        .iter()
+        .filter(|entry| entry["onDemand"] == true)
+        .map(|entry| entry["target"].clone())
+        .collect();
+    assert_eq!(marked_entries, vec![json!("worker-c")], "{attached}");
 
     server.shutdown();
     server.join().await.unwrap();
