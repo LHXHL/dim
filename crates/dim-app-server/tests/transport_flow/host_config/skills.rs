@@ -745,3 +745,211 @@ async fn a_selection_holds_every_surface_after_refresh_branches_forks_and_restar
     server.shutdown();
     server.join().await.unwrap();
 }
+
+fn write_skills_setting(home: &Path, document: &str) {
+    std::fs::write(home.join("skills.json"), document).unwrap();
+}
+
+fn forget_imported_skills_setting(home: &Path) {
+    let database = rusqlite::Connection::open(home.join("native/dimcode.sqlite")).unwrap();
+    database
+        .execute(
+            "DELETE FROM settings_documents WHERE source='user/skills'",
+            [],
+        )
+        .unwrap();
+}
+
+fn all_model_text(recorder: &Recorder) -> String {
+    recorder
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            format!(
+                "{}\\n{}",
+                serde_json::to_string(&request.system).unwrap(),
+                serde_json::to_string(&request.messages).unwrap()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\\n")
+}
+
+async fn wait_skills_unavailable(client: &mut Client, session: &str, label: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let reply = client
+            .rpc(
+                "session.skills",
+                json!({"sessionId":session,"branchId":"main"}),
+            )
+            .await;
+        if reply["error"]["data"]["appError"] == "skills_unavailable" {
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.starts_with("Skill settings read failed")),
+                "{reply}"
+            );
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{label}: the Session never reported an unavailable catalog: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_skills_available(client: &mut Client, session: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let reply = client
+            .rpc(
+                "session.skills",
+                json!({"sessionId":session,"branchId":"main"}),
+            )
+            .await;
+        if reply.get("error").is_none() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Session never recovered its catalog: {reply}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn assert_empty_selection_surfaces(
+    client: &mut Client,
+    server: &RunningServer,
+    model: &Recorder,
+    session: &str,
+) {
+    assert!(
+        skill_names(client, session, "main").await.is_empty(),
+        "an empty selection must list no Skills"
+    );
+    deletion::turn(client, session, "describe the session").await;
+    let (system, messages) = model_texts(model);
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+    assert!(!messages.contains("dim/skills/list"), "{messages}");
+    assert!(!messages.contains("Skills unavailable"), "{messages}");
+    for text in ["$skill: docs-style", "/skill:docs-style"] {
+        deletion::turn(client, session, text).await;
+        let (_, messages) = model_texts(model);
+        assert!(messages.contains(text), "{text}: {messages}");
+        assert!(
+            !messages.contains("<dim-skill name=\\\"docs-style\\\">"),
+            "{text}: {messages}"
+        );
+        assert!(!messages.contains("Skills unavailable"), "{messages}");
+    }
+    deletion::turn(
+        client,
+        session,
+        "tool:skill {\"skill_name\":\"docs-style\"}",
+    )
+    .await;
+    let session = server.agent().unwrap().get_session(session).unwrap();
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        error && text.contains("Skill docs-style is not offered by this Session"),
+        "{error}: {text}"
+    );
+    assert!(!text.contains("Skills unavailable"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_selection_ignores_catalog_failures_at_start_and_after_refresh() {
+    let home = private_temp_dir("dh-skills-empty-");
+    std::fs::create_dir_all(home.path().join("user")).unwrap();
+    write_project_skills(home.path());
+    write_skills_setting(home.path(), "{broken");
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = negotiated_client(&server).await;
+    let broken = client
+        .rpc(
+            "skills.refresh",
+            json!({"cwd":home.path().join("work").to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(
+        broken["error"]["data"]["appError"], "skills_unavailable",
+        "{broken}"
+    );
+
+    let empty = create(
+        &mut client,
+        home.path(),
+        json!({"skills":[],"tools":["skill"]}),
+    )
+    .await;
+    let bare = create(&mut client, home.path(), json!({})).await;
+    let selected = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    assert_empty_selection_surfaces(&mut client, &server, &model, &empty).await;
+    wait_skills_unavailable(&mut client, &bare, "startup bare").await;
+    wait_skills_unavailable(&mut client, &selected, "startup selected").await;
+
+    write_skills_setting(home.path(), r#"{"disabledSkillIds":[]}"#);
+    assert_ok(
+        &client
+            .rpc(
+                "skills.refresh",
+                json!({"cwd":home.path().join("work").to_string_lossy()}),
+            )
+            .await,
+    );
+    wait_skills_available(&mut client, &bare).await;
+    wait_skills_available(&mut client, &selected).await;
+    assert_empty_selection_surfaces(&mut client, &server, &model, &empty).await;
+
+    let empty_after = create(
+        &mut client,
+        home.path(),
+        json!({"skills":[],"tools":["skill"]}),
+    )
+    .await;
+    forget_imported_skills_setting(home.path());
+    write_skills_setting(home.path(), "{broken");
+    let broken_again = client
+        .rpc(
+            "skills.refresh",
+            json!({"cwd":home.path().join("work").to_string_lossy()}),
+        )
+        .await;
+    assert_eq!(
+        broken_again["error"]["data"]["appError"], "skills_unavailable",
+        "{broken_again}"
+    );
+    wait_skills_unavailable(&mut client, &bare, "refresh bare").await;
+    wait_skills_unavailable(&mut client, &selected, "refresh selected").await;
+    assert_empty_selection_surfaces(&mut client, &server, &model, &empty_after).await;
+
+    write_skills_setting(home.path(), r#"{"disabledSkillIds":[]}"#);
+    assert_ok(
+        &client
+            .rpc(
+                "skills.refresh",
+                json!({"cwd":home.path().join("work").to_string_lossy()}),
+            )
+            .await,
+    );
+    wait_skills_available(&mut client, &bare).await;
+    wait_skills_available(&mut client, &selected).await;
+    assert_empty_selection_surfaces(&mut client, &server, &model, &empty_after).await;
+
+    let prompts = all_model_text(&model);
+    assert!(!prompts.contains("dim/skills/list"), "{prompts}");
+    assert!(!prompts.contains("Skills unavailable"), "{prompts}");
+    assert!(!prompts.contains("<skills_instructions>"), "{prompts}");
+}
