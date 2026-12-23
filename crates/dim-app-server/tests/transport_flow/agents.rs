@@ -1261,3 +1261,93 @@ async fn closed_custom_agent_remains_gettable_updatable_and_deletable_across_res
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_only_server_allows_agent_list_but_refuses_agent_get_update_and_delete() {
+    use super::deletion::Store;
+
+    let store = Store::new();
+    let server = launch(Arc::new(MockTools), store.config()).await;
+    let mut writer = Client::new_version(&server, false, 4).await;
+    let custom_id = writer
+        .rpc(
+            "agent.create",
+            json!({
+                "profile": {
+                    "name": "PrivatePrompt",
+                    "description": "Contains private system prompt",
+                    "systemPrompt": "Top secret instructions."
+                }
+            }),
+        )
+        .await["result"]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &writer
+            .rpc("agent.close", json!({"agentId": custom_id}))
+            .await,
+    );
+    drop(writer);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let mut ro_config = store.config();
+    ro_config.session_execution = false;
+    let ro_server = try_launch_with(Arc::new(MockTools), ro_config, |_| {})
+        .await
+        .unwrap();
+    let mut reader = Client::new_version(&ro_server, false, 4).await;
+    let features = reader.features.as_array().unwrap();
+    for forbidden in ["agent.get", "agent.update", "agent.delete"] {
+        assert!(
+            !features.contains(&json!(forbidden)),
+            "directory-only server must not advertise {forbidden}: {features:?}"
+        );
+    }
+
+    let listed = reader.rpc("agent.list", json!({})).await;
+    assert_ok(&listed);
+    let agents = listed["result"].as_array().unwrap();
+    assert!(
+        agents
+            .iter()
+            .all(|entry| entry.get("profile").is_none() && entry.get("systemPrompt").is_none()),
+        "agent.list must expose metadata only: {listed}"
+    );
+
+    let got = reader.rpc("agent.get", json!({"agentId": custom_id})).await;
+    assert_eq!(
+        got["error"]["data"]["appError"], "product_integration_pending",
+        "directory-only server must refuse agent.get for full profile access: {got}"
+    );
+    let updated = reader
+        .rpc(
+            "agent.update",
+            json!({
+                "agentId": custom_id,
+                "profile": {
+                    "name": "Blocked",
+                    "description": "Blocked",
+                    "systemPrompt": "Blocked."
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        updated["error"]["data"]["appError"],
+        "product_integration_pending"
+    );
+    let deleted = reader
+        .rpc("agent.delete", json!({"agentId": custom_id}))
+        .await;
+    assert_eq!(
+        deleted["error"]["data"]["appError"],
+        "product_integration_pending"
+    );
+
+    drop(reader);
+    ro_server.shutdown();
+    ro_server.join().await.unwrap();
+}

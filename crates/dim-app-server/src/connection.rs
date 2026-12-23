@@ -830,7 +830,6 @@ impl Connection {
                                                     "session.attention.list",
                                                     "session.attention.watch",
                                                     "session.active",
-                                                    "agent.get",
                                                     "daemon.shutdown.completed",
                                                     "daemon.shutdown.ifIdle",
                                                     "daemon.shutdown.drain",
@@ -869,6 +868,7 @@ impl Connection {
                                                 "session.input_lookup",
                                                 "session.create",
                                                 "session.delete",
+                                                "agent.get",
                                                 "agent.update",
                                                 "agent.delete",
                                                 "session.export",
@@ -1625,7 +1625,6 @@ impl Connection {
                     | Call::CatalogCancel(_)
                     | Call::WorkspaceSummaries(_)
                     | Call::AgentList
-                    | Call::AgentGet(_)
                     | Call::AgentDriverProbe(_)
                     | Call::AgentDriverConfigList(_)
             )
