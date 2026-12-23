@@ -445,7 +445,10 @@ async fn previous_formats_convert_payloads_and_traces_atomically() {
             .query_one("SELECT version FROM dim_store_format", &[])
             .await
             .unwrap();
-        assert_eq!(state.get::<_, i32>(0), 5);
+        assert_eq!(
+            state.get::<_, i32>(0),
+            dim_app_server::storage::postgres::FORMAT
+        );
         pg.shutdown().await.unwrap();
         client
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -586,7 +589,7 @@ async fn cli_checks_import_target_and_local_binding_before_upgrading_postgres() 
             .await
             .unwrap()
             .get::<_, i32>(0),
-        5
+        dim_app_server::storage::postgres::FORMAT
     );
     assert_eq!(std::fs::read(&marker).unwrap(), bound);
     client

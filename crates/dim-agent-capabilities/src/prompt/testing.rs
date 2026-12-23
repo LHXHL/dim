@@ -230,3 +230,23 @@ pub(super) fn read_publishing(session_id: &str, branch_id: &str) {
         let _ = publishing.send(());
     }
 }
+
+static INSTRUCTION_READS: Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+pub fn instruction_reads(path: &std::path::Path) -> usize {
+    INSTRUCTION_READS
+        .lock()
+        .unwrap()
+        .get(path)
+        .copied()
+        .unwrap_or_default()
+}
+
+pub(crate) fn instruction_read(path: &std::path::Path) {
+    *INSTRUCTION_READS
+        .lock()
+        .unwrap()
+        .entry(path.to_owned())
+        .or_default() += 1;
+}
