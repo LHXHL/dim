@@ -6043,3 +6043,395 @@ async fn on_demand_marks_survive_e2b_ownership_changes() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_time_mark_added_through_attach_changes_the_disconnect_text() {
+    let home = Home::new();
+    let (model, _requests) = CapturingScriptedModel::new(vec![
+        vec![(
+            "exec",
+            json!({"command": "touch added-while-approving.txt"}),
+        )],
+        vec![],
+    ]);
+    let server = launch_server(&home, model, false).await;
+    let (view, task) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [
+                    "local",
+                    {"target": "worker-a", "cwd": home.worker_a()}
+                ],
+                "defaultEnv": "worker-a",
+                "permissionPolicy": {"preset": "workspace-write"}
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": session_id}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session_id, "branchId": "main", "text": "ask first"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let approval = client
+        .next_notice(|msg| msg["method"] == "approval.request")
+        .await;
+    assert_eq!(approval["params"]["call"]["name"], "exec");
+
+    let marked = client
+        .rpc(
+            "session.env.attach",
+            json!({
+                "sessionId": session_id,
+                "target": "worker-a",
+                "cwd": home.worker_a(),
+                "onDemand": true
+            }),
+        )
+        .await;
+    assert!(marked.get("error").is_none(), "{marked}");
+    let state = client
+        .rpc("session.env.get", json!({"sessionId": session_id}))
+        .await;
+    let worker = state["result"]["envs"]
+        .as_array()
+        .expect("environments")
+        .iter()
+        .find(|entry| entry["target"] == "worker-a")
+        .expect("worker-a");
+    assert_eq!(worker["onDemand"], true, "{state}");
+
+    tokio::time::timeout(WAIT_TIMEOUT, view.dispose())
+        .await
+        .expect("the remote view closes before the timeout")
+        .expect("the remote view disposes");
+    tokio::time::timeout(WAIT_TIMEOUT, task)
+        .await
+        .expect("the remote endpoint ends before the timeout")
+        .expect("the remote endpoint closes cleanly");
+    wait_environment_offline(&server, "worker-a").await;
+    let responded = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "requestId": approval["params"]["requestId"],
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(responded.get("error").is_none(), "{responded}");
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].2, ON_DEMAND_NOT_SENT_TEXT, "{:?}", results[0]);
+    assert_eq!(
+        results[0].3.as_ref().unwrap()["code"],
+        "env_offline",
+        "{:?}",
+        results[0]
+    );
+    assert!(
+        !home.worker_a().join("added-while-approving.txt").exists(),
+        "the call must not be dispatched"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_time_mark_cleared_through_detach_changes_the_disconnect_text() {
+    let home = Home::new();
+    let (model, _requests) = CapturingScriptedModel::new(vec![
+        vec![(
+            "exec",
+            json!({"command": "touch cleared-while-approving.txt"}),
+        )],
+        vec![],
+    ]);
+    let server = launch_server(&home, model, false).await;
+    let (view, task) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [
+                    "local",
+                    {"target": "worker-a", "cwd": home.worker_a(), "onDemand": true}
+                ],
+                "defaultEnv": "worker-a",
+                "permissionPolicy": {"preset": "workspace-write"}
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": session_id}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session_id, "branchId": "main", "text": "ask first"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let approval = client
+        .next_notice(|msg| msg["method"] == "approval.request")
+        .await;
+    assert_eq!(approval["params"]["call"]["name"], "exec");
+
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": session_id, "target": "worker-a"}),
+        )
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    let reintroduced = client
+        .rpc(
+            "session.env.attach",
+            json!({
+                "sessionId": session_id,
+                "target": "worker-a",
+                "cwd": home.worker_a(),
+                "makeDefault": true
+            }),
+        )
+        .await;
+    assert!(reintroduced.get("error").is_none(), "{reintroduced}");
+    let state = client
+        .rpc("session.env.get", json!({"sessionId": session_id}))
+        .await;
+    let worker = state["result"]["envs"]
+        .as_array()
+        .expect("environments")
+        .iter()
+        .find(|entry| entry["target"] == "worker-a")
+        .expect("worker-a");
+    assert_eq!(worker["onDemand"], false, "{state}");
+
+    tokio::time::timeout(WAIT_TIMEOUT, view.dispose())
+        .await
+        .expect("the remote view closes before the timeout")
+        .expect("the remote view disposes");
+    tokio::time::timeout(WAIT_TIMEOUT, task)
+        .await
+        .expect("the remote endpoint ends before the timeout")
+        .expect("the remote endpoint closes cleanly");
+    wait_environment_offline(&server, "worker-a").await;
+    let responded = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "requestId": approval["params"]["requestId"],
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(responded.get("error").is_none(), "{responded}");
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].2, UNMARKED_OFFLINE_TEXT, "{:?}", results[0]);
+    assert_eq!(
+        results[0].3.as_ref().unwrap()["code"],
+        "env_offline",
+        "{:?}",
+        results[0]
+    );
+    assert!(
+        !home.worker_a().join("cleared-while-approving.txt").exists(),
+        "the call must not be dispatched"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_cleared_mark_survives_default_switch_detach_and_attach() {
+    use rutis_bridge::session::call_service;
+    let home = Home::new();
+    let (model, _requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model.clone(), false).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [
+                    "local",
+                    {"target": "worker-a", "cwd": home.worker_a(), "onDemand": true},
+                    {"target": "worker-b", "cwd": home.worker_b()}
+                ],
+                "defaultEnv": "worker-a"
+            }),
+        )
+        .await;
+    let id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    let attached = client.rpc("session.attach", json!({"sessionId": id})).await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let store_path = home.0.join("native").join("dimcode.sqlite");
+    let environments = stored_session_config(&store_path, &id)["environments"].clone();
+    assert_eq!(
+        stored_session_config(&store_path, &id)["onDemandEnvs"],
+        json!(["worker-a"])
+    );
+    call_service::<()>(
+        server.root(),
+        "store",
+        "setSessionEnvironments",
+        (id.as_str(), &environments, Vec::<String>::new()),
+    )
+    .await
+    .unwrap();
+    assert!(
+        stored_session_config(&store_path, &id)
+            .get("onDemandEnvs")
+            .is_none()
+    );
+
+    let switched = client
+        .rpc(
+            "session.env.set_default",
+            json!({"sessionId": id, "target": "worker-a"}),
+        )
+        .await;
+    assert!(switched.get("error").is_none(), "{switched}");
+    assert!(
+        stored_session_config(&store_path, &id)
+            .get("onDemandEnvs")
+            .is_none(),
+        "switching the default must not write a mark back"
+    );
+
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": id, "target": "worker-b"}),
+        )
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    let introduced = client
+        .rpc(
+            "session.env.attach",
+            json!({
+                "sessionId": id,
+                "target": "worker-c",
+                "cwd": home.worker_b()
+            }),
+        )
+        .await;
+    assert!(introduced.get("error").is_none(), "{introduced}");
+    assert!(
+        stored_session_config(&store_path, &id)
+            .get("onDemandEnvs")
+            .is_none(),
+        "detach and attach must not write other targets' marks back"
+    );
+    let marked_again = client
+        .rpc(
+            "session.env.attach",
+            json!({
+                "sessionId": id,
+                "target": "worker-b",
+                "cwd": home.worker_b(),
+                "onDemand": true
+            }),
+        )
+        .await;
+    assert!(marked_again.get("error").is_none(), "{marked_again}");
+    assert_eq!(
+        stored_session_config(&store_path, &id)["onDemandEnvs"],
+        json!(["worker-b"]),
+        "a marked attach must set only its own target"
+    );
+    let detached_again = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": id, "target": "worker-b"}),
+        )
+        .await;
+    assert!(detached_again.get("error").is_none(), "{detached_again}");
+    assert!(
+        stored_session_config(&store_path, &id)
+            .get("onDemandEnvs")
+            .is_none(),
+        "detach must drop only the removed target's mark"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = launch_server(&home, model, false).await;
+    let mut client = Client::connect(&server).await;
+    let attached = client.rpc("session.attach", json!({"sessionId": id})).await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let state = client
+        .rpc("session.env.get", json!({"sessionId": id}))
+        .await;
+    let marked: Vec<_> = state["result"]["envs"]
+        .as_array()
+        .expect("environments")
+        .iter()
+        .filter(|entry| entry["onDemand"] == true)
+        .map(|entry| entry["target"].clone())
+        .collect();
+    assert!(marked.is_empty(), "{state}");
+    assert!(
+        stored_session_config(&store_path, &id)
+            .get("onDemandEnvs")
+            .is_none()
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
