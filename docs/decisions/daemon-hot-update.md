@@ -18,7 +18,8 @@ The daemon never updates itself, never spawns a supervisor, and never gains a se
 
 ### 3. Stage Before Drain, Then Drain Before Stop
 
-- **Stage and verify first:** For staged installations, the updater downloads, unpacks, and verifies the replacement candidate (including the one-way store-format compatibility gate) while the current daemon remains undisturbed, serializing concurrent updaters separately from the runtime installation lock. If staging or compatibility verification fails, the running daemon and Sessions are untouched.
+- **Stage and verify first:** For staged installations, the updater downloads, unpacks, and verifies the replacement candidate while the current daemon remains undisturbed, serializing concurrent updaters separately from the runtime installation lock. If staging or verification fails, the running daemon and Sessions are untouched.
+- **The new version owns store compatibility:** The updater never compares the installed store format with the candidate. The new version checks the store when it starts, migrating a supported older store and refusing one it cannot read. A refusal preserves the store but leaves the daemon offline until the user runs a version that can read it.
 - **Drained shutdown:** Daemon shutdown supports a feature-gated drained-stop mode. While draining, the daemon rejects new connections, new Sessions, attaches, forks, and mutating inputs while letting active turns and settling actions (approvals, interactive question answers, stop requests) complete naturally up to a bounded deadline (default `30 s`, overridable by user timeout or immediate `--no-wait`). Work still active at the deadline settles through ordinary graceful shutdown. Older daemons without drained-stop fall back to idle-only shutdown.
 
 ### 4. Installation Lock Split Protects Replacement, Not Execution
