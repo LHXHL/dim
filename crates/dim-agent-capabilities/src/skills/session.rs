@@ -108,6 +108,13 @@ impl LoadPrompt for SessionSkills {
                 return Err(HostError::Cancelled("prompt source load cancelled".into()));
             }
             if target.source == INSTRUCTIONS_SOURCE {
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.is_empty())
+                {
+                    return Ok(None);
+                }
                 return Ok(Some(PromptEntry {
                     source: target.source,
                     version: sha256_version(&self.instructions),

@@ -97,6 +97,8 @@ struct CreateLaunchFingerprint<'a> {
     #[serde(flatten)]
     instructions: dim_agent_runtime::InstructionSources,
     tools: &'a Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills: &'a Option<Vec<String>>,
     permission_policy: &'a Option<PermissionPolicy>,
     agent_id: &'a Option<String>,
     interactive: &'a Option<bool>,
@@ -174,6 +176,7 @@ pub(crate) fn create_launch_fingerprint(
         append_system_prompt_sha256: params.append_system_prompt.as_deref().map(sha256_hex),
         instructions: params.instructions(),
         tools: &params.tools,
+        skills: &params.skills,
         permission_policy: &params.permission_policy,
         agent_id: &params.agent_id,
         interactive: &params.interactive,
@@ -1006,6 +1009,7 @@ impl Connection {
                                             }
                                             features.extend(LOCAL_EXECUTION_METHODS);
                                             features.push(HOST_INSTRUCTIONS_FEATURE);
+                                            features.push(HOST_SKILLS_FEATURE);
                                         }
                                         if local {
                                             if params.protocol_version == PROTOCOL_VERSION
@@ -1436,6 +1440,7 @@ impl Connection {
                 project_instructions: None,
                 user_instructions: None,
                 tools: None,
+                skills: None,
                 permission_policy: None,
                 agent_id: None,
                 origin: None,
@@ -1628,7 +1633,9 @@ impl Connection {
         }
         if call.is_execution_session()
             || matches!(call, Call::Create(p)
-                if p.project_instructions.is_some() || p.user_instructions.is_some())
+                if p.project_instructions.is_some()
+                    || p.user_instructions.is_some()
+                    || p.skills.is_some())
         {
             let available = rpc.config.local_execution();
             if self.protocol_version() < 3 || !available {
@@ -2107,8 +2114,13 @@ impl Connection {
                 Reply::McpAppCall(outcome.map_err(mcp::app_error)?)
             }
             Call::HostConfigGet(_) => Reply::HostConfig(
-                host_config::get(&rpc.index, session, self.offers(HOST_INSTRUCTIONS_FEATURE))
-                    .await?,
+                host_config::get(
+                    &rpc.index,
+                    session,
+                    self.offers(HOST_INSTRUCTIONS_FEATURE),
+                    self.offers(HOST_SKILLS_FEATURE),
+                )
+                .await?,
             ),
             Call::HostConfigUpdate(p) => {
                 Reply::HostConfig(host_config::update(&rpc.index, session, p).await?)
@@ -2709,6 +2721,9 @@ impl Connection {
         {
             return Err(RpcError::invalid("Tool names must not be empty"));
         }
+        if let Some(skills) = &params.skills {
+            crate::agents::validate_skill_names(skills).map_err(RpcError::invalid)?;
+        }
         let host = rpc.index.host(params.agent_id.as_deref()).ok_or_else(|| {
             let agent_id = params
                 .agent_id
@@ -2742,6 +2757,9 @@ impl Connection {
         );
         if let Some(tools) = params.tools {
             config.tools = Some(tools);
+        }
+        if let Some(skills) = params.skills {
+            config.skills = Some(skills);
         }
         if self.protocol_version() < 4
             && !config.excluded_tools.iter().any(|name| name == "codemode")

@@ -302,6 +302,8 @@ export interface SessionConfig {
   readonly systemPrompt: string;
   /** The Session's mount list; absent: every tool the process provides is declared. */
   readonly tools?: readonly string[];
+  /** The Session's Skill selection; absent: every enabled Skill is offered. */
+  readonly skills?: readonly string[];
   readonly collaborationRole: 'leader' | 'member';
   /** Native serde omits true; absence means interactive. */
   readonly interactive?: false;

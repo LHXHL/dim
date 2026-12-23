@@ -190,6 +190,8 @@ mod instructions;
 mod ordering;
 #[path = "host_config/recovery.rs"]
 mod recovery;
+#[path = "host_config/skills.rs"]
+mod skills;
 #[path = "host_config/turns.rs"]
 mod turns;
 use dim_agent_capabilities::{
