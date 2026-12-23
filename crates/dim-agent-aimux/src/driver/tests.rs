@@ -50,11 +50,15 @@ impl Fetch for ScriptedFetch {
 #[derive(Clone, Debug, Default)]
 struct ScriptedBody {
     chunks: Arc<Mutex<VecDeque<Bytes>>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl ScriptedBody {
     fn push(&self, chunk: impl Into<Bytes>) {
         self.chunks.lock().unwrap().push_back(chunk.into());
+    }
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
     }
     fn stream(self) -> BoxStream<'static, Result<Bytes, FetchError>> {
         Box::pin(ScriptedBodyStream(self))
@@ -67,8 +71,11 @@ impl Stream for ScriptedBodyStream {
     type Item = Result<Bytes, FetchError>;
 
     fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.get_mut().0.chunks.lock().unwrap().pop_front() {
+        let this = self.get_mut();
+        let mut chunks = this.0.chunks.lock().unwrap();
+        match chunks.pop_front() {
             Some(chunk) => Poll::Ready(Some(Ok(chunk))),
+            None if this.0.closed.load(Ordering::SeqCst) => Poll::Ready(None),
             None => Poll::Pending,
         }
     }
@@ -1808,7 +1815,21 @@ impl Fetch for QueueFetch {
     }
 }
 
+fn install_test_logger() {
+    static INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INSTALL.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .finish(),
+        );
+    });
+}
+
 fn capture_logger() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<u8>>>) {
+    install_test_logger();
     struct Capture(Arc<Mutex<Vec<u8>>>);
     impl std::io::Write for Capture {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -1856,7 +1877,7 @@ async fn twenty_text_requests_reach_the_provider_without_waiting_for_capacity() 
             ))
         })
         .collect();
-    drive_until_arrived(&mut invokes, &arrived, 20).await;
+    poll_to_the_provider(&mut invokes);
     assert_eq!(
         arrived.load(Ordering::SeqCst),
         20,
@@ -1882,6 +1903,7 @@ async fn twenty_text_requests_reach_the_provider_without_waiting_for_capacity() 
 
 #[tokio::test]
 async fn a_slow_provider_does_not_delay_another_providers_requests() {
+    install_test_logger();
     let slow = Arc::new(AtomicUsize::new(0));
     let fast = Arc::new(AtomicUsize::new(0));
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -1900,7 +1922,7 @@ async fn a_slow_provider_does_not_delay_another_providers_requests() {
             ))
         })
         .collect();
-    drive_until_arrived(&mut slow_invokes, &slow, 2).await;
+    poll_to_the_provider(&mut slow_invokes);
     assert_eq!(
         slow.load(Ordering::SeqCst),
         2,
@@ -1943,28 +1965,14 @@ async fn a_slow_provider_does_not_delay_another_providers_requests() {
     );
 }
 
-async fn drive_until_arrived(
-    futures: &mut [Option<HostFuture<'_, ModelStream>>],
-    arrived: &AtomicUsize,
-    expected: usize,
-) {
-    loop {
-        if arrived.load(Ordering::SeqCst) >= expected {
-            return;
+fn poll_to_the_provider(futures: &mut [Option<HostFuture<'_, ModelStream>>]) {
+    for future in futures.iter_mut() {
+        let Some(inner) = future.as_mut() else {
+            continue;
+        };
+        if poll_until_idle(inner.as_mut()).is_some() {
+            panic!("a request must not complete while the provider is gated");
         }
-        let mut alive = 0;
-        for future in futures.iter_mut() {
-            if let Some(inner) = future.as_mut() {
-                alive += 1;
-                if poll_until_idle(inner.as_mut()).is_some() {
-                    future.take();
-                }
-            }
-        }
-        assert!(
-            alive > 0,
-            "every request ended before {expected} reached the provider"
-        );
     }
 }
 
@@ -2234,13 +2242,54 @@ fn decision_request() -> ModelDecisionRequest {
         provider_id: "local".into(),
         model_id: "test-model".into(),
         state: "s".repeat(65_537),
-        questions: vec![],
+        questions: vec![DecisionQuestionSpec {
+            id: "decision".into(),
+            instructions: "Pick one.".into(),
+            options: vec![
+                DecisionOption {
+                    id: "allow".into(),
+                    description: "Allow.".into(),
+                },
+                DecisionOption {
+                    id: "deny".into(),
+                    description: "Deny.".into(),
+                },
+            ],
+        }],
         images: vec![],
+    }
+}
+
+fn decision_reply() -> ScriptedReply {
+    let body = ScriptedBody::default();
+    body.push(Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "test-model",
+            "answers": [{
+                "name": "decision",
+                "type": "choice",
+                "choice": "allow",
+                "confidence": 0.95,
+                "probabilities": [
+                    {"value": "allow", "probability": 0.9},
+                    {"value": "deny", "probability": 0.1}
+                ]
+            }],
+            "usage": {"input_tokens": 5, "output_tokens": 2}
+        }))
+        .unwrap(),
+    ));
+    body.close();
+    ScriptedReply {
+        status: http::StatusCode::OK,
+        headers: headers("application/json"),
+        body,
     }
 }
 
 #[tokio::test]
 async fn a_sized_request_holds_capacity_until_released() {
+    install_test_logger();
     let slow = Arc::new(AtomicUsize::new(0));
     let direct = Arc::new(AtomicUsize::new(0));
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -2296,6 +2345,7 @@ async fn a_sized_request_holds_capacity_until_released() {
 
 #[tokio::test]
 async fn a_sized_request_holds_process_capacity_across_providers() {
+    install_test_logger();
     let slow = Arc::new(AtomicUsize::new(0));
     let direct = Arc::new(AtomicUsize::new(0));
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -2351,6 +2401,7 @@ async fn a_sized_request_holds_process_capacity_across_providers() {
 
 #[tokio::test]
 async fn short_prompts_with_large_attachments_are_charged() {
+    install_test_logger();
     let slow = Arc::new(AtomicUsize::new(0));
     let direct = Arc::new(AtomicUsize::new(0));
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
@@ -2399,6 +2450,11 @@ async fn short_prompts_with_large_attachments_are_charged() {
         poll_until_idle(small.as_mut()).is_some(),
         "a genuinely small prompt must still reach the provider directly"
     );
+    assert_eq!(
+        slow.load(Ordering::SeqCst),
+        1,
+        "only the holder may reach the provider before the release: charged requests must stay admitted"
+    );
     gate.add_permits(6);
     assert!(poll_until_idle(holder.as_mut()).is_some());
     for future in &mut pending {
@@ -2409,6 +2465,7 @@ async fn short_prompts_with_large_attachments_are_charged() {
 
 #[tokio::test]
 async fn a_file_image_reference_charges_capacity_until_materialization() {
+    install_test_logger();
     let (fetch, reply) = scripted();
     let driver = budgeted_driver(
         fetch,
@@ -2492,10 +2549,11 @@ async fn a_dropped_capacity_wait_logs_and_releases_its_permits() {
 
 #[tokio::test]
 async fn a_decision_request_waits_for_capacity() {
+    install_test_logger();
     let (a_send, a_reply) = tokio::sync::oneshot::channel();
-    let (spare_send, spare_reply) = tokio::sync::oneshot::channel();
+    let (d_send, d_reply) = tokio::sync::oneshot::channel();
     let fetch = Arc::new(QueueFetch {
-        replies: Mutex::new(VecDeque::from(vec![a_reply, spare_reply])),
+        replies: Mutex::new(VecDeque::from(vec![a_reply, d_reply])),
     });
     let driver = budgeted_driver(fetch, RequestBudget::new(64 * 1024, 128 * 1024, 512 * 1024));
     let mut holding = driver.invoke(
@@ -2518,9 +2576,88 @@ async fn a_decision_request_waits_for_capacity() {
     );
     a_send.send(ok_reply()).unwrap();
     assert!(poll_until_idle(holding.as_mut()).is_some());
-    spare_send.send(ok_reply()).unwrap();
+    d_send.send(decision_reply()).unwrap();
+    let reply = match poll_until_idle(decision.as_mut())
+        .expect("the decision request proceeds once the capacity is released")
+    {
+        Ok(reply) => reply,
+        Err(error) => panic!("the decision call must complete with an answer: {error:?}"),
+    };
+    let answer = reply
+        .answers
+        .get("decision")
+        .expect("the decision answers its question");
+    assert_eq!(answer.choice, "allow");
+    assert_eq!(
+        answer
+            .probabilities
+            .as_ref()
+            .and_then(|probabilities| probabilities.get("allow"))
+            .copied(),
+        Some(0.9)
+    );
+}
+
+#[tokio::test]
+async fn an_unguarded_callsite_registration_does_not_silence_captured_waits() {
+    install_test_logger();
+    let (_guard, logs) = capture_logger();
+    let thread = std::thread::spawn(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (a_send, a_reply) = tokio::sync::oneshot::channel();
+            let (b_send, b_reply) = tokio::sync::oneshot::channel();
+            let fetch = Arc::new(QueueFetch {
+                replies: Mutex::new(VecDeque::from(vec![a_reply, b_reply])),
+            });
+            let driver = budgeted_driver(fetch, RequestBudget::new(0, 64 * 1024, 256 * 1024));
+            let mut holding = driver.invoke(
+                Arc::new(text_request(1)),
+                connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+                CancellationToken::new(),
+            );
+            poll_until_idle(holding.as_mut());
+            let mut waiting = driver.invoke(
+                Arc::new(text_request(1)),
+                connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+                CancellationToken::new(),
+            );
+            poll_until_idle(waiting.as_mut());
+            a_send.send(ok_reply()).unwrap();
+            b_send.send(ok_reply()).unwrap();
+            poll_until_idle(holding.as_mut());
+            poll_until_idle(waiting.as_mut());
+        });
+    });
+    thread.join().unwrap();
+    let (a_send, a_reply) = tokio::sync::oneshot::channel();
+    let (b_send, b_reply) = tokio::sync::oneshot::channel();
+    let fetch = Arc::new(QueueFetch {
+        replies: Mutex::new(VecDeque::from(vec![a_reply, b_reply])),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(0, 64 * 1024, 256 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(text_request(1)),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(poll_until_idle(holding.as_mut()).is_none());
+    let mut waiting = driver.invoke(
+        Arc::new(text_request(1)),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(poll_until_idle(waiting.as_mut()).is_none());
+    a_send.send(ok_reply()).unwrap();
+    b_send.send(ok_reply()).unwrap();
+    assert!(poll_until_idle(holding.as_mut()).is_some());
+    assert!(poll_until_idle(waiting.as_mut()).is_some());
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
     assert!(
-        poll_until_idle(decision.as_mut()).is_some(),
-        "the decision request proceeds once the capacity is released"
+        captured.contains("outcome=\"acquired\""),
+        "a wait settled on this thread must be captured after an unguarded thread touched the same callsite: {captured}"
     );
 }
