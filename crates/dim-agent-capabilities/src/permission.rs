@@ -9,7 +9,7 @@ use crate::{
     tool_binding::ToolBinding,
     workspace_tools::{
         REQUEST_RESOURCE_ACCESS_TOOL,
-        files::{Access, canonical_prefix, resolve_path},
+        files::{Access, PathFailure, canonical_prefix, resolve_path_failure, scope_failure_text},
         is_human_required_tool, resource_request,
     },
 };
@@ -212,6 +212,7 @@ pub struct Permission {
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
     grants: Option<Key<SessionGrantsHost>>,
+    storage: Option<Key<crate::file_storage::FileStorage>>,
     platform: Key<HostPlatform>,
     binding: Key<ToolBinding>,
     environments: Key<crate::environment::SessionEnvironments>,
@@ -665,8 +666,8 @@ impl Permission {
             None
         } else {
             self.resolve_target(
+                call,
                 category,
-                path,
                 home,
                 read_facts.is_some(),
                 local_cwd.as_deref(),
@@ -1311,13 +1312,18 @@ impl Permission {
 
     async fn resolve_target(
         &self,
+        call: &ApprovalCallData,
         category: PermissionRisk,
-        path: Option<&str>,
         home: Option<PathBuf>,
         facts: bool,
         cwd_override: Option<&std::path::Path>,
         cancel: &CancellationToken,
     ) -> Result<Option<Result<(PathBuf, PathBuf), String>>, DecisionError> {
+        let path = call
+            .input
+            .get("path")
+            .and_then(|path| path.as_str())
+            .filter(|path| !path.is_empty());
         let resolvable = match category {
             PermissionRisk::WriteFilesystem => {
                 path.is_some_and(|path| home.is_some() || std::path::Path::new(path).is_absolute())
@@ -1341,15 +1347,37 @@ impl Permission {
                 .unwrap_or_else(|| self.cwd.clone()),
             path.to_owned(),
         );
+        let bounded = self
+            .ctx
+            .get_at(&self.platform)
+            .is_some_and(|platform| platform.has_strict_boundary())
+            || self
+                .storage
+                .as_ref()
+                .and_then(|storage| self.ctx.get_at(storage))
+                .is_some_and(|storage| {
+                    !matches!(
+                        crate::file_storage::verify_pinned_boundary(&storage),
+                        Ok(None)
+                    )
+                });
+        let search = matches!(call.name.as_str(), "grep" | "glob") && !bounded;
         let target = tokio::task::spawn_blocking(move || {
             let workspace = std::fs::canonicalize(&cwd).map_err(|error| {
                 format!("Failed to resolve workspace {}: {error}", cwd.display())
             })?;
-            let target: Result<PathBuf, String> = match home {
-                Some(home) => {
-                    resolve_path(&cwd, &home, None, Access::Write, &path).map_err(String::from)
-                }
-                None => canonical_prefix(PathBuf::from(path)),
+            let target: Result<PathBuf, String> = match &home {
+                Some(home) => match resolve_path_failure(&cwd, home, None, Access::Write, &path) {
+                    Ok(target) => Ok(target),
+                    Err(PathFailure::Failed { path, error })
+                    | Err(PathFailure::Cannot { path, error })
+                        if search =>
+                    {
+                        Err(scope_failure_text(&error, &path, &cwd))
+                    }
+                    Err(failure) => Err(failure.to_string()),
+                },
+                None => canonical_prefix(PathBuf::from(&path)),
             };
             target.map(|target| (workspace, target))
         });
@@ -1558,6 +1586,7 @@ pub struct PermissionPlugin {
     rules: Key<PermissionRules>,
     facts: Key<FileAccessFacts>,
     grants: Option<Key<SessionGrantsHost>>,
+    storage: Option<Key<crate::file_storage::FileStorage>>,
     identity: Key<SessionScope>,
     branch_lifecycle: Key<BranchLifecycle>,
     session_lifecycle: Key<SessionLifecycle>,
@@ -1579,6 +1608,7 @@ impl PermissionPlugin {
                 .registered::<SessionGrantsHost>()
                 .then(|| names.key::<SessionGrantsHost>())
                 .transpose()?,
+            storage: names.key::<crate::file_storage::FileStorage>().ok(),
             identity: names.key()?,
             branch_lifecycle: names.key()?,
             session_lifecycle: names.key()?,
@@ -1634,6 +1664,7 @@ impl DynPlugin for PermissionPlugin {
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
                 grants: self.grants.clone(),
+                storage: self.storage.clone(),
                 platform: self.platform.clone(),
                 binding: self.binding.clone(),
                 environments: self.environments.clone(),

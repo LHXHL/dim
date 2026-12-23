@@ -315,8 +315,11 @@ fn scope_code(error: &std::io::Error) -> &'static str {
 }
 
 fn scope_failure(error: &std::io::Error, path: &Path, cwd: &Path) -> SearchError {
-    let code = scope_code(error);
-    let message = match code {
+    SearchError::Search(scope_code(error), scope_failure_text(error, path, cwd))
+}
+
+pub(crate) fn scope_failure_text(error: &std::io::Error, path: &Path, cwd: &Path) -> String {
+    let message = match scope_code(error) {
         "file_not_found" => format!("Search path not found: {}", display_path(path)),
         "permission_denied" => {
             format!("Search path permission denied: {}", display_path(path))
@@ -327,10 +330,7 @@ fn scope_failure(error: &std::io::Error, path: &Path, cwd: &Path) -> SearchError
         ),
         _ => format!("Search path is unreadable: {}: {error}", display_path(path)),
     };
-    SearchError::Search(
-        code,
-        format!("{message}\nSearched from: {}", display_path(cwd)),
-    )
+    format!("{message}\nSearched from: {}", display_path(cwd))
 }
 
 fn refused_scope(path: &Path) -> SearchError {

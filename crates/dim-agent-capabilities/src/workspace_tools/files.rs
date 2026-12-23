@@ -7,6 +7,7 @@ mod codec;
 mod edit;
 mod read;
 mod search;
+pub(crate) use search::scope_failure_text;
 mod write;
 
 pub use read::WorkspaceReadReply;
@@ -707,16 +708,58 @@ pub(crate) fn resolve_path(
     access: Access,
     input: &str,
 ) -> Result<PathBuf, PathError> {
+    resolve_path_failure(cwd, home, boundary, access, input).map_err(|failure| match failure {
+        PathFailure::Refused(path) => PathError::Refused(path),
+        failure => PathError::Message(failure.to_string()),
+    })
+}
+
+pub(crate) enum PathFailure {
+    Refused(PathBuf),
+    Failed {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    Cannot {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    Message(String),
+}
+impl std::fmt::Display for PathFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(path) => write!(
+                formatter,
+                "Path is outside the configured file roots: {}",
+                path.display()
+            ),
+            Self::Failed { path, error } => {
+                write!(formatter, "Failed to resolve {}: {error}", path.display())
+            }
+            Self::Cannot { path, .. } => write!(formatter, "Cannot resolve {}", path.display()),
+            Self::Message(message) => formatter.write_str(message),
+        }
+    }
+}
+
+pub(crate) fn resolve_path_failure(
+    cwd: &Path,
+    home: &Path,
+    boundary: Option<&FileToolBoundary>,
+    access: Access,
+    input: &str,
+) -> Result<PathBuf, PathFailure> {
     let expanded = match expand_tilde(input, home) {
         Some(path) => path,
-        None => windows_path(input, boundary.is_some())?,
+        None => windows_path(input, boundary.is_some()).map_err(PathFailure::Message)?,
     };
-    match canonical_prefix(lexical(&cwd.join(expanded))) {
+    match canonical_prefix_typed(lexical(&cwd.join(expanded))) {
         Ok(path) if boundary.is_some_and(|boundary| !inside(boundary, &path, access)) => {
-            Err(PathError::Refused(path))
+            Err(PathFailure::Refused(path))
         }
         Ok(path) => Ok(path),
-        Err(message) => Err(PathError::Message(message)),
+        Err(error) => Err(error),
     }
 }
 
@@ -1027,10 +1070,13 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 pub fn canonical_prefix(path: PathBuf) -> Result<PathBuf, String> {
+    canonical_prefix_typed(path).map_err(|failure| failure.to_string())
+}
+fn canonical_prefix_typed(path: PathBuf) -> Result<PathBuf, PathFailure> {
     let mut existing = path.as_path();
     let mut missing = Vec::new();
     loop {
-        match std::fs::canonicalize(existing) {
+        let error = match std::fs::canonicalize(existing) {
             Ok(mut canonical) => {
                 canonical.extend(missing.iter().rev());
                 return Ok(canonical);
@@ -1038,17 +1084,25 @@ pub fn canonical_prefix(path: PathBuf) -> Result<PathBuf, String> {
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     && std::fs::symlink_metadata(existing)
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
-            Err(error) => {
-                return Err(format!("Failed to resolve {}: {error}", existing.display()));
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                error
             }
-        }
+            Err(error) => {
+                return Err(PathFailure::Failed {
+                    path: existing.to_owned(),
+                    error,
+                });
+            }
+        };
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
                 missing.push(name.to_owned());
                 existing = parent;
             }
-            _ => return Err(format!("Cannot resolve {}", path.display())),
+            _ => {
+                return Err(PathFailure::Cannot { path, error });
+            }
         }
     }
 }
