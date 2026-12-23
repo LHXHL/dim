@@ -1540,7 +1540,7 @@ return { a, b };"#;
     assert_eq!(status["metrics"]["completed_stage_count"], json!(2));
     assert_eq!(status["metrics"]["failed_stage_count"], json!(0));
     assert_eq!(status["metrics"]["running_stage_count"], json!(0));
-    assert_eq!(status["metrics"]["max_concurrent_stages"], json!(8));
+    assert_eq!(status["metrics"]["max_concurrent_stage_limit"], json!(8));
     assert!(status["metrics"]["duration_ms"].as_u64().is_some());
 
     let items = status["activities"]["items"].as_array().unwrap();

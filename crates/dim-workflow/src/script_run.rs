@@ -434,7 +434,7 @@ struct RunMetrics {
     completed_stage_count: usize,
     failed_stage_count: usize,
     running_stage_count: usize,
-    max_concurrent_stages: u32,
+    max_concurrent_stage_limit: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
 }
@@ -855,7 +855,7 @@ fn derive_metrics(
         completed_stage_count,
         failed_stage_count,
         running_stage_count,
-        max_concurrent_stages: run.limits.max_concurrent_stages,
+        max_concurrent_stage_limit: run.limits.max_concurrent_stages,
         duration_ms,
     }
 }
@@ -1409,7 +1409,7 @@ return 1;"#;
                 "completed_stage_count": 3,
                 "failed_stage_count": 0,
                 "running_stage_count": 1,
-                "max_concurrent_stages": 8
+                "max_concurrent_stage_limit": 8
             })
         );
         assert!(
