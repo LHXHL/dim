@@ -5698,9 +5698,9 @@ async fn bounded_windows_session_resolves_the_same_target_for_approval_and_execu
     let drive = &stripped[..1];
     let letter = drive.to_ascii_lowercase();
     let tail = stripped[2..].trim_start_matches('\\');
-    let base_tail = stripped
+    let base_tail = stripped[2..]
+        .trim_start_matches('\\')
         .strip_suffix("\\workspace")
-        .map(|path| path.trim_start_matches('\\').to_owned())
         .expect("the workspace sits directly under the fixture root");
     let mixed_root = PathBuf::from(format!(r"{drive}:\cygdrive\{letter}\{base_tail}"));
     let boundary = FileToolBoundary {
@@ -5808,7 +5808,7 @@ async fn bounded_windows_session_resolves_the_same_target_for_approval_and_execu
         );
         assert!(
             text(&result).contains(&expected),
-            "{tool}: {}",
+            "{tool}: {} (expected the path {expected})",
             text(&result)
         );
         if tool == "read" {
@@ -5819,7 +5819,7 @@ async fn bounded_windows_session_resolves_the_same_target_for_approval_and_execu
         } else {
             assert!(
                 text(&result).starts_with("Search path is missing or unreadable: "),
-                "{tool}: {}",
+                "{tool}: {} (expected the path {expected})",
                 text(&result)
             );
         }
