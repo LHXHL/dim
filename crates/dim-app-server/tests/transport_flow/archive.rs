@@ -367,3 +367,162 @@ async fn archive_respects_require_inactive_active_work_and_refuses_members() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_and_unarchive_enforce_session_protocol_version_and_filter_notices() {
+    let store = Store::new();
+    let server = launch(Arc::new(MockTools), store.config()).await;
+    let mut v4_writer = Client::new_version(&server, false, 4).await;
+    let mut v4_observer = Client::new_version(&server, false, 4).await;
+    let mut v3_client = Client::new_version(&server, false, 3).await;
+
+    let v4_sid = session(&mut v4_writer).await;
+    let v3_sid = session(&mut v3_client).await;
+
+    let v3_refused_archive = v3_client
+        .rpc("session.archive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_eq!(
+        v3_refused_archive["error"]["data"]["appError"], "session_protocol_version",
+        "v3 client must not archive a v4 Session: {v3_refused_archive}"
+    );
+
+    let archived_v4 = v4_writer
+        .rpc("session.archive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_ok(&archived_v4);
+    let v4_notice = v4_observer.notice("session.archive.changed").await;
+    assert_eq!(v4_notice["params"]["sessionId"], v4_sid);
+    assert_eq!(
+        v4_notice["params"]["archivedAt"],
+        archived_v4["result"]["archivedAt"]
+    );
+
+    let v3_refused_unarchive = v3_client
+        .rpc("session.unarchive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_eq!(
+        v3_refused_unarchive["error"]["data"]["appError"], "session_protocol_version",
+        "v3 client must not unarchive a v4 Session: {v3_refused_unarchive}"
+    );
+
+    let archived_v3 = v4_writer
+        .rpc("session.archive", json!({"sessionId": v3_sid}))
+        .await;
+    assert_ok(&archived_v3);
+    let first_v3_notice = v3_client.notice("session.archive.changed").await;
+    assert_eq!(
+        first_v3_notice["params"]["sessionId"], v3_sid,
+        "v3 client must not receive v4 archive notices: {first_v3_notice}"
+    );
+
+    drop((v4_writer, v4_observer, v3_client));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_archive_handles_stored_leader_without_collaboration_role_field() {
+    let store = Store::new();
+    let server = launch(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let sid = session(&mut client).await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let db_path = store.config().database_path.unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let raw_config: String = conn
+        .query_row(
+            "SELECT config FROM agent_sessions WHERE session_id = ?1",
+            [&sid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut parsed: Value = serde_json::from_str(&raw_config).unwrap();
+    parsed.as_object_mut().unwrap().remove("collaborationRole");
+    conn.execute(
+        "UPDATE agent_sessions SET config = ?2 WHERE session_id = ?1",
+        rusqlite::params![sid, serde_json::to_string(&parsed).unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let server = launch(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let archived = client
+        .rpc("session.archive", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&archived);
+    assert!(archived["result"]["archivedAt"].as_u64().is_some());
+
+    let unarchived = client
+        .rpc("session.unarchive", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&unarchived);
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storeless_archive_and_unarchive_filter_in_memory_summaries() {
+    let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let kept = session(&mut client).await;
+    let hidden = session(&mut client).await;
+
+    let archived = client
+        .rpc("session.archive", json!({"sessionId": hidden}))
+        .await;
+    assert_ok(&archived);
+    let ts = archived["result"]["archivedAt"].as_u64().unwrap();
+    let repeated = client
+        .rpc("session.archive", json!({"sessionId": hidden}))
+        .await;
+    assert_ok(&repeated);
+    assert_eq!(repeated["result"]["archivedAt"].as_u64().unwrap(), ts);
+
+    let default_summaries = client.rpc("session.summaries", json!({})).await;
+    assert_ok(&default_summaries);
+    let default_ids: Vec<&str> = default_summaries["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["sessionId"].as_str().unwrap())
+        .collect();
+    assert!(default_ids.contains(&kept.as_str()));
+    assert!(!default_ids.contains(&hidden.as_str()));
+
+    let only_archived = client
+        .rpc("session.summaries", json!({"archived": "only"}))
+        .await;
+    assert_ok(&only_archived);
+    let only_rows = only_archived["result"].as_array().unwrap();
+    assert_eq!(only_rows.len(), 1);
+    assert_eq!(only_rows[0]["sessionId"], hidden);
+    assert_eq!(only_rows[0]["archivedAt"], ts);
+
+    let all_summaries = client
+        .rpc("session.summaries", json!({"archived": "include"}))
+        .await;
+    assert_ok(&all_summaries);
+    assert_eq!(all_summaries["result"].as_array().unwrap().len(), 2);
+
+    assert_ok(
+        &client
+            .rpc("session.unarchive", json!({"sessionId": hidden}))
+            .await,
+    );
+    let restored = client.rpc("session.summaries", json!({})).await;
+    assert_ok(&restored);
+    assert_eq!(restored["result"].as_array().unwrap().len(), 2);
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

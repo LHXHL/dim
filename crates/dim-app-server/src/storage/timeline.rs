@@ -1392,9 +1392,8 @@ pub(crate) async fn archive_session(
             let existing: Option<(Option<i64>, bool)> = connection
                 .query_row(
                     "SELECT archived_at_ms, \
-                     CASE WHEN json_valid(config) \
-                          THEN json_extract(config, '$.collaborationRole') = 'member' \
-                          ELSE 0 END \
+                     coalesce(CASE WHEN json_valid(config) \
+                          THEN json_extract(config, '$.collaborationRole') = 'member' END, 0) \
                      FROM agent_sessions WHERE session_id = ?1",
                     [&id],
                     |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
@@ -1444,9 +1443,8 @@ pub(crate) async fn unarchive_session(
             let existing: Option<(Option<i64>, bool)> = connection
                 .query_row(
                     "SELECT archived_at_ms, \
-                     CASE WHEN json_valid(config) \
-                          THEN json_extract(config, '$.collaborationRole') = 'member' \
-                          ELSE 0 END \
+                     coalesce(CASE WHEN json_valid(config) \
+                          THEN json_extract(config, '$.collaborationRole') = 'member' END, 0) \
                      FROM agent_sessions WHERE session_id = ?1",
                     [&id],
                     |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),

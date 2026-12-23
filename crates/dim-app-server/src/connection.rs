@@ -1803,13 +1803,13 @@ impl Connection {
                 if p.session_id.is_empty() {
                     return Err(RpcError::invalid("sessionId must not be empty"));
                 }
-                (None, None)
+                (Some(&p.session_id), None)
             }
             Call::Unarchive(p) => {
                 if p.session_id.is_empty() {
                     return Err(RpcError::invalid("sessionId must not be empty"));
                 }
-                (None, None)
+                (Some(&p.session_id), None)
             }
             Call::Fork(p) => {
                 if rpc.config.database_path.is_none() {
@@ -3886,7 +3886,15 @@ impl ConnectionHub {
             .filter(|connection| connection.entry == entry)
             .collect()
     }
-    pub(crate) fn broadcast_archive_changed(&self, session_id: &str, archived_at: Option<u64>) {
+    pub(crate) fn broadcast_archive_changed(
+        &self,
+        session_id: &str,
+        session_version: Option<u32>,
+        archived_at: Option<u64>,
+    ) {
+        let Some(min_version) = session_version.map(|version| version.max(3)) else {
+            return;
+        };
         let protected = self.config().protected_profile();
         let connections: Vec<Arc<Connection>> = self
             .connections
@@ -3896,7 +3904,11 @@ impl ConnectionHub {
             .filter_map(Weak::upgrade)
             .collect();
         for connection in connections {
-            if connection.version.get().is_none_or(|&version| version < 3) {
+            if connection
+                .version
+                .get()
+                .is_none_or(|&version| version < min_version)
+            {
                 continue;
             }
             if connection.entry == Entry::Bare && protected {
@@ -5085,9 +5097,11 @@ impl RpcService {
                                     data,
                                 },
                             );
-                            connection
-                                .hub
-                                .broadcast_archive_changed(&params.session_id, Some(archived_at));
+                            connection.hub.broadcast_archive_changed(
+                                &params.session_id,
+                                self.index.version_of(&params.session_id),
+                                Some(archived_at),
+                            );
                         }
                         Ok(Reply::Archived(SessionArchiveResult {
                             session_id: params.session_id,
@@ -5133,9 +5147,11 @@ impl RpcService {
                                     data,
                                 },
                             );
-                            connection
-                                .hub
-                                .broadcast_archive_changed(&params.session_id, None);
+                            connection.hub.broadcast_archive_changed(
+                                &params.session_id,
+                                self.index.version_of(&params.session_id),
+                                None,
+                            );
                         }
                         Ok(Reply::Unarchived(SessionUnarchiveResult {
                             session_id: params.session_id,
