@@ -540,6 +540,161 @@ impl rutis::host::DynPlugin for CaptureMemberConfig {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_sessions_take_profile_selection_or_the_host_skill_default() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        for (default, expected) in [
+            (Some(Vec::new()), Vec::<&str>::new()),
+            (Some(vec!["host-default".to_string()]), vec!["host-default"]),
+        ] {
+            let home =
+                std::env::temp_dir().join(format!("dim-team-skills-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&home).unwrap();
+            let configs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observed = configs.clone();
+            let (server, agent) = launch_with(
+                Arc::new(MockTools),
+                ServerConfig {
+                    product_home: Some(home.clone()),
+                    target_home: Some(home.join("rust")),
+                    session_defaults: dim_agent_runtime::SessionConfig {
+                        skills: default,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                move |builder| {
+                    builder.require_feature(Feature::new("capture-member-config").session(
+                        "capture-member-config",
+                        move |names| {
+                            Ok(Box::new(CaptureMemberConfig::new(
+                                names,
+                                observed.clone(),
+                            )?))
+                        },
+                    ));
+                },
+            )
+            .await;
+            let mut client = Client::new_version(&server, false, 4).await;
+            let capabilities = dim_agent_types::CatalogCapabilities::with_limits(32000, 128);
+            assert_ok(
+                &client
+                    .rpc(
+                        "provider.create",
+                        json!({"providerId":"018ec73f-0000-7000-8000-000000000004","displayName":"Team fixture","connection":{"driverKind":"openai-compatible","baseUrl":"http://localhost/v1","auth":{"type":"anonymous"}},"models":[{"modelId":"alpha","displayName":"alpha","status":"active","capabilities":capabilities}],"enabled":true}),
+                    )
+                    .await,
+            );
+            assert_ok(
+                &client
+                    .rpc(
+                        "provider.select",
+                        json!({"providerId":"018ec73f-0000-7000-8000-000000000004","modelId":"alpha"}),
+                    )
+                    .await,
+            );
+            let lead = leader(&mut client, allowed()).await;
+            let lead_session = agent.get_session(&lead).unwrap();
+            let created = client
+                .rpc(
+                    "agent.create",
+                    json!({"profile":{"name":"profiled","description":"","skills":["release-ops"]}}),
+                )
+                .await;
+            assert_ok(&created);
+            let profiled = created["result"]["agentId"].as_str().unwrap().to_owned();
+            for (step, (request, want)) in [
+                (
+                    json!({"action":"request","agentId":profiled,"prompt":"hello"}),
+                    vec!["release-ops"],
+                ),
+                (
+                    json!({"action":"request","profile":{"name":"temporary","description":""},"prompt":"hello"}),
+                    expected.clone(),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                say(&mut client, &lead, tool(request), "queue").await;
+                returned(&mut client, &lead, &lead_session, step + 1).await;
+                let config = configs.lock().unwrap().last().unwrap().clone();
+                assert_eq!(config.collaboration_role, CollaborationRole::Member);
+                let skills: Option<Vec<String>> = config.skills.clone();
+                assert_eq!(
+                    skills,
+                    Some(want.iter().map(|name| name.to_string()).collect()),
+                    "member session skills for {want:?}"
+                );
+            }
+            drop(client);
+            server.shutdown();
+            server.join().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_temporary_member_profile_rejects_a_skill_selection() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        let home =
+            std::env::temp_dir().join(format!("dim-team-skills-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (server, agent) = launch_with(
+            Arc::new(MockTools),
+            ServerConfig {
+                product_home: Some(home.clone()),
+                target_home: Some(home.join("rust")),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await;
+        let mut client = Client::new_version(&server, false, 4).await;
+        let capabilities = dim_agent_types::CatalogCapabilities::with_limits(32000, 128);
+        assert_ok(
+            &client
+                .rpc(
+                    "provider.create",
+                    json!({"providerId":"018ec73f-0000-7000-8000-000000000004","displayName":"Team fixture","connection":{"driverKind":"openai-compatible","baseUrl":"http://localhost/v1","auth":{"type":"anonymous"}},"models":[{"modelId":"alpha","displayName":"alpha","status":"active","capabilities":capabilities}],"enabled":true}),
+                )
+                .await,
+        );
+        assert_ok(
+            &client
+                .rpc(
+                    "provider.select",
+                    json!({"providerId":"018ec73f-0000-7000-8000-000000000004","modelId":"alpha"}),
+                )
+                .await,
+        );
+        let lead = leader(&mut client, allowed()).await;
+        let lead_session = agent.get_session(&lead).unwrap();
+        say(
+            &mut client,
+            &lead,
+            tool(json!({
+                "action":"request",
+                "profile":{"name":"skilled","description":"","skills":[]},
+                "prompt":"hello"
+            })),
+            "queue",
+        )
+        .await;
+        idle(&mut client, &lead).await;
+        let error = last_error(&events(&lead_session).await);
+        assert!(error.contains("unknown field `skills`"), "{error}");
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn product_collaboration_adopts_profile_and_default_capabilities() {
     tokio::time::timeout(FLOW_GUARD, async {
         let home = std::env::temp_dir().join(format!("dim-team-{}", uuid::Uuid::new_v4()));
@@ -2547,8 +2702,29 @@ async fn leader_delegates_and_team_members_communicate() {
     }
     assert_eq!(schema["properties"]["title"]["minLength"], 1);
     assert!(schema["properties"]["title"].get("pattern").is_none());
+    assert_eq!(
+        schema["properties"]["profile"]["properties"],
+        json!({
+            "name": {"type": "string",
+                "description": "The name the user knows this Agent by and refers to it with."},
+            "description": {"type": "string",
+                "description": "What this Agent is for, in one short line."},
+            "systemPrompt": {"type": "string",
+                "description": "Standing guidance and knowledge the role must keep following. It stays with the Agent for its whole life; the task itself goes in prompt."},
+            "tools": {"type": "array", "items": {"type": "string"},
+                "description": "Optional. Omit to give the member the full tool set. To narrow it, use tool names exactly as they are declared to you."},
+            "model": {"type": "object", "required": ["providerId", "modelId"],
+                "additionalProperties": false,
+                "properties": {"providerId": {"type": "string"}, "modelId": {"type": "string"}}},
+        }),
+        "a temporary profile keeps the starting schema: {schema}"
+    );
     let validator = jsonschema::validator_for(&schema).unwrap();
     assert!(!validator.is_valid(&json!({"action":"list","undeclared":"field"})));
+    assert!(
+        !validator.is_valid(&json!({"action":"request","prompt":"work","profile":{"name":"worker","description":"","skills":[]}})),
+        "the temporary delegation entry does not accept a Skill selection"
+    );
     assert!(validator.is_valid(
         &json!({"action":"request","prompt":"work","title":"Review change","agentId":default_agent,"sessionId":member})
     ));
@@ -2709,6 +2885,72 @@ async fn a_member_is_an_internal_child_of_its_leader() {
     let page = client.rpc("session.catalog", json!({})).await;
     assert_ok(&page);
     assert!(!ids(&page).contains(&member), "{page}");
+    let request = events(&lead_session)
+        .await
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::CollaborationRequest(data)
+                if matches!(data.target, CollaborationTarget::Temporary { .. }) =>
+            {
+                Some(data.clone())
+            }
+            _ => None,
+        })
+        .expect("the temporary request event");
+    let raw = serde_json::to_value(&request).unwrap();
+    assert!(raw["target"]["profile"].get("skills").is_none(), "{raw}");
+
+    #[allow(
+        dead_code,
+        reason = "the strict mirror only has to decode the event shape"
+    )]
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OldRequest {
+        turn_id: String,
+        request_id: String,
+        call_id: String,
+        target: OldTarget,
+        prompt: String,
+        #[serde(default)]
+        title: Option<String>,
+    }
+    #[allow(
+        dead_code,
+        reason = "the strict mirror only has to decode the event shape"
+    )]
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+    enum OldTarget {
+        Agent {
+            agent_id: String,
+        },
+        Temporary {
+            profile: OldProfile,
+        },
+        Member {
+            agent_id: String,
+            session_id: String,
+        },
+    }
+    #[allow(
+        dead_code,
+        reason = "the strict mirror only has to decode the event shape"
+    )]
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct OldProfile {
+        name: String,
+        description: String,
+        #[serde(default)]
+        system_prompt: String,
+        #[serde(default)]
+        tools: Option<Vec<String>>,
+        #[serde(default)]
+        model: Option<dim_agent_types::ModelId>,
+    }
+    serde_json::from_value::<OldRequest>(raw)
+        .expect("the starting strict decoder reads the temporary request");
     let page = client
         .rpc("session.catalog", json!({"withInternal":true}))
         .await;
