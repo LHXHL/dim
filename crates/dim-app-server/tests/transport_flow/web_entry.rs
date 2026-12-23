@@ -12,6 +12,8 @@ const SCHEDULE_METHODS: &[&str] = &[
     "schedule.set_enabled",
     "schedule.run_now",
     "schedule.history",
+    "schedule.subscribe",
+    "schedule.unsubscribe",
 ];
 
 struct ScheduleMethods(Key<ManagementMethods>);

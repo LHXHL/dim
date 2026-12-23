@@ -191,24 +191,25 @@ async fn record(
                 return Err(error);
             }
         };
-        if let Some(run) = &run
-            && run.state == DeliveryState::Delivering
-        {
-            let entry = shared.deliveries.attach(run.run_id.clone(), pending).await;
-            let owner = shared.clone();
-            let run = run.clone();
-            shared.spawn(async move {
-                match spawn_target {
-                    Target::Session { .. } => deliver(owner, accepted, run).await,
-                    Target::Launch { .. } => execute(owner, accepted, run).await,
-                }
-                crate::methods::release_delivery_entry(entry).await;
-            });
+        if let Some(run) = &run {
+            shared.notify_run(run);
+            if run.state == DeliveryState::Delivering {
+                let entry = shared.deliveries.attach(run.run_id.clone(), pending).await;
+                let owner = shared.clone();
+                let run = run.clone();
+                shared.spawn(async move {
+                    match spawn_target {
+                        Target::Session { .. } => deliver(owner, accepted, run).await,
+                        Target::Launch { .. } => execute(owner, accepted, run).await,
+                    }
+                    crate::methods::release_delivery_entry(entry).await;
+                });
+            } else {
+                pending.release().await;
+            }
+            shared.spawn(prune(shared.clone()));
         } else {
             pending.release().await;
-        }
-        if run.is_some() {
-            shared.spawn(prune(shared.clone()));
         }
         Ok(run)
     })
@@ -453,6 +454,7 @@ async fn finish(
     })
     .await?;
     if let Some(run) = settled {
+        shared.notify_run(&run);
         shared.deliveries.settle(&run.run_id).await;
         shared.spawn(prune(shared.clone()));
     }
@@ -877,7 +879,8 @@ async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), Scheduler
             shared.deliveries.settle(run_id).await;
             Ok(())
         }
-        LookupStep::Exhausted(_settled) => {
+        LookupStep::Exhausted(settled) => {
+            shared.notify_run(&settled);
             shared.deliveries.settle(run_id).await;
             shared.spawn(prune(shared.clone()));
             Ok(())
@@ -953,16 +956,17 @@ async fn settle_delivered(
             .find(|run| run.run_id == target)
             .ok_or_else(|| SchedulerError::invalid_data(format!("run {target} is missing")))?;
         if run.state != DeliveryState::Delivering {
-            return Ok((false, false));
+            return Ok((false, None));
         }
         run.state = DeliveryState::Delivered;
         run.input_event_id = Some(input_id);
         run.ended_at = Some(stamp(clock.now()));
         run.validate().map_err(SchedulerError::invalid_data)?;
-        Ok((true, true))
+        Ok((true, Some(run.clone())))
     })
     .await?;
-    if settled {
+    if let Some(run) = settled {
+        shared.notify_run(&run);
         shared.deliveries.settle(run_id).await;
         shared.spawn(prune(shared.clone()));
     }
@@ -982,16 +986,17 @@ async fn settle_lost(
             .find(|run| run.run_id == target)
             .ok_or_else(|| SchedulerError::invalid_data(format!("run {target} is missing")))?;
         if run.state != DeliveryState::Delivering {
-            return Ok((false, false));
+            return Ok((false, None));
         }
         run.state = DeliveryState::Lost;
         run.ended_at = Some(stamp(clock.now()));
         run.detail = answer;
         run.validate().map_err(SchedulerError::invalid_data)?;
-        Ok((true, true))
+        Ok((true, Some(run.clone())))
     })
     .await?;
-    if settled {
+    if let Some(run) = settled {
+        shared.notify_run(&run);
         shared.deliveries.settle(run_id).await;
         shared.spawn(prune(shared.clone()));
     }

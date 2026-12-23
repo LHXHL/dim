@@ -404,6 +404,8 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "schedule.set_enabled",
     "schedule.run_now",
     "schedule.history",
+    "schedule.subscribe",
+    "schedule.unsubscribe",
     "environments.list",
     "environments.e2b.connect",
     "environments.e2b.disconnect",
