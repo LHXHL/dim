@@ -2201,8 +2201,11 @@ pub(crate) async fn build_session(
                     None => {
                         let error = timed_out(host, std::slice::from_ref(&created.view), phase);
                         tree.begin_close();
-                        let _ = initialize.await;
-                        Err(error)
+                        let settled = initialize
+                            .await
+                            .err()
+                            .and_then(AgentError::without_cancellation);
+                        Err(settled.unwrap_or(error))
                     }
                 }
             },
