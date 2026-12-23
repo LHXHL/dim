@@ -8,6 +8,8 @@ mod export;
 mod face;
 mod files;
 pub(crate) use files::MAX_BYTES as MAX_SESSION_FILE_BYTES;
+#[cfg(any(test, feature = "testing"))]
+pub use files::ReadGapGuard;
 mod identities;
 mod image_upgrade;
 mod members;
