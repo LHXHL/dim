@@ -3296,12 +3296,11 @@ export type MemberCall =
   | { op: "read"; leaderSessionId: string; agentId: string; sessionId: string; query: MemberReadQuery }
   | { op: "close"; leaderSessionId: string; agentId: string; sessionId: string }
 
-export type AgentProfile = {
+export type MemberProfile = {
   name: string
   description: string
   systemPrompt?: string
   tools?: string[] | null
-  skills?: string[] | null
   model?: ModelId | null
 }
 
@@ -3309,7 +3308,7 @@ export type MemberCatalogEntry = {
   agentId: string
   name: string
   description: string
-  profile: AgentProfile
+  profile: MemberProfile
 }
 
 export type MemberStatus = "working" | "idle" | "closed"

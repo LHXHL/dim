@@ -90,7 +90,36 @@ pub struct MemberCatalogEntry {
     pub agent_id: String,
     pub name: String,
     pub description: String,
-    pub profile: AgentProfile,
+    pub profile: MemberProfile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MemberProfile {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub model: Option<dim_agent_types::ModelId>,
+}
+
+impl From<AgentProfile> for MemberProfile {
+    fn from(profile: AgentProfile) -> Self {
+        Self {
+            name: profile.name,
+            description: profile.description,
+            system_prompt: profile.system_prompt,
+            tools: profile.tools,
+            model: profile.model,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,5 +479,91 @@ impl CollaborationMembers {
             .keys()
             .cloned()
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_catalog_reply_keeps_the_pre_skill_profile_shape() {
+        let entries = vec![
+            MemberCatalogEntry {
+                agent_id: "default".into(),
+                name: "default".into(),
+                description: String::new(),
+                profile: MemberProfile {
+                    name: "default".into(),
+                    description: String::new(),
+                    system_prompt: String::new(),
+                    tools: None,
+                    model: None,
+                },
+            },
+            MemberCatalogEntry {
+                agent_id: "skilled".into(),
+                name: "skilled".into(),
+                description: "Uses docs".into(),
+                profile: AgentProfile {
+                    name: "skilled".into(),
+                    description: "Uses docs".into(),
+                    system_prompt: String::new(),
+                    tools: Some(vec!["read".into()]),
+                    skills: Some(vec!["docs-style".into()]),
+                    model: Some(dim_agent_types::ModelId {
+                        provider_id: "p".into(),
+                        model_id: "m".into(),
+                    }),
+                }
+                .into(),
+            },
+        ];
+        let raw = serde_json::to_value(MemberReply::Catalog { agents: entries }).unwrap();
+        let agents = raw["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 2);
+        assert!(
+            agents
+                .iter()
+                .all(|entry| entry["profile"].get("skills").is_none()),
+            "{raw}"
+        );
+
+        #[allow(dead_code, reason = "the mirror only has to decode the reply")]
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+        enum OldReply {
+            Catalog { agents: Vec<OldEntry> },
+        }
+        #[allow(dead_code, reason = "the mirror only has to decode the reply")]
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct OldEntry {
+            agent_id: String,
+            name: String,
+            description: String,
+            profile: OldProfile,
+        }
+        #[allow(dead_code, reason = "the mirror only has to decode the reply")]
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct OldProfile {
+            name: String,
+            description: String,
+            #[serde(default)]
+            system_prompt: String,
+            #[serde(default)]
+            tools: Option<Vec<String>>,
+            #[serde(default)]
+            model: Option<dim_agent_types::ModelId>,
+        }
+        let agents = match serde_json::from_value::<OldReply>(raw)
+            .expect("an alpha.39 decoder reads the catalog")
+        {
+            OldReply::Catalog { agents } => agents,
+        };
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].profile.name, "default");
+        assert_eq!(agents[1].profile.name, "skilled");
     }
 }
