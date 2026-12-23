@@ -2835,7 +2835,7 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
     }
 
     #[test]
-    fn an_update_leaves_an_older_store_for_the_new_version_to_migrate() {
+    fn an_update_does_not_touch_an_older_store() {
         if platform().is_none() {
             return;
         }
