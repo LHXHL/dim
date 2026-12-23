@@ -196,6 +196,7 @@ fn process_default(defaults: &SessionConfig) -> AgentProfile {
         description: String::new(),
         system_prompt: defaults.system_prompt.clone(),
         tools: defaults.tools.clone(),
+        skills: defaults.skills.clone(),
         model: None,
     }
 }
@@ -213,6 +214,7 @@ pub(crate) fn session_config(profile: &AgentProfile, defaults: &SessionConfig) -
     let mut config = defaults.clone();
     config.system_prompt = profile.system_prompt.clone();
     config.tools = profile.tools.clone();
+    config.skills = profile.skills.clone();
     if let Some(model) = &profile.model {
         config.model = dim_agent_types::ModelSelection {
             provider_id: model.provider_id.clone(),
@@ -223,6 +225,19 @@ pub(crate) fn session_config(profile: &AgentProfile, defaults: &SessionConfig) -
         };
     }
     config
+}
+
+pub(crate) fn validate_skill_names(skills: &[String]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for name in skills {
+        if name.trim().is_empty() {
+            return Err("Skill names must not be empty".into());
+        }
+        if !seen.insert(name) {
+            return Err(format!("Skill {name} is listed twice"));
+        }
+    }
+    Ok(())
 }
 
 pub struct AgentHost {
@@ -3209,6 +3224,9 @@ impl AgentIndex {
                 return Err(format!("tool {tool} is listed twice"));
             }
         }
+        if let Some(skills) = &profile.skills {
+            validate_skill_names(skills)?;
+        }
         Ok(())
     }
     async fn close_entry(&self, entry: Entry) -> Result<(), AgentOpError> {
@@ -3288,6 +3306,7 @@ impl AgentIndex {
             description: driver.description.clone(),
             system_prompt: String::new(),
             tools: None,
+            skills: None,
             model: None,
         };
         self.load_with(

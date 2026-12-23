@@ -694,7 +694,9 @@ impl AgentIndex {
                     if let Some(tools) = request.tools.clone() {
                         config.tools = Some(tools);
                     }
-                    config.skills = request.skills.clone();
+                    if let Some(skills) = request.skills.clone() {
+                        config.skills = Some(skills);
+                    }
                     if self.selects_models {
                         config.model = self
                             .resolve_launch_model(

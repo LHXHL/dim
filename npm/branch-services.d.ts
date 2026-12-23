@@ -3301,6 +3301,7 @@ export type AgentProfile = {
   description: string
   systemPrompt?: string
   tools?: string[] | null
+  skills?: string[] | null
   model?: ModelId | null
 }
 

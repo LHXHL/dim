@@ -21,5 +21,11 @@ pub struct AgentProfile {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::optional_non_null"
     )]
+    pub skills: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
     pub model: Option<ModelId>,
 }

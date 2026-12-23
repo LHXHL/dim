@@ -6829,6 +6829,7 @@ async fn owned_session_creation_and_plugin_shutdown_keep_one_resource_owner() {
                 description: String::new(),
                 system_prompt: String::new(),
                 tools: Some(vec![]),
+                skills: None,
                 model: None,
             })
             .unwrap()],

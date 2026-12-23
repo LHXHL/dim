@@ -435,7 +435,7 @@ export interface WorktreeDirectory { repository: string; root: string }
 export type WorktreeOrigin = { sessionId: string; repository: string; root: string; source: string }
 export type TimelineReadScope = import('./branch-services.js').TimelineReadScope;
 export type StoredAgentProfile = {
-  name: string; description: string; systemPrompt: string; tools?: string[]; model?: ModelId;
+  name: string; description: string; systemPrompt: string; tools?: string[]; skills?: string[]; model?: ModelId;
 };
 export type StoredProviderSelection = { provider_id: string; model_id: string; version: number };
 export interface SqliteStorage {

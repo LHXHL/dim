@@ -959,6 +959,7 @@ mod tests {
             description: "Reviews code".into(),
             system_prompt: "Check invariants.".into(),
             tools: Some(vec!["read".into()]),
+            skills: Some(vec!["docs-style".into()]),
             model: Some(ModelId {
                 provider_id: "p1".into(),
                 model_id: "m1".into(),
@@ -971,6 +972,7 @@ mod tests {
                 "description": "Reviews code",
                 "systemPrompt": "Check invariants.",
                 "tools": ["read"],
+                "skills": ["docs-style"],
                 "model": {"providerId": "p1", "modelId": "m1"},
             }
         });
@@ -994,6 +996,7 @@ mod tests {
                 "description": "Reviews code",
                 "systemPrompt": "Check invariants.",
                 "tools": ["read"],
+                "skills": ["docs-style"],
                 "model": {"providerId": "p1", "modelId": "m1"},
             }
         }))
@@ -1003,5 +1006,10 @@ mod tests {
         assert_eq!(detail.sessions, 2);
         assert_eq!(detail.driver, None);
         assert_eq!(detail.profile, profile);
+        let bare = AgentProfile {
+            skills: None,
+            ..profile.clone()
+        };
+        assert!(serde_json::to_value(&bare).unwrap().get("skills").is_none());
     }
 }

@@ -4483,6 +4483,8 @@ fn agent_definition(
                         "description": "Standing guidance and knowledge the role must keep following. It stays with the Agent for its whole life; the task itself goes in prompt."},
                     "tools": {"type": "array", "items": {"type": "string"},
                         "description": "Optional. Omit to give the member the full tool set. To narrow it, use tool names exactly as they are declared to you."},
+                    "skills": {"type": "array", "items": {"type": "string"},
+                        "description": "Optional. Omit to offer every enabled Skill. Use [] to offer none."},
                     "model": {"type": "object", "required": ["providerId", "modelId"],
                         "additionalProperties": false,
                         "properties": {"providerId": {"type": "string"}, "modelId": {"type": "string"}}},
