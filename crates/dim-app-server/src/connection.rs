@@ -1934,7 +1934,15 @@ impl Connection {
         if id.is_empty() {
             return Err(RpcError::invalid("sessionId must not be empty"));
         }
-        let message = match rpc.index.version_of(id) {
+        self.authorize_recorded_version(rpc, id, rpc.index.version_of(id))
+    }
+    fn authorize_recorded_version(
+        &self,
+        rpc: &RpcService,
+        id: &str,
+        recorded: Option<u32>,
+    ) -> Result<(), RpcError> {
+        let message = match recorded {
             Some(recorded) if recorded > self.protocol_version() => format!(
                 "Session was created by protocol version {recorded}; this connection speaks {}",
                 self.protocol_version()
@@ -4447,6 +4455,22 @@ impl RpcService {
         }
     }
 
+    async fn authorize_stored_version(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+    ) -> Result<Option<u32>, RpcError> {
+        let session_version =
+            self.index
+                .resolved_version_of(session_id)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, %session_id, "Session version lookup failed");
+                    RpcError::from(error)
+                })?;
+        connection.authorize_recorded_version(self, session_id, session_version)?;
+        Ok(session_version)
+    }
     async fn handle(
         self: &Arc<Self>,
         connection: &Arc<Connection>,
@@ -5075,56 +5099,71 @@ impl RpcService {
                     archived_at: Option<u64>,
                 }
                 match self
-                    .index
-                    .archive_session(&params.session_id, params.require_inactive)
+                    .authorize_stored_version(connection, &params.session_id)
                     .await
                 {
-                    Ok(crate::agents::ArchiveOutcome::Archived {
-                        archived_at,
-                        changed,
-                    }) => {
-                        if changed {
-                            let data = serde_json::to_value(ArchiveNotice {
-                                archived_at: Some(archived_at),
-                            })
-                            .unwrap_or(serde_json::Value::Null);
-                            dim_agent_capabilities::session_broadcast::notify(
-                                &self.ctx,
-                                &params.session_id,
-                                dim_agent_capabilities::session_broadcast::SessionNotice {
-                                    source: "SessionStore".into(),
-                                    kind: "archive".into(),
-                                    data,
-                                },
-                            );
-                            connection.hub.broadcast_archive_changed(
-                                &params.session_id,
-                                self.index.version_of(&params.session_id),
-                                Some(archived_at),
-                            );
-                        }
-                        Ok(Reply::Archived(SessionArchiveResult {
-                            session_id: params.session_id,
+                    Err(error) => Err(error),
+                    Ok(session_version) => match self
+                        .index
+                        .archive_session(&params.session_id, params.require_inactive)
+                        .await
+                    {
+                        Ok(crate::agents::ArchiveOutcome::Archived {
                             archived_at,
-                        }))
-                    }
-                    Ok(crate::agents::ArchiveOutcome::InUse(reason)) => {
-                        Err(RpcError::app(-32000, "session_active", reason))
-                    }
-                    Ok(crate::agents::ArchiveOutcome::NotFound) => Err(RpcError::app(
-                        -32000,
-                        "session_not_found",
-                        "Session does not exist",
-                    )),
-                    Ok(crate::agents::ArchiveOutcome::MemberRefused) => Err(RpcError::app(
-                        -32000,
-                        "session_invalid_input",
-                        "Collaborative member Sessions cannot be archived",
-                    )),
-                    Err(error) => {
-                        tracing::error!(%error, session_id=%params.session_id, "Session archive failed");
-                        Err(RpcError::from(error))
-                    }
+                            changed,
+                        }) => {
+                            if changed {
+                                let data = serde_json::to_value(ArchiveNotice {
+                                    archived_at: Some(archived_at),
+                                })
+                                .unwrap_or(serde_json::Value::Null);
+                                dim_agent_capabilities::session_broadcast::notify(
+                                    &self.ctx,
+                                    &params.session_id,
+                                    dim_agent_capabilities::session_broadcast::SessionNotice {
+                                        source: "SessionStore".into(),
+                                        kind: "archive".into(),
+                                        data,
+                                    },
+                                );
+                                let broadcast_version = match session_version {
+                                    Some(version) => Some(version),
+                                    None => self
+                                        .index
+                                        .resolved_version_of(&params.session_id)
+                                        .await
+                                        .ok()
+                                        .flatten(),
+                                };
+                                connection.hub.broadcast_archive_changed(
+                                    &params.session_id,
+                                    broadcast_version,
+                                    Some(archived_at),
+                                );
+                            }
+                            Ok(Reply::Archived(SessionArchiveResult {
+                                session_id: params.session_id,
+                                archived_at,
+                            }))
+                        }
+                        Ok(crate::agents::ArchiveOutcome::InUse(reason)) => {
+                            Err(RpcError::app(-32000, "session_active", reason))
+                        }
+                        Ok(crate::agents::ArchiveOutcome::NotFound) => Err(RpcError::app(
+                            -32000,
+                            "session_not_found",
+                            "Session does not exist",
+                        )),
+                        Ok(crate::agents::ArchiveOutcome::MemberRefused) => Err(RpcError::app(
+                            -32000,
+                            "session_invalid_input",
+                            "Collaborative member Sessions cannot be archived",
+                        )),
+                        Err(error) => {
+                            tracing::error!(%error, session_id=%params.session_id, "Session archive failed");
+                            Err(RpcError::from(error))
+                        }
+                    },
                 }
             }
             Call::Unarchive(params) => {
@@ -5133,43 +5172,63 @@ impl RpcService {
                 struct ArchiveNotice {
                     archived_at: Option<u64>,
                 }
-                match self.index.unarchive_session(&params.session_id).await {
-                    Ok(crate::agents::UnarchiveOutcome::Unarchived { changed }) => {
-                        if changed {
-                            let data = serde_json::to_value(ArchiveNotice { archived_at: None })
-                                .unwrap_or(serde_json::Value::Null);
-                            dim_agent_capabilities::session_broadcast::notify(
-                                &self.ctx,
-                                &params.session_id,
-                                dim_agent_capabilities::session_broadcast::SessionNotice {
-                                    source: "SessionStore".into(),
-                                    kind: "archive".into(),
-                                    data,
-                                },
-                            );
-                            connection.hub.broadcast_archive_changed(
-                                &params.session_id,
-                                self.index.version_of(&params.session_id),
-                                None,
-                            );
+                match self
+                    .authorize_stored_version(connection, &params.session_id)
+                    .await
+                {
+                    Err(error) => Err(error),
+                    Ok(session_version) => {
+                        match self.index.unarchive_session(&params.session_id).await {
+                            Ok(crate::agents::UnarchiveOutcome::Unarchived { changed }) => {
+                                if changed {
+                                    let data =
+                                        serde_json::to_value(ArchiveNotice { archived_at: None })
+                                            .unwrap_or(serde_json::Value::Null);
+                                    dim_agent_capabilities::session_broadcast::notify(
+                                        &self.ctx,
+                                        &params.session_id,
+                                        dim_agent_capabilities::session_broadcast::SessionNotice {
+                                            source: "SessionStore".into(),
+                                            kind: "archive".into(),
+                                            data,
+                                        },
+                                    );
+                                    let broadcast_version = match session_version {
+                                        Some(version) => Some(version),
+                                        None => self
+                                            .index
+                                            .resolved_version_of(&params.session_id)
+                                            .await
+                                            .ok()
+                                            .flatten(),
+                                    };
+                                    connection.hub.broadcast_archive_changed(
+                                        &params.session_id,
+                                        broadcast_version,
+                                        None,
+                                    );
+                                }
+                                Ok(Reply::Unarchived(SessionUnarchiveResult {
+                                    session_id: params.session_id,
+                                }))
+                            }
+                            Ok(crate::agents::UnarchiveOutcome::NotFound) => Err(RpcError::app(
+                                -32000,
+                                "session_not_found",
+                                "Session does not exist",
+                            )),
+                            Ok(crate::agents::UnarchiveOutcome::MemberRefused) => {
+                                Err(RpcError::app(
+                                    -32000,
+                                    "session_invalid_input",
+                                    "Collaborative member Sessions cannot be archived",
+                                ))
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, session_id=%params.session_id, "Session unarchive failed");
+                                Err(RpcError::from(error))
+                            }
                         }
-                        Ok(Reply::Unarchived(SessionUnarchiveResult {
-                            session_id: params.session_id,
-                        }))
-                    }
-                    Ok(crate::agents::UnarchiveOutcome::NotFound) => Err(RpcError::app(
-                        -32000,
-                        "session_not_found",
-                        "Session does not exist",
-                    )),
-                    Ok(crate::agents::UnarchiveOutcome::MemberRefused) => Err(RpcError::app(
-                        -32000,
-                        "session_invalid_input",
-                        "Collaborative member Sessions cannot be archived",
-                    )),
-                    Err(error) => {
-                        tracing::error!(%error, session_id=%params.session_id, "Session unarchive failed");
-                        Err(RpcError::from(error))
                     }
                 }
             }

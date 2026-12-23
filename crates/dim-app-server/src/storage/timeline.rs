@@ -1348,6 +1348,37 @@ pub(crate) enum UnarchiveStoreOutcome {
     MemberRefused,
 }
 
+pub(crate) async fn session_protocol_version(
+    store: &SessionStore,
+    id: &str,
+) -> Result<Option<u32>> {
+    let id = id.to_owned();
+    let sqlite = match &store.backend {
+        SessionBackend::Postgres(timeline) => {
+            return timeline.db.session_protocol_version(&id).await;
+        }
+        SessionBackend::Sqlite(timeline) => &timeline.db,
+    };
+    sqlite
+        .run_read(move |connection| {
+            let value: Option<i64> = connection
+                .query_row(
+                    "SELECT protocol_version FROM session_owners WHERE session_id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(error)?;
+            value
+                .map(|version| {
+                    u32::try_from(version)
+                        .map_err(|_| AgentError::Storage("invalid session protocol version".into()))
+                })
+                .transpose()
+        })
+        .await
+}
+
 pub(crate) async fn session_archived_at(store: &SessionStore, id: &str) -> Result<Option<u64>> {
     let id = id.to_owned();
     let sqlite = match &store.backend {

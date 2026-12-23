@@ -1122,6 +1122,18 @@ impl AgentIndex {
             .get(session_id)
             .map(|(_, version)| *version)
     }
+    pub(crate) async fn resolved_version_of(
+        &self,
+        session_id: &str,
+    ) -> dim_agent_runtime::Result<Option<u32>> {
+        if let Some(version) = self.version_of(session_id) {
+            return Ok(Some(version));
+        }
+        match &self.session_store {
+            Some(store) => crate::storage::session_protocol_version(store, session_id).await,
+            None => Ok(None),
+        }
+    }
     pub fn insert_version(&self, session_id: &str, agent_id: &str, version: u32) {
         self.directory
             .inner

@@ -422,6 +422,165 @@ async fn archive_and_unarchive_enforce_session_protocol_version_and_filter_notic
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_custom_agent_preserves_session_protocol_version_across_close_and_restart() {
+    let store = Store::new();
+    let server = launch(Arc::new(MockTools), store.config()).await;
+    let mut v4_writer = Client::new_version(&server, false, 4).await;
+    let mut v4_observer = Client::new_version(&server, false, 4).await;
+    let mut v3_client = Client::new_version(&server, false, 3).await;
+
+    let agent_created = v4_writer.rpc("agent.create", json!({})).await;
+    assert_ok(&agent_created);
+    let agent_id = agent_created["result"]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut params = create(json!([]));
+    params["agentId"] = json!(agent_id);
+    let created_v4 = v4_writer.rpc("session.create", params).await;
+    assert_ok(&created_v4);
+    let v4_sid = created_v4["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let v3_sid = session(&mut v3_client).await;
+
+    let before_close = v3_client
+        .rpc("session.archive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_eq!(
+        before_close["error"]["data"]["appError"], "session_protocol_version",
+        "v3 client refused before agent.close: {before_close}"
+    );
+
+    assert_ok(
+        &v4_writer
+            .rpc("agent.close", json!({"agentId": agent_id}))
+            .await,
+    );
+
+    let after_close_archive = v3_client
+        .rpc("session.archive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_eq!(
+        after_close_archive["error"]["data"]["appError"], "session_protocol_version",
+        "v3 client must stay refused after agent.close: {after_close_archive}"
+    );
+
+    let archived_v4 = v4_writer
+        .rpc("session.archive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_ok(&archived_v4);
+    let v4_archive_notice = v4_observer.notice("session.archive.changed").await;
+    assert_eq!(v4_archive_notice["params"]["sessionId"], v4_sid);
+    assert_eq!(
+        v4_archive_notice["params"]["archivedAt"],
+        archived_v4["result"]["archivedAt"]
+    );
+
+    let after_close_unarchive = v3_client
+        .rpc("session.unarchive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_eq!(
+        after_close_unarchive["error"]["data"]["appError"], "session_protocol_version",
+        "v3 client must stay refused on unarchive after agent.close: {after_close_unarchive}"
+    );
+
+    let unarchived_v4 = v4_writer
+        .rpc("session.unarchive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_ok(&unarchived_v4);
+    let v4_unarchive_notice = v4_observer.notice("session.archive.changed").await;
+    assert_eq!(v4_unarchive_notice["params"]["sessionId"], v4_sid);
+    assert!(v4_unarchive_notice["params"].get("archivedAt").is_none());
+
+    assert_ok(
+        &v4_writer
+            .rpc("session.archive", json!({"sessionId": v3_sid}))
+            .await,
+    );
+    let first_v3_notice = v3_client.notice("session.archive.changed").await;
+    assert_eq!(
+        first_v3_notice["params"]["sessionId"], v3_sid,
+        "v3 client must not see closed-agent v4 notices: {first_v3_notice}"
+    );
+    let v4_v3_notice = v4_observer.notice("session.archive.changed").await;
+    assert_eq!(v4_v3_notice["params"]["sessionId"], v3_sid);
+    assert_ok(
+        &v4_writer
+            .rpc("session.unarchive", json!({"sessionId": v3_sid}))
+            .await,
+    );
+
+    drop((v4_writer, v4_observer, v3_client));
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let restarted = launch(Arc::new(MockTools), store.config()).await;
+    let mut v4_writer = Client::new_version(&restarted, false, 4).await;
+    let mut v4_observer = Client::new_version(&restarted, false, 4).await;
+    let mut v3_client = Client::new_version(&restarted, false, 3).await;
+
+    let post_restart_v3_archive = v3_client
+        .rpc("session.archive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_eq!(
+        post_restart_v3_archive["error"]["data"]["appError"], "session_protocol_version",
+        "v3 client must stay refused after restart: {post_restart_v3_archive}"
+    );
+
+    let post_restart_archive = v4_writer
+        .rpc("session.archive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_ok(&post_restart_archive);
+    let post_restart_notice = v4_observer.notice("session.archive.changed").await;
+    assert_eq!(post_restart_notice["params"]["sessionId"], v4_sid);
+    assert_eq!(
+        post_restart_notice["params"]["archivedAt"],
+        post_restart_archive["result"]["archivedAt"]
+    );
+
+    let post_restart_v3_unarchive = v3_client
+        .rpc("session.unarchive", json!({"sessionId": v4_sid}))
+        .await;
+    assert_eq!(
+        post_restart_v3_unarchive["error"]["data"]["appError"], "session_protocol_version",
+        "v3 client must stay refused on unarchive after restart: {post_restart_v3_unarchive}"
+    );
+
+    assert_ok(
+        &v4_writer
+            .rpc("session.unarchive", json!({"sessionId": v4_sid}))
+            .await,
+    );
+    let post_restart_unarchive = v4_observer.notice("session.archive.changed").await;
+    assert_eq!(post_restart_unarchive["params"]["sessionId"], v4_sid);
+    assert!(post_restart_unarchive["params"].get("archivedAt").is_none());
+
+    let ping = v4_writer.rpc("daemon.ping", json!({})).await;
+    assert_eq!(
+        ping["result"]["sessions"], 0,
+        "archiving and unarchiving a stored Session must not load it: {ping}"
+    );
+
+    assert_ok(
+        &v4_writer
+            .rpc("session.archive", json!({"sessionId": v3_sid}))
+            .await,
+    );
+    let post_restart_first_v3 = v3_client.notice("session.archive.changed").await;
+    assert_eq!(
+        post_restart_first_v3["params"]["sessionId"], v3_sid,
+        "v3 client must not see v4 notices after restart: {post_restart_first_v3}"
+    );
+
+    drop((v4_writer, v4_observer, v3_client));
+    restarted.shutdown();
+    restarted.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sqlite_archive_handles_stored_leader_without_collaboration_role_field() {
     let store = Store::new();
     let server = launch(Arc::new(MockTools), store.config()).await;

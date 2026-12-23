@@ -74,7 +74,7 @@ pub fn rebuild_text_index(connection: &rusqlite::Connection) -> dim_agent_runtim
 }
 pub(crate) use timeline::{
     ArchiveStoreOutcome, RemovalError, UnarchiveStoreOutcome, archive_session, session_archived_at,
-    unarchive_session,
+    session_protocol_version, unarchive_session,
 };
 pub use timeline::{
     PreparedWorktree, SessionStore, SessionStorePlugin, SqliteTimelineStore, TurnWindow,

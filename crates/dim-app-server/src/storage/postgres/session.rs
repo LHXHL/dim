@@ -520,6 +520,26 @@ impl PostgresStorage {
         Ok((origin, row.get(1)))
     }
 
+    pub(in crate::storage) async fn session_protocol_version(
+        &self,
+        id: &str,
+    ) -> Result<Option<u32>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT protocol_version FROM session_owners WHERE session_id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(db_error)?;
+        row.map(|row| {
+            u32::try_from(row.get::<_, i32>(0))
+                .map_err(|_| AgentError::Storage("invalid session protocol version".into()))
+        })
+        .transpose()
+    }
+
     pub(in crate::storage) async fn archived_at(&self, id: &str) -> Result<Option<u64>> {
         let row = self
             .client()
@@ -1176,6 +1196,12 @@ mod tests {
                                 ("archived_at_ms", 20, 8),
                                 ("is_member", 16, 1),
                             ]));
+                        } else if sql.starts_with("SELECT protocol_version FROM session_owners") {
+                            out.extend_from_slice(&frame(
+                                b't',
+                                &[&1i16.to_be_bytes()[..], &25i32.to_be_bytes()[..]].concat(),
+                            ));
+                            out.extend_from_slice(&row_description(&[("protocol_version", 23, 4)]));
                         } else if sql.starts_with("SELECT archived_at_ms FROM") {
                             out.extend_from_slice(&frame(
                                 b't',
@@ -1224,6 +1250,14 @@ mod tests {
                                     ts.as_ref().map(|b| &b[..]),
                                     Some(&member[..]),
                                 ]));
+                                out.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+                            } else {
+                                out.extend_from_slice(&frame(b'C', b"SELECT 0\0"));
+                            }
+                        } else if sql.starts_with("SELECT protocol_version FROM session_owners") {
+                            if state.contains_key(id) {
+                                let version = 4i32.to_be_bytes();
+                                out.extend_from_slice(&data_row(&[Some(&version[..])]));
                                 out.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
                             } else {
                                 out.extend_from_slice(&frame(b'C', b"SELECT 0\0"));
@@ -1295,6 +1329,14 @@ mod tests {
             launch_flights: Default::default(),
         };
 
+        assert_eq!(
+            storage.session_protocol_version("s-open").await.unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            storage.session_protocol_version("missing").await.unwrap(),
+            None
+        );
         assert_eq!(storage.archived_at("s-open").await.unwrap(), None);
         assert_eq!(
             storage.archived_at("s-archived").await.unwrap(),
