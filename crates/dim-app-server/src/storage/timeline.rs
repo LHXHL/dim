@@ -722,9 +722,6 @@ impl SqliteStorage {
         session: String,
         config: SessionConfig,
     ) -> Result<()> {
-        config
-            .validate_environment_marks()
-            .map_err(AgentError::InvalidInput)?;
         write_with_output_root(self, move |connection, root| {
             create_session(
                 connection,
@@ -1316,6 +1313,32 @@ pub(super) enum SessionBackend {
 
 struct OwnershipLock;
 
+pub(in crate::storage) fn retained_on_demand_envs(
+    stored: &str,
+    environments: Option<&serde_json::Value>,
+) -> Result<Option<serde_json::Value>> {
+    let stored: serde_json::Value =
+        serde_json::from_str(stored).unwrap_or_else(|_| serde_json::json!({}));
+    let names = |value: Option<&serde_json::Value>| -> BTreeSet<String> {
+        value
+            .and_then(|environments| environments.get("envs"))
+            .and_then(serde_json::Value::as_object)
+            .map(|envs| envs.keys().cloned().collect())
+            .unwrap_or_default()
+    };
+    let listed_before = names(stored.get("environments"));
+    let listed_after = names(environments);
+    let mut kept: BTreeSet<String> = stored
+        .get("onDemandEnvs")
+        .and_then(|marks| serde_json::from_value(marks.clone()).ok())
+        .unwrap_or_default();
+    kept.retain(|target| listed_before.contains(target) && listed_after.contains(target));
+    (!kept.is_empty())
+        .then(|| serde_json::to_value(&kept))
+        .transpose()
+        .map_err(|err| AgentError::Storage(err.to_string()))
+}
+
 #[derive(Clone)]
 pub struct SessionStore {
     pub(super) backend: SessionBackend,
@@ -1744,72 +1767,96 @@ impl SessionStore {
         &self,
         session_id: &str,
         environments: Option<dim_agent_runtime::SessionEnvironmentsConfig>,
-        on_demand_envs: BTreeSet<String>,
+        on_demand_envs: Option<BTreeSet<String>>,
     ) -> Result<()> {
-        let check = SessionConfig {
-            environments: environments.clone(),
-            on_demand_envs: on_demand_envs.clone(),
-            ..SessionConfig::default()
-        };
-        check
-            .validate_environment_marks()
-            .map_err(AgentError::InvalidInput)?;
         let session = session_id.to_owned();
         let encoded = environments
             .as_ref()
             .map(serde_json::to_value)
             .transpose()
             .map_err(|err| AgentError::Storage(err.to_string()))?;
-        let marks = (!on_demand_envs.is_empty())
-            .then(|| serde_json::to_value(&on_demand_envs))
-            .transpose()
-            .map_err(|err| AgentError::Storage(err.to_string()))?;
+        let marks = if environments.is_some() {
+            on_demand_envs
+                .as_ref()
+                .filter(|marks| !marks.is_empty())
+                .map(serde_json::to_value)
+                .transpose()
+                .map_err(|err| AgentError::Storage(err.to_string()))?
+        } else {
+            None
+        };
+        let legacy = on_demand_envs.is_none();
         let sqlite = match &self.backend {
             SessionBackend::Postgres(t) => {
                 return t
                     .db
-                    .set_environment_record(&session, encoded.as_ref(), marks.as_ref())
+                    .set_environment_record(&session, encoded.as_ref(), marks.as_ref(), legacy)
                     .await;
             }
             SessionBackend::Sqlite(t) => &t.db,
         };
-        let encoded_str = encoded
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|err| AgentError::Storage(err.to_string()))?;
-        let marks_str = marks
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(|err| AgentError::Storage(err.to_string()))?;
         sqlite
             .run(move |connection| {
-                let changed = match (encoded_str.as_deref(), marks_str.as_deref()) {
-                    (Some(encoded), Some(marks)) => connection.execute(
-                        "UPDATE agent_sessions SET config = json_set(config, '$.environments', json(?2), '$.onDemandEnvs', json(?3)) \
-                         WHERE session_id = ?1",
-                        params![&session, encoded, marks],
-                    ),
-                    (Some(encoded), None) => connection.execute(
-                        "UPDATE agent_sessions SET config = json_remove(json_set(config, '$.environments', json(?2)), '$.onDemandEnvs') \
-                         WHERE session_id = ?1",
-                        params![&session, encoded],
-                    ),
-                    (None, Some(marks)) => connection.execute(
-                        "UPDATE agent_sessions SET config = json_set(json_remove(config, '$.environments'), '$.onDemandEnvs', json(?2)) \
-                         WHERE session_id = ?1",
-                        params![&session, marks],
-                    ),
-                    (None, None) => connection.execute(
-                        "UPDATE agent_sessions SET config = json_remove(config, '$.environments', '$.onDemandEnvs') \
-                         WHERE session_id = ?1",
-                        params![&session],
-                    ),
+                let update = |connection: &rusqlite::Connection,
+                              encoded: Option<&str>,
+                              marks: Option<&str>|
+                 -> rusqlite::Result<usize> {
+                    match (encoded, marks) {
+                        (Some(encoded), Some(marks)) => connection.execute(
+                            "UPDATE agent_sessions SET config = json_set(config, '$.environments', json(?2), '$.onDemandEnvs', json(?3)) \
+                             WHERE session_id = ?1",
+                            params![&session, encoded, marks],
+                        ),
+                        (Some(encoded), None) => connection.execute(
+                            "UPDATE agent_sessions SET config = json_remove(json_set(config, '$.environments', json(?2)), '$.onDemandEnvs') \
+                             WHERE session_id = ?1",
+                            params![&session, encoded],
+                        ),
+                        (None, _) => connection.execute(
+                            "UPDATE agent_sessions SET config = json_remove(config, '$.environments', '$.onDemandEnvs') \
+                             WHERE session_id = ?1",
+                            params![&session],
+                        ),
+                    }
+                };
+                let encoded_str = encoded
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|err| AgentError::Storage(err.to_string()))?;
+                let marks_str = marks
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|err| AgentError::Storage(err.to_string()))?;
+                if legacy {
+                    let transaction = connection.transaction().map_err(error)?;
+                    let stored: Option<String> = transaction
+                        .query_row(
+                            "SELECT config FROM agent_sessions WHERE session_id=?1",
+                            params![&session],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(error)?;
+                    let Some(stored) = stored else {
+                        return Err(AgentError::Closed(session.clone()));
+                    };
+                    let kept = retained_on_demand_envs(&stored, encoded.as_ref())?;
+                    let kept = kept.as_ref().map(serde_json::to_string).transpose()
+                        .map_err(|err| AgentError::Storage(err.to_string()))?;
+                    let changed = update(&transaction, encoded_str.as_deref(), kept.as_deref())
+                        .map_err(error)?;
+                    if changed != 1 {
+                        return Err(AgentError::Closed(session.clone()));
+                    }
+                    transaction.commit().map_err(error)?;
+                    return Ok(());
                 }
-                .map_err(error)?;
+                let changed = update(connection, encoded_str.as_deref(), marks_str.as_deref())
+                    .map_err(error)?;
                 if changed != 1 {
-                    return Err(AgentError::Closed(session));
+                    return Err(AgentError::Closed(session.clone()));
                 }
                 Ok(())
             })
@@ -2056,9 +2103,6 @@ impl SessionStore {
     ) -> Result<()> {
         dim_agent_runtime::check_session_id(session_id)?;
         dim_agent_runtime::check_new_session_id(session_id)?;
-        config
-            .validate_environment_marks()
-            .map_err(AgentError::InvalidInput)?;
         let session = session_id.to_owned();
         let config = config.clone();
         let agent = agent_id.to_owned();
@@ -2185,9 +2229,6 @@ impl SessionStore {
     ) -> Result<()> {
         dim_agent_runtime::check_session_id(session_id)?;
         dim_agent_runtime::check_new_session_id(session_id)?;
-        config
-            .validate_environment_marks()
-            .map_err(AgentError::InvalidInput)?;
         let session = session_id.to_owned();
         let config = config.clone();
         let agent = agent_id.to_owned();

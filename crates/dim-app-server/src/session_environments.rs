@@ -413,7 +413,7 @@ impl EnvHandler {
                 .set_session_environments(
                     &session_id,
                     Some(persisted.clone()),
-                    on_demand_envs.clone(),
+                    Some(on_demand_envs.clone()),
                 )
                 .await
         {
@@ -484,7 +484,7 @@ impl EnvHandler {
                 .set_session_environments(
                     &session_id,
                     Some(persisted.clone()),
-                    current.on_demand_envs.clone(),
+                    Some(current.on_demand_envs.clone()),
                 )
                 .await
                 .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
@@ -545,7 +545,7 @@ impl EnvHandler {
                 .set_session_environments(
                     &session_id,
                     Some(persisted.clone()),
-                    on_demand_envs.clone(),
+                    Some(on_demand_envs.clone()),
                 )
                 .await
                 .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;

@@ -308,16 +308,15 @@ pub struct SessionEnvironments {
 }
 
 impl SessionEnvironments {
-    fn on_demand_envs_for(
-        envs: &BTreeMap<MountTarget, SessionEnvEntry>,
-        configured: &BTreeSet<String>,
-    ) -> BTreeSet<String> {
-        configured
+    fn listed_on_demand_envs(&self, state: &SessionEnvState) -> BTreeSet<String> {
+        state
+            .on_demand_envs
             .iter()
             .filter(|raw| {
-                MountTarget::parse(raw.as_str()).is_ok_and(|target| envs.contains_key(&target))
+                MountTarget::parse(raw.as_str())
+                    .is_ok_and(|target| !target.is_local() && state.envs.contains_key(&target))
             })
-            .map(|raw| raw.as_str().to_owned())
+            .cloned()
             .collect()
     }
 
@@ -326,7 +325,7 @@ impl SessionEnvironments {
             return match parse_session_env_config(configured) {
                 Ok((envs, default_env)) => Self {
                     state: Mutex::new(SessionEnvState {
-                        on_demand_envs: Self::on_demand_envs_for(&envs, &config.on_demand_envs),
+                        on_demand_envs: config.on_demand_envs.clone(),
                         envs,
                         default_env,
                         version: 0,
@@ -362,7 +361,7 @@ impl SessionEnvironments {
         }
     }
 
-    fn render_state(state: &SessionEnvState) -> SessionEnvironmentsState {
+    fn render_state(&self, state: &SessionEnvState) -> SessionEnvironmentsState {
         SessionEnvironmentsState {
             envs: state
                 .envs
@@ -370,7 +369,7 @@ impl SessionEnvironments {
                 .map(|(target, entry)| (target.as_str().to_owned(), entry.clone()))
                 .collect(),
             default_env: state.default_env.as_str().to_owned(),
-            on_demand_envs: state.on_demand_envs.clone(),
+            on_demand_envs: self.listed_on_demand_envs(state),
             version: state.version,
             invalid: state.invalid.clone(),
         }
@@ -453,45 +452,27 @@ pub fn replace_session_environments(
     on_demand_envs: BTreeSet<String>,
 ) -> Result<SessionEnvironmentsState, SessionEnvError> {
     let (envs, default_env) = parse_session_env_config(&config)?;
-    for raw in &on_demand_envs {
-        let target = MountTarget::parse(raw).map_err(|_| SessionEnvError::Invalid {
-            message: format!("on-demand environment `{raw}` is not a valid target"),
-        })?;
-        if target.is_local() {
-            return Err(SessionEnvError::Invalid {
-                message: "the local environment cannot be marked as on-demand".into(),
-            });
-        }
-        if !envs.contains_key(&target) {
-            return Err(SessionEnvError::Invalid {
-                message: format!("on-demand environment `{raw}` is not in the environment list"),
-            });
-        }
-    }
     let mut state = environments.state.lock().expect("session environments");
-    state.on_demand_envs = SessionEnvironments::on_demand_envs_for(&envs, &on_demand_envs);
+    state.on_demand_envs = on_demand_envs;
     state.envs = envs;
     state.default_env = default_env;
     state.version += 1;
     state.invalid = None;
-    Ok(SessionEnvironments::render_state(&state))
+    Ok(environments.render_state(&state))
 }
 
 #[rutis::service]
 impl SessionEnvironments {
     pub fn get(&self) -> SessionEnvironmentsState {
         let state = self.state.lock().expect("session environments");
-        Self::render_state(&state)
+        self.render_state(&state)
     }
 
     pub fn set(
         &self,
         config: SessionEnvironmentsConfig,
     ) -> Result<SessionEnvironmentsState, SessionEnvError> {
-        let marks = {
-            let state = self.state.lock().expect("session environments");
-            state.on_demand_envs.clone()
-        };
+        let marks = self.get().on_demand_envs;
         replace_session_environments(self, config, marks)
     }
 }

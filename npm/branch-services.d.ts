@@ -3905,7 +3905,7 @@ export interface SessionStore {
   /** @throws {AgentErrorThrown} */
   setSessionLanguage(sessionId: string, language?: ReplyLanguage | null): Promise<void>
   /** @throws {AgentErrorThrown} */
-  setSessionEnvironments(sessionId: string, environments: SessionEnvironmentsConfig | null, onDemandEnvs: string[]): Promise<void>
+  setSessionEnvironments(sessionId: string, environments?: SessionEnvironmentsConfig | null, onDemandEnvs?: string[] | null): Promise<void>
   /** @throws {AgentErrorThrown} */
   grants(sessionId: string): Promise<SessionGrant[]>
   /** @throws {AgentErrorThrown} */

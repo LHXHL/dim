@@ -466,6 +466,7 @@ impl PostgresStorage {
         id: &str,
         environments: Option<&serde_json::Value>,
         on_demand: Option<&serde_json::Value>,
+        keep_listed_marks: bool,
     ) -> Result<()> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(db_error)?;
@@ -479,6 +480,12 @@ impl PostgresStorage {
             .ok_or_else(|| AgentError::Closed(id.into()))?;
         let mut members: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
             serde_json::from_str(row.get(0)).map_err(|err| AgentError::Storage(err.to_string()))?;
+        let on_demand: Option<serde_json::Value> = if keep_listed_marks {
+            crate::storage::timeline::retained_on_demand_envs(row.get(0), environments)?
+        } else {
+            on_demand.cloned()
+        };
+        let on_demand = on_demand.as_ref();
         for (field, value) in [("environments", environments), ("onDemandEnvs", on_demand)] {
             match value {
                 Some(value) => {
@@ -1020,7 +1027,7 @@ mod tests {
                     envs: changed.clone(),
                     default_env: "worker-c".to_owned(),
                 }),
-                ["worker-b".to_owned()].into(),
+                Some(["worker-b".to_owned()].into()),
             )
             .await
             .unwrap();
@@ -1031,20 +1038,54 @@ mod tests {
                 cwd: directory.to_string_lossy().into_owned(),
             },
         );
-        assert!(
-            store
-                .set_session_environments(
-                    &id,
-                    Some(SessionEnvironmentsConfig {
-                        envs: invalid,
-                        default_env: "local".to_owned(),
-                    }),
-                    ["local".to_owned()].into(),
-                )
-                .await
-                .is_err(),
-            "a local environment mark must be refused"
-        );
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: invalid,
+                    default_env: "local".to_owned(),
+                }),
+                Some(["local".to_owned()].into()),
+            )
+            .await
+            .unwrap();
+        let accepted: SessionConfig =
+            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        assert_eq!(accepted.on_demand_envs, ["local".to_owned()].into());
+        store
+            .set_session_environments(&id, None, Some(["local".to_owned()].into()))
+            .await
+            .unwrap();
+        let cleared: SessionConfig =
+            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        assert!(cleared.environments.is_none());
+        assert!(cleared.on_demand_envs.is_empty());
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let readded: SessionConfig =
+            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        assert!(readded.environments.is_some());
+        assert!(readded.on_demand_envs.is_empty());
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                Some(["worker-b".to_owned()].into()),
+            )
+            .await
+            .unwrap();
 
         let text = store.session_config_text(&id).await.unwrap().unwrap();
         let stored: serde_json::Value = serde_json::from_str(&text).unwrap();

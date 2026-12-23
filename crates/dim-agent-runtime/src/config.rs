@@ -108,27 +108,6 @@ pub struct SessionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environments: Option<SessionEnvironmentsConfig>,
 }
-impl SessionConfig {
-    pub fn validate_environment_marks(&self) -> Result<(), String> {
-        if self.on_demand_envs.is_empty() {
-            return Ok(());
-        }
-        let Some(environments) = &self.environments else {
-            return Err("an on-demand environment mark needs an environment list".to_owned());
-        };
-        for raw in &self.on_demand_envs {
-            if raw == "local" {
-                return Err("the local environment cannot be marked as on-demand".to_owned());
-            }
-            if !environments.envs.contains_key(raw) {
-                return Err(format!(
-                    "on-demand environment `{raw}` is not in the environment list"
-                ));
-            }
-        }
-        Ok(())
-    }
-}
 
 fn default_interactive() -> bool {
     true
@@ -721,49 +700,6 @@ mod tests {
         let environments = legacy.environments.expect("environments stored");
         assert_eq!(environments.default_env, "box");
         assert_eq!(environments.envs["box"].cwd, "/home/box");
-    }
-
-    #[test]
-    fn environment_mark_validation_rejects_local_and_unknown_targets() {
-        let mut envs = BTreeMap::new();
-        envs.insert(
-            "box".into(),
-            SessionEnvEntry {
-                cwd: "/home/box".into(),
-            },
-        );
-        let base = SessionConfig {
-            environments: Some(SessionEnvironmentsConfig {
-                envs,
-                default_env: "box".into(),
-            }),
-            ..Default::default()
-        };
-        assert!(base.validate_environment_marks().is_ok());
-
-        let local = SessionConfig {
-            on_demand_envs: ["local".into()].into(),
-            ..base.clone()
-        };
-        assert!(local.validate_environment_marks().is_err());
-
-        let unknown = SessionConfig {
-            on_demand_envs: ["gone".into()].into(),
-            ..base.clone()
-        };
-        assert!(unknown.validate_environment_marks().is_err());
-
-        let marked = SessionConfig {
-            on_demand_envs: ["box".into()].into(),
-            ..base
-        };
-        assert!(marked.validate_environment_marks().is_ok());
-
-        let no_list = SessionConfig {
-            on_demand_envs: ["box".into()].into(),
-            ..Default::default()
-        };
-        assert!(no_list.validate_environment_marks().is_err());
     }
 
     #[test]
