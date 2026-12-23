@@ -441,7 +441,7 @@ export type StoredAgentProfile = {
 };
 /** A full Agent profile; member catalogs carry the skill-free MemberProfile. */
 export type AgentProfile = import('./branch-services.js').MemberProfile & {
-  skills?: string[] | null;
+  skills?: string[];
 };
 export type StoredProviderSelection = { provider_id: string; model_id: string; version: number };
 export interface SqliteStorage {
