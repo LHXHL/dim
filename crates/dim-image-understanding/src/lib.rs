@@ -4,7 +4,8 @@ use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_capabilities::{
     auxiliary_model::require_sendable_image,
     host::{
-        HostError, HostFuture, ModelPortError, ModelStopReason, SessionFiles, ToolExecutionContext,
+        HostError, HostErrorKind, HostFuture, ModelPortError, ModelStopReason, SessionFiles,
+        ToolExecutionContext,
     },
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     provider_service::{InvokeMode, InvokeRequest, ProviderService, ResolveRequest, cancelled_on},
@@ -119,6 +120,9 @@ impl ImageUnderstanding {
             .clone();
         let mut index = index.lock().await;
         let through = index.update(self, &context.branch_id, &cancel).await?;
+        if !index.images.contains_key(&input.image) {
+            index.resolve_missing(self, &cancel).await?;
+        }
         let Some(location) = index.images.get(&input.image) else {
             return Ok(failed(
                 "image_reference_unknown",

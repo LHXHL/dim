@@ -300,7 +300,10 @@ pub(super) async fn list(
                     Err(e)
                         if matches!(
                             e.code,
-                            SessionFileErrorCode::NotFound | SessionFileErrorCode::Invalid
+                            SessionFileErrorCode::NotFound
+                                | SessionFileErrorCode::Missing
+                                | SessionFileErrorCode::Disappeared
+                                | SessionFileErrorCode::Invalid
                         ) =>
                     {
                         continue;

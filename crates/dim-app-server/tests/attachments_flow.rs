@@ -12,15 +12,20 @@ use dim_agent_runtime::{SessionLines, TimelineStore, testing::chain_events};
 use dim_agent_types::EventKind;
 use dim_app_server::{
     RunningServer, ServerConfig, serve,
-    storage::{SessionStore, SessionStorePlugin, SqliteStoragePlugin},
+    storage::{ReadGapGuard, SessionStore, SessionStorePlugin, SqliteStoragePlugin},
 };
 use rusqlite::Connection;
 use rutis::host::CtxHost;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
+    sync::Notify,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -1199,15 +1204,19 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
             .unwrap(),
         bytes
     );
-    assert!(
-        client
-            .rpc(
-                "attachment.read",
-                json!({"sessionId":other,"fileId":image["fileId"],"offset":0})
-            )
-            .await
-            .get("error")
-            .is_some()
+    let foreign = client
+        .rpc(
+            "attachment.read",
+            json!({"sessionId":other,"fileId":image["fileId"],"offset":0}),
+        )
+        .await;
+    assert_eq!(
+        foreign["error"]["code"], -32000,
+        "a foreign file keeps the ownership code: {foreign}"
+    );
+    assert_eq!(
+        foreign["error"]["data"]["appError"], "session_closed",
+        "a foreign file keeps the ownership application code: {foreign}"
     );
     assert!(
         client
@@ -1816,6 +1825,760 @@ async fn held_input_update_validates_and_replaces_attachments() {
     let active = server.agent().unwrap().get_session(&session).unwrap();
     active.idle("main").await.unwrap();
     drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct RecordingModel {
+    recorded: Arc<Mutex<Vec<Arc<dim_agent_types::ModelRequest>>>>,
+    notify: Notify,
+}
+
+impl ModelDriver for RecordingModel {
+    fn invoke(
+        &self,
+        request: Arc<dim_agent_types::ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let recorded = self.recorded.clone();
+        Box::pin(async move {
+            recorded.lock().unwrap().push(request.clone());
+            self.notify.notify_one();
+            EchoModel.invoke(request, connection, cancel).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_stored_image_is_skipped_by_sources_and_omitted_in_later_requests() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use dim_agent_types::{MessageContent, MessagePart};
+    let home = Home::new();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(RecordingModel {
+        recorded: recorded.clone(),
+        notify: Notify::new(),
+    });
+    let server = launch_with_model(&home, true, model.clone(), None).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let base = json!({"sessionId":session,"branchId":"main"});
+    let put = client
+        .rpc("attachment.put", json!({"sessionId": session,"text":"abc"}))
+        .await;
+    let paste = json!({"type":"attachment","fileId":put["result"]["attachmentId"],"name":"paste.txt","bytes":3,"text":"[paste]"});
+    let path = home.0.join("image.png");
+    std::fs::write(
+        &path,
+        STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg==")
+            .unwrap(),
+    )
+    .unwrap();
+    let imported = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId":session,"path":path,"image":true}),
+        )
+        .await;
+    assert!(imported.get("error").is_none(), "{imported}");
+    let image = imported["result"]["image"].clone();
+    let file_id = image["fileId"].as_str().unwrap().to_owned();
+    let block = json!({"type":"image","source":image});
+    let first = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"user":{"content":[paste,{"type":"text","text":"first turn"},block]}}),
+        )
+        .await;
+    assert!(first.get("error").is_none(), "{first}");
+    tokio::time::timeout(Duration::from_secs(15), model.notify.notified())
+        .await
+        .expect("the first turn reaches the model");
+    let first_request = recorded.lock().unwrap()[0].clone();
+    assert!(
+        first_request.messages.iter().any(|message| matches!(
+            &message.content,
+            MessageContent::Parts(parts) if parts.iter().any(|part| matches!(
+                part,
+                MessagePart::Image { source }
+                    if source.data.as_deref().is_some_and(|data| !data.is_empty())
+            ))
+        )),
+        "the intact image is sent as data"
+    );
+
+    std::fs::remove_dir_all(home.files().join(&file_id)).unwrap();
+    let sources = client.rpc("session.sources", base.clone()).await;
+    let items = sources["result"]["items"].as_array().unwrap();
+    assert!(
+        items.iter().all(|item| item["fileId"] != file_id),
+        "sources skip the lost file: {sources}"
+    );
+    assert!(
+        items
+            .iter()
+            .any(|item| item["fileId"] == put["result"]["attachmentId"]),
+        "sources keep the rest: {sources}"
+    );
+    let read = client
+        .rpc(
+            "attachment.read",
+            json!({"sessionId":session,"fileId":file_id,"offset":0}),
+        )
+        .await;
+    assert_eq!(read["error"]["code"], -32000, "{read}");
+    assert_eq!(
+        read["error"]["data"]["appError"], "storage_failed",
+        "reading the lost file reports storage: {read}"
+    );
+
+    let second = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"text":"second turn"}),
+        )
+        .await;
+    assert!(second.get("error").is_none(), "{second}");
+    tokio::time::timeout(Duration::from_secs(15), model.notify.notified())
+        .await
+        .expect("the second turn reaches the model");
+    let second_request = recorded.lock().unwrap().last().unwrap().clone();
+    assert!(
+        second_request.messages.iter().any(|message| matches!(
+            &message.content,
+            MessageContent::Parts(parts) if parts.iter().any(|part| matches!(
+                part,
+                MessagePart::Text { text, .. } if text == "[Image omitted: the stored file is missing.]"
+            ))
+        )),
+        "the lost image reaches the model as its placeholder"
+    );
+    assert!(
+        !second_request.messages.iter().any(|message| matches!(
+            &message.content,
+            MessageContent::Parts(parts) if parts.iter().any(|part| matches!(
+                part,
+                MessagePart::Image { source } if source.file_id.as_deref() == Some(&file_id)
+            ))
+        )),
+        "no request still references the lost file"
+    );
+    assert!(
+        second_request
+            .messages
+            .iter()
+            .any(|message| match &message.content {
+                MessageContent::Text(text) => text == "second turn",
+                MessageContent::Parts(parts) => parts.iter().any(|part| matches!(
+                    part,
+                    MessagePart::Text { text, .. } if text == "second turn"
+                )),
+            }),
+        "the new text reaches the model"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn import_image(client: &mut Client, session: &str, home: &Home, name: &str) -> Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let path = home.0.join(name);
+    std::fs::write(
+        &path,
+        STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg==")
+            .unwrap(),
+    )
+    .unwrap();
+    let imported = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId":session,"path":path,"image":true}),
+        )
+        .await;
+    assert!(imported.get("error").is_none(), "{imported}");
+    imported["result"]["image"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_image_in_the_current_input_is_rejected_naming_it_and_text_afterward_works() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let kept = import_image(&mut client, &session, &home, "kept.png").await;
+    let lost = import_image(&mut client, &session, &home, "lost.png").await;
+    let lost_id = lost["fileId"].as_str().unwrap().to_owned();
+    std::fs::remove_dir_all(home.files().join(&lost_id)).unwrap();
+    let rejected = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"user":{"content":[{"type":"image","source":kept},{"type":"image","source":lost}]}}),
+        )
+        .await;
+    let error = rejected["error"].clone();
+    assert_eq!(error["code"], -32603, "{rejected}");
+    assert!(
+        error.get("data").is_none(),
+        "the admission keeps the base error shape: {rejected}"
+    );
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&lost_id),
+        "the admission names the lost file: {rejected}"
+    );
+    let after = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"text":"after"}),
+        )
+        .await;
+    assert!(after.get("error").is_none(), "{after}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct HeldRecordingModel {
+    entered: Notify,
+    release: CancellationToken,
+    recorded: Arc<Mutex<Vec<Arc<dim_agent_types::ModelRequest>>>>,
+    notify: Notify,
+}
+
+impl ModelDriver for HeldRecordingModel {
+    fn invoke(
+        &self,
+        request: Arc<dim_agent_types::ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let recorded = self.recorded.clone();
+        Box::pin(async move {
+            self.entered.notify_one();
+            tokio::select! {
+                _ = self.release.cancelled() => {}
+                _ = cancel.cancelled() => {}
+            }
+            recorded.lock().unwrap().push(request.clone());
+            self.notify.notify_one();
+            EchoModel.invoke(request, connection, cancel).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_image_lost_while_queued_fails_its_turn_naming_it_and_text_afterward_works() {
+    use dim_agent_types::{MessageContent, MessagePart};
+    let home = Home::new();
+    let model = Arc::new(HeldRecordingModel {
+        entered: Notify::new(),
+        release: CancellationToken::new(),
+        recorded: Arc::new(Mutex::new(Vec::new())),
+        notify: Notify::new(),
+    });
+    let server = launch_with_model(&home, true, model.clone(), None).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let mut observer = Client::version(&server, 4).await;
+    let attached = observer
+        .rpc("session.attach", json!({"sessionId":session}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let held = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"text":"hold turn"}),
+        )
+        .await;
+    assert!(held.get("error").is_none(), "{held}");
+    tokio::time::timeout(Duration::from_secs(10), model.entered.notified())
+        .await
+        .unwrap();
+    let pending = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"text":"pending"}),
+        )
+        .await;
+    let input_id = pending["result"]["event"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{pending}"))
+        .to_owned();
+    let lost = import_image(&mut client, &session, &home, "lost.png").await;
+    let lost_id = lost["fileId"].as_str().unwrap().to_owned();
+    std::fs::remove_dir_all(home.files().join(&lost_id)).unwrap();
+    let updated = client
+        .rpc(
+            "session.input.update",
+            json!({"sessionId":session,"branchId":"main","inputId":input_id,"user":{"content":[{"type":"image","source":lost}]}}),
+        )
+        .await;
+    let error = updated["error"].clone();
+    assert_eq!(error["code"], -32603, "{updated}");
+    assert!(
+        error.get("data").is_none(),
+        "editing a held input keeps the base error shape: {updated}"
+    );
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&lost_id),
+        "editing a held input names the lost file: {updated}"
+    );
+    let image = import_image(&mut client, &session, &home, "queued.png").await;
+    let file_id = image["fileId"].as_str().unwrap().to_owned();
+    let queued = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"user":{"content":[{"type":"image","source":image}]}}),
+        )
+        .await;
+    assert!(queued.get("error").is_none(), "{queued}");
+    std::fs::remove_dir_all(home.files().join(&file_id)).unwrap();
+    model.release.cancel();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let mut line = String::new();
+            assert_ne!(observer.stream.read_line(&mut line).await.unwrap(), 0);
+            let notice: Value = serde_json::from_str(&line).unwrap();
+            if notice["method"] == "session.event" {
+                let event = &notice["params"]["event"];
+                if event["type"] == "turn"
+                    && event["name"] == "end"
+                    && event["data"]["status"] == "failed"
+                    && event["data"]["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains(&file_id)
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the failed turn names the lost image");
+    let after = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"text":"after"}),
+        )
+        .await;
+    assert!(after.get("error").is_none(), "{after}");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let reached =
+                model.recorded.lock().unwrap().iter().any(|request| {
+                    request.messages.iter().any(|message| {
+                        match &message.content {
+                    MessageContent::Text(text) => text == "after",
+                    MessageContent::Parts(parts) => parts.iter().any(|part| {
+                        matches!(part, MessagePart::Text { text, .. } if text == "after")
+                    }),
+                }
+                    })
+                });
+            if reached {
+                break;
+            }
+            model.notify.notified().await;
+        }
+    })
+    .await
+    .expect("the text turn reaches the driver");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn plugin_failure(
+    files: &SessionFiles,
+    caller: &rutis::Ctx,
+    method: &str,
+    session: &str,
+    file_id: &str,
+) -> Value {
+    let failure = match method {
+        "size" => files
+            .size(
+                caller,
+                dim_agent_capabilities::host::SessionFileRef {
+                    session_id: session.into(),
+                    file_id: file_id.into(),
+                },
+            )
+            .await
+            .unwrap_err(),
+        _ => files
+            .read(
+                caller,
+                dim_agent_capabilities::host::ReadSessionFile {
+                    session_id: session.into(),
+                    file_id: file_id.into(),
+                    offset: 0,
+                },
+            )
+            .await
+            .unwrap_err(),
+    };
+    serde_json::to_value(failure).unwrap()
+}
+
+fn replace_slot_with_directory(directory: &std::path::Path) {
+    let entry = std::fs::read_dir(directory)
+        .unwrap()
+        .find(|entry| {
+            entry
+                .as_ref()
+                .is_ok_and(|entry| entry.file_type().is_ok_and(|t| t.is_file()))
+        })
+        .expect("the stored file directory has its file entry")
+        .unwrap();
+    let path = entry.path();
+    assert!(
+        std::fs::read_dir(&path).is_err(),
+        "the entry must be a file: {path:?}"
+    );
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_file_entry_at_admission_keeps_the_sanitized_storage_message() {
+    let home = Home::new();
+    let model = Arc::new(RecordingModel {
+        recorded: Arc::new(Mutex::new(Vec::new())),
+        notify: Notify::new(),
+    });
+    let server = launch_with_model(&home, true, model.clone(), None).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let image = import_image(&mut client, &session, &home, "slot.png").await;
+    let image_id = image["fileId"].as_str().unwrap().to_owned();
+    replace_slot_with_directory(&home.files().join(&image_id));
+    for content in [
+        json!([{"type":"image","source":image}]),
+        json!([{"type":"text","text":"kept"},{"type":"image","source":{"type":"file","fileId":image_id,"mediaType":"image/png"}}]),
+    ] {
+        let rejected = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session,"user":{"content":content}}),
+            )
+            .await;
+        let error = rejected["error"].clone();
+        assert_eq!(error["code"], -32603, "{rejected}");
+        assert!(
+            error.get("data").is_none(),
+            "the admission keeps the base error shape: {rejected}"
+        );
+        assert_eq!(
+            error["message"], "Session operation failed",
+            "a replaced entry keeps the sanitized message: {rejected}"
+        );
+    }
+    let put = client
+        .rpc("attachment.put", json!({"sessionId":session,"text":"abc"}))
+        .await;
+    let attachment_id = put["result"]["attachmentId"].as_str().unwrap().to_owned();
+    replace_slot_with_directory(&home.files().join(&attachment_id));
+    let rejected = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"user":{"content":[{"type":"attachment","fileId":attachment_id,"name":"paste.txt","bytes":3,"text":"[paste]"}]}}),
+        )
+        .await;
+    let error = rejected["error"].clone();
+    assert_eq!(error["code"], -32603, "{rejected}");
+    assert!(error.get("data").is_none(), "{rejected}");
+    assert_eq!(
+        error["message"], "Session operation failed",
+        "a replaced upload entry keeps the sanitized message: {rejected}"
+    );
+    let after = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"text":"after"}),
+        )
+        .await;
+    assert!(after.get("error").is_none(), "{after}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editing_and_withdrawing_an_input_keep_the_base_error_shapes_and_name_true_losses() {
+    use dim_agent_types::{MessageContent, MessagePart};
+    let home = Home::new();
+    let model = Arc::new(HeldRecordingModel {
+        entered: Notify::new(),
+        release: CancellationToken::new(),
+        recorded: Arc::new(Mutex::new(Vec::new())),
+        notify: Notify::new(),
+    });
+    let server = launch_with_model(&home, true, model.clone(), None).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let held = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"text":"hold turn"}),
+        )
+        .await;
+    assert!(held.get("error").is_none(), "{held}");
+    tokio::time::timeout(Duration::from_secs(10), model.entered.notified())
+        .await
+        .unwrap();
+    let pending = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"text":"pending"}),
+        )
+        .await;
+    let input_id = pending["result"]["event"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{pending}"))
+        .to_owned();
+    let image = import_image(&mut client, &session, &home, "slot.png").await;
+    let image_id = image["fileId"].as_str().unwrap().to_owned();
+    replace_slot_with_directory(&home.files().join(&image_id));
+    let updated = client
+        .rpc(
+            "session.input.update",
+            json!({"sessionId":session,"branchId":"main","inputId":input_id,"user":{"content":[{"type":"image","source":image}]}}),
+        )
+        .await;
+    let error = updated["error"].clone();
+    assert_eq!(error["code"], -32603, "{updated}");
+    assert!(error.get("data").is_none(), "{updated}");
+    assert_eq!(
+        error["message"], "Session operation failed",
+        "editing with a replaced entry keeps the sanitized message: {updated}"
+    );
+    let put = client
+        .rpc("attachment.put", json!({"sessionId":session,"text":"abc"}))
+        .await;
+    let attachment_id = put["result"]["attachmentId"].as_str().unwrap().to_owned();
+    std::fs::remove_dir_all(home.files().join(&attachment_id)).unwrap();
+    let withdrawn = client
+        .rpc(
+            "session.input.withdraw",
+            json!({"sessionId":session,"branchId":"main","inputId":input_id,"steer":{"content":[{"type":"attachment","fileId":attachment_id,"name":"paste.txt","bytes":3,"text":"[paste]"}]}}),
+        )
+        .await;
+    let error = withdrawn["error"].clone();
+    assert_eq!(error["code"], -32603, "{withdrawn}");
+    assert!(
+        error.get("data").is_none(),
+        "withdrawing with a lost upload keeps the base error shape: {withdrawn}"
+    );
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&attachment_id),
+        "withdrawing with a lost upload names the file: {withdrawn}"
+    );
+    model.release.cancel();
+    let after = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"text":"after"}),
+        )
+        .await;
+    assert!(after.get("error").is_none(), "{after}");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let reached =
+                model.recorded.lock().unwrap().iter().any(|request| {
+                    request.messages.iter().any(|message| {
+                        match &message.content {
+                    MessageContent::Text(text) => text == "after",
+                    MessageContent::Parts(parts) => parts.iter().any(|part| {
+                        matches!(part, MessagePart::Text { text, .. } if text == "after")
+                    }),
+                }
+                    })
+                });
+            if reached {
+                break;
+            }
+            model.notify.notified().await;
+        }
+    })
+    .await
+    .expect("the text turn reaches the driver");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_lost_between_ownership_and_read_keeps_public_closed_and_plugin_not_found() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let read_image = import_image(&mut client, &session, &home, "read.png").await;
+    let read_id = read_image["fileId"].as_str().unwrap().to_owned();
+    let _gap = ReadGapGuard::unlink(read_id.clone(), home.files().join(&read_id));
+    let read = client
+        .rpc(
+            "attachment.read",
+            json!({"sessionId":session,"fileId":read_id,"offset":0}),
+        )
+        .await;
+    assert_eq!(read["error"]["code"], -32000, "{read}");
+    assert_eq!(
+        read["error"]["data"]["appError"], "session_closed",
+        "the late disappearance keeps the public closed answer: {read}"
+    );
+    let plugin_image = import_image(&mut client, &session, &home, "plugin.png").await;
+    let plugin_id = plugin_image["fileId"].as_str().unwrap().to_owned();
+    let _gap = ReadGapGuard::unlink(plugin_id.clone(), home.files().join(&plugin_id));
+    let files = server.service::<SessionFiles>().unwrap();
+    let caller = rutis::Ctx::root().unwrap();
+    let failure = files
+        .read(
+            &caller,
+            dim_agent_capabilities::host::ReadSessionFile {
+                session_id: session.clone(),
+                file_id: plugin_id.clone(),
+                offset: 0,
+            },
+        )
+        .await
+        .unwrap_err();
+    let failure = serde_json::to_value(failure).unwrap();
+    assert_eq!(failure["code"], "not_found", "{failure}");
+    assert_eq!(failure["message"], "Session file not found", "{failure}");
+    let lost_image = import_image(&mut client, &session, &home, "lost.png").await;
+    let lost_id = lost_image["fileId"].as_str().unwrap().to_owned();
+    let lost_directory = home.files().join(&lost_id);
+    std::fs::remove_dir_all(&lost_directory).unwrap();
+    let lost_listing = std::fs::read_dir(&lost_directory).unwrap_err().to_string();
+    for method in ["size", "read"] {
+        let failure = plugin_failure(&files, &caller, method, &session, &lost_id).await;
+        assert_eq!(failure["code"], "storage", "{failure}");
+        assert_eq!(
+            failure["message"], lost_listing,
+            "a lost directory keeps the base diagnostic: {failure}"
+        );
+    }
+    for method in ["size", "read"] {
+        let failure = plugin_failure(
+            &files,
+            &caller,
+            method,
+            &session,
+            "01234567-89ab-4cde-8f01-23456789abcd",
+        )
+        .await;
+        assert_eq!(failure["code"], "not_found", "{failure}");
+        assert_eq!(failure["message"], "Session file not found", "{failure}");
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_faces_keep_the_base_diagnostic_for_a_directory_loss_and_a_file_loss() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let files = server.service::<SessionFiles>().unwrap();
+    let caller = rutis::Ctx::root().unwrap();
+    let directory_loss = import_image(&mut client, &session, &home, "directory.png").await;
+    let directory_id = directory_loss["fileId"].as_str().unwrap().to_owned();
+    let directory = home.files().join(&directory_id);
+    std::fs::remove_dir_all(&directory).unwrap();
+    let listing = std::fs::read_dir(&directory).unwrap_err().to_string();
+    let read = client
+        .rpc(
+            "attachment.read",
+            json!({"sessionId":session,"fileId":directory_id,"offset":0}),
+        )
+        .await;
+    assert_eq!(read["error"]["code"], -32000, "{read}");
+    assert_eq!(
+        read["error"]["data"]["appError"], "storage_failed",
+        "{read}"
+    );
+    assert_eq!(
+        read["error"]["message"], listing,
+        "a lost directory keeps the base diagnostic: {read}"
+    );
+    for method in ["size", "read"] {
+        let failure = plugin_failure(&files, &caller, method, &session, &directory_id).await;
+        assert_eq!(failure["code"], "storage", "{failure}");
+        assert_eq!(
+            failure["message"], listing,
+            "a lost directory keeps the base diagnostic: {failure}"
+        );
+    }
+    let file_loss = import_image(&mut client, &session, &home, "file.png").await;
+    let file_id = file_loss["fileId"].as_str().unwrap().to_owned();
+    let directory = home.files().join(&file_id);
+    let entry = std::fs::read_dir(&directory)
+        .unwrap()
+        .find(|entry| {
+            entry
+                .as_ref()
+                .is_ok_and(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        })
+        .expect("the stored file directory has its file entry")
+        .unwrap();
+    std::fs::remove_file(entry.path()).unwrap();
+    let read = client
+        .rpc(
+            "attachment.read",
+            json!({"sessionId":session,"fileId":file_id,"offset":0}),
+        )
+        .await;
+    assert_eq!(read["error"]["code"], -32000, "{read}");
+    assert_eq!(
+        read["error"]["data"]["appError"], "storage_failed",
+        "{read}"
+    );
+    assert_eq!(
+        read["error"]["message"], "Session file is missing",
+        "a lost file keeps the base message: {read}"
+    );
+    for method in ["size", "read"] {
+        let failure = plugin_failure(&files, &caller, method, &session, &file_id).await;
+        assert_eq!(failure["code"], "storage", "{failure}");
+        assert_eq!(
+            failure["message"], "Session file is missing",
+            "a lost file keeps the base message: {failure}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_image_file_id_keeps_the_base_invalid_id_message_at_submit() {
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let rejected = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"user":{"content":[{"type":"image","source":{"type":"file","fileId":"","mediaType":"image/png"}}]}}),
+        )
+        .await;
+    let error = rejected["error"].clone();
+    assert_eq!(error["code"], -32602, "{rejected}");
+    assert_eq!(error["data"]["appError"], "invalid_params", "{rejected}");
+    assert_eq!(
+        error["message"], "Invalid file id",
+        "an empty image file id keeps the base message: {rejected}"
+    );
     server.shutdown();
     server.join().await.unwrap();
 }
