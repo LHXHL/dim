@@ -53,7 +53,7 @@ Product requirements and isolation boundaries for Session lifecycle, visibility,
 | --- | --- | --- | --- |
 | Identity | Parallel line of the same agent in the same Session | Distinct agent with its own profile in its own Session (one level deep) | Independent new Session copied from the root branch |
 | Context | Inherits parent history to the cut, then independent context & compaction | Starts fresh from delegated task without leader history | Copies root history to a rest point; independent thereafter |
-| Capabilities | Shared Session workspace, tools, permissions, and user surface; per-branch model/prompt edits | Own instructions, optional narrowed tool list (default full set), policy-governed model, one-time permission snapshot | Copies source config at fork; independent thereafter |
+| Capabilities | Shared Session workspace, tools, permissions, and user surface; per-branch model/prompt edits | Own instructions, optional narrowed tool list (default full set), Skill selection, policy-governed model, one-time permission snapshot | Copies source config at fork; independent thereafter |
 | Coordination | Parent–child async messaging & reads; tool branch sends final message on self-end | One active task per member at a time; automatic completion report; members cannot delegate | None after fork |
 
 ### 2.1 Timeline Branches (Lines)

@@ -302,7 +302,7 @@ export interface SessionConfig {
   readonly systemPrompt: string;
   /** The Session's mount list; absent: every tool the process provides is declared. */
   readonly tools?: readonly string[];
-  /** The Session's Skill selection; absent: inherit the Agent profile's selection, then the host default. */
+  /** The Session's creation-time Skill selection snapshot; absent: creation set no selection limit, so every enabled Skill is offered. Do not re-resolve the current Agent or host default. */
   readonly skills?: readonly string[];
   readonly collaborationRole: 'leader' | 'member';
   /** Native serde omits true; absence means interactive. */
