@@ -899,6 +899,11 @@ impl E2bEnvironments {
         }
     }
 
+    pub fn manages(&self, target: &MountTarget) -> bool {
+        let state = self.state.lock().unwrap();
+        state.slots.contains_key(target)
+    }
+
     pub fn is_owned_by(&self, target: &MountTarget, session_id: &str) -> bool {
         let state = self.state.lock().unwrap();
         match state.slots.get(target) {

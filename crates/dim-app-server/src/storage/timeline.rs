@@ -722,6 +722,9 @@ impl SqliteStorage {
         session: String,
         config: SessionConfig,
     ) -> Result<()> {
+        config
+            .validate_environment_marks()
+            .map_err(AgentError::InvalidInput)?;
         write_with_output_root(self, move |connection, root| {
             create_session(
                 connection,
@@ -1741,18 +1744,31 @@ impl SessionStore {
         &self,
         session_id: &str,
         environments: Option<dim_agent_runtime::SessionEnvironmentsConfig>,
+        on_demand_envs: BTreeSet<String>,
     ) -> Result<()> {
+        let check = SessionConfig {
+            environments: environments.clone(),
+            on_demand_envs: on_demand_envs.clone(),
+            ..SessionConfig::default()
+        };
+        check
+            .validate_environment_marks()
+            .map_err(AgentError::InvalidInput)?;
         let session = session_id.to_owned();
         let encoded = environments
             .as_ref()
             .map(serde_json::to_value)
             .transpose()
             .map_err(|err| AgentError::Storage(err.to_string()))?;
+        let marks = (!on_demand_envs.is_empty())
+            .then(|| serde_json::to_value(&on_demand_envs))
+            .transpose()
+            .map_err(|err| AgentError::Storage(err.to_string()))?;
         let sqlite = match &self.backend {
             SessionBackend::Postgres(t) => {
                 return t
                     .db
-                    .set_config_json(&session, "environments", encoded.as_ref())
+                    .set_environment_record(&session, encoded.as_ref(), marks.as_ref())
                     .await;
             }
             SessionBackend::Sqlite(t) => &t.db,
@@ -1762,16 +1778,31 @@ impl SessionStore {
             .map(serde_json::to_string)
             .transpose()
             .map_err(|err| AgentError::Storage(err.to_string()))?;
+        let marks_str = marks
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|err| AgentError::Storage(err.to_string()))?;
         sqlite
             .run(move |connection| {
-                let changed = match encoded_str {
-                    Some(json_str) => connection.execute(
-                        "UPDATE agent_sessions SET config = json_set(config, '$.environments', json(?2)) \
+                let changed = match (encoded_str.as_deref(), marks_str.as_deref()) {
+                    (Some(encoded), Some(marks)) => connection.execute(
+                        "UPDATE agent_sessions SET config = json_set(config, '$.environments', json(?2), '$.onDemandEnvs', json(?3)) \
                          WHERE session_id = ?1",
-                        params![&session, json_str],
+                        params![&session, encoded, marks],
                     ),
-                    None => connection.execute(
-                        "UPDATE agent_sessions SET config = json_remove(config, '$.environments') \
+                    (Some(encoded), None) => connection.execute(
+                        "UPDATE agent_sessions SET config = json_remove(json_set(config, '$.environments', json(?2)), '$.onDemandEnvs') \
+                         WHERE session_id = ?1",
+                        params![&session, encoded],
+                    ),
+                    (None, Some(marks)) => connection.execute(
+                        "UPDATE agent_sessions SET config = json_set(json_remove(config, '$.environments'), '$.onDemandEnvs', json(?2)) \
+                         WHERE session_id = ?1",
+                        params![&session, marks],
+                    ),
+                    (None, None) => connection.execute(
+                        "UPDATE agent_sessions SET config = json_remove(config, '$.environments', '$.onDemandEnvs') \
                          WHERE session_id = ?1",
                         params![&session],
                     ),
@@ -2025,6 +2056,9 @@ impl SessionStore {
     ) -> Result<()> {
         dim_agent_runtime::check_session_id(session_id)?;
         dim_agent_runtime::check_new_session_id(session_id)?;
+        config
+            .validate_environment_marks()
+            .map_err(AgentError::InvalidInput)?;
         let session = session_id.to_owned();
         let config = config.clone();
         let agent = agent_id.to_owned();
@@ -2151,6 +2185,9 @@ impl SessionStore {
     ) -> Result<()> {
         dim_agent_runtime::check_session_id(session_id)?;
         dim_agent_runtime::check_new_session_id(session_id)?;
+        config
+            .validate_environment_marks()
+            .map_err(AgentError::InvalidInput)?;
         let session = session_id.to_owned();
         let config = config.clone();
         let agent = agent_id.to_owned();

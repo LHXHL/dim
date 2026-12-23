@@ -146,6 +146,7 @@ export type SessionEnvEntry = {
 export type SessionEnvironmentsState = {
   envs: Record<string, SessionEnvEntry>
   defaultEnv: string
+  onDemandEnvs?: string[]
   version: number | bigint
   invalid?: string | null
 }
@@ -3904,7 +3905,7 @@ export interface SessionStore {
   /** @throws {AgentErrorThrown} */
   setSessionLanguage(sessionId: string, language?: ReplyLanguage | null): Promise<void>
   /** @throws {AgentErrorThrown} */
-  setSessionEnvironments(sessionId: string, environments?: SessionEnvironmentsConfig | null): Promise<void>
+  setSessionEnvironments(sessionId: string, environments: SessionEnvironmentsConfig | null, onDemandEnvs: string[]): Promise<void>
   /** @throws {AgentErrorThrown} */
   grants(sessionId: string): Promise<SessionGrant[]>
   /** @throws {AgentErrorThrown} */

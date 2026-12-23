@@ -444,6 +444,7 @@ pub const LOCAL_EXECUTION_METHODS: [&str; 12] = [
 pub const BRANCH_CREATE_TITLE_FEATURE: &str = "session.branch_create.title";
 pub const BRANCH_CREATE_KEY_FEATURE: &str = "session.branch_create.creation";
 pub const SESSION_ENV_PROVISION_E2B_FEATURE: &str = "session.env.provision.e2b";
+pub const SESSION_ENV_ON_DEMAND_FEATURE: &str = "session.env.on_demand";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -698,6 +699,8 @@ pub struct CreateEnvEntry {
     pub cwd: Option<String>,
     #[serde(default)]
     pub owner: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_demand: bool,
     #[serde(
         default,
         deserialize_with = "optional_non_null",
