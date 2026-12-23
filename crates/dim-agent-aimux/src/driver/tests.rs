@@ -1,16 +1,21 @@
 use std::{
     collections::VecDeque,
     future::Future,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Wake, Waker},
 };
 
 use axum::body::Bytes;
-use dim_agent_types::{Message, MessagePart, ModelFailureKind, Role};
+use dim_agent_capabilities::images::MAX_BASE64_BYTES;
+use dim_agent_types::{
+    ImageSource, ImageSourceType, Message, MessageContent, MessagePart, ModelFailureKind, Role,
+    SystemPrompt, ToolContent, ToolContentBlock,
+};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 
+use super::budget::{estimate_decision, estimate_request};
 use super::*;
 
 struct ScriptedFetch {
@@ -92,7 +97,7 @@ fn driver(fetch: Arc<ScriptedFetch>) -> AimuxDriver {
         generation: CancellationToken::new(),
         tasks: TaskTracker::new(),
         streams: Mutex::new(Vec::new()),
-        requests: tokio::sync::Semaphore::new(4),
+        requests: RequestBudget::production(),
     }
 }
 
@@ -105,7 +110,20 @@ fn driver_with(fetch: FetchFunction) -> AimuxDriver {
         generation: CancellationToken::new(),
         tasks: TaskTracker::new(),
         streams: Mutex::new(Vec::new()),
-        requests: tokio::sync::Semaphore::new(4),
+        requests: RequestBudget::production(),
+    }
+}
+
+fn budgeted_driver(fetch: FetchFunction, requests: RequestBudget) -> AimuxDriver {
+    AimuxDriver {
+        files: None,
+        identity: ModelIdentity::default(),
+        transport: ReqwestFetch::default(),
+        fetch,
+        generation: CancellationToken::new(),
+        tasks: TaskTracker::new(),
+        streams: Mutex::new(Vec::new()),
+        requests,
     }
 }
 
@@ -159,16 +177,20 @@ fn request() -> ModelRequest {
     ModelRequest::new("local", "test-model", vec![Message::text(Role::User, "hi")])
 }
 
-fn connection(protocol: ModelProtocol) -> ModelConnection {
+fn connection_at(protocol: ModelProtocol, base_url: &str) -> ModelConnection {
     ModelConnection::Http(HttpModelConnection {
         protocol,
-        base_url: "http://aimux.test/v1".into(),
+        base_url: base_url.into(),
         network: Default::default(),
         headers: Default::default(),
         bearer: None,
         api_key: None,
         preset: None,
     })
+}
+
+fn connection(protocol: ModelProtocol) -> ModelConnection {
+    connection_at(protocol, "http://aimux.test/v1")
 }
 
 fn headers(content_type: &'static str) -> http::HeaderMap {
@@ -1705,4 +1727,517 @@ async fn a_request_started_while_polling_the_stream_is_recorded_once() {
     );
     assert_eq!(lines[0]["exchanges"][0]["response"]["status"], 200);
     assert!(lines[0]["complete"].as_bool().unwrap());
+}
+
+struct GatedFetch {
+    arrived: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl Fetch for GatedFetch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.arrived.fetch_add(1, Ordering::SeqCst);
+        let _ = self.gate.acquire().await;
+        let body = ScriptedBody::default();
+        body.push(ok_event());
+        Ok(FetchResponse {
+            status: http::StatusCode::OK,
+            headers: headers("text/event-stream"),
+            url: request.url,
+            body: body.stream(),
+        })
+    }
+}
+
+struct RoutedFetch {
+    slow: Arc<AtomicUsize>,
+    fast: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl Fetch for RoutedFetch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        if request.url.as_str().contains("slow") {
+            self.slow.fetch_add(1, Ordering::SeqCst);
+            let _ = self.gate.acquire().await;
+        } else {
+            self.fast.fetch_add(1, Ordering::SeqCst);
+        }
+        let body = ScriptedBody::default();
+        body.push(ok_event());
+        Ok(FetchResponse {
+            status: http::StatusCode::OK,
+            headers: headers("text/event-stream"),
+            url: request.url,
+            body: body.stream(),
+        })
+    }
+}
+
+fn ok_reply() -> ScriptedReply {
+    let body = ScriptedBody::default();
+    body.push(ok_event());
+    ScriptedReply {
+        status: http::StatusCode::OK,
+        headers: headers("text/event-stream"),
+        body,
+    }
+}
+
+struct QueueFetch {
+    replies: Mutex<VecDeque<tokio::sync::oneshot::Receiver<ScriptedReply>>>,
+}
+
+#[async_trait::async_trait]
+impl Fetch for QueueFetch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("one scripted reply per exchange");
+        let reply = reply.await.expect("the scripted reply is released");
+        Ok(FetchResponse {
+            status: reply.status,
+            headers: reply.headers,
+            url: request.url,
+            body: reply.body.stream(),
+        })
+    }
+}
+
+fn capture_logger() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<u8>>>) {
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let sink = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || Capture(sink.clone()))
+        .finish();
+    (tracing::subscriber::set_default(subscriber), logs)
+}
+
+fn ok_event() -> Bytes {
+    format!(
+        "data: {}\n\n",
+        json!({"id": "remote-id", "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": Value::Null}]})
+    )
+    .into()
+}
+
+#[tokio::test]
+async fn twenty_text_requests_reach_the_provider_without_waiting_for_capacity() {
+    let (_guard, logs) = capture_logger();
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fetch = Arc::new(GatedFetch {
+        arrived: arrived.clone(),
+        gate: gate.clone(),
+    });
+    let driver = Arc::new(driver_with(fetch.clone()));
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let driver = driver.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut stream = driver
+                .invoke(
+                    Arc::new(request()),
+                    connection(ModelProtocol::OpenaiChat),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("every text-only request must reach the provider");
+            stream
+                .next()
+                .await
+                .expect("the stream must start")
+                .expect("the first chunk must be ok");
+        }));
+    }
+    for _ in 0..10_000 {
+        if arrived.load(Ordering::SeqCst) == 20 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        arrived.load(Ordering::SeqCst),
+        20,
+        "twenty text-only requests must reach the provider without waiting for each other"
+    );
+    gate.add_permits(20);
+    for task in tasks {
+        task.await.expect("the request completes");
+    }
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(
+        !captured.contains("waited for response capacity"),
+        "requests that never wait must not log: {captured}"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_provider_does_not_delay_another_providers_requests() {
+    let slow = Arc::new(AtomicUsize::new(0));
+    let fast = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fetch = Arc::new(RoutedFetch {
+        slow: slow.clone(),
+        fast: fast.clone(),
+        gate: gate.clone(),
+    });
+    let driver = Arc::new(budgeted_driver(
+        fetch.clone(),
+        RequestBudget::new(0, 128 * 1024, 512 * 1024),
+    ));
+    let mut slow_tasks = Vec::new();
+    for _ in 0..8 {
+        let driver = driver.clone();
+        slow_tasks.push(tokio::spawn(async move {
+            let mut stream = driver
+                .invoke(
+                    Arc::new(request()),
+                    connection_at(ModelProtocol::OpenaiChat, "http://slow.test/v1"),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("every slow request eventually reaches the provider");
+            stream
+                .next()
+                .await
+                .expect("the stream must start")
+                .expect("the first chunk must be ok");
+        }));
+    }
+    for _ in 0..10_000 {
+        if slow.load(Ordering::SeqCst) == 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        slow.load(Ordering::SeqCst),
+        2,
+        "the per-provider budget admits two requests at a time"
+    );
+    let fast_task = tokio::spawn({
+        let driver = driver.clone();
+        async move {
+            let mut stream = driver
+                .invoke(
+                    Arc::new(request()),
+                    connection_at(ModelProtocol::OpenaiChat, "http://fast.test/v1"),
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("the fast request must not wait for the slow provider");
+            stream
+                .next()
+                .await
+                .expect("the stream must start")
+                .expect("the first chunk must be ok");
+        }
+    });
+    for _ in 0..10_000 {
+        if fast_task.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        fast_task.is_finished(),
+        "a request to another provider must not wait for the slow provider's budget"
+    );
+    fast_task.await.expect("the fast request completes");
+    assert_eq!(
+        fast.load(Ordering::SeqCst),
+        1,
+        "the fast provider answers while the slow provider is still blocked"
+    );
+    assert_eq!(
+        slow.load(Ordering::SeqCst),
+        2,
+        "the slow provider stays within its own budget"
+    );
+    gate.add_permits(8);
+    for task in slow_tasks {
+        task.await
+            .expect("the slow requests complete as capacity frees");
+    }
+    assert_eq!(
+        slow.load(Ordering::SeqCst),
+        8,
+        "all slow requests eventually reach the provider"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_capacity_wait_returns_cancelled_and_logs() {
+    let (_guard, logs) = capture_logger();
+    let (fetch, reply) = scripted();
+    let driver = budgeted_driver(fetch, RequestBudget::new(0, 64 * 1024, 256 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the first request holds the provider budget"
+    );
+    let cancel = CancellationToken::new();
+    let mut waiting = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        cancel.clone(),
+    );
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_none(),
+        "the second request waits for the provider budget"
+    );
+    cancel.cancel();
+    let error =
+        match poll_until_idle(waiting.as_mut()).expect("the cancelled request must end its wait") {
+            Err(error) => error,
+            Ok(_) => panic!("the cancelled request must fail"),
+        };
+    assert!(matches!(error, HostError::Cancelled(_)), "{error:?}");
+    reply.send(ok_reply()).unwrap();
+    assert!(
+        poll_until_idle(holding.as_mut()).is_some(),
+        "the first request completes when the provider answers"
+    );
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(captured.contains("scope=\"provider\""), "{captured}");
+    assert!(captured.contains("outcome=\"cancelled\""), "{captured}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capacity_wait_is_logged_with_its_wait_duration() {
+    let (_guard, logs) = capture_logger();
+    let (a_send, a_reply) = tokio::sync::oneshot::channel();
+    let (b_send, b_reply) = tokio::sync::oneshot::channel();
+    let fetch = Arc::new(QueueFetch {
+        replies: Mutex::new(VecDeque::from(vec![a_reply, b_reply])),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(0, 256 * 1024, 64 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the first request holds the process budget"
+    );
+    let mut waiting = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://other.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_none(),
+        "the second request waits for the process budget"
+    );
+    tokio::time::advance(Duration::from_millis(25)).await;
+    a_send.send(ok_reply()).unwrap();
+    assert!(
+        poll_until_idle(holding.as_mut()).is_some(),
+        "the first request completes and releases the process budget"
+    );
+    b_send.send(ok_reply()).unwrap();
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_some(),
+        "the second request acquires the process budget and completes"
+    );
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(captured.contains("scope=\"process\""), "{captured}");
+    assert!(captured.contains("outcome=\"acquired\""), "{captured}");
+    assert!(captured.contains("waited_ms=25"), "{captured}");
+    assert!(captured.contains("requested_bytes="), "{captured}");
+    assert!(captured.contains("provider_id="), "{captured}");
+}
+
+#[tokio::test]
+async fn cancelling_a_process_wait_releases_the_provider_permit() {
+    let (_guard, logs) = capture_logger();
+    let (a_send, a_reply) = tokio::sync::oneshot::channel();
+    let (b_send, b_reply) = tokio::sync::oneshot::channel();
+    let fetch = Arc::new(QueueFetch {
+        replies: Mutex::new(VecDeque::from(vec![a_reply, b_reply])),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(0, 64 * 1024, 64 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://one.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the first request takes the only process slot"
+    );
+    let cancel = CancellationToken::new();
+    let mut waiting = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://two.test/v1"),
+        cancel.clone(),
+    );
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_none(),
+        "the second request takes its provider permit and waits for the process slot"
+    );
+    cancel.cancel();
+    let error =
+        match poll_until_idle(waiting.as_mut()).expect("the cancelled request must end its wait") {
+            Err(error) => error,
+            Ok(_) => panic!("the cancelled request must fail"),
+        };
+    assert!(matches!(error, HostError::Cancelled(_)), "{error:?}");
+    a_send.send(ok_reply()).unwrap();
+    assert!(
+        poll_until_idle(holding.as_mut()).is_some(),
+        "the first request completes and releases the process slot"
+    );
+    b_send.send(ok_reply()).unwrap();
+    let mut again = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://two.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(again.as_mut()).is_some(),
+        "the cancelled request's provider permit must be released"
+    );
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(captured.contains("scope=\"process\""), "{captured}");
+    assert!(captured.contains("outcome=\"cancelled\""), "{captured}");
+}
+
+#[test]
+fn estimate_counts_text_system_and_images() {
+    let mut request = request();
+    request.system = Some(Arc::new(SystemPrompt::Text("sys".into())));
+    request.messages.push(Arc::new(Message {
+        role: Role::User,
+        content: MessageContent::Parts(vec![
+            MessagePart::Image {
+                source: ImageSource {
+                    file_id: None,
+                    source_type: ImageSourceType::Base64,
+                    media_type: "image/png".into(),
+                    data: Some("abc".into()),
+                    url: None,
+                },
+            },
+            MessagePart::Text {
+                provider_metadata: None,
+                text: "world".into(),
+                start_time: None,
+                end_time: None,
+            },
+        ]),
+        response_output: None,
+    }));
+    let size = estimate_request(&request);
+    assert_eq!(size.bytes, "sys".len() + "hi".len() + 3 + "world".len());
+    assert!(size.images);
+}
+
+#[test]
+fn estimate_counts_tool_data_and_charges_unresolved_files() {
+    let mut request = request();
+    request.messages.push(Arc::new(Message {
+        role: Role::ToolResult,
+        content: MessageContent::Parts(vec![
+            MessagePart::ToolUse {
+                provider_metadata: None,
+                id: "call-1".into(),
+                name: "read".into(),
+                input: json!({"path": "/tmp/file"}).as_object().unwrap().clone(),
+                start_time: None,
+            },
+            MessagePart::ToolResult {
+                tool_use_id: "call-1".into(),
+                content: ToolContent::Blocks(vec![
+                    ToolContentBlock::Text {
+                        text: "result".into(),
+                    },
+                    ToolContentBlock::Image {
+                        source: ImageSource {
+                            file_id: None,
+                            source_type: ImageSourceType::Url,
+                            media_type: "image/png".into(),
+                            data: None,
+                            url: Some("http://img.test/a.png".into()),
+                        },
+                    },
+                ]),
+                structured_content: Some(json!({"rows": [1, 2, 3]}).as_object().unwrap().clone()),
+                is_error: None,
+            },
+        ]),
+        response_output: None,
+    }));
+    request.messages.push(Arc::new(Message {
+        role: Role::User,
+        content: MessageContent::Parts(vec![MessagePart::Image {
+            source: ImageSource {
+                file_id: Some("file-1".into()),
+                source_type: ImageSourceType::File,
+                media_type: "image/png".into(),
+                data: None,
+                url: None,
+            },
+        }]),
+        response_output: None,
+    }));
+    let size = estimate_request(&request);
+    assert_eq!(
+        size.bytes,
+        "hi".len() + 4 + "{\"path\":\"/tmp/file\"}".len() + 6 + 21 + 16 + MAX_BASE64_BYTES as usize
+    );
+    assert!(size.images);
+}
+
+#[test]
+fn estimate_decision_counts_state_questions_and_images() {
+    let request = ModelDecisionRequest {
+        provider_id: "provider".into(),
+        model_id: "model".into(),
+        state: "state".into(),
+        questions: vec![DecisionQuestionSpec {
+            id: "q1".into(),
+            instructions: "pick one".into(),
+            options: vec![DecisionOption {
+                id: "o1".into(),
+                description: "first".into(),
+            }],
+        }],
+        images: vec![ImageSource {
+            file_id: None,
+            source_type: ImageSourceType::Base64,
+            media_type: "image/png".into(),
+            data: Some("xyz".into()),
+            url: None,
+        }],
+    };
+    let size = estimate_decision(&request);
+    assert_eq!(
+        size.bytes,
+        "state".len() + "pick one".len() + "first".len() + 3
+    );
+    assert!(size.images);
 }

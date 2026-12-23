@@ -34,11 +34,13 @@ use std::{
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+mod budget;
+use budget::{MAX_REQUEST_BODY_BYTES, RequestBudget};
+
 const OPENAI_CODEX_PRESET: &str = "openai-codex";
 pub(crate) const OPENAI_CHATGPT_PRESET: &str = "openai-chatgpt";
 const COMPATIBLE_PACKAGES: [&str; 2] = ["deepseek", "xai"];
 const MAX_REDIRECTS: usize = 10;
-const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn compatible_preset(name: &str) -> bool {
     COMPATIBLE_PACKAGES.contains(&name) || aimux_providers::preset::lookup(name).is_some()
@@ -668,7 +670,7 @@ pub(crate) struct AimuxDriver {
     generation: CancellationToken,
     tasks: TaskTracker,
     streams: Mutex<Vec<Weak<Mutex<Option<ModelStream>>>>>,
-    requests: tokio::sync::Semaphore,
+    requests: RequestBudget,
 }
 impl AimuxDriver {
     pub fn with_files(
@@ -685,7 +687,7 @@ impl AimuxDriver {
             generation,
             tasks: TaskTracker::new(),
             streams: Mutex::new(Vec::new()),
-            requests: tokio::sync::Semaphore::new(4),
+            requests: RequestBudget::production(),
         }))
     }
     pub async fn close(&self) {
@@ -791,14 +793,16 @@ impl ModelDriver for AimuxDriver {
                     "openai-codex requires the OpenAI Responses protocol",
                 ));
             }
-            let _request_permit = tokio::select! {
-                biased;
-                _ = self.generation.cancelled() => return Err(HostError::classified(
-                    HostErrorKind::OwnerClosed, "Aimux owner is closed",
-                )),
-                _ = cancel.cancelled() => return Err(HostError::Cancelled("Model invocation cancelled".into())),
-                permit = self.requests.acquire() => permit.map_err(|_| HostError::failed("Model request capacity is closed"))?,
-            };
+            let _lease = self
+                .requests
+                .acquire(
+                    &request,
+                    &base_url,
+                    "Model invocation cancelled",
+                    &self.generation,
+                    &cancel,
+                )
+                .await?;
             let request = tokio::select! {
                 biased;
                 _ = self.generation.cancelled() => return Err(HostError::classified(
@@ -821,6 +825,8 @@ impl ModelDriver for AimuxDriver {
                     official_deepseek: official_deepseek.is_some(),
                 },
             )?;
+            let model_id = request.model_id.clone();
+            drop(request);
             if preset == Some(OPENAI_CODEX_PRESET) {
                 options.max_output_tokens = None;
                 options
@@ -870,7 +876,7 @@ impl ModelDriver for AimuxDriver {
                     preset,
                     official_deepseek: official_deepseek.as_deref(),
                 },
-                &request.model_id,
+                &model_id,
                 &self.identity,
                 fetch,
             ) {
@@ -880,7 +886,7 @@ impl ModelDriver for AimuxDriver {
                 }
             };
             let mut pending = recording.as_ref().map(|capture| {
-                capture.input(&options, model.provider(), &request.model_id);
+                capture.input(&options, model.provider(), &model_id);
                 capture.pending()
             });
             let result = {
@@ -1077,15 +1083,16 @@ impl ModelDriver for AimuxDriver {
                 fetch(&self.transport, &http.network, query)
             };
             let transport = BodyLimitedFetch::new(inner, &http.network, None);
-            let _request_permit = tokio::select! {
-                biased;
-                _ = self.generation.cancelled() => return Err(HostError::classified(
-                    HostErrorKind::OwnerClosed,
-                    "Aimux owner is closed",
-                )),
-                _ = cancel.cancelled() => return Err(HostError::Cancelled("Decision invocation cancelled".into())),
-                permit = self.requests.acquire() => permit.map_err(|_| HostError::failed("Model request capacity is closed"))?,
-            };
+            let _lease = self
+                .requests
+                .acquire_decision(
+                    &request,
+                    &http.base_url,
+                    "Decision invocation cancelled",
+                    &self.generation,
+                    &cancel,
+                )
+                .await?;
             let (model, image_provider) = build_decision_model(
                 &connection,
                 BuildRoute {
