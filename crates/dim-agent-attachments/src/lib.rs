@@ -58,7 +58,10 @@ struct PutReply {
 
 fn put_error(error: SessionFileError) -> RpcError {
     let code = match error.code {
-        SessionFileErrorCode::NotFound => return RpcError::closed(),
+        SessionFileErrorCode::NotFound | SessionFileErrorCode::Disappeared => {
+            return RpcError::closed();
+        }
+        SessionFileErrorCode::Missing => "storage_failed",
         SessionFileErrorCode::Cancelled => return RpcError::reloading(),
         SessionFileErrorCode::Invalid => "attachment_invalid",
         SessionFileErrorCode::TooLarge => "attachment_too_large",

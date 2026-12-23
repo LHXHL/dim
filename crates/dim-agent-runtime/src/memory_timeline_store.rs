@@ -29,6 +29,7 @@ impl TimelineStore for MemoryTimelineStore {
         page: Option<&'a crate::QueryPage>,
     ) -> BoxFuture<'a, Result<crate::QueryResult>> {
         Box::pin(async move {
+            query.validate(page)?;
             let sessions = self.0.read().unwrap();
             let session = sessions.get(&scope.key.session_id).ok_or_else(|| {
                 AgentError::Storage(format!("unknown session {}", scope.key.session_id))

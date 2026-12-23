@@ -503,24 +503,35 @@ async fn render_session_environments(
     ))
 }
 
+#[derive(Clone, Copy)]
+enum InstructionFile {
+    Project,
+    User { dedupe_with_project: bool },
+}
+
 async fn load_remote_instructions(
     ctx: &Ctx,
     target: &MountTarget,
     cwd: &str,
-    project: bool,
+    file: InstructionFile,
 ) -> Option<String> {
     let fs = RemoteFsClient::resolve(ctx, target).ok()?;
     let manifest = describe_env(ctx, target).await?;
-    let path = if project {
-        resolve_remote_path(cwd, &manifest.home, "AGENTS.md").ok()?
-    } else {
-        let user = resolve_remote_path(cwd, &manifest.home, "~/AGENTS.md").ok()?;
-        let proj = resolve_remote_path(cwd, &manifest.home, "AGENTS.md").ok()?;
-        if user == proj {
-            return None;
+    let project = resolve_remote_path(cwd, &manifest.home, "AGENTS.md").ok()?;
+    let path = match file {
+        InstructionFile::Project => project,
+        InstructionFile::User {
+            dedupe_with_project,
+        } => {
+            let user = resolve_remote_path(cwd, &manifest.home, "~/AGENTS.md").ok()?;
+            if dedupe_with_project && user == project {
+                return None;
+            }
+            user
         }
-        user
     };
+    #[cfg(feature = "testing")]
+    crate::prompt::testing::instruction_read(Path::new(&path));
     let reply = fs.read(path.clone()).await.ok()?;
     let bytes = reply.data?.decode().ok()?;
     let content = String::from_utf8(bytes).ok()?;
@@ -528,21 +539,23 @@ async fn load_remote_instructions(
     if trimmed.is_empty() {
         return None;
     }
-    if project {
+    if matches!(file, InstructionFile::User { .. }) {
         Some(format!(
-            "# Project instructions ({}; applies to this directory and below)\n{}",
-            context_block::text(&path),
+            "# User instructions (~/AGENTS.md)\n{}",
             context_block::text(trimmed)
         ))
     } else {
         Some(format!(
-            "# User instructions (~/AGENTS.md)\n{}",
+            "# Project instructions ({}; applies to this directory and below)\n{}",
+            context_block::text(&path),
             context_block::text(trimmed)
         ))
     }
 }
 
 fn read_project_instructions(path: &Path) -> Result<String, HostError> {
+    #[cfg(feature = "testing")]
+    crate::prompt::testing::instruction_read(path);
     let bytes = std::fs::read(path).map_err(|error| {
         HostError::failed(format!(
             "{PROJECT_INSTRUCTIONS}: AGENTS.md not readable: {}",
@@ -554,12 +567,27 @@ fn read_project_instructions(path: &Path) -> Result<String, HostError> {
     })
 }
 
-fn read_instructions(cwd: &Path, home: &Path, project: bool) -> Result<Option<String>, HostError> {
+fn read_instructions(
+    cwd: &Path,
+    home: &Path,
+    file: InstructionFile,
+) -> Result<Option<String>, HostError> {
     let project_path = cwd
         .ancestors()
         .map(|dir| dir.join("AGENTS.md"))
         .find(|candidate| candidate.exists());
-    if project {
+    let user_path = home.join("AGENTS.md");
+    if matches!(
+        file,
+        InstructionFile::User {
+            dedupe_with_project: true
+        }
+    ) && project_path.as_ref().is_some_and(
+        |path| matches!((path.canonicalize(), user_path.canonicalize()), (Ok(a), Ok(b)) if a == b),
+    ) {
+        return Ok(None);
+    }
+    if matches!(file, InstructionFile::Project) {
         return project_path
             .map(|path| {
                 let content = read_project_instructions(&path)?;
@@ -574,12 +602,8 @@ fn read_instructions(cwd: &Path, home: &Path, project: bool) -> Result<Option<St
             .transpose()
             .map(Option::flatten);
     }
-    let user_path = home.join("AGENTS.md");
-    if project_path.as_ref().is_some_and(
-        |path| matches!((path.canonicalize(), user_path.canonicalize()), (Ok(a), Ok(b)) if a == b),
-    ) {
-        return Ok(None);
-    }
+    #[cfg(feature = "testing")]
+    crate::prompt::testing::instruction_read(&user_path);
     Ok(std::fs::read_to_string(user_path)
         .ok()
         .filter(|content| !content.trim().is_empty())
@@ -594,10 +618,10 @@ fn read_instructions(cwd: &Path, home: &Path, project: bool) -> Result<Option<St
 async fn load_instructions(
     cwd: &str,
     home: &Path,
-    project: bool,
+    file: InstructionFile,
 ) -> Result<Option<String>, HostError> {
     let (cwd, home) = (PathBuf::from(cwd), home.to_owned());
-    tokio::task::spawn_blocking(move || read_instructions(&cwd, &home, project))
+    tokio::task::spawn_blocking(move || read_instructions(&cwd, &home, file))
         .await
         .map_err(|_| HostError::failed("AGENTS.md read task failed"))?
 }
@@ -1163,8 +1187,18 @@ impl LoadPrompt for Sources {
                     0,
                 ),
                 PROJECT_INSTRUCTIONS | USER_INSTRUCTIONS => {
-                    let state = self.environments.get();
+                    use dim_agent_runtime::InstructionMode::{Auto, Off};
                     let project = target.source == PROJECT_INSTRUCTIONS;
+                    let modes = self.config.instructions;
+                    let file = match (project, modes.project_instructions, modes.user_instructions)
+                    {
+                        (true, Off, _) | (false, _, Off) => return Ok(None),
+                        (true, Auto, _) => InstructionFile::Project,
+                        (false, _, Auto) => InstructionFile::User {
+                            dedupe_with_project: matches!(modes.project_instructions, Auto),
+                        },
+                    };
+                    let state = self.environments.get();
                     let body = if state.invalid.is_some() {
                         None
                     } else {
@@ -1176,7 +1210,7 @@ impl LoadPrompt for Sources {
                                         self.platform.info().await.map_err(|error| {
                                             HostError::failed(error.to_string())
                                         })?;
-                                    load_instructions(&entry.cwd, Path::new(&info.home), project)
+                                    load_instructions(&entry.cwd, Path::new(&info.home), file)
                                         .await?
                                 } else {
                                     None
@@ -1184,7 +1218,7 @@ impl LoadPrompt for Sources {
                             }
                             remote => {
                                 if let Some(entry) = snapshot.envs.get(remote) {
-                                    load_remote_instructions(&self.ctx, remote, &entry.cwd, project)
+                                    load_remote_instructions(&self.ctx, remote, &entry.cwd, file)
                                         .await
                                 } else {
                                     None

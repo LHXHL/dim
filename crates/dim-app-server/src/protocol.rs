@@ -423,6 +423,9 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "schedule.set_enabled",
     "schedule.run_now",
     "schedule.history",
+    "schedule.subscribe",
+    "schedule.unsubscribe",
+    "loop.list",
     "environments.list",
     "environments.e2b.connect",
     "environments.e2b.disconnect",
@@ -439,6 +442,8 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
 ];
 
 pub const WEB_SETTINGS_SOURCES: &[&str] = &["model-log", "execution", "sandbox"];
+
+pub const HOST_INSTRUCTIONS_FEATURE: &str = "session.host_config.instructions";
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 12] = [
     "session.host_config.get",
@@ -530,6 +535,13 @@ pub struct HostConfigResult {
     pub version: u64,
     #[serde(flatten)]
     pub settings: dim_agent_capabilities::host_config::Settings,
+    #[serde(
+        rename = "projectInstructions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_instructions: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(rename = "userInstructions", skip_serializing_if = "Option::is_none")]
+    pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -739,6 +751,10 @@ pub struct Create {
     pub system_prompt: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub append_system_prompt: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub project_instructions: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub tools: Option<Vec<String>>,
     #[serde(default, deserialize_with = "optional_non_null")]

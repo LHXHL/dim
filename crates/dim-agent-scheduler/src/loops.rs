@@ -3,6 +3,7 @@ use crate::{
     methods::Shared,
     runs::SchedulerError,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
     input_queue::{PendingReply, PendingRequest},
     session_broadcast::{SessionNotice, notify},
@@ -16,7 +17,7 @@ use dim_app_server::{
 };
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -27,6 +28,8 @@ pub const MIN_EVERY_SECONDS: u64 = 60;
 pub const MAX_EVERY_SECONDS: u64 = 7 * 24 * 60 * 60;
 pub const MIN_NEXT_SECONDS: i64 = 60;
 pub const MAX_NEXT_SECONDS: i64 = 3600;
+const DEFAULT_LIST_LIMIT: u32 = 50;
+const MAX_LIST_LIMIT: u32 = 200;
 const RETENTION_AFTER_TERMINAL: SignedDuration = SignedDuration::from_hours(7 * 24);
 const LIFETIME: SignedDuration = SignedDuration::from_hours(7 * 24);
 
@@ -539,12 +542,41 @@ impl Loops {
             .into_iter()
             .filter(|record| record.session_id == session_id && record.branch_id == branch_id)
             .collect();
-        own.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then(b.loop_id.cmp(&a.loop_id))
-        });
+        own.sort_by(compare_newest_first);
         Ok(own)
+    }
+
+    pub(crate) async fn list_all(
+        &self,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        live_only: bool,
+        cancel: &CancellationToken,
+    ) -> Result<LoopPage, SchedulerError> {
+        let limit = limit.unwrap_or(DEFAULT_LIST_LIMIT);
+        if !(1..=MAX_LIST_LIMIT).contains(&limit) {
+            return Err(SchedulerError::loop_invalid(format!(
+                "limit must be between 1 and {MAX_LIST_LIMIT}"
+            )));
+        }
+        let cursor = cursor.map(LoopCursor::decode).transpose()?;
+        let limit = limit as usize;
+        let mut records: Vec<Loop> = read(&self.shared.files, cancel)
+            .await?
+            .into_iter()
+            .filter(|record| !live_only || record.state.is_live())
+            .filter(|record| cursor.as_ref().is_none_or(|after| after.allows(record)))
+            .collect();
+        records.sort_by(compare_newest_first);
+        let has_more = records.len() > limit;
+        records.truncate(limit);
+        let next_cursor = has_more.then(|| {
+            LoopCursor::encode(records.last().expect("non-empty page when more rows exist"))
+        });
+        Ok(LoopPage {
+            loops: records,
+            next_cursor,
+        })
     }
 
     async fn change<R, F>(
@@ -1048,19 +1080,82 @@ impl Loops {
     }
 }
 
-pub(crate) fn wire_loop(record: &Loop) -> serde_json::Value {
-    json!({
-        "loopId": record.loop_id,
-        "branchId": record.branch_id,
-        "state": record.state.name(),
-        "round": record.round,
-        "prompt": record.prompt,
-        "nextAt": record.next_at,
-        "lastRoundAt": record.last_round_at,
-        "expiresAt": record.expires_at,
-        "stoppedReason": record.stopped_reason,
-        "settledAt": record.settled_at,
-    })
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LoopPage {
+    pub(crate) loops: Vec<Loop>,
+    pub(crate) next_cursor: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LoopCursor {
+    created_at: String,
+    loop_id: String,
+}
+
+impl LoopCursor {
+    fn encode(record: &Loop) -> String {
+        let cursor = Self {
+            created_at: record.created_at.clone(),
+            loop_id: record.loop_id.clone(),
+        };
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&cursor).expect("loop cursor serializes"))
+    }
+
+    fn decode(token: &str) -> Result<Self, SchedulerError> {
+        let invalid = || SchedulerError::loop_invalid("invalid loop cursor");
+        let bytes = URL_SAFE_NO_PAD.decode(token).map_err(|_| invalid())?;
+        let cursor: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if canonical_instant(&cursor.created_at).is_none() || cursor.loop_id.is_empty() {
+            return Err(invalid());
+        }
+        Ok(cursor)
+    }
+
+    fn allows(&self, record: &Loop) -> bool {
+        record.created_at.as_str() < self.created_at.as_str()
+            || (record.created_at == self.created_at && record.loop_id < self.loop_id)
+    }
+}
+
+fn compare_newest_first(a: &Loop, b: &Loop) -> std::cmp::Ordering {
+    b.created_at
+        .cmp(&a.created_at)
+        .then_with(|| b.loop_id.cmp(&a.loop_id))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LoopView {
+    loop_id: String,
+    session_id: String,
+    branch_id: String,
+    state: LoopState,
+    round: u64,
+    prompt: String,
+    created_at: String,
+    next_at: Option<String>,
+    last_round_at: Option<String>,
+    expires_at: String,
+    stopped_reason: Option<String>,
+    settled_at: Option<String>,
+}
+
+pub(crate) fn wire_loop(record: &Loop) -> LoopView {
+    LoopView {
+        loop_id: record.loop_id.clone(),
+        session_id: record.session_id.clone(),
+        branch_id: record.branch_id.clone(),
+        state: record.state,
+        round: record.round,
+        prompt: record.prompt.clone(),
+        created_at: record.created_at.clone(),
+        next_at: record.next_at.clone(),
+        last_round_at: record.last_round_at.clone(),
+        expires_at: record.expires_at.clone(),
+        stopped_reason: record.stopped_reason.clone(),
+        settled_at: record.settled_at.clone(),
+    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,8 @@ use std::{fs::OpenOptions, path::Path};
 
 const UNSENDABLE: &str = "[Image omitted: the image cannot be sent to this model.]";
 
+pub const MISSING_STORED_FILE: &str = "[Image omitted: the stored file is missing.]";
+
 const GEMINI_IMAGE_FORMATS: [&str; 5] = [
     "image/png",
     "image/jpeg",

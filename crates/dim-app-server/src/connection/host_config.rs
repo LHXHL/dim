@@ -116,18 +116,28 @@ async fn read(
     Ok(state)
 }
 
-fn reply(snapshot: Snapshot) -> HostConfigResult {
+fn reply(
+    snapshot: Snapshot,
+    instructions: Option<dim_agent_runtime::InstructionSources>,
+) -> HostConfigResult {
     HostConfigResult {
         version: snapshot.version,
         settings: snapshot.settings,
+        project_instructions: instructions.map(|m| m.project_instructions),
+        user_instructions: instructions.map(|m| m.user_instructions),
     }
 }
 
 pub(super) async fn get(
     index: &AgentIndex,
     session: &Session,
+    negotiated: bool,
 ) -> Result<HostConfigResult, RpcError> {
-    read(index, session, None, None).await.map(reply)
+    let snapshot = read(index, session, None, None).await?;
+    Ok(reply(
+        snapshot,
+        negotiated.then_some(session.config().instructions),
+    ))
 }
 
 pub(super) async fn update(
@@ -158,7 +168,7 @@ pub(super) async fn update(
         params.append_system_prompt,
     )
     .await
-    .map(reply)
+    .map(|snapshot| reply(snapshot, None))
     .map_err(|error| match error {
         UpdateError::Conflict { current } => conflict(current),
         UpdateError::Runtime(error) => runtime_error(error),

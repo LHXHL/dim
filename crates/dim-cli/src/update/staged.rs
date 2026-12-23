@@ -44,7 +44,6 @@ pub(super) fn is_installed_at_least(install: &Install, target: &str) -> bool {
 
 pub(super) async fn prepare(
     install: &Install,
-    home: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Result<Prepared, String> {
     check_recovery_live(install)?;
@@ -54,7 +53,7 @@ pub(super) async fn prepare(
     let staging = root.join(format!("staging-{}", std::process::id()));
     std::fs::create_dir_all(&staging)
         .map_err(|error| format!("Cannot create {}: {error}", staging.display()))?;
-    match stage_and_verify(install, &staging, home, cancel).await {
+    match stage_and_verify(install, &staging, cancel).await {
         Ok((staged, version, commands)) => Ok(Prepared {
             kept,
             root,
@@ -145,27 +144,13 @@ fn package_at(prefix: &Path, package: &str) -> PathBuf {
 async fn stage_and_verify(
     install: &Install,
     staging: &Path,
-    home: Option<&Path>,
     cancel: &CancellationToken,
 ) -> Result<(PathBuf, String, Vec<Command>), String> {
     run_manager(install, install.staging_command(staging), cancel.clone()).await?;
     let staged = package_at(staging, &install.package);
     let version = staged_version(install, &staged)?;
     let new = staged_commands(staging, &staged)?;
-    if let Some(home) = home {
-        let database = home.join("rust/dimcode.sqlite");
-        let format = tokio::task::spawn_blocking(move || {
-            dim_app_server::storage::SqliteStorage::stored_format(&database)
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| format!("Cannot check native store compatibility: {error}"))?;
-        if let Some(format) = format {
-            verify_store_format(&staged, &version, format)?;
-        }
-    } else {
-        verify_recovery(install, &staged, &version, &new)?;
-    }
+    verify_recovery(install, &version, &new)?;
     check_ownership(install, &new)?;
     Ok((staged, version, new))
 }
@@ -253,12 +238,7 @@ fn incomplete(error: String) -> String {
     format!("The package manager reported success but the staged package is incomplete: {error}")
 }
 
-fn verify_recovery(
-    install: &Install,
-    staged: &Path,
-    version: &str,
-    new: &[Command],
-) -> Result<(), String> {
+fn verify_recovery(install: &Install, version: &str, new: &[Command]) -> Result<(), String> {
     let Some(recovery) = &install.recovery else {
         return Ok(());
     };
@@ -271,7 +251,7 @@ fn verify_recovery(
     if !new.iter().any(|command| command.name == launcher) {
         return Err(incomplete(format!("missing the {launcher} command")));
     }
-    verify_store_format(staged, version, recovery.store_format)
+    Ok(())
 }
 
 fn manifest_version(package: &Path) -> Result<String, String> {
@@ -437,51 +417,6 @@ fn live_commands(prefix: &Path, package: &str) -> Vec<String> {
             single(&path).map(str::to_owned)
         })
         .collect()
-}
-
-fn verify_store_format(staged: &Path, version: &str, format: u32) -> Result<(), String> {
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct ReleaseManifest {
-        schema_version: u32,
-        version: String,
-        platform: String,
-        store_formats: Vec<u32>,
-    }
-
-    let platform = match std::env::consts::OS {
-        "macos" => "darwin",
-        os => os,
-    };
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
-        arch => arch,
-    };
-    let platform = format!("{platform}-{arch}");
-    let payload = staged
-        .join("node_modules")
-        .join(format!("dimcode-{platform}"));
-    let declaration = std::fs::read(payload.join("release-manifest.json"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<ReleaseManifest>(&bytes).ok())
-        .filter(|manifest| {
-            manifest.schema_version == 1
-                && manifest.version == version
-                && manifest.platform == platform
-                && payload.join("bin/dimcode").is_file()
-        });
-    let Some(declaration) = declaration else {
-        return Err(format!(
-            "{version} does not declare support for native store v{format}."
-        ));
-    };
-    if !declaration.store_formats.contains(&format) {
-        return Err(format!(
-            "{version} does not support native store v{format}."
-        ));
-    }
-    Ok(())
 }
 
 fn platform_package(package: &str, staged: &Path) -> bool {
@@ -864,38 +799,7 @@ mod tests {
         commands
     }
 
-    fn staged_payload(staged: &Path, version: &str, store_formats: &[u32]) -> Vec<Command> {
-        let platform = match std::env::consts::OS {
-            "macos" => "darwin",
-            os => os,
-        };
-        let arch = match std::env::consts::ARCH {
-            "aarch64" => "arm64",
-            "x86_64" => "x64",
-            arch => arch,
-        };
-        let platform = format!("{platform}-{arch}");
-        let payload = staged
-            .join("node_modules")
-            .join(format!("dimcode-{platform}"));
-        std::fs::create_dir_all(payload.join("bin")).unwrap();
-        std::fs::write(payload.join("bin/dimcode"), "").unwrap();
-        std::fs::write(
-            payload.join("release-manifest.json"),
-            json!({
-                "schemaVersion": 1, "platform": platform, "version": version,
-                "storeFormats": store_formats
-            })
-            .to_string(),
-        )
-        .unwrap();
-        vec![Command {
-            name: "dima".to_owned(),
-            file: "bin/dimcode.mjs".to_owned(),
-        }]
-    }
-
-    fn recovery_install(directory: &Path, store_format: u32, skipped: Option<&str>) -> Install {
+    fn recovery_install(directory: &Path, skipped: Option<&str>) -> Install {
         Install {
             version: "0.1.0-alpha.1".to_owned(),
             program: directory.join("npm"),
@@ -903,7 +807,6 @@ mod tests {
             directory: directory.to_path_buf(),
             package: "dimcode-alpha".to_owned(),
             recovery: Some(Recovery {
-                store_format,
                 skipped: skipped.map(str::to_owned),
             }),
         }
@@ -912,13 +815,13 @@ mod tests {
     #[test]
     fn a_recovery_refuses_the_release_the_user_skipped() {
         let directory = tempfile::tempdir().unwrap();
-        let staged = directory.path().join("staged");
         let version = "0.1.0-alpha.2";
-        let format = 49;
-        let commands = staged_payload(&staged, version, &[format]);
+        let commands = [Command {
+            name: "dima".to_owned(),
+            file: "bin/dimcode.mjs".to_owned(),
+        }];
         let refused = verify_recovery(
-            &recovery_install(directory.path(), format, Some(version)),
-            &staged,
+            &recovery_install(directory.path(), Some(version)),
             version,
             &commands,
         )
@@ -933,8 +836,7 @@ mod tests {
         );
         assert_eq!(
             verify_recovery(
-                &recovery_install(directory.path(), format, Some("0.1.0-alpha.1")),
-                &staged,
+                &recovery_install(directory.path(), Some("0.1.0-alpha.1")),
                 version,
                 &commands,
             ),
