@@ -95,6 +95,8 @@ test('Windows-native flows follow their storage, host and named pipe paths',()=>
     'crates/dim-agent-capabilities/src/file_storage/windows.rs',
     'crates/dim-agent-capabilities/src/workspace_tools/files.rs',
     'crates/dim-agent-capabilities/src/workspace_tools/files/edit.rs',
+    'crates/dim-agent-capabilities/src/workspace_tools/files/read.rs',
+    'crates/dim-agent-capabilities/src/workspace_tools/files/search.rs',
     'crates/dim-agent-capabilities/src/workspace_tools/files/write.rs',
     'crates/dim-agent-capabilities/src/host_platform/confined.rs',
     'crates/dim-agent-capabilities/tests/capabilities_flow.rs',

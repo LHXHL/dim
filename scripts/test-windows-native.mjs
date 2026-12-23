@@ -19,6 +19,10 @@ export const flows = [
     'file_storage_flow::file_storage_flow',
     'host_platform_windows_flow::a_helper_without_a_backend_reports_no_confinement_and_keeps_every_limit',
     'workspace_files::atomic_mutations_preserve_native_security',
+    'workspace_files::bounded_paths_keep_the_previous_windows_spelling_rules',
+    'workspace_files::windows_path_spellings_resolve_existing_targets_in_every_file_tool',
+    'workspace_files::windows_drive_relative_paths_are_rejected_by_every_file_tool',
+    'workspace_files::windows_search_reports_missing_and_locked_paths_separately',
   ]},
   {package: 'dim-app-server', target: 'app_server_flow', tests: [
     'named_pipe_flow::native_client_authenticates_before_rpc_and_exits_without_stdin_eof',
