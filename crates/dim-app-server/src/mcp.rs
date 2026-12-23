@@ -8,6 +8,7 @@ mod publication;
 #[cfg(feature = "testing")]
 pub use auth::testing;
 pub use auth::{McpAuth, McpAuthError};
+pub(crate) use elicitation::ElicitationResponders;
 pub use elicitation::{
     ELICITATION_NAMESPACE, ELICITATION_NOTICE_SOURCE, ELICITATION_PENDING,
     ELICITATION_REQUESTED_KIND, ELICITATION_RESOLVED_KIND, ELICITATION_RESPOND,

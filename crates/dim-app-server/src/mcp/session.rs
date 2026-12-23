@@ -422,6 +422,7 @@ pub struct McpSessionPlugin {
     lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
+    responders: Key<super::ElicitationResponders>,
 }
 impl McpSessionPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -436,6 +437,7 @@ impl McpSessionPlugin {
             lifecycle: names.key()?,
             tools: names.key()?,
             methods: names.key()?,
+            responders: names.key()?,
         })
     }
 }
@@ -475,6 +477,7 @@ impl DynPlugin for McpSessionPlugin {
                 ctx,
                 session_id.clone(),
                 config.interactive && config.collaboration_role == CollaborationRole::Leader,
+                ctx.get_at(&self.responders),
             );
             let project = directory.project_root(Path::new(&config.cwd));
             let settings = super::config::settings_changes(ctx)?;
@@ -520,8 +523,21 @@ impl DynPlugin for McpSessionPlugin {
             ctx.provide_at(self.mcp.clone(), owner.clone())?;
             ToolRegistry::register_source(&tools, ctx, "mcp", Arc::new(Sources(owner.clone())))?;
             elicitation.register_methods(&methods, ctx)?;
+            let watcher = elicitation.clone();
+            let clients_disposer = ctx
+                .listen::<dim_agent_capabilities::environment_clients::ClientsChanged>()
+                .name(
+                    dim_agent_capabilities::environment_clients::clients_changes(&owner.session_id),
+                )
+                .on(move |_, _| {
+                    if !watcher.has_responder() {
+                        watcher.cancel_pending();
+                    }
+                    async { Ok(None) }
+                })?;
             let close_elicitation = elicitation;
             ctx.effect(move || async move {
+                let _ = clients_disposer.dispose().await;
                 close_elicitation.close();
                 Ok(())
             })?;

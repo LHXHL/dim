@@ -247,6 +247,17 @@ async fn resolve_call_origin(
         Some(InboundStreamOrigin::OutboundRequest(id)) => Some(id.clone()),
         _ => None,
     };
+    resolve_call_origin_by_id(active_calls, outbound_id).await
+}
+
+async fn resolve_call_origin_by_id(
+    active_calls: &Arc<Mutex<ActiveCalls>>,
+    outbound_id: Option<RequestId>,
+) -> Option<CallOrigin> {
+    let Some(id) = outbound_id else {
+        let calls = active_calls.lock().unwrap();
+        return (calls.in_flight.len() == 1).then(|| calls.in_flight[0].1.clone());
+    };
     let bound = active_calls.lock().unwrap().bound.clone();
     let deadline = tokio::time::Instant::now() + ORIGIN_BIND_WAIT;
     loop {
@@ -255,15 +266,10 @@ async fn resolve_call_origin(
         notified.as_mut().enable();
         {
             let calls = active_calls.lock().unwrap();
-            if let Some(id) = &outbound_id
-                && let Some(origin) = calls.by_request.get(id)
-            {
+            if let Some(origin) = calls.by_request.get(&id) {
                 return Some(origin.clone());
             }
-            if calls.in_flight.len() == 1 {
-                return Some(calls.in_flight[0].1.clone());
-            }
-            if outbound_id.is_none() || calls.in_flight.len() <= calls.by_request.len() {
+            if calls.in_flight.len() <= calls.by_request.len() {
                 return None;
             }
         }
@@ -1550,5 +1556,56 @@ impl Plugin for McpServerPlugin {
         })?;
         ctx.provide_at(self.key.clone(), service)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_origin(branch: &str, call: &str) -> CallOrigin {
+        CallOrigin {
+            branch_id: branch.to_owned(),
+            call_id: call.to_owned(),
+            tool_name: "tool".to_owned(),
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_call_origin_rejects_unmatched_explicit_id_and_ambiguous_concurrent_calls() {
+        let calls = Arc::new(Mutex::new(ActiveCalls::default()));
+        let mut first = ActiveCallGuard::register(&calls, sample_origin("main", "c1"));
+        first.bind_request_id(RequestId::Number(1));
+
+        let matched = resolve_call_origin_by_id(&calls, Some(RequestId::Number(1))).await;
+        assert_eq!(matched.as_ref().map(|o| o.branch_id.as_str()), Some("main"));
+
+        let unmatched = resolve_call_origin_by_id(&calls, Some(RequestId::Number(99))).await;
+        assert!(
+            unmatched.is_none(),
+            "explicit stream ID failing lookup must not inherit the sole active tool call"
+        );
+
+        let single_stdio = resolve_call_origin_by_id(&calls, None).await;
+        assert_eq!(
+            single_stdio.as_ref().map(|o| o.call_id.as_str()),
+            Some("c1")
+        );
+
+        let mut second = ActiveCallGuard::register(&calls, sample_origin("branch-2", "c2"));
+        second.bind_request_id(RequestId::Number(2));
+
+        let ambiguous_stdio = resolve_call_origin_by_id(&calls, None).await;
+        assert!(
+            ambiguous_stdio.is_none(),
+            "missing stream ID with concurrent calls across branches must not guess an origin"
+        );
+
+        let matched_second = resolve_call_origin_by_id(&calls, Some(RequestId::Number(2))).await;
+        assert_eq!(
+            matched_second.as_ref().map(|o| o.branch_id.as_str()),
+            Some("branch-2")
+        );
     }
 }

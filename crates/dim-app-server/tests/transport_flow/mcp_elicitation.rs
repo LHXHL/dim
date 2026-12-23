@@ -721,3 +721,215 @@ async fn non_interactive_session_omits_capability_and_fails_closed() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_interactive_session_declines_and_last_responder_leaving_cancels_pending() {
+    let (mcp, url, stop_mcp) = start_mock_mcp().await;
+    let store = Store::new();
+    let (server, _home) = launch_with_mcp(&store, &url).await;
+
+    let mut controller = Client::new_version(&server, false, 4).await;
+    let sid = create_mcp_session(&mut controller, true).await;
+    assert_ok(
+        &controller
+            .rpc("session.detach", json!({"sessionId": sid}))
+            .await,
+    );
+
+    let tool = mcp_names::mint("docs", "docs", "ask_form");
+    assert_ok(
+        &controller
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": format!("tool:{tool} {{}}")}),
+            )
+            .await,
+    );
+    assert_ok(
+        &controller
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let responses = mcp.elicit_responses();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(
+        responses[0]["result"]["action"], "decline",
+        "detached interactive session must decline immediately: {:?}",
+        responses[0]
+    );
+
+    let mut responder_a = Client::new_version(&server, false, 4).await;
+    let mut responder_b = Client::new_version(&server, false, 4).await;
+    assert_ok(
+        &responder_a
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    assert_ok(
+        &responder_b
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+
+    assert_ok(
+        &controller
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": format!("tool:{tool} {{}}")}),
+            )
+            .await,
+    );
+    let requested = next_elicitation_notice(&mut responder_a, "elicitationRequested").await;
+    let request_id = requested["requestId"].as_str().unwrap().to_owned();
+
+    assert_ok(
+        &responder_a
+            .rpc("session.detach", json!({"sessionId": sid}))
+            .await,
+    );
+    let still_pending = controller
+        .rpc("session.mcp_elicitation.pending", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&still_pending);
+    assert_eq!(
+        still_pending["result"]["requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "pending elicitation must remain while a second responder is still attached: {still_pending}"
+    );
+    assert_eq!(
+        still_pending["result"]["requests"][0]["requestId"],
+        request_id
+    );
+
+    drop(responder_b);
+    assert_ok(
+        &controller
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let responses = mcp.elicit_responses();
+    assert_eq!(responses.len(), 2);
+    assert_eq!(
+        responses[1]["result"]["action"], "cancel",
+        "last responder disconnecting must cancel pending elicitation: {:?}",
+        responses[1]
+    );
+    let after = controller
+        .rpc("session.mcp_elicitation.pending", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&after);
+    assert_eq!(after["result"]["requests"], json!([]));
+
+    stop_mcp.cancel();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn second_branch_attributes_and_cancels_elicitation_independently() {
+    let (mcp, url, stop_mcp) = start_mock_mcp().await;
+    let store = Store::new();
+    let (server, _home) = launch_with_mcp(&store, &url).await;
+
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = create_mcp_session(&mut client, true).await;
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "seed"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": sid, "branchId": "main"}),
+            )
+            .await,
+    );
+    let history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId": sid, "branchId": "main", "after": 0, "limit": 256}),
+        )
+        .await;
+    assert_ok(&history);
+    let cut = history["result"]["through"].as_u64().unwrap();
+
+    let tool = mcp_names::mint("docs", "docs", "ask_form");
+    let created_branch = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": sid,
+                "parentBranchId": "main",
+                "at": cut,
+                "prompt": format!("tool:{tool} {{}}")
+            }),
+        )
+        .await;
+    assert_ok(&created_branch);
+    let side = created_branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let requested = next_elicitation_notice(&mut client, "elicitationRequested").await;
+    assert_eq!(
+        requested["branchId"], side,
+        "elicitation must stay attributed to originating branch: {requested}"
+    );
+
+    let side_pending = client
+        .rpc(
+            "session.mcp_elicitation.pending",
+            json!({"sessionId": sid, "branchId": side}),
+        )
+        .await;
+    assert_ok(&side_pending);
+    assert_eq!(
+        side_pending["result"]["requests"].as_array().unwrap().len(),
+        1
+    );
+    let main_pending = client
+        .rpc(
+            "session.mcp_elicitation.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&main_pending);
+    assert_eq!(main_pending["result"]["requests"], json!([]));
+
+    assert_ok(
+        &client
+            .rpc("session.stop", json!({"sessionId": sid, "branchId": side}))
+            .await,
+    );
+    let resolved = next_elicitation_notice(&mut client, "elicitationResolved").await;
+    assert_eq!(resolved["branchId"], side);
+    assert_eq!(resolved["action"], "cancel");
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId": sid, "branchId": side}))
+            .await,
+    );
+    let responses = mcp.elicit_responses();
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0]["result"]["action"], "cancel");
+
+    stop_mcp.cancel();
+    server.shutdown();
+    server.join().await.unwrap();
+}

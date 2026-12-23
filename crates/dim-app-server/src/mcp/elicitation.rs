@@ -24,6 +24,18 @@ pub const ELICITATION_NOTICE_SOURCE: &str = "mcpElicitation";
 pub const ELICITATION_REQUESTED_KIND: &str = "elicitationRequested";
 pub const ELICITATION_RESOLVED_KIND: &str = "elicitationResolved";
 
+pub(crate) struct ElicitationResponders(Arc<dyn Fn(&str) -> bool + Send + Sync>);
+
+impl ElicitationResponders {
+    pub(crate) fn new(check: Arc<dyn Fn(&str) -> bool + Send + Sync>) -> Self {
+        Self(check)
+    }
+
+    pub(crate) fn has_responder(&self, session_id: &str) -> bool {
+        (self.0)(session_id)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct CallOrigin {
     pub branch_id: String,
@@ -148,6 +160,7 @@ pub struct McpElicitation {
     session_id: String,
     attention: AttentionSource,
     enabled: bool,
+    responders: Option<Arc<ElicitationResponders>>,
     waiters: Arc<Mutex<Waiters>>,
 }
 
@@ -178,19 +191,49 @@ impl Drop for PendingGuard {
 }
 
 impl McpElicitation {
-    pub(super) fn new(ctx: &Ctx, session_id: String, enabled: bool) -> Arc<Self> {
+    pub(super) fn new(
+        ctx: &Ctx,
+        session_id: String,
+        enabled: bool,
+        responders: Option<Arc<ElicitationResponders>>,
+    ) -> Arc<Self> {
         let attention = AttentionSource::new(ctx, &session_id);
         Arc::new(Self {
             ctx: ctx.clone(),
             session_id,
             attention,
             enabled,
+            responders,
             waiters: Arc::new(Mutex::new(Waiters::default())),
         })
     }
 
     pub(super) fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    pub(super) fn has_responder(&self) -> bool {
+        self.responders
+            .as_ref()
+            .is_some_and(|responders| responders.has_responder(&self.session_id))
+    }
+
+    pub(super) fn cancel_pending(&self) {
+        let drained: Vec<PendingElicitation> = {
+            let mut waiters = self.waiters.lock().unwrap();
+            waiters
+                .table
+                .drain()
+                .map(|(_, waiter)| waiter.entry)
+                .collect()
+        };
+        if drained.is_empty() {
+            return;
+        }
+        for entry in drained {
+            self.emit_resolved(&entry, ElicitationDecision::Cancel);
+        }
+        self.attention.changed();
     }
 
     pub(super) fn close(&self) {
@@ -267,19 +310,20 @@ impl McpElicitation {
         request_cancel: CancellationToken,
         server_stopping: CancellationToken,
     ) -> std::result::Result<ElicitResult, ErrorData> {
-        if !self.enabled {
+        if !self.enabled || !self.has_responder() {
             return Ok(ElicitResult::new(ElicitationAction::Decline));
         }
+        let Some(origin) = origin else {
+            return Ok(ElicitResult::new(ElicitationAction::Decline));
+        };
         let ParsedRequest { prompt, validator } = match parse_request(request)? {
             Some(parsed) => parsed,
             None => return Ok(ElicitResult::new(ElicitationAction::Decline)),
         };
-        let origin_cancel = origin.as_ref().map(|origin| origin.cancel.clone());
+        let origin_cancel = origin.cancel;
         if request_cancel.is_cancelled()
             || server_stopping.is_cancelled()
-            || origin_cancel
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
+            || origin_cancel.is_cancelled()
         {
             return Ok(ElicitResult::new(ElicitationAction::Cancel));
         }
@@ -288,12 +332,9 @@ impl McpElicitation {
         let entry = PendingElicitation {
             request_id: request_id.clone(),
             server_id,
-            branch_id: origin
-                .as_ref()
-                .map(|origin| origin.branch_id.clone())
-                .unwrap_or_else(|| dim_agent_types::ROOT_BRANCH_ID.to_owned()),
-            call_id: origin.as_ref().map(|origin| origin.call_id.clone()),
-            tool_name: origin.as_ref().map(|origin| origin.tool_name.clone()),
+            branch_id: origin.branch_id,
+            call_id: Some(origin.call_id),
+            tool_name: Some(origin.tool_name),
             started_at: dim_agent_runtime::core::unix_millis(),
             prompt,
         };
@@ -311,6 +352,14 @@ impl McpElicitation {
                     sender,
                 },
             );
+        }
+        if !self.has_responder() {
+            let removed = self.waiters.lock().unwrap().table.remove(&request_id);
+            return Ok(ElicitResult::new(if removed.is_some() {
+                ElicitationAction::Decline
+            } else {
+                ElicitationAction::Cancel
+            }));
         }
         let mut guard = PendingGuard {
             owner: self.clone(),
@@ -337,12 +386,7 @@ impl McpElicitation {
                 }
                 receiver.await
             }
-            _ = async {
-                match &origin_cancel {
-                    Some(token) => token.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            _ = origin_cancel.cancelled() => {
                 if guard.cancel_now() {
                     return Ok(ElicitResult::new(ElicitationAction::Cancel));
                 }
