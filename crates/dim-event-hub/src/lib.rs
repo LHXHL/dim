@@ -18,7 +18,6 @@ use hub::Shared;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::sync::Arc;
-use tokio_util::task::TaskTracker;
 
 pub use catalog::{SourceReport, TypeReport};
 pub use error::EventHubError;
@@ -176,15 +175,12 @@ impl DynPlugin for EventHubPlugin {
                 state: self.state.clone(),
                 store,
                 stop: ctx.cancellation_token(),
-                tasks: TaskTracker::new(),
             });
             ctx.provide_as::<EventHub>(Arc::new(EventHub::new(shared.clone())))?;
             {
                 let shared = shared.clone();
-                let reconciliation = tokio::spawn(publish::reconcile(shared.clone()));
+                let reconciliation = tokio::spawn(publish::reconcile(shared));
                 ctx.effect(move || async move {
-                    shared.tasks.close();
-                    shared.tasks.wait().await;
                     reconciliation.await.map_err(|error| {
                         rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
                             error.to_string().into(),

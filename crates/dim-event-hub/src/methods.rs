@@ -3,12 +3,11 @@ use crate::{
     face::EventHub,
     hub::Shared,
     model::{
-        DeclareRequest, ListSubscriptionsRequest, Origin, PublishRequest, SubscribeRequest,
-        SubscribeTarget, UnsubscribeRequest,
+        ListSubscriptionsRequest, Origin, SubscribeRequest, SubscribeTarget, UnsubscribeRequest,
     },
 };
 use dim_agent_capabilities::methods::{
-    Caller, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply,
+    Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply,
 };
 use dim_agent_types::InputMode;
 use dim_app_server::methods::ManagementMethods;
@@ -25,8 +24,6 @@ const SOURCES: &str = "eventhub.sources";
 const SUBSCRIPTIONS: &str = "eventhub.subscriptions";
 const SUBSCRIBE: &str = "eventhub.subscribe";
 const UNSUBSCRIBE: &str = "eventhub.unsubscribe";
-const DECLARE: &str = "eventhub.declare";
-const PUBLISH: &str = "eventhub.publish";
 const SESSION_LIST: &str = "session.events.list";
 
 #[derive(Default, Deserialize)]
@@ -60,15 +57,6 @@ impl From<EventHubError> for RpcError {
     }
 }
 
-fn require_caller(caller: Option<Caller>) -> Result<Caller, RpcError> {
-    caller.ok_or_else(|| {
-        RpcError::service(
-            "no_caller_row",
-            "This method requires a direct client connection",
-        )
-    })
-}
-
 pub(crate) fn register_management(
     methods: &ManagementMethods,
     ctx: &Ctx,
@@ -83,19 +71,15 @@ pub(crate) fn register_management(
             MethodDecl::new(SUBSCRIPTIONS, false, Interruption::Report),
             MethodDecl::new(SUBSCRIBE, true, Interruption::Drain),
             MethodDecl::new(UNSUBSCRIBE, true, Interruption::Drain),
-            MethodDecl::new(DECLARE, true, Interruption::Drain),
-            MethodDecl::new(PUBLISH, true, Interruption::Drain),
         ],
         Arc::new(move |call, cancel, _| {
             let MethodCall {
                 method,
                 params: value,
-                origin,
+                ..
             } = call;
             let shared = shared.clone();
-            Box::pin(async move {
-                dispatch_management(&shared, &method, value, origin.caller, &cancel).await
-            })
+            Box::pin(async move { dispatch_management(&shared, &method, value, &cancel).await })
         }),
     )
 }
@@ -104,7 +88,6 @@ async fn dispatch_management(
     shared: &Arc<Shared>,
     method: &str,
     value: Value,
-    caller: Option<Caller>,
     cancel: &CancellationToken,
 ) -> Result<Value, RpcError> {
     if cancel.is_cancelled() {
@@ -136,18 +119,6 @@ async fn dispatch_management(
             let request: UnsubscribeRequest = params(value)?;
             shared.unsubscribe(request).await?;
             reply(EmptyReply {})
-        }
-        DECLARE => {
-            let caller = require_caller(caller)?;
-            let request: DeclareRequest = params(value)?;
-            shared.declare_for_connection(caller, request)?;
-            reply(EmptyReply {})
-        }
-        PUBLISH => {
-            let caller = require_caller(caller)?;
-            let request: PublishRequest = params(value)?;
-            let receipt = shared.publish_for_connection(caller, request).await?;
-            reply(receipt)
         }
         _ => Err(RpcError::unknown_method()),
     }

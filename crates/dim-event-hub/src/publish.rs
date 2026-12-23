@@ -164,23 +164,11 @@ pub(crate) async fn publish(
     ctx: &Ctx,
     request: PublishRequest,
 ) -> Result<Receipt, EventHubError> {
-    publish_as(
-        shared,
-        crate::catalog::Owner::Plugin(ctx.instance()),
-        request,
-    )
-    .await
-}
-
-pub(crate) async fn publish_as(
-    shared: Arc<Shared>,
-    owner: crate::catalog::Owner,
-    request: PublishRequest,
-) -> Result<Receipt, EventHubError> {
     if shared.stop.is_cancelled() {
         return Err(EventHubError::service_reloading("EventHub is closing"));
     }
     validate_publish(&request)?;
+    let owner = ctx.instance();
     let activity = shared.activity.clone();
     let keep_ctx = shared.state.admission_ctx(&shared.ctx);
     tokio::spawn(async move {
@@ -188,10 +176,10 @@ pub(crate) async fn publish_as(
             let declaration = shared
                 .state
                 .catalog()
-                .held_by(&request.source, &owner)
+                .held_by(&request.source, owner)
                 .ok_or_else(|| {
                     EventHubError::unknown_source(format!(
-                        "the caller holds no source {}",
+                        "the calling row holds no source {}",
                         request.source
                     ))
                 })?;
