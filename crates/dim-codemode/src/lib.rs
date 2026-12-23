@@ -2,6 +2,7 @@ mod branch;
 mod config;
 mod discovery;
 mod interpreter;
+mod memory;
 mod process;
 mod session;
 mod tool_state;
