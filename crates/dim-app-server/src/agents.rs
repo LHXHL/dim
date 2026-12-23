@@ -1298,10 +1298,31 @@ impl AgentIndex {
             .collect()
     }
 
-    pub fn get(&self, agent_id: &str) -> Option<AgentDetail> {
-        self.host(Some(agent_id))
-            .filter(|host| host.owner.is_none())
-            .map(|host| host.detail())
+    pub async fn get(&self, agent_id: &str) -> dim_agent_runtime::Result<Option<AgentDetail>> {
+        if let Some(host) = self.host(Some(agent_id)) {
+            return Ok(host.owner.is_none().then(|| host.detail()));
+        }
+        let Some(records) = &self.records else {
+            return Ok(None);
+        };
+        let Some(record) =
+            crate::storage::postgres::agents::agent_record(records, agent_id).await?
+        else {
+            return Ok(None);
+        };
+        if record.owner.is_some() || crate::external_agents::is_external_agent_id(&record.id) {
+            return Ok(None);
+        }
+        let profile = record.profile.map_err(AgentError::Storage)?;
+        Ok(Some(AgentDetail {
+            agent_id: record.id,
+            default: record.default,
+            name: profile.name.clone(),
+            description: profile.description.clone(),
+            sessions: 0,
+            driver: None,
+            profile,
+        }))
     }
 
     pub async fn update_profile(
@@ -1312,53 +1333,131 @@ impl AgentIndex {
         self.check_profile(&profile)
             .map_err(AgentOpError::InvalidProfile)?;
         let _guard = self.agent_ops.lock().await;
-        let host = {
+        let live_host = {
             let inner = self.directory.inner.lock().expect("agent index");
-            let Some(entry) = inner.agents.get(agent_id) else {
-                return Err(AgentOpError::Unknown(agent_id.to_owned()));
-            };
-            if entry.host.owner.is_some() {
-                return Err(AgentOpError::Unknown(agent_id.to_owned()));
+            match inner.agents.get(agent_id) {
+                Some(entry) => {
+                    if entry.host.owner.is_some() {
+                        return Err(AgentOpError::Unknown(agent_id.to_owned()));
+                    }
+                    if entry.host.default {
+                        return Err(AgentOpError::Default);
+                    }
+                    if entry.host.driver.is_some() {
+                        return Err(AgentOpError::DriverManaged);
+                    }
+                    Some(entry.host.clone())
+                }
+                None => None,
             }
-            if entry.host.default {
-                return Err(AgentOpError::Default);
-            }
-            if entry.host.driver.is_some() {
-                return Err(AgentOpError::DriverManaged);
-            }
-            entry.host.clone()
         };
-        if let Some(records) = &self.records
-            && !crate::storage::postgres::agents::update_agent_profile(records, agent_id, &profile)
+        if let Some(host) = live_host {
+            if let Some(records) = &self.records
+                && !crate::storage::postgres::agents::update_agent_profile(
+                    records, agent_id, &profile,
+                )
                 .await?
+            {
+                return Err(AgentOpError::Unknown(agent_id.to_owned()));
+            }
+            host.set_profile(profile);
+            return Ok(host.detail());
+        }
+        let Some(records) = &self.records else {
+            return Err(AgentOpError::Unknown(agent_id.to_owned()));
+        };
+        let Some(record) =
+            crate::storage::postgres::agents::agent_record(records, agent_id).await?
+        else {
+            return Err(AgentOpError::Unknown(agent_id.to_owned()));
+        };
+        if record.owner.is_some() {
+            return Err(AgentOpError::Unknown(agent_id.to_owned()));
+        }
+        if record.default {
+            return Err(AgentOpError::Default);
+        }
+        if crate::external_agents::is_external_agent_id(&record.id) {
+            return Err(AgentOpError::DriverManaged);
+        }
+        if !crate::storage::postgres::agents::update_agent_profile(records, agent_id, &profile)
+            .await?
         {
             return Err(AgentOpError::Unknown(agent_id.to_owned()));
         }
-        host.set_profile(profile);
-        Ok(host.detail())
+        Ok(AgentDetail {
+            agent_id: record.id,
+            default: false,
+            name: profile.name.clone(),
+            description: profile.description.clone(),
+            sessions: 0,
+            driver: None,
+            profile,
+        })
     }
 
     pub async fn delete_agent(&self, agent_id: &str) -> Result<(), AgentOpError> {
         let _guard = self.agent_ops.lock().await;
-        {
+        let has_live = {
             let inner = self.directory.inner.lock().expect("agent index");
-            let Some(entry) = inner.agents.get(agent_id) else {
+            match inner.agents.get(agent_id) {
+                Some(entry) => {
+                    if entry.host.owner.is_some() {
+                        return Err(AgentOpError::Unknown(agent_id.to_owned()));
+                    }
+                    if entry.host.default {
+                        return Err(AgentOpError::Default);
+                    }
+                    if entry.host.driver.is_some() {
+                        return Err(AgentOpError::DriverManaged);
+                    }
+                    if !entry.host.agent.sessions().is_empty()
+                        || inner.versions.values().any(|(owner, _)| owner == agent_id)
+                    {
+                        return Err(AgentOpError::InUse(agent_id.to_owned()));
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if !has_live {
+            let Some(records) = &self.records else {
                 return Err(AgentOpError::Unknown(agent_id.to_owned()));
             };
-            if entry.host.owner.is_some() {
+            let Some(record) =
+                crate::storage::postgres::agents::agent_record(records, agent_id).await?
+            else {
+                return Err(AgentOpError::Unknown(agent_id.to_owned()));
+            };
+            if record.owner.is_some() {
                 return Err(AgentOpError::Unknown(agent_id.to_owned()));
             }
-            if entry.host.default {
+            if record.default {
                 return Err(AgentOpError::Default);
             }
-            if entry.host.driver.is_some() {
+            if crate::external_agents::is_external_agent_id(&record.id) {
                 return Err(AgentOpError::DriverManaged);
             }
-            if !entry.host.agent.sessions().is_empty()
-                || inner.versions.values().any(|(owner, _)| owner == agent_id)
+            if self
+                .directory
+                .inner
+                .lock()
+                .expect("agent index")
+                .versions
+                .values()
+                .any(|(owner, _)| owner == agent_id)
+                || !records.member_sessions(agent_id).await?.is_empty()
             {
                 return Err(AgentOpError::InUse(agent_id.to_owned()));
             }
+            return match crate::storage::postgres::agents::delete_agent_if_unused(records, agent_id)
+                .await?
+            {
+                AgentDeleteOutcome::Deleted => Ok(()),
+                AgentDeleteOutcome::InUse => Err(AgentOpError::InUse(agent_id.to_owned())),
+                AgentDeleteOutcome::Missing => Err(AgentOpError::Unknown(agent_id.to_owned())),
+            };
         }
         if let Some(records) = &self.records
             && !records.member_sessions(agent_id).await?.is_empty()

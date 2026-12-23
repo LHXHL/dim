@@ -1123,3 +1123,141 @@ async fn custom_agent_crud_persists_protects_and_preserves_existing_sessions() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_custom_agent_remains_gettable_updatable_and_deletable_across_restart() {
+    use super::deletion::Store;
+
+    let store = Store::new();
+    let server = launch(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let deleted_id = client
+        .rpc(
+            "agent.create",
+            json!({
+                "profile": {
+                    "name": "ClosedDelete",
+                    "description": "Created then closed then deleted",
+                    "systemPrompt": "Initial prompt."
+                }
+            }),
+        )
+        .await["result"]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let updated_id = client
+        .rpc(
+            "agent.create",
+            json!({
+                "profile": {
+                    "name": "ClosedUpdate",
+                    "description": "Created then closed then updated",
+                    "systemPrompt": "Before update."
+                }
+            }),
+        )
+        .await["result"]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let busy_id = client
+        .rpc(
+            "agent.create",
+            json!({
+                "profile": {
+                    "name": "ClosedBusy",
+                    "description": "Owns a session when closed",
+                    "systemPrompt": "Busy prompt."
+                }
+            }),
+        )
+        .await["result"]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let busy_sid = client
+        .rpc(
+            "session.create",
+            json!({"cwd": std::env::temp_dir().to_str().unwrap(), "agentId": busy_id}),
+        )
+        .await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!busy_sid.is_empty());
+
+    for id in [&deleted_id, &updated_id, &busy_id] {
+        assert_ok(&client.rpc("agent.close", json!({"agentId": id})).await);
+    }
+
+    let got_closed = client
+        .rpc("agent.get", json!({"agentId": deleted_id}))
+        .await;
+    assert_ok(&got_closed);
+    assert_eq!(got_closed["result"]["name"], "ClosedDelete");
+    assert_eq!(got_closed["result"]["sessions"], 0);
+
+    let new_profile = json!({
+        "name": "ClosedUpdated",
+        "description": "Updated while closed",
+        "systemPrompt": "After closed update."
+    });
+    let updated = client
+        .rpc(
+            "agent.update",
+            json!({"agentId": updated_id, "profile": new_profile}),
+        )
+        .await;
+    assert_ok(&updated);
+    assert_eq!(updated["result"]["name"], "ClosedUpdated");
+    assert_eq!(updated["result"]["profile"], new_profile);
+
+    assert_ok(
+        &client
+            .rpc("agent.delete", json!({"agentId": deleted_id}))
+            .await,
+    );
+    let gone = client
+        .rpc("agent.get", json!({"agentId": deleted_id}))
+        .await;
+    assert_eq!(gone["error"]["data"]["appError"], "agent_unknown");
+
+    let still_busy = client
+        .rpc("agent.delete", json!({"agentId": busy_id}))
+        .await;
+    assert_eq!(
+        still_busy["error"]["data"]["appError"], "agent_in_use",
+        "closing an Agent with persisted Sessions must still refuse deletion: {still_busy}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = launch(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let deleted_after_restart = client
+        .rpc("agent.get", json!({"agentId": deleted_id}))
+        .await;
+    assert_eq!(
+        deleted_after_restart["error"]["data"]["appError"], "agent_unknown",
+        "deleted closed custom Agent must not reappear after restart"
+    );
+    let updated_after_restart = client
+        .rpc("agent.get", json!({"agentId": updated_id}))
+        .await;
+    assert_ok(&updated_after_restart);
+    assert_eq!(updated_after_restart["result"]["name"], "ClosedUpdated");
+    assert_eq!(updated_after_restart["result"]["profile"], new_profile);
+
+    let busy_after_restart = client.rpc("agent.get", json!({"agentId": busy_id})).await;
+    assert_ok(&busy_after_restart);
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

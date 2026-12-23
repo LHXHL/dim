@@ -5113,9 +5113,10 @@ impl RpcService {
                 if let Some(reason) = self.index.unavailable_agent(&params.agent_id) {
                     return Some(Err(RpcError::from(AgentError::Storage(reason))));
                 }
-                match self.index.get(&params.agent_id) {
-                    Some(detail) => Ok(Reply::AgentDetail(detail)),
-                    None => Err(agent_unknown()),
+                match self.index.get(&params.agent_id).await {
+                    Ok(Some(detail)) => Ok(Reply::AgentDetail(detail)),
+                    Ok(None) => Err(agent_unknown()),
+                    Err(error) => Err(RpcError::from(error)),
                 }
             }
             Call::AgentUpdate(params) => {

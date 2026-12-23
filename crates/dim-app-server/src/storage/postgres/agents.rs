@@ -525,6 +525,29 @@ pub(crate) async fn record_launch_key(
     Ok(())
 }
 
+pub(crate) async fn agent_record(store: &SessionStore, id: &str) -> Result<Option<AgentRecord>> {
+    let db = match &store.backend {
+        SessionBackend::Sqlite(store) => return store.db.agent(id).await,
+        SessionBackend::Postgres(store) => &store.db,
+    };
+    let row = db
+        .client()
+        .await?
+        .query_opt(
+            "SELECT agent_id, profile, is_default, owner_session_id \
+             FROM agents WHERE agent_id=$1",
+            &[&id],
+        )
+        .await
+        .map_err(db_error)?;
+    Ok(row.map(|row| AgentRecord {
+        id: row.get(0),
+        profile: serde_json::from_str(row.get(1)).map_err(|error| error.to_string()),
+        default: row.get(2),
+        owner: row.get(3),
+    }))
+}
+
 pub(crate) async fn update_agent_profile(
     store: &SessionStore,
     id: &str,

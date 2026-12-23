@@ -88,6 +88,53 @@ impl SqliteStorage {
         .await
     }
 
+    pub(crate) async fn agent(self: &Arc<Self>, id: &str) -> Result<Option<AgentRecord>> {
+        let id = id.to_owned();
+        self.run_read(move |connection| {
+            let row = connection
+                .query_row(
+                    "SELECT agent_id, profile, is_default, owner_session_id FROM agents \
+                     WHERE agent_id = ?1",
+                    [&id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Value>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(storage_error)?;
+            let Some((id, profile, default, owner)) = row else {
+                return Ok(None);
+            };
+            let default = match default {
+                0 => false,
+                1 => true,
+                _ => {
+                    return Err(AgentError::Storage(format!(
+                        "agent {id} has an invalid default marker"
+                    )));
+                }
+            };
+            let profile = match profile {
+                Value::Text(profile) => {
+                    serde_json::from_str(&profile).map_err(|error| error.to_string())
+                }
+                _ => Err("profile is not JSON text".into()),
+            };
+            Ok(Some(AgentRecord {
+                id,
+                profile,
+                default,
+                owner,
+            }))
+        })
+        .await
+    }
+
     pub(crate) async fn save(
         self: &Arc<Self>,
         id: &str,
