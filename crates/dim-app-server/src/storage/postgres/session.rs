@@ -1063,8 +1063,11 @@ mod tests {
             .set_session_environments(&id, None, Some(["local".to_owned()].into()))
             .await
             .unwrap();
-        let cleared: SessionConfig =
-            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        let cleared_text = store.session_config_text(&id).await.unwrap().unwrap();
+        let cleared_raw: serde_json::Value = serde_json::from_str(&cleared_text).unwrap();
+        assert!(cleared_raw.get("environments").is_none(), "{cleared_raw}");
+        assert!(cleared_raw.get("onDemandEnvs").is_none(), "{cleared_raw}");
+        let cleared: SessionConfig = serde_json::from_str(&cleared_text).unwrap();
         assert!(cleared.environments.is_none());
         assert!(cleared.on_demand_envs.is_empty());
         store

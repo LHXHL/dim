@@ -1384,6 +1384,45 @@ fn write_environment_record(
     }
 }
 
+fn rewrite_marks_immediate(
+    connection: &mut rusqlite::Connection,
+    session: &str,
+    encoded: Option<&str>,
+    mark_target: Option<&str>,
+) -> Result<()> {
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(error)?;
+    let stored: Option<String> = transaction
+        .query_row(
+            "SELECT config FROM agent_sessions WHERE session_id=?1",
+            params![session],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(error)?;
+    let Some(stored) = stored else {
+        return Err(AgentError::Closed(session.to_owned()));
+    };
+    let environments: Option<serde_json::Value> = encoded
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|err| AgentError::Storage(err.to_string()))?;
+    let marks = serialize_marks(retained_marks(&stored, environments.as_ref(), mark_target))?;
+    let marks = marks
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|err| AgentError::Storage(err.to_string()))?;
+    let changed = write_environment_record(&transaction, session, encoded, marks.as_deref())
+        .map_err(error)?;
+    if changed != 1 {
+        return Err(AgentError::Closed(session.to_owned()));
+    }
+    transaction.commit().map_err(error)?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct SessionStore {
     pub(super) backend: SessionBackend,
@@ -1859,36 +1898,12 @@ impl SessionStore {
                     .transpose()
                     .map_err(|err| AgentError::Storage(err.to_string()))?;
                 if legacy {
-                    let transaction = connection.transaction().map_err(error)?;
-                    let stored: Option<String> = transaction
-                        .query_row(
-                            "SELECT config FROM agent_sessions WHERE session_id=?1",
-                            params![&session],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(error)?;
-                    let Some(stored) = stored else {
-                        return Err(AgentError::Closed(session.clone()));
-                    };
-                    let kept = retained_on_demand_envs(&stored, encoded.as_ref())?;
-                    let kept = kept
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()
-                        .map_err(|err| AgentError::Storage(err.to_string()))?;
-                    let changed = write_environment_record(
-                        &transaction,
+                    return rewrite_marks_immediate(
+                        connection,
                         &session,
                         encoded_str.as_deref(),
-                        kept.as_deref(),
-                    )
-                    .map_err(error)?;
-                    if changed != 1 {
-                        return Err(AgentError::Closed(session.clone()));
-                    }
-                    transaction.commit().map_err(error)?;
-                    return Ok(());
+                        None,
+                    );
                 }
                 let changed = write_environment_record(
                     connection,
@@ -1933,36 +1948,12 @@ impl SessionStore {
             .run(move |connection| {
                 let encoded_str = serde_json::to_string(&encoded)
                     .map_err(|err| AgentError::Storage(err.to_string()))?;
-                let transaction = connection.transaction().map_err(error)?;
-                let stored: Option<String> = transaction
-                    .query_row(
-                        "SELECT config FROM agent_sessions WHERE session_id=?1",
-                        params![&session],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(error)?;
-                let Some(stored) = stored else {
-                    return Err(AgentError::Closed(session.clone()));
-                };
-                let kept = retained_on_demand_envs_for_target(&stored, Some(&encoded), &target)?;
-                let kept = kept
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .map_err(|err| AgentError::Storage(err.to_string()))?;
-                let changed = write_environment_record(
-                    &transaction,
+                rewrite_marks_immediate(
+                    connection,
                     &session,
                     Some(&encoded_str),
-                    kept.as_deref(),
+                    Some(target.as_str()),
                 )
-                .map_err(error)?;
-                if changed != 1 {
-                    return Err(AgentError::Closed(session.clone()));
-                }
-                transaction.commit().map_err(error)?;
-                Ok(())
             })
             .await
     }
