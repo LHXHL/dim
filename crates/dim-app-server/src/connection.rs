@@ -578,6 +578,7 @@ impl CallerConnection for DirectConnection {
 pub(crate) struct CallSink {
     direct: Arc<DirectConnection>,
     state: Mutex<CallState>,
+    released: CancellationToken,
 }
 enum CallState {
     Held(Vec<Frame>),
@@ -588,19 +589,28 @@ impl CallSink {
         Arc::new(Self {
             direct: DirectConnection::new(connection, unloading),
             state: Mutex::new(CallState::Held(Vec::new())),
+            released: CancellationToken::new(),
         })
     }
     fn direct(&self) -> Arc<DirectConnection> {
         self.direct.clone()
     }
     fn release(&self) {
-        let mut state = self.state.lock().expect("held notifications");
-        if let CallState::Held(frames) = &mut *state {
-            for frame in frames.drain(..) {
-                let _ = self.direct.write(frame);
+        {
+            let mut state = self.state.lock().expect("held notifications");
+            if let CallState::Held(frames) = &mut *state {
+                for frame in frames.drain(..) {
+                    let _ = self.direct.write(frame);
+                }
             }
+            *state = CallState::Released;
         }
-        *state = CallState::Released;
+        self.released.cancel();
+    }
+}
+impl Drop for CallSink {
+    fn drop(&mut self) {
+        self.released.cancel();
     }
 }
 impl CallerConnection for CallSink {
@@ -631,6 +641,13 @@ impl CallerConnection for CallSink {
     }
     fn is_closed(&self) -> bool {
         self.direct.is_closed()
+    }
+    fn is_released(&self) -> bool {
+        self.released.is_cancelled()
+    }
+    fn released(&self) -> BoxFuture<'static, ()> {
+        let released = self.released.clone();
+        Box::pin(async move { released.cancelled().await })
     }
 }
 impl Connection {

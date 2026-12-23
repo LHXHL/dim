@@ -53,6 +53,7 @@ struct SubscriberState {
     closed: bool,
     next_entry: u64,
     entries: HashMap<String, SubscriberEntry>,
+    draining: HashMap<String, (u64, RpcCaller)>,
 }
 
 #[derive(Serialize)]
@@ -663,28 +664,63 @@ impl Shared {
         }
     }
 
-    fn subscribe(self: &Arc<Self>, caller: RpcCaller) -> Result<SubscribeReply, SchedulerError> {
+    async fn subscribe(
+        self: &Arc<Self>,
+        caller: RpcCaller,
+        cancel: &CancellationToken,
+    ) -> Result<SubscribeReply, SchedulerError> {
         let connection_id = caller.id().to_owned();
-        let (seq, entry_id, replaced) = {
-            let mut state = self.subscribers.lock().expect("scheduler subscribers");
-            if state.closed {
-                return Err(SchedulerError::service_reloading("Scheduler is closing"));
+        let (seq, entry_id, replaced) = loop {
+            let wait_previous = {
+                let mut state = self.subscribers.lock().expect("scheduler subscribers");
+                if state.closed {
+                    return Err(SchedulerError::service_reloading("Scheduler is closing"));
+                }
+                if caller.is_closed() {
+                    return Ok(SubscribeReply { seq: state.seq });
+                }
+                if let Some(previous) = state.entries.get(&connection_id)
+                    && !previous.caller.is_released()
+                {
+                    Some(previous.caller.released())
+                } else if let Some((_, previous)) = state.draining.get(&connection_id)
+                    && !previous.is_released()
+                {
+                    Some(previous.released())
+                } else {
+                    state.draining.remove(&connection_id);
+                    let entry_id = state.next_entry;
+                    state.next_entry = state.next_entry.wrapping_add(1);
+                    let replaced = CancellationToken::new();
+                    if let Some(previous) = state.entries.insert(
+                        connection_id.clone(),
+                        SubscriberEntry {
+                            entry_id,
+                            caller: caller.clone(),
+                            replaced: replaced.clone(),
+                        },
+                    ) {
+                        previous.replaced.cancel();
+                    }
+                    break (state.seq, entry_id, replaced);
+                }
+            };
+            if let Some(previous_released) = wait_previous {
+                tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => {
+                        return Err(SchedulerError::service_reloading("Scheduler is closing"));
+                    }
+                    _ = cancel.cancelled() => {
+                        return Err(SchedulerError::cancelled("schedule.subscribe cancelled"));
+                    }
+                    _ = caller.closed() => {
+                        let state = self.subscribers.lock().expect("scheduler subscribers");
+                        return Ok(SubscribeReply { seq: state.seq });
+                    }
+                    _ = previous_released => {}
+                }
             }
-            if caller.is_closed() || state.entries.contains_key(&connection_id) {
-                return Ok(SubscribeReply { seq: state.seq });
-            }
-            let entry_id = state.next_entry;
-            state.next_entry = state.next_entry.wrapping_add(1);
-            let replaced = CancellationToken::new();
-            state.entries.insert(
-                connection_id.clone(),
-                SubscriberEntry {
-                    entry_id,
-                    caller: caller.clone(),
-                    replaced: replaced.clone(),
-                },
-            );
-            (state.seq, entry_id, replaced)
         };
         let owner = self.clone();
         let stop = self.stop.clone();
@@ -701,16 +737,52 @@ impl Shared {
         Ok(SubscribeReply { seq })
     }
 
-    fn unsubscribe(&self, caller: &RpcCaller) -> UnsubscribeReply {
-        let mut state = self.subscribers.lock().expect("scheduler subscribers");
-        let unsubscribed = match state.entries.remove(caller.id()) {
-            Some(entry) => {
-                entry.replaced.cancel();
-                true
+    fn unsubscribe(self: &Arc<Self>, caller: &RpcCaller) -> UnsubscribeReply {
+        let connection_id = caller.id().to_owned();
+        let (unsubscribed, draining) = {
+            let mut state = self.subscribers.lock().expect("scheduler subscribers");
+            match state.entries.remove(&connection_id) {
+                Some(entry) => {
+                    entry.replaced.cancel();
+                    let draining = if !entry.caller.is_released() {
+                        state.draining.insert(
+                            connection_id.clone(),
+                            (entry.entry_id, entry.caller.clone()),
+                        );
+                        Some((entry.entry_id, entry.caller))
+                    } else {
+                        None
+                    };
+                    (true, draining)
+                }
+                None => (false, None),
             }
-            None => false,
         };
+        if let Some((entry_id, previous)) = draining {
+            let owner = self.clone();
+            let stop = self.stop.clone();
+            self.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => {}
+                    _ = previous.released() => {
+                        owner.clear_draining_if_matches(&connection_id, entry_id);
+                    }
+                }
+            });
+        }
         UnsubscribeReply { unsubscribed }
+    }
+
+    fn clear_draining_if_matches(&self, connection_id: &str, entry_id: u64) {
+        let mut state = self.subscribers.lock().expect("scheduler subscribers");
+        if state
+            .draining
+            .get(connection_id)
+            .is_some_and(|(draining_id, _)| *draining_id == entry_id)
+        {
+            state.draining.remove(connection_id);
+        }
     }
 
     fn remove_subscriber_if_matches(&self, connection_id: &str, entry_id: u64) {
@@ -762,6 +834,7 @@ impl Shared {
             return;
         }
         state.closed = true;
+        state.draining.clear();
         state.seq = state.seq.saturating_add(1);
         if state.entries.is_empty() {
             return;
@@ -934,7 +1007,7 @@ async fn dispatch(
                     "schedule.subscribe requires a client connection",
                 )
             })?;
-            let reply = shared.subscribe(caller)?;
+            let reply = shared.subscribe(caller, cancel).await?;
             Ok(encode(&reply))
         }
         "schedule.unsubscribe" => {

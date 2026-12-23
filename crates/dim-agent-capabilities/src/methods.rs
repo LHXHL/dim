@@ -280,6 +280,12 @@ pub trait CallerConnection: Send + Sync + 'static {
         params: serde_json::Map<String, Value>,
     ) -> Result<(), NotifyError>;
     fn closed(&self) -> BoxFuture<'static, ()>;
+    fn is_released(&self) -> bool {
+        true
+    }
+    fn released(&self) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 #[derive(Clone)]
@@ -326,6 +332,12 @@ impl Caller {
     }
     pub fn closed(&self) -> impl Future<Output = ()> + Send + 'static {
         self.0.connection.closed()
+    }
+    pub fn is_released(&self) -> bool {
+        self.0.connection.is_released()
+    }
+    pub fn released(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.0.connection.released()
     }
 }
 

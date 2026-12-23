@@ -413,6 +413,7 @@ async fn overlapping_subscriptions_on_one_connection_preserve_monotonic_ordering
 
     let mut baselines = Vec::new();
     let mut seen_seqs = Vec::new();
+    let mut last_notice_seq = 0u64;
     let mut pending_ids = vec![first_id, second_id, third_id];
     tokio::time::timeout(Duration::from_secs(30), async {
         while !pending_ids.is_empty() {
@@ -424,10 +425,21 @@ async fn overlapping_subscriptions_on_one_connection_preserve_monotonic_ordering
                         .unwrap_or_else(|| panic!("unexpected response id {id}"));
                     pending_ids.remove(pos);
                     let reply = result.expect("overlapping subscribe succeeds");
-                    baselines.push(reply["seq"].as_u64().unwrap());
+                    let baseline = reply["seq"].as_u64().unwrap();
+                    assert!(
+                        baseline >= last_notice_seq,
+                        "notice seq {last_notice_seq} arrived before overlapping subscribe baseline {baseline}"
+                    );
+                    baselines.push(baseline);
                 }
                 Message::Notice { method, params } if method == "schedule.changed" => {
-                    seen_seqs.push(params["seq"].as_u64().unwrap());
+                    let seq = params["seq"].as_u64().unwrap();
+                    assert!(
+                        seq > last_notice_seq,
+                        "notices during overlapping subscribe must strictly increase: prev={last_notice_seq}, notice={params}"
+                    );
+                    last_notice_seq = seq;
+                    seen_seqs.push(seq);
                 }
                 Message::Notice { .. } => {}
             }
@@ -437,6 +449,10 @@ async fn overlapping_subscriptions_on_one_connection_preserve_monotonic_ordering
     .expect("all overlapping subscribe replies arrive");
 
     assert_eq!(baselines.len(), 3);
+    assert!(
+        baselines.windows(2).all(|pair| pair[0] <= pair[1]),
+        "overlapping subscribe baselines must be non-decreasing: {baselines:?}"
+    );
     assert!(
         seen_seqs.windows(2).all(|pair| pair[0] < pair[1]),
         "notices during overlapping subscribe must strictly increase: {seen_seqs:?}"
@@ -481,6 +497,153 @@ async fn overlapping_subscriptions_on_one_connection_preserve_monotonic_ordering
         .await
         .unwrap();
     assert_no_schedule_changed(&mut watcher, "single unsubscribe clears overlapped sub").await;
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeat_subscription_under_concurrent_writes_keeps_reply_ahead_of_newer_notices() {
+    let home = home();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut watcher = connect(&server).await;
+    let mut controller = connect(&server).await;
+
+    let saved: Value = controller
+        .typed(
+            "schedule.save",
+            json!({"job": {
+                "name": "repeat-order",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "Check repeat subscribe ordering.",
+                "target": {"kind": "launch", "cwd": home.path()}
+            }}),
+        )
+        .await
+        .unwrap();
+    let job_id = saved["job"]["id"].as_str().unwrap().to_owned();
+
+    let initial: Value = watcher
+        .typed("schedule.subscribe", json!({}))
+        .await
+        .unwrap();
+    let mut last_notice_seq = 0u64;
+    let mut last_baseline = initial["seq"].as_u64().unwrap();
+
+    let mutations = 24usize;
+    let writer_job_id = job_id.clone();
+    let writer = tokio::spawn(async move {
+        for step in 0..mutations {
+            controller
+                .typed::<Value>(
+                    "schedule.set_enabled",
+                    json!({"job_id": writer_job_id, "enabled": step % 2 == 1}),
+                )
+                .await
+                .unwrap();
+        }
+        controller
+    });
+
+    for round in 0..12usize {
+        let mut subscribe_ids = Vec::new();
+        let mut unsubscribe_ids = Vec::new();
+        subscribe_ids.push(watcher.send("schedule.subscribe", json!({})).await.unwrap());
+        if round % 3 == 0 {
+            unsubscribe_ids.push(
+                watcher
+                    .send("schedule.unsubscribe", json!({}))
+                    .await
+                    .unwrap(),
+            );
+        }
+        subscribe_ids.push(watcher.send("schedule.subscribe", json!({})).await.unwrap());
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !subscribe_ids.is_empty() || !unsubscribe_ids.is_empty() {
+                match watcher.next().await.expect("watcher stream open") {
+                    Message::Response { id, result } => {
+                        let reply = result.expect("subscribe/unsubscribe succeeds");
+                        if let Some(pos) = subscribe_ids.iter().position(|pending| *pending == id) {
+                            subscribe_ids.remove(pos);
+                            let baseline = reply["seq"].as_u64().unwrap();
+                            assert!(
+                                baseline >= last_notice_seq,
+                                "round {round}: notice seq {last_notice_seq} overtook repeat subscribe reply baseline {baseline}"
+                            );
+                            assert!(
+                                baseline >= last_baseline,
+                                "round {round}: baseline regressed from {last_baseline} to {baseline}"
+                            );
+                            last_baseline = baseline;
+                        } else if let Some(pos) =
+                            unsubscribe_ids.iter().position(|pending| *pending == id)
+                        {
+                            unsubscribe_ids.remove(pos);
+                        } else {
+                            panic!("unexpected response id {id}");
+                        }
+                    }
+                    Message::Notice { method, params } if method == "schedule.changed" => {
+                        let seq = params["seq"].as_u64().unwrap();
+                        assert!(
+                            seq > last_notice_seq,
+                            "round {round}: notices must strictly increase: prev={last_notice_seq}, notice={params}"
+                        );
+                        last_notice_seq = seq;
+                    }
+                    Message::Notice { .. } => {}
+                }
+            }
+        })
+        .await
+        .expect("repeat subscribe round settles");
+    }
+
+    let mut controller = writer.await.unwrap();
+    let final_sub_id = watcher.send("schedule.subscribe", json!({})).await.unwrap();
+    let final_baseline = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match watcher.next().await.expect("watcher stream open") {
+                Message::Response { id, result } if id == final_sub_id => {
+                    let reply = result.expect("final subscribe succeeds");
+                    let baseline = reply["seq"].as_u64().unwrap();
+                    assert!(
+                        baseline >= last_notice_seq,
+                        "final subscribe: notice seq {last_notice_seq} overtook baseline {baseline}"
+                    );
+                    assert!(baseline >= last_baseline);
+                    break baseline;
+                }
+                Message::Notice { method, params } if method == "schedule.changed" => {
+                    let seq = params["seq"].as_u64().unwrap();
+                    assert!(
+                        seq > last_notice_seq,
+                        "drain before final subscribe: notices must strictly increase: prev={last_notice_seq}, notice={params}"
+                    );
+                    last_notice_seq = seq;
+                }
+                Message::Notice { .. } | Message::Response { .. } => {}
+            }
+        }
+    })
+    .await
+    .expect("final subscribe reply arrives");
+
+    controller
+        .typed::<Value>(
+            "schedule.set_enabled",
+            json!({"job_id": job_id, "enabled": false}),
+        )
+        .await
+        .unwrap();
+    let after_stress = next_schedule_changed(&mut watcher).await;
+    let after_seq = after_stress["seq"].as_u64().unwrap();
+    assert!(
+        after_seq > final_baseline && after_seq > last_notice_seq,
+        "post-stress notice must follow final baseline {final_baseline} and last notice {last_notice_seq}: {after_stress}"
+    );
+    assert_no_schedule_changed(&mut watcher, "single active subscription after stress").await;
 
     server.shutdown();
     server.join().await.unwrap();
