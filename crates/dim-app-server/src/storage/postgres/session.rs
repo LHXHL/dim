@@ -467,6 +467,7 @@ impl PostgresStorage {
         environments: Option<&serde_json::Value>,
         on_demand: Option<&serde_json::Value>,
         keep_listed_marks: bool,
+        mark_target: Option<&str>,
     ) -> Result<()> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(db_error)?;
@@ -480,10 +481,16 @@ impl PostgresStorage {
             .ok_or_else(|| AgentError::Closed(id.into()))?;
         let mut members: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
             serde_json::from_str(row.get(0)).map_err(|err| AgentError::Storage(err.to_string()))?;
-        let on_demand: Option<serde_json::Value> = if keep_listed_marks {
-            crate::storage::timeline::retained_on_demand_envs(row.get(0), environments)?
-        } else {
-            on_demand.cloned()
+        let on_demand: Option<serde_json::Value> = match mark_target {
+            Some(target) => crate::storage::timeline::retained_on_demand_envs_for_target(
+                row.get(0),
+                environments,
+                target,
+            )?,
+            None if keep_listed_marks => {
+                crate::storage::timeline::retained_on_demand_envs(row.get(0), environments)?
+            }
+            None => on_demand.cloned(),
         };
         let on_demand = on_demand.as_ref();
         for (field, value) in [("environments", environments), ("onDemandEnvs", on_demand)] {
@@ -1075,6 +1082,34 @@ mod tests {
             serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
         assert!(readded.environments.is_some());
         assert!(readded.on_demand_envs.is_empty());
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                Some(["worker-b".to_owned()].into()),
+            )
+            .await
+            .unwrap();
+        store
+            .mark_session_environment_on_demand(
+                &id,
+                &SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                },
+                "worker-c",
+            )
+            .await
+            .unwrap();
+        let marked: SessionConfig =
+            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            marked.on_demand_envs,
+            ["worker-b".to_owned(), "worker-c".to_owned()].into()
+        );
         store
             .set_session_environments(
                 &id,

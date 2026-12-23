@@ -834,12 +834,12 @@ struct BoundEnv {
 
 impl BoundEnv {
     fn verify(&self, ctx: &Ctx) -> Result<(), AdmissionFailure> {
-        match self
+        let current = match self
             .environments
             .get()
             .resolve(Some(self.resolved.target.as_str()))
         {
-            Ok(current) if current.cwd == self.resolved.cwd => {}
+            Ok(current) if current.cwd == self.resolved.cwd => current,
             Err(SessionEnvError::NotAllowed { target }) => {
                 return Err(AdmissionFailure::Rejected(Box::new(
                     env_not_allowed_result(&target),
@@ -851,16 +851,14 @@ impl BoundEnv {
                     self.resolved.target
                 ))));
             }
-        }
+        };
         if !self.resolved.target.is_local() && !self.mount.matches(ctx, &self.resolved.target) {
             if !crate::environment::env_online(ctx, &self.resolved.target) {
-                return Err(AdmissionFailure::Rejected(Box::new(
-                    if self.resolved.on_demand {
-                        env_not_started_result(&self.resolved.target)
-                    } else {
-                        env_offline_result(&self.resolved.target)
-                    },
-                )));
+                return Err(AdmissionFailure::Rejected(Box::new(if current.on_demand {
+                    env_not_started_result(&self.resolved.target)
+                } else {
+                    env_offline_result(&self.resolved.target)
+                })));
             }
             return Err(AdmissionFailure::Failed(HostError::failed(format!(
                 "Execution environment `{}` was replaced while approval was pending; resend the tool call.",

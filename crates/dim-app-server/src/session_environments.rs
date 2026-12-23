@@ -408,19 +408,22 @@ impl EnvHandler {
             current.default_env
         };
         let persisted = dim_agent_runtime::SessionEnvironmentsConfig { envs, default_env };
-        if let Some(store) = self.store.as_deref()
-            && let Err(error) = store
-                .set_session_environments(
-                    &session_id,
-                    Some(persisted.clone()),
-                    Some(on_demand_envs.clone()),
-                )
-                .await
-        {
-            if let Some(guard) = provision_guard.take() {
-                guard.rollback().await;
+        if let Some(store) = self.store.as_deref() {
+            let written = if on_demand {
+                store
+                    .mark_session_environment_on_demand(&session_id, &persisted, target.as_str())
+                    .await
+            } else {
+                store
+                    .set_session_environments(&session_id, Some(persisted.clone()), None)
+                    .await
+            };
+            if let Err(error) = written {
+                if let Some(guard) = provision_guard.take() {
+                    guard.rollback().await;
+                }
+                return Err(RpcError::app(-32000, FAILED, error.to_string()));
             }
-            return Err(RpcError::app(-32000, FAILED, error.to_string()));
         }
         let updated = match dim_agent_capabilities::environment::replace_session_environments(
             &cell,
@@ -481,11 +484,7 @@ impl EnvHandler {
         };
         if let Some(store) = self.store.as_deref() {
             store
-                .set_session_environments(
-                    &session_id,
-                    Some(persisted.clone()),
-                    Some(current.on_demand_envs.clone()),
-                )
+                .set_session_environments(&session_id, Some(persisted.clone()), None)
                 .await
                 .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
         }
@@ -542,11 +541,7 @@ impl EnvHandler {
         let persisted = dim_agent_runtime::SessionEnvironmentsConfig { envs, default_env };
         if let Some(store) = self.store.as_deref() {
             store
-                .set_session_environments(
-                    &session_id,
-                    Some(persisted.clone()),
-                    Some(on_demand_envs.clone()),
-                )
+                .set_session_environments(&session_id, Some(persisted.clone()), None)
                 .await
                 .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
         }
