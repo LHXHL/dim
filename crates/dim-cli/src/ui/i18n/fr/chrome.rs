@@ -831,6 +831,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "Compression du contexte ignorée",
         "Context compaction failed" => "La compression du contexte a échoué",
         "Context compaction cancelled" => "Compression du contexte annulée",
+        "Context" => "Contexte",
+        "Context unavailable until the model answers" => {
+            "Contexte indisponible avant la réponse du modèle"
+        }
+        "Context available after the next model request" => {
+            "Contexte disponible après la prochaine requête au modèle"
+        }
+        "Context usage unavailable" => "Utilisation du contexte indisponible",
         "near the compaction threshold" => "proche du seuil de compression",
         "This daemon does not support context compaction" => {
             "Ce démon ne prend pas en charge la compression du contexte"
@@ -1121,8 +1129,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "User-wide command rules. Allow skips asks, never denials." => {
             "Règles de commande pour tout l'utilisateur. Autoriser saute les demandes, jamais les refus."
         }
-        "Opens Settings; user-wide, for new processes; independent of permission mode." => {
-            "Ouvre les paramètres ; pour tout l'utilisateur, pour les nouveaux processus ; indépendant du mode d'autorisation."
+        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
+            "Ouvre les Paramètres ; options de bac à sable hôte pour les modes limités ; ne restreint pas l'Accès complet."
         }
         "keep mode" => "garder le mode",
         "use mode" => "utiliser le mode",
@@ -1135,18 +1143,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "Écritures et commandes refusées ; les lectures externes peuvent demander."
         }
-        "Workspace writes allowed; commands, network and ungranted outside access usually ask." => {
-            "Écritures dans l'espace de travail autorisées ; commandes, réseau et accès externe non accordé demandent généralement."
+        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
+            "Écriture dans l'espace de travail et les chemins autorisés (appliquée aux fichiers et commandes) ; les autres risques demandent généralement confirmation."
         }
-        "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain." => {
-            "Saute l'approbation du préréglage ; les appels en attente sur cette branche sont réévalués. Les refus explicites et l'isolation restent."
+        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
+            "Fichiers et commandes sans restriction ni confirmation (sans bac à sable local). Les refus explicites restent actifs."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ déplacer · Enter choisir · Esc fermer",
         "Loading process isolation…" => "Chargement de l'isolation des processus…",
         "Sandbox is unavailable on this host: {reason}" => {
             "Le bac à sable n'est pas disponible sur cet hôte : {reason}"
         }
-        "Applies to new processes and shells." => "S'applique aux nouveaux processus et shells.",
+        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
+            "S'applique aux nouveaux processus et shells dans les modes d'autorisation limités ; l'Accès complet s'exécute sans bac à sable."
+        }
         "Off: commands use your OS permissions, not file-tool limits." => {
             "Désactivé : les commandes utilisent les permissions de votre OS, pas les limites des outils de fichiers."
         }
@@ -1167,8 +1177,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Yes (y)" => "Oui (y)",
         "Cancel (n)" => "Annuler (n)",
         "y confirm · Enter/Esc cancel" => "y confirmer · Enter/Esc annuler",
+        "No sandbox" => "Sans bac à sable",
         "Read only" => "Lecture seule",
         "Workspace write" => "Écriture espace de travail",
+        "Auto review" => "Vérification automatique",
+        "Auto-review model" => "Modèle de vérification automatique",
+        "Choose the model used for Auto review." => {
+            "Choisissez le modèle utilisé pour la vérification automatique."
+        }
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "Les demandes sûres sont validées automatiquement ; les actions risquées vous sont soumises avec un résumé."
+        }
+        "Loading auto-review settings…" => {
+            "Chargement des paramètres de vérification automatique…"
+        }
+        "Follow session model" => "Suivre le modèle de la session",
+        "Fast approval" => "Approbation rapide",
+        "Optional decision model for faster approval checks." => {
+            "Modèle de décision facultatif pour accélérer les vérifications."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "En cas d'erreur ou d'expiration, une approbation manuelle est demandée."
+        }
+        "auto-approved" => "approuvé automatiquement",
+        "auto-denied" => "refusé automatiquement",
         "Agent" => "Agent",
         "agent" => "agent",
         "command" => "commande",

@@ -1,10 +1,26 @@
 use crate::agents::AgentIndex;
-use crate::protocol::ApprovalDecision;
+use crate::protocol::{ApprovalDecision, ApprovalGrantScope};
 use crate::session_tree::lines;
-use dim_agent_capabilities::approval::DecideRequest;
-use dim_agent_capabilities::methods::RpcError;
+use dim_agent_capabilities::{approval::DecideRequest, methods::RpcError};
 use dim_agent_runtime::{AgentError, LineCall, RouteError};
 use dim_agent_types::ApprovalRequestData;
+
+fn map_decide_error(error: RouteError) -> RpcError {
+    match &error {
+        RouteError::NoLine { .. } => RpcError::invalid("Approval branch does not exist"),
+        RouteError::LineEnded { .. } => RpcError::invalid("Approval branch has ended"),
+        RouteError::NoService { .. } => RpcError::reloading(),
+        RouteError::Owner { code, message, .. } => match code.as_deref() {
+            Some("unknown" | "cancelled" | "invalid" | "humanRequired" | "invalidGrant") => {
+                RpcError::invalid(message.clone())
+            }
+            Some("grantFailed") => RpcError::app(-32000, "session_grants_failed", message.clone()),
+            Some("closed") => RpcError::closed(),
+            _ => RpcError::from(AgentError::from(error)),
+        },
+        _ => RpcError::from(AgentError::from(error)),
+    }
+}
 
 pub(crate) async fn respond(
     index: &AgentIndex,
@@ -12,34 +28,26 @@ pub(crate) async fn respond(
     branch_id: &str,
     approval_id: &str,
     decision: ApprovalDecision,
+    grant_scope: Option<ApprovalGrantScope>,
     reason: Option<String>,
 ) -> Result<(), RpcError> {
     let Some(routed) = index.routed_session(session_id) else {
         return Err(RpcError::closed());
     };
+    let mut request = DecideRequest::new(approval_id, decision).with_reason(reason);
+    if let Some(scope) = grant_scope {
+        request = request.with_grant_scope(scope);
+    }
     routed
         .scope()
         .line_call(LineCall::new(
             branch_id,
             "approval",
             "decide",
-            vec![
-                serde_json::to_value(DecideRequest::new(approval_id, decision).with_reason(reason))
-                    .expect("DecideRequest serializes"),
-            ],
+            vec![serde_json::to_value(request).expect("DecideRequest serializes")],
         ))
         .await
-        .map_err(|error| match &error {
-            RouteError::NoLine { .. } => RpcError::invalid("Approval branch does not exist"),
-            RouteError::LineEnded { .. } => RpcError::invalid("Approval branch has ended"),
-            RouteError::NoService { .. } => RpcError::reloading(),
-            RouteError::Owner { code, message, .. } => match code.as_deref() {
-                Some("unknown" | "cancelled" | "invalid") => RpcError::invalid(message.clone()),
-                Some("closed") => RpcError::closed(),
-                _ => RpcError::from(AgentError::from(error)),
-            },
-            _ => RpcError::from(AgentError::from(error)),
-        })?;
+        .map_err(map_decide_error)?;
     Ok(())
 }
 

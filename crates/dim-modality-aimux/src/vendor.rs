@@ -96,6 +96,14 @@ pub static VENDORS: &[Vendor] = &[
         format: Some("outputFormat"),
     },
     Vendor {
+        catalog: "openai-codex",
+        aimux: "codex",
+        options: "codex",
+        kinds: kinds(true, false, false, false),
+        base: Base::AsIs,
+        format: None,
+    },
+    Vendor {
         catalog: "google",
         aimux: "google",
         options: "google",
@@ -318,6 +326,14 @@ fn is_seedream_image_model(model_id: &str) -> bool {
     in_word_family(model_id, "seedream")
 }
 
+const CODEX_IMAGE_IDS: &[&str] = &[
+    "gpt-image-2",
+    "gpt-image-2.5-flare",
+    "gpt-image-2.5-flare-2026-09-08",
+    "gpt-image-2.5-sunburst",
+    "gpt-image-2.5-sunburst-2026-09-08",
+];
+
 const MINIMAX_NATIVE_IMAGE_IDS: &[&str] = &["MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"];
 
 const MINIMAX_NATIVE_VIDEO_IDS: &[&str] = &[
@@ -378,6 +394,7 @@ pub(crate) fn answers_inline_bytes_by_default(model_id: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Package {
     Preset(&'static str),
+    Codex,
     OpenaiCompatible,
 }
 
@@ -395,12 +412,16 @@ pub struct Binding {
 impl Vendor {
     pub fn binding(&self) -> Binding {
         Binding {
-            package: Package::Preset(self.aimux),
+            package: if self.aimux == "codex" {
+                Package::Codex
+            } else {
+                Package::Preset(self.aimux)
+            },
             options: self.options,
             base: self.base,
             image_edit: self.kinds.image_edit,
             format: self.format,
-            no_retry: false,
+            no_retry: self.aimux == "codex",
             credential_header: match self.aimux {
                 "minimax" | "minimax_cn" | "minimax_coding_plan" | "minimax_cn_coding_plan" => {
                     Some("x-api-key")
@@ -444,6 +465,12 @@ pub fn binding(
             )));
         }
         if is_minimax_row(vendor) && !minimax_row_serves(operation, model_id) {
+            return Err(dim_modality::AdapterError::unavailable(format!(
+                "The {provider_id} provider serves the `{model_id}` model's {} through no native route",
+                statement(operation)
+            )));
+        }
+        if vendor.aimux == "codex" && !CODEX_IMAGE_IDS.contains(&model_id) {
             return Err(dim_modality::AdapterError::unavailable(format!(
                 "The {provider_id} provider serves the `{model_id}` model's {} through no native route",
                 statement(operation)

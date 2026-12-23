@@ -53,13 +53,24 @@ export type PendingRequestSummary = {
 
 export type ApprovalDecision = "allow" | "deny"
 
+export type GrantScope = "session" | "workspace"
+
 export type DecideRequest = {
   approvalId: string
   decision: ApprovalDecision
+  delegated?: boolean
+  grantScope?: GrantScope | null
   reason?: string | null
 }
 
-export type DecideError = "unknown" | "cancelled" | "closed" | { invalid: { reason: string } }
+export type DecideError =
+  | "unknown"
+  | "cancelled"
+  | "humanRequired"
+  | { invalidGrant: { reason: string } }
+  | { grantFailed: { reason: string } }
+  | "closed"
+  | { invalid: { reason: string } }
 
 export type AdmitRequest = {
   call: ApprovalCallData
@@ -176,8 +187,9 @@ export interface Connection {
 }
 
 export type Switches = {
-  sandbox: boolean
-  network: boolean
+  sandbox?: boolean
+  network?: boolean
+  strict?: boolean
   env?: string[]
 }
 
@@ -626,11 +638,22 @@ export type HostInfo = {
   timezone?: string | null
   execRoot: string
   platformRoots: string[]
+  protectedProductHomes?: string[]
   backend: SandboxBackend
   execShell: ShellStatus
 }
 
-export type SpawnConfine = "settings" | "none"
+export type GrantKind = "file" | "dir"
+
+export type GrantMode = "read" | "write"
+
+export type SandboxGrant = {
+  path: string
+  kind: GrantKind
+  mode: GrantMode
+}
+
+export type SpawnConfine = "settings" | "unsandboxed" | "none"
 
 export type SpawnStdin = "null" | "pipe"
 
@@ -646,6 +669,7 @@ export type SpawnRequest = {
   cwd: string
   workspace: string
   roots: string[]
+  grants?: SandboxGrant[]
   outputDir: string
   timeoutMs?: number | bigint | null
   confine?: SpawnConfine
@@ -702,9 +726,11 @@ export type ShellRequest = {
   cwd: string
   workspace: string
   roots: string[]
+  grants?: SandboxGrant[]
   outputDir: string
   cols: number
   rows: number
+  confine?: SpawnConfine
 }
 
 export type ShellCommandStart = {
@@ -1136,6 +1162,11 @@ export interface PermissionRules {
   rules(cancelled: () => void | Promise<void>): Promise<PermissionRulesReply>
 }
 
+export type PermissionState = {
+  version: number | bigint
+  policy: import('./plugin.js').PermissionPolicy
+}
+
 export type DecisionRequest = {
   call: ApprovalCallData
   risk?: string | null
@@ -1175,6 +1206,7 @@ export type AdviceReply =
 export type PermissionUpdateError = { conflict: { current: number | bigint } } | "closed" | { failed: string }
 
 export interface Permission {
+  state(): Promise<PermissionState>
   /** @throws {DecisionErrorThrown} */
   decide(request: DecisionRequest, cancelled: () => void | Promise<void>): Promise<Decision>
   /** @throws {DecisionErrorThrown} */
@@ -1215,6 +1247,7 @@ export type ModelCapabilities = {
   audio: boolean
   reasoning: boolean
   providerWebSearch?: boolean
+  decision?: boolean
   contextWindow: number | bigint
   maxOutputTokens: number | bigint
   providerState?: import('./plugin.js').BridgeJsonObject | null
@@ -1276,6 +1309,7 @@ export type ModelProtocol =
   | "anthropic"
   | "gemini"
   | "bedrock"
+  | "jev"
 
 export type StartupAuth = "anonymous" | "apiKey" | "bearer"
 
@@ -1580,6 +1614,35 @@ export type InvokeReply = {
   usage?: import('./plugin.js').ProviderUsage | null
 }
 
+export type DecisionOption = {
+  id: string
+  description: string
+}
+
+export type DecisionQuestionSpec = {
+  id: string
+  instructions: string
+  options: DecisionOption[]
+}
+
+export type ModelDecisionRequest = {
+  providerId: string
+  modelId: string
+  state: string
+  questions: DecisionQuestionSpec[]
+  images?: ImageSource[]
+}
+
+export type DecisionChoiceAnswer = {
+  choice: string
+  probabilities?: Record<string, number> | null
+}
+
+export type ModelDecisionReply = {
+  answers: Record<string, DecisionChoiceAnswer>
+  usage?: import('./plugin.js').ProviderUsage | null
+}
+
 export type StartupTarget = {
   provider?: string | null
   modelId?: string | null
@@ -1680,6 +1743,8 @@ export interface ProviderService {
   selectable(request: SelectableRequest): Promise<SelectableReply>
   /** @throws {ModelPortErrorThrown} */
   invoke(request: InvokeRequest, cancelled: () => void | Promise<void>): Promise<InvokeReply>
+  /** @throws {ModelPortErrorThrown} */
+  decide(request: ModelDecisionRequest, cancelled: () => void | Promise<void>): Promise<ModelDecisionReply>
   /** @throws {ModelPortErrorThrown} */
   adoptStartup(request: AdoptStartupRequest, adopt: (arg0: ModelSelection) => AdoptStartupAdopted | Promise<AdoptStartupAdopted>): Promise<AdoptStartupReply>
   /** @throws {ModelPortErrorThrown} */
@@ -1791,6 +1856,25 @@ export type BranchDirectory = {
   lines: BranchDirectoryEntry[]
 }
 
+export type BranchOptions = {
+  prompt: string
+  source: BranchSource
+  title?: string
+}
+
+export type ToolOpening = {
+  idleNotice: boolean
+  maxOpenLines: number | bigint
+}
+
+export type CreateLine = {
+  parent: string
+  at: number | bigint
+  options: BranchOptions
+  open?: ToolOpening | null
+  creationKey?: string | null
+}
+
 export type TimelineQueryScope = "branch" | "chain"
 
 export type QueryOperand =
@@ -1889,24 +1973,6 @@ export type TimelineQueryReply = {
   next?: QueryCursor | null
 }
 
-export type BranchOptions = {
-  prompt: string
-  source: BranchSource
-  title?: string
-}
-
-export type ToolOpening = {
-  idleNotice: boolean
-  maxOpenLines: number | bigint
-}
-
-export type CreateLine = {
-  parent: string
-  at: number | bigint
-  options: BranchOptions
-  open?: ToolOpening | null
-}
-
 export type BranchEndData = {
   source: BranchSource
   ancestor?: string | null
@@ -1927,6 +1993,8 @@ export type AdoptedConfiguration = {
 export interface TimelineTree {
   directory(): Promise<BranchDirectory>
   /** @throws {AgentErrorThrown} */
+  resolveExisting(line: CreateLine, cancelled: () => void | Promise<void>): Promise<string | null>
+  /** @throws {AgentErrorThrown} */
   line(id: string): Promise<BranchDirectoryEntry>
   /** @throws {AgentErrorThrown} */
   dispatchedHead(id: string): Promise<number | bigint>
@@ -1934,6 +2002,8 @@ export interface TimelineTree {
   end(id: string, source: BranchSource, finalMessage?: string | null): Promise<void>
   /** @throws {AgentErrorThrown} */
   setDefault(id: string, source: BranchSource): Promise<string>
+  /** @throws {AgentErrorThrown} */
+  rename(id: string, title: string): Promise<BranchDirectoryEntry>
   /** @throws {AgentErrorThrown} */
   read(line: string, query: TimelineQuery): Promise<TimelineQueryReply>
   /** @throws {AgentErrorThrown} */
@@ -2313,6 +2383,7 @@ export type BranchRefusal =
   | "cannot_end"
   | "not_opener"
   | "limit_reached"
+  | "creation_conflict"
 
 export type SessionFault =
   | { invalidInput: string }
@@ -2650,6 +2721,12 @@ export type Snapshot = {
   interpreter: string
 }
 
+export type SetBranchTitle = {
+  sessionId: string
+  branchId: string
+  title: string
+}
+
 export interface TimelineStoreFace {
   /** @throws {StoreFaultThrown} */
   append(request: TimelineAppend): Promise<void>
@@ -2681,6 +2758,8 @@ export interface TimelineStoreFace {
   batchEndAt(request: TimelinePositionRequest): Promise<number | bigint>
   /** @throws {StoreFaultThrown} */
   latestSnapshot(request: Snapshot): Promise<import('./plugin.js').TimelineRecoverySnapshot | null>
+  /** @throws {StoreFaultThrown} */
+  setBranchTitle(request: SetBranchTitle): Promise<void>
 }
 
 export type JobListRequest = {
@@ -2697,7 +2776,7 @@ export type EverySchedule = {
 
 export type Schedule = CronSchedule | EverySchedule | { at: string }
 
-export type PermissionPreset = "read-only" | "workspace-write" | "full-access"
+export type PermissionPreset = "read-only" | "workspace-write" | "auto-review" | "full-access"
 
 export type Target =
   | { kind: "session"; session_id: string; branch_id?: string; input_mode?: InputMode }
@@ -2897,6 +2976,7 @@ export type CatalogCapabilities = {
   audio: boolean
   reasoning: boolean
   providerWebSearch?: boolean
+  decision?: boolean
   contextWindow?: number | bigint | null
   maxOutputTokens?: number | bigint | null
   providerState?: import('./plugin.js').BridgeJsonObject | null
@@ -3046,11 +3126,6 @@ export interface DimAccount {
 export type SessionRef = {
   sessionId: string
   branchId: string
-}
-
-export type PermissionState = {
-  version: number | bigint
-  policy: import('./plugin.js').PermissionPolicy
 }
 
 export type SessionsError =
@@ -3759,9 +3834,12 @@ export type SessionMetadata = {
 
 export type MetadataError = "conflict" | "not_found" | { storage: string }
 
-export type GrantKind = "file" | "dir"
-
-export type GrantMode = "read" | "write"
+export type WorkspaceGrant = {
+  workspaceRoot: string
+  path: string
+  kind: GrantKind
+  mode: GrantMode
+}
 
 export type SessionGrant = {
   path: string
@@ -3810,10 +3888,19 @@ export interface SessionStore {
   metadata(sessionId: string): Promise<SessionMetadata>
   /** @throws {MetadataErrorThrown} */
   setTitle(sessionId: string, expectedRevision: number | bigint, title?: Title | null): Promise<number | bigint>
+  grantsRevision(): Promise<number | bigint>
   /** @throws {AgentErrorThrown} */
   addGrant(sessionId: string, path: string, kind: GrantKind, mode: GrantMode): Promise<void>
   /** @throws {AgentErrorThrown} */
   removeGrant(sessionId: string, path: string): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  addWorkspaceGrant(workspaceRoot: string, path: string, kind: GrantKind, mode: GrantMode): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  removeWorkspaceGrant(workspaceRoot: string, path: string): Promise<void>
+  /** @throws {AgentErrorThrown} */
+  workspaceGrants(workspaceRoot?: string | null): Promise<WorkspaceGrant[]>
+  /** @throws {AgentErrorThrown} */
+  effectiveGrants(sessionId: string, workspaceRoot: string): Promise<SessionGrant[]>
   /** @throws {AgentErrorThrown} */
   setSessionLanguage(sessionId: string, language?: ReplyLanguage | null): Promise<void>
   /** @throws {AgentErrorThrown} */
@@ -4505,7 +4592,7 @@ export type CodeModeSlotsErrorThrown = RustError<"CodeModeSlotsError", "closed" 
 export type ContextUsageErrorThrown = RustError<"ContextUsageError", "not_configured" | "not_ready" | "model" | "read" | "closed" | "reloading", ContextUsageError>
 
 /** What a method returning `Err(DecideError)` throws. */
-export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "closed" | "invalid", DecideError>
+export type DecideErrorThrown = RustError<"DecideError", "unknown" | "cancelled" | "humanRequired" | "invalidGrant" | "grantFailed" | "closed" | "invalid", DecideError>
 
 /** What a method returning `Err(DecisionError)` throws. */
 export type DecisionErrorThrown = RustError<"DecisionError", "cancelled" | "closed", DecisionError>
@@ -4796,7 +4883,7 @@ export type SessionFaces = {
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
   timelineStore: Omit<TimelineStoreFace, 'commits'>
-  timelineTree: Omit<TimelineTree, 'create'>
+  timelineTree: Omit<TimelineTree, 'create' | 'resolveExisting'>
   toolHost: Omit<ToolHost, 'execute' | 'resolveWrite'>
   toolRegistry: Omit<ToolRegistry, 'adopt' | 'claim' | 'register' | 'resolveWrite' | 'run'>
   toolSourcesView: Omit<ToolSourcesView, 'observe'>

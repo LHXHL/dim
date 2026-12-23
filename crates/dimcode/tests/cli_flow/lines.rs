@@ -1942,8 +1942,8 @@ fn tui_a_permission_change_typed_before_a_queued_move_changes_nothing() {
     terminal.write(b"p");
     moved.recv_timeout(PATIENCE).unwrap();
     terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
-    thread::sleep(Duration::from_millis(200));
-    terminal.write(b"\x1b[Z");
+    terminal.write(b"\x1b[Zqueued-proof");
+    terminal.until_visible("queued-proof");
     release_move.send(()).unwrap();
     terminal.until("The session or line moved before the permission change ran");
     assert!(

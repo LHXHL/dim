@@ -107,11 +107,11 @@ func TestMobileArtifactIsUpsertedWhenOnlyTurnEndArrivesAfterTheCheckpoint(t *tes
 		t.Fatal(err)
 	}
 	ts := info.ModTime().UnixMilli()
-	start := fmt.Sprintf(`{"id":"start","sequence":1,"createAt":%d,"kind":"turn_start","turnId":"turn"}`, ts-1)
-	text := fmt.Sprintf(`{"id":"text","sequence":2,"createAt":%d,"kind":"text","requestId":"assistant","delta":"[PDF](outputs/result.pdf)"}`, ts)
-	end := fmt.Sprintf(`{"id":"end","sequence":3,"createAt":%d,"kind":"turn_end","turnId":"turn"}`, ts+1)
+	start := fmt.Sprintf(`{"id":"start","sequence":1,"create_at":%d,"type":"turn","name":"start","data":{"turn_id":"turn"}}`, ts-1)
+	text := fmt.Sprintf(`{"id":"text","sequence":2,"create_at":%d,"type":"step","name":"text","data":{"request_id":"assistant","delta":"[PDF](outputs/result.pdf)"}}`, ts)
+	end := fmt.Sprintf(`{"id":"end","sequence":3,"create_at":%d,"type":"turn","name":"end","data":{"turn_id":"turn"}}`, ts+1)
 	b := inputTestBusiness(t, mobileInputStore{}, func(request mobileInputTestRequest) string {
-		if request.Method != "session.history.mobile" {
+		if request.Method != "session.history" {
 			t.Errorf("unexpected method %s", request.Method)
 			return ""
 		}
@@ -124,7 +124,7 @@ func TestMobileArtifactIsUpsertedWhenOnlyTurnEndArrivesAfterTheCheckpoint(t *tes
 		if params.After == nil {
 			events = start + "," + text + "," + end
 		}
-		return `{"items":[` + events + `],"through":3,"nextAfter":3,"done":true,"historySource":"live_owner","execution":"idle"}`
+		return `{"events":[` + events + `],"through":3,"nextAfter":3,"done":true}`
 	})
 	b.active.cwd = cwd
 	b.controls = []string{mobileArtifactCapability}

@@ -125,6 +125,7 @@ const RUN_TOOLS: &[&str] = &[
     "grep",
     "exec",
     "exec_stop",
+    "request_resource_access",
     "execute",
     "agent",
     "ask_user",
@@ -3344,11 +3345,15 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Resul
             None
         }
         None => {
-            let settle = settle_bound(settings.stall_cleanup);
             let stalled = params
                 .stall
                 .as_ref()
                 .filter(|stall| stall.point == StallPoint::AfterShutdown);
+            let settle = if stalled.is_some() {
+                STALLED_CLEANUP_GRACE
+            } else {
+                SETTLE_BOUND
+            };
             if let Some(stall) = stalled {
                 let _ = std::fs::write(&stall.marker, "before its server's shutdown settles");
             }
@@ -12089,8 +12094,9 @@ mod tests {
                 "switch-continue-directly",
                 "switch-then-open-lines",
                 "user-line-becomes-default",
+                "verification-handoff",
             ],
-            "the committed branch set is the sixteen scenarios"
+            "the committed branch set covers the registered scenarios"
         );
         assert_eq!(
             compact

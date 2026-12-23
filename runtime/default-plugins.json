@@ -5,7 +5,10 @@
     "compat-plugins": "plugins/compat-plugins"
   },
   "optional": {
-    "light-ocr": "plugins/light-ocr"
+    "light-ocr": "plugins/light-ocr",
+    "codex": "plugins/codex",
+    "claude-code": "plugins/claude-code",
+    "gemini-cli": "plugins/gemini-cli"
   },
   "locked": ["PluginManager", "Rpc", "Transport"],
   "runtimes": {

@@ -134,6 +134,7 @@ const V3_EVENT_KINDS: &[&str] = &[
     "context/compact",
     "context/compaction-start",
     "context/compaction",
+    "auto-review/decision",
     "branch/end",
     "branch/ended",
     "branch/default",
@@ -715,6 +716,7 @@ mod tests {
             tags: None,
             parent_call_id: None,
             kind: EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
                     operation_id: "host".into(),
@@ -744,6 +746,7 @@ mod tests {
             tags: None,
             parent_call_id: None,
             kind: EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
                     operation_id: "host".into(),

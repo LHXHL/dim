@@ -1,9 +1,9 @@
 use crate::{
     connection::{Connection, ConnectionHub},
-    protocol::{Outbound, Reply},
+    protocol::{BoundAccess, Outbound, Reply},
 };
 use dim_agent_capabilities::methods::{RpcError, params};
-use dim_agent_types::native_files::{Header, READY};
+use dim_agent_types::native_files::{Header, READY, UPLOAD};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -35,6 +35,7 @@ pub(crate) async fn receive(
     {
         return Err(RpcError::reloading());
     }
+    connection.require_bound_access(&rpc, BoundAccess::method(UPLOAD))?;
     connection.authorize(&rpc, &header.session_id)?;
     crate::ProcessActivity::keep_typed(&rpc.control, &hub.ctx, || async {
         let _permit = hub
@@ -115,6 +116,7 @@ pub(crate) async fn receive(
     .map_err(|e| RpcError::invalid(e.to_string()))?;
     let cancel = rpc.unloading.child_token();
     let guard = cancel.clone().drop_guard();
+    connection.require_bound_access(&rpc, BoundAccess::method(UPLOAD))?;
     let mut accepted = crate::methods::session_call(
         &rpc.loader,
         &usage.session,

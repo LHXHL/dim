@@ -835,6 +835,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "Kontextkomprimierung übersprungen",
         "Context compaction failed" => "Kontextkomprimierung fehlgeschlagen",
         "Context compaction cancelled" => "Kontextkomprimierung abgebrochen",
+        "Context" => "Kontext",
+        "Context unavailable until the model answers" => {
+            "Kontext erst nach der Modellantwort verfügbar"
+        }
+        "Context available after the next model request" => {
+            "Kontext nach der nächsten Modellanfrage verfügbar"
+        }
+        "Context usage unavailable" => "Kontextnutzung nicht verfügbar",
         "near the compaction threshold" => "nahe der Komprimierungsschwelle",
         "This daemon does not support context compaction" => {
             "Dieser Daemon unterstützt keine Kontextkomprimierung"
@@ -1125,8 +1133,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "User-wide command rules. Allow skips asks, never denials." => {
             "Befehlsregeln für alle Sitzungen. Erlauben überspringt Rückfragen, nie Ablehnungen."
         }
-        "Opens Settings; user-wide, for new processes; independent of permission mode." => {
-            "Öffnet die Einstellungen; für alle Sitzungen, für neue Prozesse; unabhängig vom Berechtigungsmodus."
+        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
+            "Öffnet Einstellungen; Host-Sandbox-Optionen für begrenzte Modi; schränkt Vollzugriff nicht ein."
         }
         "keep mode" => "Modus behalten",
         "use mode" => "Modus verwenden",
@@ -1139,18 +1147,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "Schreibvorgänge und Befehle abgelehnt; externe Lesezugriffe können nachfragen."
         }
-        "Workspace writes allowed; commands, network and ungranted outside access usually ask." => {
-            "Schreiben im Arbeitsbereich erlaubt; Befehle, Netzwerk und nicht gewährter Zugriff außerhalb fragen meist nach."
+        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
+            "Arbeitsbereich und freigegebene Pfade beschreibbar (für Dateien und Befehle erzwungen); andere Risiken fragen meist nach."
         }
-        "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain." => {
-            "Überspringt die Freigabe der Voreinstellung; ausstehende Aufrufe auf diesem Zweig werden neu bewertet. Ausdrückliche Ablehnungen und Prozessisolierung bleiben."
+        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
+            "Uneingeschränkte Dateien und Befehle ohne Rückfragen (keine lokale Sandbox). Explizite Verbote bleiben."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ bewegen · Enter wählen · Esc schließen",
         "Loading process isolation…" => "Prozessisolierung wird geladen…",
         "Sandbox is unavailable on this host: {reason}" => {
             "Sandbox ist auf diesem Host nicht verfügbar: {reason}"
         }
-        "Applies to new processes and shells." => "Gilt für neue Prozesse und Shells.",
+        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
+            "Gilt für neue Prozesse und Shells in begrenzten Berechtigungsmodi; Vollzugriff läuft ohne Sandbox."
+        }
         "Off: commands use your OS permissions, not file-tool limits." => {
             "Aus: Befehle nutzen deine OS-Berechtigungen, nicht die Grenzen der Datei-Tools."
         }
@@ -1171,8 +1181,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Yes (y)" => "Ja (y)",
         "Cancel (n)" => "Abbrechen (n)",
         "y confirm · Enter/Esc cancel" => "y bestätigen · Enter/Esc abbrechen",
+        "No sandbox" => "Keine Sandbox",
         "Read only" => "Nur lesen",
         "Workspace write" => "Arbeitsbereich schreiben",
+        "Auto review" => "Automatische Prüfung",
+        "Auto-review model" => "Modell für automatische Prüfung",
+        "Choose the model used for Auto review." => {
+            "Wählen Sie das Modell für die automatische Prüfung."
+        }
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "Sichere Anfragen werden automatisch geprüft; riskante Aktionen werden mit Zusammenfassung vorgelegt."
+        }
+        "Loading auto-review settings…" => {
+            "Einstellungen für automatische Prüfung werden geladen…"
+        }
+        "Follow session model" => "Sitzungsmodell verwenden",
+        "Fast approval" => "Schnelle Freigabe",
+        "Optional decision model for faster approval checks." => {
+            "Optionales Entscheidungsmodell für schnellere Prüfungen."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "Bei Fehler oder Zeitüberschreitung erfolgt eine manuelle Freigabe."
+        }
+        "auto-approved" => "automatisch freigegeben",
+        "auto-denied" => "automatisch abgelehnt",
         "Agent" => "Agent",
         "agent" => "Agent",
         "command" => "Befehl",

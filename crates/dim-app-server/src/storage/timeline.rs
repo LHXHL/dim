@@ -23,7 +23,7 @@ use dim_agent_runtime::{
 use dim_agent_types::{
     AgentEvent, BranchCreateAt, EventKind, ModelRequest, ROOT_BRANCH_ID, RecoverySnapshot,
     SessionForkedData,
-    grant::{GrantKind, GrantMode, SessionGrant},
+    grant::{GrantKind, GrantMode, SessionGrant, WorkspaceGrant},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rutis::Ctx;
@@ -35,7 +35,11 @@ use std::{
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex, Weak, mpsc},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -1317,6 +1321,7 @@ pub struct SessionStore {
     pub(super) titles: Titles,
     ownership: Arc<tokio::sync::Mutex<OwnershipLock>>,
     deleting: Arc<Mutex<HashSet<PathBuf>>>,
+    grants_revision: Arc<AtomicU64>,
 }
 
 struct Deleting {
@@ -1370,6 +1375,12 @@ pub struct WorktreeOrigin {
     pub source: PathBuf,
 }
 
+fn utf8_path(path: &Path) -> Result<String> {
+    path.to_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| AgentError::InvalidInput("path must be valid UTF-8".into()))
+}
+
 #[rutis::service(name = "store")]
 impl SessionStore {
     #[rutis::service(skip)]
@@ -1405,7 +1416,11 @@ impl SessionStore {
             titles,
             ownership: Arc::new(tokio::sync::Mutex::new(OwnershipLock)),
             deleting: Arc::new(Mutex::new(HashSet::new())),
+            grants_revision: Arc::new(AtomicU64::new(1)),
         }
+    }
+    pub fn grants_revision(&self) -> u64 {
+        self.grants_revision.load(Ordering::Acquire)
     }
     #[rutis::service(skip)]
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
@@ -1436,7 +1451,7 @@ impl SessionStore {
         mode: GrantMode,
     ) -> Result<()> {
         let id = session_id.to_owned();
-        let path = path.to_string_lossy().into_owned();
+        let path = utf8_path(&path)?;
         let kind = match kind {
             GrantKind::File => "file",
             GrantKind::Dir => "dir",
@@ -1445,41 +1460,198 @@ impl SessionStore {
             GrantMode::Read => "read",
             GrantMode::Write => "write",
         };
-        let sqlite = match &self.backend {
-            SessionBackend::Postgres(t) => return t.db.add_grant(&id, &path, kind, mode).await,
-            SessionBackend::Sqlite(t) => &t.db,
-        };
-        sqlite.run(move |connection| {
-                connection
-                    .execute(
-                        "INSERT INTO session_grants (session_id, path, kind, mode) VALUES (?1, ?2, ?3, ?4) \
-                         ON CONFLICT(session_id, path) DO UPDATE SET kind=excluded.kind, \
-                         mode=CASE WHEN session_grants.mode='write' THEN 'write' ELSE excluded.mode END",
-                        params![id, path, kind, mode],
-                    )
-                    .map_err(error)?;
-                Ok(())
-            })
-            .await
+        match &self.backend {
+            SessionBackend::Postgres(t) => t.db.add_grant(&id, &path, kind, mode).await?,
+            SessionBackend::Sqlite(t) => {
+                t.db.run(move |connection| {
+                    connection
+                        .execute(
+                            "INSERT INTO session_grants (session_id, path, kind, mode) VALUES (?1, ?2, ?3, ?4) \
+                             ON CONFLICT(session_id, path, kind) DO UPDATE SET \
+                             mode=CASE WHEN session_grants.mode='write' THEN 'write' ELSE excluded.mode END",
+                            params![id, path, kind, mode],
+                        )
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        self.grants_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
     pub async fn remove_grant(&self, session_id: &str, path: PathBuf) -> Result<()> {
         let id = session_id.to_owned();
-        let path = path.to_string_lossy().into_owned();
+        let path = utf8_path(&path)?;
+        match &self.backend {
+            SessionBackend::Postgres(t) => t.db.remove_grant(&id, &path).await?,
+            SessionBackend::Sqlite(t) => {
+                t.db.run(move |connection| {
+                    connection
+                        .execute(
+                            "DELETE FROM session_grants WHERE session_id=?1 AND path=?2",
+                            params![id, path],
+                        )
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        self.grants_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+    pub async fn add_workspace_grant(
+        &self,
+        workspace_root: PathBuf,
+        path: PathBuf,
+        kind: GrantKind,
+        mode: GrantMode,
+    ) -> Result<()> {
+        let root = utf8_path(&workspace_root)?;
+        let path = utf8_path(&path)?;
+        let kind = match kind {
+            GrantKind::File => "file",
+            GrantKind::Dir => "dir",
+        };
+        let mode = match mode {
+            GrantMode::Read => "read",
+            GrantMode::Write => "write",
+        };
+        let now = i64::try_from(dim_agent_runtime::core::unix_millis())
+            .map_err(|e| AgentError::Storage(e.to_string()))?;
+        match &self.backend {
+            SessionBackend::Postgres(t) => {
+                t.db.add_workspace_grant(&root, &path, kind, mode).await?;
+            }
+            SessionBackend::Sqlite(t) => {
+                t.db.run(move |connection| {
+                    connection
+                        .execute(
+                            "INSERT INTO workspace_grants (workspace_root, path, kind, mode, created_at_ms) VALUES (?1, ?2, ?3, ?4, ?5) \
+                             ON CONFLICT(workspace_root, path, kind) DO UPDATE SET \
+                             mode=CASE WHEN workspace_grants.mode='write' THEN 'write' ELSE excluded.mode END",
+                            params![root, path, kind, mode, now],
+                        )
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        self.grants_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+    pub async fn remove_workspace_grant(
+        &self,
+        workspace_root: PathBuf,
+        path: PathBuf,
+    ) -> Result<()> {
+        let root = utf8_path(&workspace_root)?;
+        let path = utf8_path(&path)?;
+        match &self.backend {
+            SessionBackend::Postgres(t) => t.db.remove_workspace_grant(&root, &path).await?,
+            SessionBackend::Sqlite(t) => {
+                t.db.run(move |connection| {
+                    connection
+                        .execute(
+                            "DELETE FROM workspace_grants WHERE workspace_root=?1 AND path=?2",
+                            params![root, path],
+                        )
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        self.grants_revision.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+    pub async fn workspace_grants(
+        &self,
+        workspace_root: Option<PathBuf>,
+    ) -> Result<Vec<WorkspaceGrant>> {
+        let root = workspace_root.as_deref().map(utf8_path).transpose()?;
         let sqlite = match &self.backend {
-            SessionBackend::Postgres(t) => return t.db.remove_grant(&id, &path).await,
+            SessionBackend::Postgres(t) => return t.db.workspace_grants(root.as_deref()).await,
             SessionBackend::Sqlite(t) => &t.db,
         };
         sqlite
-            .run(move |connection| {
-                connection
-                    .execute(
-                        "DELETE FROM session_grants WHERE session_id=?1 AND path=?2",
-                        params![id, path],
-                    )
-                    .map_err(error)?;
-                Ok(())
+            .run_read(move |connection| {
+                let mut grants = Vec::new();
+                if let Some(root) = root {
+                    let mut query = connection
+                        .prepare("SELECT workspace_root, path, kind, mode FROM workspace_grants WHERE workspace_root=?1 ORDER BY workspace_root, path, kind")
+                        .map_err(error)?;
+                    let rows = query
+                        .query_map([root], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                            ))
+                        })
+                        .map_err(error)?;
+                    for row in rows {
+                        let (workspace_root, path, kind, mode) = row.map_err(error)?;
+                        grants.push(WorkspaceGrant {
+                            workspace_root: PathBuf::from(workspace_root),
+                            path: PathBuf::from(path),
+                            kind: if kind == "file" { GrantKind::File } else { GrantKind::Dir },
+                            mode: if mode == "write" { GrantMode::Write } else { GrantMode::Read },
+                        });
+                    }
+                } else {
+                    let mut query = connection
+                        .prepare("SELECT workspace_root, path, kind, mode FROM workspace_grants ORDER BY workspace_root, path, kind")
+                        .map_err(error)?;
+                    let rows = query
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, String>(2)?,
+                                row.get::<_, String>(3)?,
+                            ))
+                        })
+                        .map_err(error)?;
+                    for row in rows {
+                        let (workspace_root, path, kind, mode) = row.map_err(error)?;
+                        grants.push(WorkspaceGrant {
+                            workspace_root: PathBuf::from(workspace_root),
+                            path: PathBuf::from(path),
+                            kind: if kind == "file" { GrantKind::File } else { GrantKind::Dir },
+                            mode: if mode == "write" { GrantMode::Write } else { GrantMode::Read },
+                        });
+                    }
+                }
+                Ok(grants)
             })
             .await
+    }
+    pub async fn effective_grants(
+        &self,
+        session_id: &str,
+        workspace_root: PathBuf,
+    ) -> Result<Vec<SessionGrant>> {
+        let session = self.grants(session_id).await?;
+        let workspace = self.workspace_grants(Some(workspace_root)).await?;
+        let mut merged: BTreeMap<(PathBuf, GrantKind), SessionGrant> = BTreeMap::new();
+        for grant in session
+            .into_iter()
+            .chain(workspace.into_iter().map(|grant| grant.as_session_grant()))
+        {
+            merged
+                .entry((grant.path.clone(), grant.kind))
+                .and_modify(|existing| {
+                    if grant.mode == GrantMode::Write {
+                        existing.mode = GrantMode::Write;
+                    }
+                })
+                .or_insert(grant);
+        }
+        Ok(merged.into_values().collect())
     }
     #[rutis::service(skip)]
     pub async fn set_session_tool_mode(
@@ -1620,7 +1792,7 @@ impl SessionStore {
         };
         sqlite.run_read(move |connection| {
                 let mut query = connection
-                    .prepare("SELECT path, kind, mode FROM session_grants WHERE session_id=?1 ORDER BY path")
+                    .prepare("SELECT path, kind, mode FROM session_grants WHERE session_id=?1 ORDER BY path, kind")
                     .map_err(error)?;
                 let rows = query
                     .query_map([id], |row| {
@@ -4925,6 +5097,49 @@ impl TimelineStore for SqliteTimelineStore {
                             .optional()
                             .map_err(error)
                     }
+                })
+                .await
+        })
+    }
+    fn set_branch_title<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        title: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            dim_agent_runtime::validate_branch_title_update(&key.branch_id, title)?;
+            let key = key.clone();
+            let title = title.to_owned();
+            self.db
+                .run(move |connection| {
+                    let tx = connection
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(error)?;
+                    let raw: Option<String> = tx
+                        .prepare_cached(
+                            "SELECT info FROM timeline_branches WHERE session_id = ?1 AND branch_id = ?2",
+                        )
+                        .map_err(error)?
+                        .query_row(params![key.session_id, key.branch_id], |row| row.get(0))
+                        .optional()
+                        .map_err(error)?;
+                    let Some(raw) = raw else {
+                        return Err(AgentError::UnknownBranch(key.branch_id));
+                    };
+                    let mut info: BranchRecord = serde_json::from_str(&raw).map_err(error)?;
+                    if info.id != key.branch_id {
+                        return Err(error("branch directory identity mismatch"));
+                    }
+                    info.title = Some(title);
+                    let encoded = serde_json::to_string(&info).map_err(error)?;
+                    tx.prepare_cached(
+                        "UPDATE timeline_branches SET info = ?3 WHERE session_id = ?1 AND branch_id = ?2",
+                    )
+                    .map_err(error)?
+                    .execute(params![key.session_id, key.branch_id, encoded])
+                    .map_err(error)?;
+                    tx.commit().map_err(error)?;
+                    Ok(())
                 })
                 .await
         })

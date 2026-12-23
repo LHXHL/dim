@@ -1927,6 +1927,13 @@ async fn plugin_tool_runs_plugin_commands() {
             .all(|item| item["name"] != "content"),
         "{list}"
     );
+    let loader = server.service::<rutis_loader::Loader>().unwrap();
+    loader.restart("PluginManager").await.unwrap();
+    let restarted = plugin_reply(&mut client, &server, &session, "list").await;
+    assert_eq!(
+        item(&json!({"result": restarted}), "plugin-authoring")["use"],
+        "default"
+    );
     drop(client);
     server.shutdown();
     server.join().await.unwrap();

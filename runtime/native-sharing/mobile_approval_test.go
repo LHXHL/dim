@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -32,20 +33,20 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 		if err := b.bufferNotice(mobileBackendMessage{Method: method, Params: json.RawMessage(params)}); err != nil {
 			t.Fatal(err)
 		}
-		if err := b.flushNotices(func(notice mobileNotification) error {
+		if err := b.flushNotices(t.Context(), func(notice mobileNotification) error {
 			received = append(received, notice)
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	const requested = `{"sessionId":"s","branchId":"real-branch","requestId":"same","call":{"name":"echo","input":{ "test": true }},"reason":"fixture"}`
+	const requested = `{"sessionId":"s","branchId":"real-branch","requestId":"same","call":{"name":"write","input":{ "path": "/private/project/notes.txt", "content":"private draft","nested":{"revision":7} }},"reason":"private policy"}`
 	push("approval.request", requested)
 	if reply := answer("s", mainID, ""); len(received) != 0 || reply.Error == nil || reply.Error.Code != -32601 {
 		t.Fatalf("unnegotiated approval: %+v, notices=%+v", reply, received)
 	}
 	offer := []string{mobileApprovalCapability, mobileAttachmentCapability}
-	features := []string{"session.attach.mobile.approvals", mobileNativeUploadMethod}
+	features := []string{"session.history", mobileNativeUploadMethod}
 	storePolicy := &accountIOSPolicy{Name: iosStorePolicy}
 	if got := negotiateMobileControls(offer, features, storePolicy, false); len(got) != 0 {
 		t.Fatalf("read-only Store link obtained controls: %v", got)
@@ -60,17 +61,18 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 	if !slices.Equal(b.controls, []string{mobileApprovalCapability}) {
 		t.Fatalf("wrong Store capabilities: %v", b.controls)
 	}
-	if got := negotiateMobileControls(offer, append(features, mobileIOSAttachmentFeature), storePolicy, true); slices.Contains(got, mobileAttachmentCapability) {
-		t.Fatalf("upload without a session method inventory: %v", got)
-	}
-	current := append(features, mobileIOSAttachmentFeature, "session.methods")
+	current := append(features, "session.methods")
 	if got := negotiateMobileControls(offer, current, storePolicy, true); !slices.Equal(got, []string{mobileAttachmentCapability, mobileApprovalCapability}) {
 		t.Fatalf("Store attachment was not negotiated with the current App Server: %v", got)
 	}
 	if got := negotiateMobileControls(offer, current, storePolicy, false); len(got) != 0 {
 		t.Fatalf("read-only Store link obtained attachment controls: %v", got)
 	}
-	push("approval.request", requested)
+	push("approval.request", `{"sessionId":"s","branchId":"real-branch","requestId":"grant","call":{"name":"request_resource_access","input":{"path":"/private","mode":"write","kind":"dir","reason":"resource"}}}`)
+	if reply := answer("s", `["s","real-branch","approval","grant"]`, ""); reply.Error == nil || len(received) != 0 || calls.Load() != 0 {
+		t.Fatalf("grant-only request was actionable on the phone: %+v", reply)
+	}
+	push("approval.request", strings.Replace(requested, "private draft", strings.Repeat("x", mobileHistoryBytes), 1))
 	push("approval.request", requested)
 	push("approval.request", `{"sessionId":"other","branchId":"child","requestId":"same","call":{"name":"echo","input":{}}}`)
 	push("approval.request", `{"sessionId":"s","branchId":"child","requestId":"same","call":{"name":"echo","input":{}}}`)
@@ -90,7 +92,7 @@ func TestMobileApprovalUsesThePendingBranchAndFirstTerminal(t *testing.T) {
 		return fields
 	}
 	first := assertNotice(0, "event/permission:requested", mainID)
-	if string(first["toolInput"]) != `"{\"test\":true}"` || string(first["options"]) != `[{"id":"allow","kind":"allow_once"},{"id":"deny","kind":"reject_once"}]` {
+	if string(first["reason"]) != `""` || string(first["toolInput"]) != `"{\"path\":\"notes.txt\"}"` || string(first["options"]) != `[{"id":"allow","kind":"allow_once"},{"id":"deny","kind":"reject_once"}]` {
 		t.Fatalf("incorrect card content: %+v", first)
 	}
 	assertNotice(1, "event/permission:requested", childID)

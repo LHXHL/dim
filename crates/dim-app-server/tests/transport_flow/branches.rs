@@ -2059,3 +2059,700 @@ async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
         "the second restart writes no second failed-creation fact"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_create_creation_key_returns_the_same_line_across_retry_end_and_restart() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.branch_create.creation")),
+        "the creation key feature is advertised: {:?}",
+        client.features
+    );
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let at = through(&mut client, &id, "main").await;
+    let key = "33333333-3333-4333-8333-333333333333";
+    let params = json!({
+        "sessionId": id,
+        "parentBranchId": "main",
+        "at": at,
+        "prompt": "keyed work",
+        "creationKey": key
+    });
+    let first = client.rpc("session.branch_create", params.clone()).await;
+    assert_ok(&first);
+    let child = first["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    let retry = client.rpc("session.branch_create", params.clone()).await;
+    assert_ok(&retry);
+    assert_eq!(retry["result"]["branch"]["branchId"], child);
+    let conflict = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": at,
+                "prompt": "different work",
+                "creationKey": key
+            }),
+        )
+        .await;
+    assert_eq!(
+        conflict["error"]["data"]["appError"], "branch_creation_conflict",
+        "{conflict}"
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": id, "branchId": child}),
+            )
+            .await,
+    );
+    let after_end = client.rpc("session.branch_create", params.clone()).await;
+    assert_ok(&after_end);
+    assert_eq!(after_end["result"]["branch"]["branchId"], child);
+    assert_eq!(directory(&mut client, &id).await.len(), 2);
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let restored = client.rpc("session.branch_create", params).await;
+    assert_ok(&restored);
+    assert_eq!(restored["result"]["branch"]["branchId"], child);
+    assert_eq!(directory(&mut client, &id).await.len(), 2);
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_create_creation_key_recovers_children_after_parent_end_and_overlapping_calls() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+
+    let at = through(&mut client, &id, "main").await;
+    let parent_reply = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": at,
+                "prompt": "parent work",
+                "creationKey": "44444444-4444-4444-8444-444444444444"
+            }),
+        )
+        .await;
+    assert_ok(&parent_reply);
+    let parent = parent_reply["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&parent).await.unwrap();
+    let child_at = through(&mut client, &id, &parent).await;
+    let child_params = json!({
+        "sessionId": id,
+        "parentBranchId": parent,
+        "at": child_at,
+        "prompt": "child work",
+        "creationKey": "55555555-5555-4555-8555-555555555555"
+    });
+    let child_reply = client
+        .rpc("session.branch_create", child_params.clone())
+        .await;
+    assert_ok(&child_reply);
+    let child = child_reply["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": id, "branchId": parent}),
+            )
+            .await,
+    );
+    let recovered = client
+        .rpc("session.branch_create", child_params.clone())
+        .await;
+    assert_ok(&recovered);
+    assert_eq!(recovered["result"]["branch"]["branchId"], child);
+    let conflict = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": parent,
+                "at": child_at,
+                "prompt": "different child work",
+                "creationKey": "55555555-5555-4555-8555-555555555555"
+            }),
+        )
+        .await;
+    assert_eq!(
+        conflict["error"]["data"]["appError"], "branch_creation_conflict",
+        "{conflict}"
+    );
+
+    let mut other = Client::new_version(&server, false, 3).await;
+    let at = through(&mut client, &id, "main").await;
+    let overlap = json!({
+        "sessionId": id,
+        "parentBranchId": "main",
+        "at": at,
+        "prompt": "overlapping work",
+        "creationKey": "66666666-6666-4666-8666-666666666666"
+    });
+    let (first, second) = tokio::join!(
+        client.rpc("session.branch_create", overlap.clone()),
+        other.rpc("session.branch_create", overlap.clone())
+    );
+    assert_ok(&first);
+    assert_ok(&second);
+    let first_id = first["result"]["branch"]["branchId"].as_str().unwrap();
+    let second_id = second["result"]["branch"]["branchId"].as_str().unwrap();
+    assert_eq!(first_id, second_id, "{first} {second}");
+    session.idle(first_id).await.unwrap();
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    drop(other);
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_rename_updates_open_and_ended_branches_notifies_attached_clients_and_persists() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut ws = Client::new_version(&server, true, 3).await;
+    let mut v2 = Client::new_version(&server, false, 2).await;
+
+    let features = client.features.as_array().unwrap();
+    assert!(
+        features.contains(&json!("session.branch.rename")),
+        "the feature is advertised: {features:?}"
+    );
+
+    let created = v2.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+
+    assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
+    assert_ok(&ws.rpc("session.attach", json!({"sessionId": id})).await);
+    assert_ok(&v2.rpc("session.attach", json!({"sessionId": id})).await);
+
+    let at = through(&mut client, &id, "main").await;
+    let open_key = "77777777-7777-4777-8777-777777777777";
+    let opened = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": at,
+                "prompt": "open branch prompt\nmore details",
+                "title": "initial open",
+                "creationKey": open_key
+            }),
+        )
+        .await;
+    assert_ok(&opened);
+    let open_branch = opened["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let open_branch_point = opened["result"]["branch"]["branchPoint"].as_u64().unwrap();
+    let open_create_event = opened["result"]["branch"]["createEvent"].as_u64().unwrap();
+    session.idle(&open_branch).await.unwrap();
+
+    let ended_branch = open_line_with_title(
+        &mut client,
+        &id,
+        "main",
+        "ended branch prompt\nextra line",
+        "initial ended",
+    )
+    .await;
+    session.idle(&ended_branch).await.unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": id, "branchId": ended_branch}),
+            )
+            .await,
+    );
+
+    client.notices.clear();
+    ws.notices.clear();
+    v2.notices.clear();
+
+    let renamed_open = client
+        .rpc(
+            "session.branch.rename",
+            json!({
+                "sessionId": id,
+                "branchId": open_branch,
+                "title": "Renamed open line"
+            }),
+        )
+        .await;
+    assert_ok(&renamed_open);
+    assert_eq!(renamed_open["result"]["branchId"], open_branch);
+    assert_eq!(renamed_open["result"]["parentBranchId"], "main");
+    assert_eq!(renamed_open["result"]["branchPoint"], open_branch_point);
+    assert_eq!(renamed_open["result"]["createEvent"], open_create_event);
+    assert_eq!(renamed_open["result"]["title"], "Renamed open line");
+
+    let renamed_ended = client
+        .rpc(
+            "session.branch.rename",
+            json!({
+                "sessionId": id,
+                "branchId": ended_branch,
+                "title": "Renamed ended line"
+            }),
+        )
+        .await;
+    assert_ok(&renamed_ended);
+    assert_eq!(renamed_ended["result"]["branchId"], ended_branch);
+    assert_eq!(renamed_ended["result"]["parentBranchId"], "main");
+    assert_eq!(renamed_ended["result"]["title"], "Renamed ended line");
+
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(row(&rows, &open_branch)["title"], "Renamed open line");
+    assert_eq!(row(&rows, &open_branch)["state"], "open");
+    assert_eq!(row(&rows, &ended_branch)["title"], "Renamed ended line");
+    assert_eq!(row(&rows, &ended_branch)["state"], "ended");
+
+    let open_detail = client
+        .rpc(
+            "session.branch.get",
+            json!({"sessionId": id, "branchId": open_branch}),
+        )
+        .await;
+    assert_ok(&open_detail);
+    assert_eq!(open_detail["result"]["title"], "Renamed open line");
+    assert_eq!(open_detail["result"]["purpose"], "open branch prompt");
+
+    let ended_detail = client
+        .rpc(
+            "session.branch.get",
+            json!({"sessionId": id, "branchId": ended_branch}),
+        )
+        .await;
+    assert_ok(&ended_detail);
+    assert_eq!(ended_detail["result"]["title"], "Renamed ended line");
+    assert_eq!(ended_detail["result"]["purpose"], "ended branch prompt");
+
+    let summaries = client.rpc("session.summaries", json!({})).await;
+    assert_ok(&summaries);
+    let summary = summaries["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["sessionId"] == id)
+        .expect("session summary present");
+    assert!(summary["title"].is_null());
+    assert_eq!(summary["branches"]["branchCount"], 3);
+    assert_eq!(summary["branches"]["openBranchCount"], 2);
+    assert_eq!(summary["branches"]["defaultBranchId"], "main");
+
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    for (branch_id, original_title) in [
+        (&open_branch, "initial open"),
+        (&ended_branch, "initial ended"),
+    ] {
+        let create_event = events
+            .iter()
+            .find_map(|event| match &event.kind {
+                EventKind::BranchCreate(data) if data.branch == *branch_id => Some(data),
+                _ => None,
+            })
+            .expect("historical branch/create fact present");
+        assert_eq!(
+            create_event.title.as_deref(),
+            Some(original_title),
+            "branch/create fact must remain immutable"
+        );
+    }
+
+    let retry = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": at,
+                "prompt": "open branch prompt\nmore details",
+                "title": "initial open",
+                "creationKey": open_key
+            }),
+        )
+        .await;
+    assert_ok(&retry);
+    assert_eq!(retry["result"]["branch"]["branchId"], open_branch);
+    assert_eq!(retry["result"]["branch"]["title"], "Renamed open line");
+
+    async fn wait_notices(
+        subscriber: &mut Client,
+        id: &str,
+        open_branch: &str,
+        ended_branch: &str,
+    ) {
+        let expected = [
+            json!({
+                "method": "session.notice",
+                "params": {
+                    "sessionId": id,
+                    "source": dim_agent_capabilities::timeline_tree::BRANCH_TITLE_NOTICE_SOURCE,
+                    "kind": dim_agent_capabilities::timeline_tree::BRANCH_TITLE_NOTICE_KIND,
+                    "data": {
+                        "branchId": open_branch,
+                        "title": "Renamed open line"
+                    }
+                }
+            }),
+            json!({
+                "method": "session.notice",
+                "params": {
+                    "sessionId": id,
+                    "source": dim_agent_capabilities::timeline_tree::BRANCH_TITLE_NOTICE_SOURCE,
+                    "kind": dim_agent_capabilities::timeline_tree::BRANCH_TITLE_NOTICE_KIND,
+                    "data": {
+                        "branchId": ended_branch,
+                        "title": "Renamed ended line"
+                    }
+                }
+            }),
+        ];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let matching: Vec<_> = subscriber
+                .notices
+                .iter()
+                .filter(|notice| {
+                    notice["method"] == "session.notice"
+                        && notice["params"]["source"]
+                            == dim_agent_capabilities::timeline_tree::BRANCH_TITLE_NOTICE_SOURCE
+                        && notice["params"]["kind"]
+                            == dim_agent_capabilities::timeline_tree::BRANCH_TITLE_NOTICE_KIND
+                })
+                .cloned()
+                .collect();
+            if matching.len() >= 2 {
+                assert_eq!(matching[0]["params"], expected[0]["params"]);
+                assert_eq!(matching[1]["params"], expected[1]["params"]);
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "missing branch title notices: {:?}",
+                subscriber.notices
+            );
+            let frame = subscriber
+                .read_with_timeout("branch title notice", remaining)
+                .await;
+            subscriber.notices.push(frame);
+        }
+    }
+    wait_notices(&mut client, &id, &open_branch, &ended_branch).await;
+    wait_notices(&mut ws, &id, &open_branch, &ended_branch).await;
+    let v2_ping = v2.rpc("daemon.ping", json!({})).await;
+    assert_ok(&v2_ping);
+    assert!(
+        !v2.notices
+            .iter()
+            .any(|notice| notice["method"] == "session.notice"),
+        "v2 client must not receive session.notice: {:?}",
+        v2.notices
+    );
+
+    drop(v2);
+    drop(ws);
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(row(&rows, &open_branch)["title"], "Renamed open line");
+    assert_eq!(row(&rows, &open_branch)["state"], "open");
+    assert_eq!(row(&rows, &ended_branch)["title"], "Renamed ended line");
+    assert_eq!(row(&rows, &ended_branch)["state"], "ended");
+
+    let open_detail = client
+        .rpc(
+            "session.branch.get",
+            json!({"sessionId": id, "branchId": open_branch}),
+        )
+        .await;
+    assert_ok(&open_detail);
+    assert_eq!(open_detail["result"]["title"], "Renamed open line");
+
+    let ended_detail = client
+        .rpc(
+            "session.branch.get",
+            json!({"sessionId": id, "branchId": ended_branch}),
+        )
+        .await;
+    assert_ok(&ended_detail);
+    assert_eq!(ended_detail["result"]["title"], "Renamed ended line");
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_rename_validates_protocol_target_and_title_boundaries() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut v2 = Client::new_version(&server, false, 2).await;
+
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let child = open_line_with_title(&mut client, &id, "main", "work", "start").await;
+    session.idle(&child).await.unwrap();
+
+    let v2_refused = v2
+        .rpc(
+            "session.branch.rename",
+            json!({"sessionId": id, "branchId": child, "title": "v2 attempt"}),
+        )
+        .await;
+    assert_eq!(v2_refused["error"]["code"], -32601, "{v2_refused}");
+    assert_eq!(
+        v2_refused["error"]["data"]["appError"], "unknown_method",
+        "{v2_refused}"
+    );
+    drop(v2);
+
+    let root_refused = client
+        .rpc(
+            "session.branch.rename",
+            json!({"sessionId": id, "branchId": "main", "title": "root rename"}),
+        )
+        .await;
+    assert_eq!(
+        root_refused["error"]["data"]["appError"], "session_invalid_input",
+        "{root_refused}"
+    );
+
+    let missing_refused = client
+        .rpc(
+            "session.branch.rename",
+            json!({"sessionId": id, "branchId": "nonexistent", "title": "valid"}),
+        )
+        .await;
+    assert_eq!(
+        missing_refused["error"]["data"]["appError"], "session_invalid_input",
+        "{missing_refused}"
+    );
+
+    let empty_branch = client
+        .rpc(
+            "session.branch.rename",
+            json!({"sessionId": id, "branchId": "", "title": "valid"}),
+        )
+        .await;
+    assert_eq!(empty_branch["error"]["code"], -32602, "{empty_branch}");
+
+    for bad_title in [
+        "".to_owned(),
+        "   \t ".to_owned(),
+        "line1\nline2".to_owned(),
+        "line1\rline2".to_owned(),
+        "line1\u{0085}line2".to_owned(),
+        "line1\u{2028}line2".to_owned(),
+        "line1\u{2029}line2".to_owned(),
+        bounded_title(121),
+    ] {
+        let refused = client
+            .rpc(
+                "session.branch.rename",
+                json!({"sessionId": id, "branchId": child, "title": bad_title}),
+            )
+            .await;
+        assert_eq!(refused["error"]["code"], -32602, "{refused}");
+        assert_eq!(
+            refused["error"]["message"],
+            "Branch title must be a single non-empty line of at most 120 characters"
+        );
+    }
+
+    let exact_limit = bounded_title(120);
+    let accepted = client
+        .rpc(
+            "session.branch.rename",
+            json!({"sessionId": id, "branchId": child, "title": exact_limit.clone()}),
+        )
+        .await;
+    assert_ok(&accepted);
+    assert_eq!(accepted["result"]["title"], exact_limit.as_str());
+
+    assert_ok(&client.rpc("session.close", json!({"sessionId": id})).await);
+    let closed = client
+        .rpc(
+            "session.branch.rename",
+            json!({"sessionId": id, "branchId": child, "title": "after close"}),
+        )
+        .await;
+    assert_eq!(
+        closed["error"]["data"]["appError"], "session_closed",
+        "{closed}"
+    );
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_rename_reloads_an_unloaded_session_and_persists() {
+    let store = Store::new();
+    let mut config = store.config();
+    config.idle_unload_after = std::time::Duration::from_millis(100);
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let child = open_line_with_title(&mut client, &id, "main", "work", "before unload").await;
+    session.idle(&child).await.unwrap();
+    drop(session);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while agent.get_session(&id).is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "session did not unload while idle"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let renamed = client
+        .rpc(
+            "session.branch.rename",
+            json!({"sessionId": id, "branchId": child, "title": "after unload"}),
+        )
+        .await;
+    assert_ok(&renamed);
+    assert_eq!(renamed["result"]["title"], "after unload");
+
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(row(&rows, &child)["title"], "after unload");
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(row(&rows, &child)["title"], "after unload");
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_instruction_checks_only_read_enabled_sources() {
+    use dim_agent_capabilities::{
+        prompt::testing::instruction_reads, prompt_state::PromptSnapshot,
+    };
+    use dim_agent_runtime::{InstructionMode, InstructionSources, SessionConfig};
+    let store = Store::new();
+    let today = Arc::new(std::sync::Mutex::new("2026-12-19".to_owned()));
+    let (server, agent, home) = launch_prompt_sources(&store, today).await;
+    let project = store.0.join("AGENTS.md");
+    let user = home.join("AGENTS.md");
+    std::fs::write(&project, "DISABLED_PROJECT").unwrap();
+    std::fs::write(&user, "INITIAL_USER").unwrap();
+    let session = agent
+        .create_session(
+            SessionConfig {
+                cwd: store.0.to_string_lossy().into_owned(),
+                instructions: InstructionSources {
+                    project_instructions: InstructionMode::Off,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let line = session.line("main").unwrap();
+    let mut watch = session.dispatch_watch("main").unwrap();
+    std::fs::write(&user, "UPDATED_USER").unwrap();
+    settled("the periodic check adopted the new user rule", async {
+        loop {
+            let prompts = line.get::<PromptSnapshot>().unwrap();
+            assert!(
+                !prompts
+                    .entries
+                    .values()
+                    .any(|entry| entry.body.contains("DISABLED_PROJECT"))
+            );
+            if prompts
+                .entries
+                .values()
+                .any(|entry| entry.body.contains("UPDATED_USER"))
+            {
+                break;
+            }
+            watch.changed().await.unwrap();
+        }
+    })
+    .await;
+    assert_eq!(instruction_reads(&project), 0);
+    assert!(instruction_reads(&user) >= 2);
+    server.shutdown();
+    server.join().await.unwrap();
+}

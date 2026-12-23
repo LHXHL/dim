@@ -384,6 +384,7 @@ impl ShellInput {
             cwd: self.cwd.to_string_lossy().into_owned(),
             workspace: self.cwd.to_string_lossy().into_owned(),
             roots: Vec::new(),
+            grants: Vec::new(),
             output_dir: self.output_dir.to_string_lossy().into_owned(),
             timeout_ms: None,
             confine: SpawnConfine::None,

@@ -94,6 +94,7 @@ impl Drop for SessionCleanup {
 pub(crate) struct StartedSession {
     session: Session,
     cleanup: SessionCleanup,
+    held: SessionUse,
 }
 
 impl StartedSession {
@@ -101,9 +102,9 @@ impl StartedSession {
         &self.session
     }
 
-    fn into_session(mut self) -> Session {
+    fn into_session(mut self) -> (Session, SessionUse) {
         self.cleanup.disarm();
-        self.session
+        (self.session, self.held)
     }
 
     async fn discard(self) {
@@ -124,12 +125,16 @@ impl PendingSession {
         }
     }
 
-    pub(crate) fn adopt(self) -> (Session, Option<CreatedWorktreeReply>) {
+    pub(crate) fn adopt(self) -> (Session, SessionUse, Option<CreatedWorktreeReply>) {
         match self {
-            Self::Session(started) => (started.into_session(), None),
+            Self::Session(started) => {
+                let (session, held) = started.into_session();
+                (session, held, None)
+            }
             Self::Worktree(creation) => {
                 let (created, started) = (*creation).adopt();
-                (started.into_session(), Some(created.reply()))
+                let (session, held) = started.into_session();
+                (session, held, Some(created.reply()))
             }
         }
     }
@@ -2138,7 +2143,7 @@ impl AgentIndex {
         request: Option<CreateWorktree>,
         launch: Option<LaunchKeyInput>,
         finish: F,
-    ) -> Result<(Session, Option<CreatedWorktreeReply>), CreateSessionError>
+    ) -> Result<(Session, SessionUse, Option<CreatedWorktreeReply>), CreateSessionError>
     where
         F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
     {
@@ -2234,7 +2239,7 @@ impl AgentIndex {
     where
         F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
     {
-        let session = self
+        let (session, held) = self
             .create_session_with_launch(host, config, version, None, origin, worktree, launch)
             .await
             .map_err(CreateSessionError::Agent)?;
@@ -2247,7 +2252,11 @@ impl AgentIndex {
             cleanup.disarm();
             return Err(error);
         }
-        Ok(StartedSession { session, cleanup })
+        Ok(StartedSession {
+            session,
+            cleanup,
+            held,
+        })
     }
 
     pub(crate) async fn reclaim_launch_key(
@@ -2346,15 +2355,17 @@ impl AgentIndex {
 
     pub(crate) async fn create_session(
         &self,
-        host: &AgentHost,
+        host: &Arc<AgentHost>,
         config: SessionConfig,
         version: u32,
         leader: Option<&str>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
     ) -> dim_agent_runtime::Result<Session> {
-        self.create_session_with_launch(host, config, version, leader, origin, worktree, None)
-            .await
+        let (session, _held) = self
+            .create_session_with_launch(host, config, version, leader, origin, worktree, None)
+            .await?;
+        Ok(session)
     }
 
     #[expect(
@@ -2363,14 +2374,14 @@ impl AgentIndex {
     )]
     pub(crate) async fn create_session_with_launch(
         &self,
-        host: &AgentHost,
+        host: &Arc<AgentHost>,
         config: SessionConfig,
         version: u32,
         leader: Option<&str>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
-    ) -> dim_agent_runtime::Result<Session> {
+    ) -> dim_agent_runtime::Result<(Session, SessionUse)> {
         if self.is_draining() {
             return Err(AgentError::Reloading("daemon draining".into()));
         }
@@ -2383,13 +2394,14 @@ impl AgentIndex {
             {
                 Some((id, options, ownership)) => {
                     let creation = host.agent.create_session(config, options);
-                    self.admit(&id, &host.agent_id, version, creation, ownership)
+                    self.admit(host, &id, &host.agent_id, version, creation, ownership)
                         .await
                 }
                 None => match host.agent.create_session(config, Default::default()).await {
                     Ok(session) => {
                         self.insert_version(session.id(), &host.agent_id, version);
-                        Ok(session)
+                        let held = self.acquire(session.id()).await?;
+                        Ok((session, held))
                     }
                     Err(error) => Err(error),
                 },
@@ -2400,31 +2412,42 @@ impl AgentIndex {
     }
     pub(crate) async fn admit(
         &self,
+        host: &Arc<AgentHost>,
         id: &str,
         agent_id: &str,
         version: u32,
         creation: impl Future<Output = dim_agent_runtime::Result<Session>>,
         ownership: Option<ProjectOwnership>,
-    ) -> dim_agent_runtime::Result<Session> {
+    ) -> dim_agent_runtime::Result<(Session, SessionUse)> {
         ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            let activity = Arc::new(self.hold_session_use().await?);
             let slot = self.slot(id);
             let gate = slot.gate.lock().await;
-            let created = creation.await;
-            match &created {
-                Ok(session) => {
-                    self.insert_version(id, agent_id, version);
-                    if let Some(ownership) = ownership {
-                        tokio::spawn(ownership.when_closed(session.closed()));
-                    }
-                }
-                Err(_) => {
+            let session = match creation.await {
+                Ok(session) => session,
+                Err(error) => {
                     drop(gate);
                     drop(slot);
                     drop(ownership);
                     self.directory.inner.lock().expect("agent index").sweep();
+                    return Err(error);
                 }
+            };
+            self.insert_version(id, agent_id, version);
+            if let Some(ownership) = ownership {
+                tokio::spawn(ownership.when_closed(session.closed()));
             }
-            created
+            slot.uses.fetch_add(1, Ordering::AcqRel);
+            slot.acquired.fetch_add(1, Ordering::AcqRel);
+            let held = SessionUse {
+                host: host.clone(),
+                session: session.clone(),
+                slot: slot.clone(),
+                _activity: activity,
+            };
+            drop(gate);
+            drop(slot);
+            Ok((session, held))
         })
         .await
         .map_err(|_| AgentError::Reloading("process admission".into()))?
@@ -2892,8 +2915,15 @@ impl AgentIndex {
             }
             Ok(fork)
         };
-        let fork = self
-            .admit(&id, &usage.host.agent_id, version, creation, ownership)
+        let (fork, _held) = self
+            .admit(
+                &usage.host,
+                &id,
+                &usage.host.agent_id,
+                version,
+                creation,
+                ownership,
+            )
             .await?;
         self.ctx
             .get()

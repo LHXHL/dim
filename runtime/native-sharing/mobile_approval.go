@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,28 +23,11 @@ type v4MobileApprovalNotice struct {
 	v4MobileApprovalRef
 	method   string
 	Decision string `json:"decision"`
-	Reason   string `json:"reason"`
-	Call     struct {
+
+	Call struct {
 		Name  string          `json:"name"`
 		Input json.RawMessage `json:"input"`
 	} `json:"call"`
-}
-
-func (b *mobileBusiness) waitForApprovalReplay(ctx context.Context) error {
-	for !b.approvalsReady {
-		select {
-		case <-ctx.Done():
-			return errMobileHistoryIncomplete
-		case message, open := <-b.reader:
-			if !open || message.ID != nil || message.Method == "" {
-				return errMobileHistoryIncomplete
-			}
-			if err := b.bufferNotice(message); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 func (b *mobileBusiness) reconcileApprovalReplay(sessionID string) bool {
@@ -92,9 +74,7 @@ func (active *mobileSubscription) projectApproval(notice v4MobileApprovalNotice,
 		if pending {
 			return nil
 		}
-		var input bytes.Buffer
-		if notice.Call.Name == "" || len(notice.Call.Input) == 0 || notice.Call.Input[0] != '{' ||
-			json.Compact(&input, notice.Call.Input) != nil || len(active.approvals) >= mobileNoticeLimit {
+		if len(active.approvals) >= mobileNoticeLimit {
 			return errMobileHistoryIncomplete
 		}
 		if active.approvals == nil {
@@ -107,7 +87,7 @@ func (active *mobileSubscription) projectApproval(notice v4MobileApprovalNotice,
 			ToolInput string                 `json:"toolInput"`
 			Reason    string                 `json:"reason"`
 			Options   []mobileApprovalOption `json:"options"`
-		}{ref, notice.Call.Name, input.String(), notice.Reason, []mobileApprovalOption{{"allow", "allow_once"}, {"deny", "reject_once"}}}})
+		}{ref, notice.Call.Name, string(notice.Call.Input), "", []mobileApprovalOption{{"allow", "allow_once"}, {"deny", "reject_once"}}}})
 	case "approval.cancelled", "approval.resolved":
 		if !pending {
 			return nil

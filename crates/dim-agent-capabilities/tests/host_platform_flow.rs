@@ -574,6 +574,7 @@ fn switch_off() -> Switches {
     Switches {
         sandbox: false,
         network: false,
+        strict: false,
         env: Vec::new(),
     }
 }
@@ -1010,6 +1011,7 @@ async fn the_isolation_switch_does_not_change_a_confined_helper() {
     let platform = confined_platform(Switches {
         sandbox: true,
         network: true,
+        strict: false,
         env: Vec::new(),
     });
     #[cfg(not(target_os = "macos"))]
@@ -1507,7 +1509,7 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
                     "command": "printf hi",
                     "cwd": path,
                     "workspace": path,
-                    "roots": [],
+                    "roots": [path],
                     "outputDir": path,
                     "timeoutMs": 10000
                 })
@@ -1569,7 +1571,8 @@ async fn the_host_platform_service_starts_and_waits_for_a_command() {
                 command: "seq 1 2500".into(),
                 cwd: path.clone(),
                 workspace: path.clone(),
-                roots: Vec::new(),
+                roots: vec![path.clone()],
+                grants: Vec::new(),
                 output_dir: path.clone(),
                 timeout_ms: Some(10_000),
                 confine: SpawnConfine::Settings,
@@ -1675,7 +1678,7 @@ async fn the_host_platform_service_serves_a_shell() {
             "taskId": "service-shell",
             "cwd": path,
             "workspace": path,
-            "roots": [],
+            "roots": [path],
             "outputDir": path,
             "cols": 80,
             "rows": 24
@@ -1968,7 +1971,8 @@ async fn a_wait_timeout_leaves_the_command_running() {
                     command: "sleep 0.3".into(),
                     cwd: path_string(&dir),
                     workspace: path_string(&dir),
-                    roots: Vec::new(),
+                    roots: vec![path_string(&dir)],
+                    grants: Vec::new(),
                     output_dir: path_string(&dir),
                     timeout_ms: None,
                     confine: SpawnConfine::Settings,
@@ -2173,10 +2177,12 @@ async fn a_shell_burst_completes_without_a_private_subscriber() {
             task_id: "burst-shell".into(),
             cwd: path_string(&dir),
             workspace: path_string(&dir),
-            roots: Vec::new(),
+            roots: vec![path_string(&dir)],
+            grants: Vec::new(),
             output_dir: path_string(&dir),
             cols: 80,
             rows: 24,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -2284,10 +2290,12 @@ async fn a_shell_command_capture_is_owned_by_the_host() {
             task_id: "capture-shell".into(),
             cwd: path_string(&dir),
             workspace: path_string(&dir),
-            roots: Vec::new(),
+            roots: vec![path_string(&dir)],
+            grants: Vec::new(),
             output_dir: path_string(&dir),
             cols: 80,
             rows: 24,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -2513,10 +2521,12 @@ async fn a_job_write_terminalizes_and_reads_its_output() {
             task_id: "job-shell".into(),
             cwd: path_string(&dir),
             workspace: path_string(&dir),
-            roots: Vec::new(),
+            roots: vec![path_string(&dir)],
+            grants: Vec::new(),
             output_dir: path_string(&dir),
             cols: 80,
             rows: 24,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -2638,10 +2648,12 @@ async fn a_job_without_a_pid_stays_running_until_the_shell_sweep() {
             task_id: "pid-shell".into(),
             cwd: path_string(&dir),
             workspace: path_string(&dir),
-            roots: Vec::new(),
+            roots: vec![path_string(&dir)],
+            grants: Vec::new(),
             output_dir: path_string(&dir),
             cols: 80,
             rows: 24,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -2739,6 +2751,7 @@ async fn a_program_with_piped_stdin_answers_read() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -2761,15 +2774,24 @@ async fn a_program_with_piped_stdin_answers_read() {
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let page = platform
-        .output(OutputRequest {
-            task_id,
-            cursor: Some(0),
-            limit: Some(1_024),
-        })
-        .await
-        .unwrap();
+    let page = tokio::time::timeout(FIXTURE_BOUND, async {
+        loop {
+            let page = platform
+                .output(OutputRequest {
+                    task_id: task_id.clone(),
+                    cursor: Some(0),
+                    limit: Some(1_024),
+                })
+                .await
+                .unwrap();
+            if page.text.contains('\n') {
+                break page;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cat echoes a line while stdin is open");
     assert_eq!(page.text, "hi\n");
     std::fs::remove_dir_all(base).unwrap();
 }
@@ -2793,6 +2815,7 @@ async fn stderr_tail_keeps_the_task_output_to_stdout() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -2856,6 +2879,7 @@ async fn closing_a_piped_stdin_ends_the_command() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -2933,6 +2957,7 @@ async fn env_prefix_removal_drops_every_matching_name() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -2976,6 +3001,7 @@ async fn confine_none_starts_without_the_sandbox() {
     facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
         sandbox: true,
         network: false,
+        strict: false,
         env: Vec::new(),
     })));
     let platform = testing::platform_with(facts);
@@ -2990,6 +3016,7 @@ async fn confine_none_starts_without_the_sandbox() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3037,6 +3064,7 @@ async fn an_escaped_descendant_holding_stderr_does_not_block_the_terminal() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3108,6 +3136,7 @@ async fn an_explicit_path_keeps_the_managed_runtime_fallback() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3195,6 +3224,7 @@ async fn a_piped_stdout_keeps_reading_past_the_capture_budget() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3246,6 +3276,7 @@ async fn a_piped_stdout_preserves_unicode_and_reports_eof() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3311,6 +3342,7 @@ async fn a_capture_and_a_pipe_reject_each_others_reads() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3372,6 +3404,7 @@ async fn a_capture_and_a_pipe_reject_each_others_reads() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3470,6 +3503,7 @@ async fn a_stderr_tail_is_bounded_and_reports_truncation() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3549,6 +3583,7 @@ async fn a_bad_pipe_or_tail_shape_is_invalid() {
                     cwd: path_string(&base),
                     workspace: path_string(&base),
                     roots: Vec::new(),
+                    grants: Vec::new(),
                     output_dir: path_string(&base),
                     timeout_ms: None,
                     confine: SpawnConfine::None,
@@ -3573,6 +3608,7 @@ async fn a_bad_pipe_or_tail_shape_is_invalid() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3610,6 +3646,7 @@ async fn a_ready_cancellation_starts_no_process() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3661,6 +3698,7 @@ async fn a_slow_reader_frees_space_and_the_pipe_resumes() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3714,6 +3752,7 @@ async fn a_slow_reader_after_exit_receives_every_byte() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3768,6 +3807,7 @@ async fn an_explicit_cancel_ends_a_pipe_promptly() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3833,6 +3873,7 @@ async fn a_removed_path_stays_absent() {
                     cwd: path_string(&base),
                     workspace: path_string(&base),
                     roots: Vec::new(),
+                    grants: Vec::new(),
                     output_dir: path_string(&base),
                     timeout_ms: None,
                     confine: SpawnConfine::None,
@@ -3885,6 +3926,7 @@ async fn a_capture_reads_a_large_burst() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -3950,6 +3992,7 @@ async fn a_tail_with_a_piped_stdout_does_not_wait_for_a_descendant() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -4006,6 +4049,7 @@ async fn an_exactly_full_first_tail_is_not_truncated() {
                 cwd: path_string(&base),
                 workspace: path_string(&base),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&base),
                 timeout_ms: None,
                 confine: SpawnConfine::None,
@@ -4080,6 +4124,7 @@ async fn a_removed_path_skips_the_shell_prelude() {
                     cwd: path_string(&base),
                     workspace: path_string(&base),
                     roots: Vec::new(),
+                    grants: Vec::new(),
                     output_dir: path_string(&base),
                     timeout_ms: None,
                     confine: SpawnConfine::None,
@@ -4119,9 +4164,13 @@ async fn a_removed_path_skips_the_shell_prelude() {
 
 #[tokio::test]
 async fn a_started_process_reads_the_product_home_as_dimcode_home() {
-    let home = std::env::temp_dir().join(unique("dim-product-home"));
+    let base = std::env::temp_dir().join(unique("dim-product-home"));
+    let home = base.join("home");
+    let work = base.join("work");
     std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&work).unwrap();
     let home = home.canonicalize().unwrap();
+    let work = work.canonicalize().unwrap();
     let root = rutis::Ctx::root_with(tokio::runtime::Handle::current());
     let storage = root
         .plugin(dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![home.clone()]));
@@ -4153,10 +4202,11 @@ async fn a_started_process_reads_the_product_home_as_dimcode_home() {
             SpawnRequest {
                 task_id: "product-home".into(),
                 command: "printf '%s' \"$DIMCODE_HOME\"".into(),
-                cwd: path_string(&home),
-                workspace: path_string(&home),
-                roots: Vec::new(),
-                output_dir: path_string(&home),
+                cwd: path_string(&work),
+                workspace: path_string(&work),
+                roots: vec![path_string(&work)],
+                grants: Vec::new(),
+                output_dir: path_string(&work),
                 timeout_ms: Some(10_000),
                 confine: SpawnConfine::Settings,
                 program: None,
@@ -4193,7 +4243,7 @@ async fn a_started_process_reads_the_product_home_as_dimcode_home() {
         .await
         .unwrap();
     root.shutdown().await.unwrap();
-    std::fs::remove_dir_all(&home).unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
 }
 
 #[cfg(target_os = "macos")]
@@ -4314,6 +4364,7 @@ async fn agent_exec_filters_host_environment_unless_opted_in_with_sandbox_off() 
     facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
         sandbox: false,
         network: false,
+        strict: false,
         env: vec!["DIM_OPTIN_VAR".into()],
     })));
     facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
@@ -4330,6 +4381,7 @@ async fn agent_exec_filters_host_environment_unless_opted_in_with_sandbox_off() 
                 cwd: path_string(&dir),
                 workspace: path_string(&dir),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&dir),
                 timeout_ms: Some(10_000),
                 confine: SpawnConfine::Settings,
@@ -4436,6 +4488,7 @@ async fn agent_persistent_shell_filters_host_environment_with_sandbox_off() {
     facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
         sandbox: false,
         network: false,
+        strict: false,
         env: vec!["DIM_OPTIN_VAR".into()],
     })));
     let platform = testing::platform_with(facts);
@@ -4446,9 +4499,11 @@ async fn agent_persistent_shell_filters_host_environment_with_sandbox_off() {
             cwd: path_string(&dir),
             workspace: path_string(&dir),
             roots: Vec::new(),
+            grants: Vec::new(),
             output_dir: path_string(&dir),
             cols: 80,
             rows: 24,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -4479,7 +4534,7 @@ async fn agent_persistent_shell_filters_host_environment_with_sandbox_off() {
     assert_eq!(terminal.status, WaitStatus::Exited);
     let page = platform
         .output(OutputRequest {
-            task_id: "agent-env-shell".into(),
+            task_id: "agent-env-shell-cmd".into(),
             cursor: None,
             limit: Some(64 * 1024),
         })
@@ -4545,6 +4600,7 @@ async fn non_agent_spawn_confine_none_and_spawn_with_stdin_preserve_host_environ
                 cwd: path_string(&dir),
                 workspace: path_string(&dir),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&dir),
                 timeout_ms: Some(10_000),
                 confine: SpawnConfine::None,
@@ -4640,6 +4696,7 @@ fn agent_command(dir: &std::path::Path, task_id: &str, command: &str) -> SpawnRe
         cwd: path_string(dir),
         workspace: path_string(dir),
         roots: vec![path_string(dir)],
+        grants: Vec::new(),
         output_dir: path_string(dir),
         timeout_ms: Some(10_000),
         confine: SpawnConfine::Settings,
@@ -4738,9 +4795,11 @@ async fn sandbox_temporary_storage_follows_the_tree_and_fails_closed() {
                 cwd: path_string(&dir),
                 workspace: path_string(&dir),
                 roots: Vec::new(),
+                grants: Vec::new(),
                 output_dir: path_string(&dir),
                 cols: 120,
                 rows: 40,
+                confine: SpawnConfine::Settings,
             })
             .await
             .unwrap();
@@ -4754,13 +4813,7 @@ async fn sandbox_temporary_storage_follows_the_tree_and_fails_closed() {
                 .await
                 .unwrap();
             };
-            #[cfg(target_os = "linux")]
-            write("test ! -e /tmp || exit 1\n").await;
-            write(&format!(
-                "test ! -r {0} && test ! -w {0} || exit 1\n",
-                quote(&parent)
-            ))
-            .await;
+            write(&format!("test ! -w {0} || exit 1\n", quote(&parent))).await;
             write("echo retained > \"$TMPDIR/marker\"\n").await;
             write("test \"$(cat \"$TMPDIR/marker\")\" = retained && touch ready\n").await;
             tokio::time::timeout(FIXTURE_BOUND, async {
@@ -4771,7 +4824,16 @@ async fn sandbox_temporary_storage_follows_the_tree_and_fails_closed() {
             .await
             .unwrap();
             std::fs::remove_file(dir.join("ready")).unwrap();
-            let temporary = parent.read_dir().unwrap().next().unwrap().unwrap().path();
+            let temporary = parent
+                .read_dir()
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("dim-isolated-"))
+                })
+                .expect("private temporary directory exists");
             assert!(temporary.join("marker").is_file());
             assert_ne!(previous.as_ref(), Some(&temporary));
             previous = Some(temporary);
@@ -4832,9 +4894,11 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
             cwd: path_string(dir),
             workspace: path_string(dir),
             roots: Vec::new(),
+            grants: Vec::new(),
             output_dir: path_string(dir),
             cols: 500,
             rows: 50,
+            confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
@@ -4855,7 +4919,7 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
     let terminal = platform
         .wait(
             WaitRequest {
-                task_id: cmd_id,
+                task_id: cmd_id.clone(),
                 timeout_ms: Some(15_000),
             },
             never_cancelled(),
@@ -4865,7 +4929,7 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
     assert_eq!(terminal.status, WaitStatus::Exited, "{terminal:?}");
     let page = platform
         .output(OutputRequest {
-            task_id: task_id.clone(),
+            task_id: cmd_id.clone(),
             cursor: None,
             limit: Some(64 * 1024),
         })
@@ -4878,14 +4942,11 @@ async fn collect_agent_shell_env(platform: &HostPlatform, dir: &std::path::Path)
         .await
         .unwrap();
     platform.settle(TaskRequest { task_id }).await.unwrap();
-    let normalized = page.text.replace('\r', "");
-    let after_start = normalized
-        .split_once("__DIM_START_11112222_33334444__\n")
-        .map_or(normalized.as_str(), |(_, rest)| rest);
-    after_start
-        .split_once("__DIM_END_55556666_77778888__")
-        .map_or(after_start, |(body, _)| body)
-        .to_owned()
+    platform
+        .settle(TaskRequest { task_id: cmd_id })
+        .await
+        .unwrap();
+    page.text
 }
 
 #[cfg(unix)]
@@ -5045,6 +5106,7 @@ async fn agent_exec_filters_proxy_userinfo_variants_and_honors_explicit_optin() 
         Switches {
             sandbox: false,
             network: false,
+            strict: false,
             env: vec!["HTTPS_PROXY".into()],
         },
     );
@@ -5059,6 +5121,7 @@ async fn agent_exec_filters_proxy_userinfo_variants_and_honors_explicit_optin() 
         Switches {
             sandbox: true,
             network: false,
+            strict: false,
             env: Vec::new(),
         },
     );
@@ -5070,6 +5133,7 @@ async fn agent_exec_filters_proxy_userinfo_variants_and_honors_explicit_optin() 
             Switches {
                 sandbox: true,
                 network: false,
+                strict: false,
                 env: vec!["HTTPS_PROXY".into()],
             },
         );
@@ -5101,6 +5165,7 @@ async fn agent_persistent_shell_filters_proxy_userinfo_variants_and_honors_expli
         Switches {
             sandbox: false,
             network: false,
+            strict: false,
             env: vec!["HTTPS_PROXY".into()],
         },
     );
@@ -5115,6 +5180,7 @@ async fn agent_persistent_shell_filters_proxy_userinfo_variants_and_honors_expli
         Switches {
             sandbox: true,
             network: false,
+            strict: false,
             env: Vec::new(),
         },
     );
@@ -5126,6 +5192,7 @@ async fn agent_persistent_shell_filters_proxy_userinfo_variants_and_honors_expli
             Switches {
                 sandbox: true,
                 network: false,
+                strict: false,
                 env: vec!["HTTPS_PROXY".into()],
             },
         );
@@ -5136,4 +5203,491 @@ async fn agent_persistent_shell_filters_proxy_userinfo_variants_and_honors_expli
     }
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_a_sandbox_blocks_sensitive_reads_allows_grants_and_worktrees_inside_product_home() {
+    use dim_agent_capabilities::host_platform::{
+        ExecShellRuntime, HostFacts, OutputEncoding, SandboxBackend, ShellEdition, ShellSource,
+        ShellStatus, SpawnConfine, SpawnRequest, SpawnStdin, StderrSink, StdoutSink, WaitRequest,
+    };
+
+    assert_eq!(
+        Switches::default(),
+        Switches {
+            sandbox: true,
+            network: true,
+            strict: false,
+            env: Vec::new(),
+        }
+    );
+
+    let visible_temp = {
+        #[cfg(target_os = "linux")]
+        {
+            let var_tmp = std::path::Path::new("/var/tmp");
+            let sys_tmp = std::env::temp_dir();
+            if var_tmp.is_dir()
+                && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize(&sys_tmp).ok()
+            {
+                var_tmp.to_path_buf()
+            } else {
+                sys_tmp
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::env::temp_dir()
+        }
+    };
+    let root = visible_temp.join(unique("dim-model-a"));
+    let fake_home = root.join("home");
+    let dimcode_home = fake_home.join(".dimcode");
+    let work = root.join("work");
+    let worktree = dimcode_home.join("worktrees/t1/repo");
+    let outside = root.join("outside");
+    let ssh_dir = fake_home.join(".ssh");
+    let aws_dir = fake_home.join(".aws");
+    let docker_dir = fake_home.join(".docker");
+    let gcloud_dir = fake_home.join(".config/gcloud");
+    let azure_dir = fake_home.join(".azure");
+    let terraform_dir = fake_home.join(".terraform.d");
+    for dir in [
+        &dimcode_home,
+        &work,
+        &worktree,
+        &outside,
+        &ssh_dir,
+        &aws_dir,
+        &docker_dir,
+        &gcloud_dir,
+        &azure_dir,
+        &terraform_dir,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let fake_home = fake_home.canonicalize().unwrap();
+    let dimcode_home = dimcode_home.canonicalize().unwrap();
+    let work = work.canonicalize().unwrap();
+    let worktree = worktree.canonicalize().unwrap();
+    let outside = outside.canonicalize().unwrap();
+    let ssh_key = fake_home.join(".ssh/id_rsa");
+    let ssh_config = fake_home.join(".ssh/config");
+    let aws_creds = fake_home.join(".aws/credentials");
+    let docker_config = fake_home.join(".docker/config.json");
+    let gcloud_creds = fake_home.join(".config/gcloud/application_default_credentials.json");
+    let azure_tokens = fake_home.join(".azure/msal_token_cache.json");
+    let terraform_creds = fake_home.join(".terraform.d/credentials.tfrc.json");
+    let dim_db = dimcode_home.join("session.db");
+    let outside_read = outside.join("readable.txt");
+    std::fs::write(&ssh_key, "ssh-secret-sentinel").unwrap();
+    std::fs::write(&ssh_config, "Host example-fixture\n").unwrap();
+    std::fs::write(&aws_creds, "aws-secret-sentinel").unwrap();
+    std::fs::write(&docker_config, "docker-secret-sentinel").unwrap();
+    std::fs::write(&gcloud_creds, "gcloud-secret-sentinel").unwrap();
+    std::fs::write(&azure_tokens, "azure-secret-sentinel").unwrap();
+    std::fs::write(&terraform_creds, "terraform-secret-sentinel").unwrap();
+    std::fs::write(&dim_db, "dim-db-secret-sentinel").unwrap();
+    std::fs::write(&outside_read, "outside-open-read").unwrap();
+
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+        executable_path: "/bin/sh".into(),
+        edition: ShellEdition::Sh,
+        source: ShellSource::Login,
+        output_encoding: OutputEncoding::Utf8,
+    }))
+    .unwrap();
+    facts.home = fake_home.clone();
+    facts
+        .env
+        .retain(|(name, _)| name != "HOME" && name != "DIMCODE_HOME");
+    facts
+        .env
+        .push(("HOME".into(), fake_home.as_os_str().to_os_string()));
+    facts.env.push((
+        "DIMCODE_HOME".into(),
+        dimcode_home.as_os_str().to_os_string(),
+    ));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
+    let platform = testing::platform_with(facts);
+    if !matches!(platform.sandbox_backend(), SandboxBackend::Available) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+
+    let run = |task_id: &str,
+               command: String,
+               roots: Vec<String>,
+               grants: Vec<dim_agent_capabilities::host_platform::SandboxGrant>| {
+        let task_id = task_id.to_owned();
+        let platform = &platform;
+        let work = &work;
+        async move {
+            platform
+                .spawn(
+                    SpawnRequest {
+                        task_id: task_id.clone(),
+                        command,
+                        cwd: work.to_string_lossy().into_owned(),
+                        workspace: work.to_string_lossy().into_owned(),
+                        roots,
+                        grants,
+                        output_dir: work.to_string_lossy().into_owned(),
+                        timeout_ms: Some(15_000),
+                        confine: SpawnConfine::Settings,
+                        program: None,
+                        args: Vec::new(),
+                        stdin: SpawnStdin::Null,
+                        stdout: StdoutSink::Capture,
+                        stderr: StderrSink::Merge,
+                        env: Default::default(),
+                        remove_env_prefixes: Vec::new(),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let reply = platform
+                .wait(
+                    WaitRequest {
+                        task_id: task_id.clone(),
+                        timeout_ms: Some(15_000),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let _ = platform.settle(TaskRequest { task_id }).await;
+            reply
+        }
+    };
+
+    let base_roots = vec![work.to_string_lossy().into_owned()];
+
+    let open_read = run(
+        "model-a-open-read",
+        format!(
+            "cat '{}' && printf ok > inside.txt && printf tmp > \"$TMPDIR/t.txt\"",
+            outside_read.display()
+        ),
+        base_roots.clone(),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(open_read.exit_code, Some(0), "{open_read:?}");
+    assert!(open_read.preview.contains("outside-open-read"));
+    assert_eq!(
+        std::fs::read_to_string(work.join("inside.txt")).unwrap(),
+        "ok"
+    );
+
+    let blocked_write = run(
+        "model-a-blocked-write",
+        format!("printf nope > '{}'", outside.join("blocked.txt").display()),
+        base_roots.clone(),
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(blocked_write.exit_code, Some(0), "{blocked_write:?}");
+    assert!(!outside.join("blocked.txt").exists());
+    assert!(
+        blocked_write
+            .failure_note
+            .as_deref()
+            .is_some_and(|note| note.contains("request_resource_access")),
+        "{:?}",
+        blocked_write.failure_note
+    );
+
+    for (label, secret_path) in [
+        ("ssh", &ssh_key),
+        ("aws", &aws_creds),
+        ("docker", &docker_config),
+        ("gcloud", &gcloud_creds),
+        ("azure", &azure_tokens),
+        ("terraform", &terraform_creds),
+        ("dim-db", &dim_db),
+    ] {
+        let reply = run(
+            &format!("model-a-deny-{label}"),
+            format!("cat '{}'", secret_path.display()),
+            base_roots.clone(),
+            Vec::new(),
+        )
+        .await;
+        assert_ne!(reply.exit_code, Some(0), "{label} was readable: {reply:?}");
+        assert!(
+            !reply.preview.contains("sentinel"),
+            "{label} leaked secret: {reply:?}"
+        );
+    }
+
+    let wt_roots = vec![
+        work.to_string_lossy().into_owned(),
+        worktree.to_string_lossy().into_owned(),
+    ];
+    let wt_write = run(
+        "model-a-worktree-write",
+        format!(
+            "printf wt > '{}' && cat '{}'",
+            worktree.join("wt.txt").display(),
+            worktree.join("wt.txt").display()
+        ),
+        wt_roots.clone(),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(wt_write.exit_code, Some(0), "{wt_write:?}");
+    assert!(wt_write.preview.contains("wt"));
+    let wt_db_blocked = run(
+        "model-a-worktree-db-blocked",
+        format!("cat '{}'", dim_db.display()),
+        wt_roots,
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(wt_db_blocked.exit_code, Some(0), "{wt_db_blocked:?}");
+
+    let home_overlap_roots = vec![
+        fake_home.to_string_lossy().into_owned(),
+        worktree.to_string_lossy().into_owned(),
+    ];
+    let home_regular_write = run(
+        "model-a-home-regular-write",
+        format!(
+            "printf home-ok > '{}'",
+            fake_home.join("home-ok.txt").display()
+        ),
+        home_overlap_roots.clone(),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        home_regular_write.exit_code,
+        Some(0),
+        "{home_regular_write:?}"
+    );
+    for (label, secret_path) in [
+        ("ssh-write", &ssh_key),
+        ("aws-write", &aws_creds),
+        ("docker-write", &docker_config),
+        ("gcloud-write", &gcloud_creds),
+        ("azure-write", &azure_tokens),
+        ("terraform-write", &terraform_creds),
+        ("dim-write", &dim_db),
+    ] {
+        let before = std::fs::read_to_string(secret_path).unwrap();
+        let read_reply = run(
+            &format!("model-a-overlap-read-{label}"),
+            format!("cat '{}'", secret_path.display()),
+            home_overlap_roots.clone(),
+            Vec::new(),
+        )
+        .await;
+        assert_ne!(
+            read_reply.exit_code,
+            Some(0),
+            "overlapping workspace allowed reading {label}: {read_reply:?}"
+        );
+        let write_reply = run(
+            &format!("model-a-overlap-{label}"),
+            format!("printf pwned > '{}'", secret_path.display()),
+            home_overlap_roots.clone(),
+            Vec::new(),
+        )
+        .await;
+        assert_ne!(
+            write_reply.exit_code,
+            Some(0),
+            "overlapping workspace allowed writing {label}: {write_reply:?}"
+        );
+        assert_eq!(std::fs::read_to_string(secret_path).unwrap(), before);
+    }
+    let home_overlap_wt = run(
+        "model-a-overlap-wt-write",
+        format!("printf wt2 > '{}'", worktree.join("wt2.txt").display()),
+        home_overlap_roots,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(home_overlap_wt.exit_code, Some(0), "{home_overlap_wt:?}");
+
+    let grant_read = run(
+        "model-a-grant-read",
+        format!("cat '{}'", ssh_config.display()),
+        base_roots.clone(),
+        vec![dim_agent_capabilities::host_platform::SandboxGrant {
+            path: ssh_config.to_string_lossy().into_owned(),
+            kind: dim_agent_types::grant::GrantKind::File,
+            mode: dim_agent_types::grant::GrantMode::Read,
+        }],
+    )
+    .await;
+    assert_eq!(grant_read.exit_code, Some(0), "{grant_read:?}");
+    assert!(grant_read.preview.contains("example-fixture"));
+    let sibling_still_blocked = run(
+        "model-a-sibling-blocked",
+        format!("cat '{}'", ssh_key.display()),
+        base_roots.clone(),
+        vec![dim_agent_capabilities::host_platform::SandboxGrant {
+            path: ssh_config.to_string_lossy().into_owned(),
+            kind: dim_agent_types::grant::GrantKind::File,
+            mode: dim_agent_types::grant::GrantMode::Read,
+        }],
+    )
+    .await;
+    assert_ne!(
+        sibling_still_blocked.exit_code,
+        Some(0),
+        "{sibling_still_blocked:?}"
+    );
+
+    let grant_write = run(
+        "model-a-grant-write",
+        format!(
+            "printf granted > '{}'",
+            outside.join("granted.txt").display()
+        ),
+        base_roots.clone(),
+        vec![dim_agent_capabilities::host_platform::SandboxGrant {
+            path: outside.to_string_lossy().into_owned(),
+            kind: dim_agent_types::grant::GrantKind::Dir,
+            mode: dim_agent_types::grant::GrantMode::Write,
+        }],
+    )
+    .await;
+    assert_eq!(grant_write.exit_code, Some(0), "{grant_write:?}");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("granted.txt")).unwrap(),
+        "granted"
+    );
+
+    let mixed_dir = root.join("mixed-kind-dir");
+    std::fs::create_dir_all(&mixed_dir).unwrap();
+    let mixed_child = mixed_dir.join("child.txt");
+    std::fs::write(&mixed_child, "mixed-read-ok").unwrap();
+    let mixed_grants = vec![
+        dim_agent_capabilities::host_platform::SandboxGrant {
+            path: mixed_dir.to_string_lossy().into_owned(),
+            kind: dim_agent_types::grant::GrantKind::File,
+            mode: dim_agent_types::grant::GrantMode::Write,
+        },
+        dim_agent_capabilities::host_platform::SandboxGrant {
+            path: mixed_dir.to_string_lossy().into_owned(),
+            kind: dim_agent_types::grant::GrantKind::Dir,
+            mode: dim_agent_types::grant::GrantMode::Read,
+        },
+    ];
+    let mixed_read = run(
+        "model-a-mixed-read",
+        format!("cat '{}'", mixed_child.display()),
+        base_roots.clone(),
+        mixed_grants.clone(),
+    )
+    .await;
+    assert_eq!(mixed_read.exit_code, Some(0), "{mixed_read:?}");
+    assert!(mixed_read.preview.contains("mixed-read-ok"));
+    let mixed_write = run(
+        "model-a-mixed-write",
+        format!(
+            "printf nope > '{}'",
+            mixed_dir.join("descendant.txt").display()
+        ),
+        base_roots.clone(),
+        mixed_grants,
+    )
+    .await;
+    assert_ne!(
+        mixed_write.exit_code,
+        Some(0),
+        "file-write grant must never allow writes into a directory: {mixed_write:?}"
+    );
+    assert!(!mixed_dir.join("descendant.txt").exists());
+
+    #[cfg(target_os = "macos")]
+    {
+        let missing_file = outside.join("created-later.txt");
+        let missing_sibling = outside.join("sibling-nope.txt");
+        let missing_dir = outside.join("created-dir");
+        let create_file = run(
+            "model-a-missing-file",
+            format!("printf created > '{}'", missing_file.display()),
+            base_roots.clone(),
+            vec![dim_agent_capabilities::host_platform::SandboxGrant {
+                path: missing_file.to_string_lossy().into_owned(),
+                kind: dim_agent_types::grant::GrantKind::File,
+                mode: dim_agent_types::grant::GrantMode::Write,
+            }],
+        )
+        .await;
+        assert_eq!(create_file.exit_code, Some(0), "{create_file:?}");
+        assert_eq!(std::fs::read_to_string(&missing_file).unwrap(), "created");
+
+        let sibling_blocked = run(
+            "model-a-missing-file-sibling",
+            format!("printf bad > '{}'", missing_sibling.display()),
+            base_roots.clone(),
+            vec![dim_agent_capabilities::host_platform::SandboxGrant {
+                path: missing_file.to_string_lossy().into_owned(),
+                kind: dim_agent_types::grant::GrantKind::File,
+                mode: dim_agent_types::grant::GrantMode::Write,
+            }],
+        )
+        .await;
+        assert_ne!(sibling_blocked.exit_code, Some(0), "{sibling_blocked:?}");
+        assert!(!missing_sibling.exists());
+
+        let create_dir = run(
+            "model-a-missing-dir",
+            format!(
+                "mkdir -p '{}' && printf nested > '{}'",
+                missing_dir.join("sub").display(),
+                missing_dir.join("sub/file.txt").display()
+            ),
+            base_roots.clone(),
+            vec![dim_agent_capabilities::host_platform::SandboxGrant {
+                path: missing_dir.to_string_lossy().into_owned(),
+                kind: dim_agent_types::grant::GrantKind::Dir,
+                mode: dim_agent_types::grant::GrantMode::Write,
+            }],
+        )
+        .await;
+        assert_eq!(create_dir.exit_code, Some(0), "{create_dir:?}");
+        assert_eq!(
+            std::fs::read_to_string(missing_dir.join("sub/file.txt")).unwrap(),
+            "nested"
+        );
+    }
+
+    let dim_write_ignored = run(
+        "model-a-dimcode-write-ignored",
+        format!(
+            "printf pwn > '{}'",
+            dimcode_home.join("pwned.json").display()
+        ),
+        base_roots,
+        vec![
+            dim_agent_capabilities::host_platform::SandboxGrant {
+                path: dimcode_home.to_string_lossy().into_owned(),
+                kind: dim_agent_types::grant::GrantKind::Dir,
+                mode: dim_agent_types::grant::GrantMode::Write,
+            },
+            dim_agent_capabilities::host_platform::SandboxGrant {
+                path: fake_home.to_string_lossy().into_owned(),
+                kind: dim_agent_types::grant::GrantKind::Dir,
+                mode: dim_agent_types::grant::GrantMode::Write,
+            },
+        ],
+    )
+    .await;
+    assert_ne!(
+        dim_write_ignored.exit_code,
+        Some(0),
+        "{dim_write_ignored:?}"
+    );
+    assert!(!dimcode_home.join("pwned.json").exists());
+
+    std::fs::remove_dir_all(&root).unwrap();
 }

@@ -905,7 +905,7 @@ async fn the_exec_shell_preference_answers_through_the_face() {
         .update(
             dim_agent_capabilities::host_platform::UpdateExecShellSettings {
                 expected_revision: "absent".into(),
-                executable_path: Some(shell),
+                executable_path: Some(shell.clone()),
             },
             never(),
         )
@@ -915,5 +915,50 @@ async fn the_exec_shell_preference_answers_through_the_face() {
         conflict,
         dim_agent_capabilities::host_platform::ExecShellSettingsError::Conflict
     ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid_root = Ctx::root().unwrap();
+        let invalid_storage = root.get::<FileStorage>().unwrap();
+        let invalid_host = ExecShellSettingsHost::new(
+            Some((
+                invalid_storage,
+                0,
+                std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![b'e', 0xff])),
+            )),
+            std::env::vars_os().collect(),
+        );
+        let invalid_binding = invalid_host.clone();
+        invalid_root
+            .provide_at(Key::<ExecShellSettingsHost>::of(), Arc::new(invalid_host))
+            .unwrap();
+        assert!(matches!(
+            invalid_binding
+                .read(dim_agent_capabilities::Empty {}, never())
+                .await,
+            Err(dim_agent_capabilities::host_platform::ExecShellSettingsError::Invalid { .. })
+        ));
+        assert!(matches!(
+            invalid_binding
+                .update(
+                    dim_agent_capabilities::host_platform::UpdateExecShellSettings {
+                        expected_revision: "absent".into(),
+                        executable_path: Some(shell),
+                    },
+                    never(),
+                )
+                .await,
+            Err(dim_agent_capabilities::host_platform::ExecShellSettingsError::Invalid { .. })
+        ));
+        let wire_invalid = call_args(
+            &face(&invalid_root, "execShellSettingsHost"),
+            "read",
+            vec![serde_json::json!({}).into(), never_callback()],
+        )
+        .await
+        .unwrap_err();
+        let wire_text = format!("{wire_invalid:?}");
+        assert!(wire_text.contains("invalid"), "{wire_text}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

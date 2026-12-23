@@ -330,6 +330,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The probe ended: {status}." => "A sondagem terminou: {status}.",
 
         "Command rules" => "Regras de comando",
+        "Workspace grants" => "Permissões do workspace",
+        "workspace grants" => "permissões do workspace",
+        "workspace" => "workspace",
+        "Saved path grants for this workspace. Remove entries to revoke access." => {
+            "Permissões de caminho salvas para este workspace. Remova entradas para revogar o acesso."
+        }
+        "Grant removed: {path}." => "Permissão removida: {path}.",
+        "Path: {path}" => "Caminho: {path}",
+        "Access: {mode} ({kind})" => "Acesso: {mode} ({kind})",
+        "Applies to all sessions in this workspace." => {
+            "Aplica-se a todas as sessões deste workspace."
+        }
+        "No workspace grants." => "Nenhuma permissão do workspace.",
         "user" => "usuário",
         "Matches only this command." => "Corresponde apenas a este comando.",
         "Matches commands whose first words are these." => {

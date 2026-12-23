@@ -729,6 +729,27 @@ impl ContextUsage {
             Err(ContextOpError::Read(error)) => Err(HostError::failed(error.to_string())),
         }
     }
+    pub(crate) fn exclude_calibration(&self, request_id: &str) {
+        let mut association = self.association.lock().unwrap();
+        if association
+            .prepared
+            .as_ref()
+            .is_some_and(|prepared| prepared.request_id == request_id)
+        {
+            association.prepared = None;
+        }
+        if association
+            .call
+            .as_ref()
+            .is_some_and(|call| call.request_id == request_id)
+        {
+            association.call = None;
+        }
+        association
+            .measurements
+            .retain(|_, call| call.request_id != request_id);
+    }
+
     fn associate(&self, event: &AgentEvent) {
         let mut association = self.association.lock().unwrap();
         match &event.kind {
@@ -992,39 +1013,33 @@ impl ContextUsage {
             replay_ratio,
         )
         .map_err(|error| HostError::failed(error.to_string()))?;
-        if total(&summary, replays)
-            .map_err(|error| HostError::failed(error.to_string()))?
-            .images
-            == 0
-        {
-            self.association.lock().unwrap().prepared = Some(PreparedSource {
-                request_id: source.request_id.clone(),
-                through,
-                request: Arc::downgrade(request_value),
-                configuration: source.configuration.clone(),
-                prompt: source.prompt.clone(),
-                calibration: RequestCalibration {
-                    configuration: counter
-                        .identity()
-                        .map_err(|error| HostError::failed(error.to_string()))?,
-                    compression: summary
-                        .compression
-                        .as_ref()
-                        .map(|compression| compression.event_id.clone()),
-                    request_identity: request_local.map(|_| identity),
-                    algorithm: counter.algorithm.clone(),
-                    local: request_local
-                        .or_else(|| {
-                            summary.local.and_then(|local| {
-                                replay_bytes(&summary)
-                                    .ok()
-                                    .map(|replay| local + replay as f64 * replay_ratio)
-                            })
+        self.association.lock().unwrap().prepared = Some(PreparedSource {
+            request_id: source.request_id.clone(),
+            through,
+            request: Arc::downgrade(request_value),
+            configuration: source.configuration.clone(),
+            prompt: source.prompt.clone(),
+            calibration: RequestCalibration {
+                configuration: counter
+                    .identity()
+                    .map_err(|error| HostError::failed(error.to_string()))?,
+                compression: summary
+                    .compression
+                    .as_ref()
+                    .map(|compression| compression.event_id.clone()),
+                request_identity: request_local.map(|_| identity),
+                algorithm: counter.algorithm.clone(),
+                local: request_local
+                    .or_else(|| {
+                        summary.local.and_then(|local| {
+                            replay_bytes(&summary)
+                                .ok()
+                                .map(|replay| local + replay as f64 * replay_ratio)
                         })
-                        .ok_or_else(|| HostError::failed("Missing request estimate"))?,
-                },
-            });
-        }
+                    })
+                    .ok_or_else(|| HostError::failed("Missing request estimate"))?,
+            },
+        });
         Ok(Some(UsageEvidence {
             boundary: summary.last_entry.clone(),
             estimate,

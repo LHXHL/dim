@@ -85,6 +85,7 @@ func mountRCP(ctx, startup context.Context, dir string, cfg rcpTerminalConfig) (
 		{ID: "terminal", Name: "go:dim-rcp-sessions", Isolate: isolate, Config: cfg},
 		{ID: "link", Name: "go:link-rcp", Isolate: isolate, Inject: []string{"rutis/sessions", "accountCredentials"}, Config: rcpLinkConfig{"device", 256 << 10, "accountCredentials", "accountLink"}},
 		{ID: "monitor", Name: "go:dim-rcp-monitor", Isolate: isolate, Config: rcpMonitorConfig{cfg.Role == "daemon"}},
+		{ID: "drain", Name: "go:dim-terminal-drain", Config: terminalDrainConfig{}},
 	}
 	return mountLink(ctx, startup, dir, "rcp", rows, true, "")
 }

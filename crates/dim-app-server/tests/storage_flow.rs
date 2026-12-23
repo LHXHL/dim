@@ -513,6 +513,10 @@ const V57_ADDITIONS: &[&str] = &[
 ];
 const V64_ADDITIONS: &[&str] =
     &["CREATE INDEX timeline_member_nodes_by_session ON timeline_member_nodes(session_id)"];
+const V66_ADDITIONS: &[&str] = &[
+    "CREATE TABLE workspace_grants (workspace_root TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), created_at_ms INTEGER NOT NULL, last_used_ms INTEGER, PRIMARY KEY (workspace_root, path, kind))",
+    "CREATE INDEX workspace_grants_by_workspace ON workspace_grants (workspace_root)",
+];
 
 fn drop_v55(connection: &Connection) {
     connection
@@ -787,6 +791,13 @@ fn downgrade_v62_to_v61(connection: &Connection) {
     connection
         .execute_batch(
             "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);
@@ -912,12 +923,23 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
         .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
         .chain(V64_ADDITIONS.iter().filter(|_| version >= 64))
+        .chain(V66_ADDITIONS.iter().filter(|_| version >= 67))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .filter(|sql| {
             version < 61 || !sql.starts_with("CREATE INDEX timeline_tool_use_starts ")
         })
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
+        .map(|sql| {
+            if version >= 67 && sql.starts_with("CREATE TABLE session_grants ") {
+                sql.replace(
+                    "PRIMARY KEY (session_id, path)",
+                    "PRIMARY KEY (session_id, path, kind)",
+                )
+            } else {
+                sql
+            }
+        })
         .map(|sql| {
             if version >= 38 {
                 match sql.as_str() {
@@ -1559,6 +1581,7 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
     let branch = record(
         6,
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Sequence { sequence: 2 },
             source: BranchSource::Host {
                 operation_id: "fork".into(),
@@ -2886,6 +2909,7 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
             record(
                 2,
                 EventKind::BranchCreate(BranchCreateData {
+                    creation_key: None,
                     at: BranchCreateAt::Create {},
                     source: BranchSource::Tool {
                         turn_id: "turn".into(),
@@ -3067,6 +3091,7 @@ async fn tree_read_keeps_batch_cutoff_and_rejects_sqlite_sequence_gaps() {
             record(
                 3,
                 EventKind::BranchCreate(BranchCreateData {
+                    creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: 1 },
                     source,
                     branch: "child".into(),
@@ -3591,6 +3616,7 @@ fn request_history() -> Vec<(&'static str, StoredEvent)> {
     };
     let created = |branch: &str, at| {
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at,
             source: BranchSource::Host {
                 operation_id: branch.into(),
@@ -4542,6 +4568,7 @@ async fn failed_session_rolls_back_directory_and_does_not_block_other_sessions()
     let bad_event = record(
         2,
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Create {},
             source: BranchSource::Host {
                 operation_id: "fork".into(),
@@ -5196,6 +5223,7 @@ async fn invalid_ancestor_directory_rejects_only_its_session() {
         vec![record(
             1,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
                     operation_id: "first".into(),
@@ -5211,6 +5239,7 @@ async fn invalid_ancestor_directory_rejects_only_its_session() {
     let mut nested = record(
         1,
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Create {},
             source: BranchSource::Host {
                 operation_id: "second".into(),
@@ -7902,6 +7931,7 @@ async fn nested_branches_read_fixed_ancestor_checkpoints_after_their_parents_clo
             vec![record(
                 sequence,
                 EventKind::BranchCreate(BranchCreateData {
+                    creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: cut },
                     source: BranchSource::Host {
                         operation_id: branch.into(),
@@ -7975,6 +8005,7 @@ async fn nested_branches_read_fixed_ancestor_checkpoints_after_their_parents_clo
     child
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 2 },
                 source: BranchSource::Host {
                     operation_id: "grandchild".into(),
@@ -8095,6 +8126,7 @@ async fn failed_branch_cuts_remain_readable_as_original_durable_facts() {
         let created = timeline
             .append(
                 EventKind::BranchCreate(BranchCreateData {
+                    creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: 2 },
                     source: BranchSource::Host {
                         operation_id: "cut-check".into(),
@@ -8730,6 +8762,7 @@ async fn native_continuation_survives_sqlite_checkpoint_request_and_child_restor
                 record(
                     9,
                     EventKind::BranchCreate(BranchCreateData {
+                        creation_key: None,
                         at: BranchCreateAt::Sequence { sequence: 8 },
                         source: BranchSource::Host {
                             operation_id: "child".into(),
@@ -8860,6 +8893,7 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
         record(
             sequence,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
                     operation_id: "op".into(),
@@ -9710,6 +9744,8 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
             SESSION_WORKTREES_V55
         } else if name == "timeline_content" {
             "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash BLOB NOT NULL CHECK (length(hash) = 32), kind TEXT NOT NULL, body TEXT NOT NULL, refs TEXT, encoding INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))"
+        } else if name == "session_grants" {
+            "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path, kind))"
         } else {
             sql.as_str()
         };
@@ -10038,6 +10074,22 @@ async fn session_grants_upsert_remove_survive_restart_and_are_not_forked() {
             mode: GrantMode::Write,
         }]
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let invalid = PathBuf::from(std::ffi::OsString::from_vec(b"/work/\xff".to_vec()));
+        assert!(matches!(
+            sessions
+                .add_grant("s", invalid.clone(), GrantKind::File, GrantMode::Read)
+                .await,
+            Err(AgentError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            sessions.remove_grant("s", invalid).await,
+            Err(AgentError::InvalidInput(_))
+        ));
+        assert_eq!(sessions.grants("s").await.unwrap().len(), 1);
+    }
 
     drop(sessions);
     store.close().await.unwrap();
@@ -10457,6 +10509,7 @@ async fn query_histories(store: Arc<dyn TimelineStore>) -> (Timeline, Timeline) 
             3,
             "main-3",
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 2 },
                 source: BranchSource::Host {
                     operation_id: "query".into(),
@@ -10567,6 +10620,7 @@ async fn tall_chain_histories(
             5,
             "main-5",
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 5 },
                 source: BranchSource::Host {
                     operation_id: "tall".into(),
@@ -11062,6 +11116,7 @@ async fn a_fork_copies_the_root_and_its_default_branch_is_the_root() {
         (
             1,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Tool {
                     turn_id: "turn".into(),
@@ -11192,6 +11247,7 @@ async fn the_writer_thread_keeps_recent_activity_on_the_default_branch() {
         vec![record(
             3,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Tool {
                     turn_id: "turn".into(),
@@ -11277,6 +11333,7 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
         vec![record(
             1,
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::User {
                     operation_id: "open".into(),
@@ -11803,6 +11860,7 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
             record(
                 2,
                 EventKind::BranchCreate(BranchCreateData {
+                    creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: 1 },
                     source: BranchSource::Host {
                         operation_id: "open".into(),
@@ -12294,7 +12352,14 @@ async fn sqlite_upgrades_format_64_to_65_as_pure_marker_and_persists_input_refer
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "DROP TABLE agent_store_format;
+            "DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 64));
              INSERT INTO agent_store_format VALUES (64);",
         )
@@ -12372,7 +12437,14 @@ async fn sqlite_upgrades_format_65_to_66_and_persists_approval_denial_reason() {
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "DROP TABLE agent_store_format;
+            "PRAGMA legacy_alter_table=ON;
+             DROP TABLE workspace_grants;
+             ALTER TABLE session_grants RENAME TO session_grants_v67;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v67;
+             DROP TABLE session_grants_v67;
+             PRAGMA legacy_alter_table=OFF;
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 65));
              INSERT INTO agent_store_format VALUES (65);",
         )
@@ -12447,5 +12519,301 @@ async fn sqlite_upgrades_format_65_to_66_and_persists_approval_denial_reason() {
                 "store-newer found={future} supported={STORE_FORMAT}"
             )),
         "expected upfront newer-format startup note naming v{future} and v{STORE_FORMAT}: {note}"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_main_v66_to_v67_keeping_sessions_grants_and_denial_reasons() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v66-v67-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("dimcode.sqlite");
+    let workspace = dir.path().join("workspace");
+    let shared_path = dir.path().join("shared-target");
+    let existing_path = dir.path().join("existing-file");
+
+    let db = SqliteStorage::open(db_path.clone()).unwrap();
+    let sessions =
+        dim_app_server::storage::SessionStore::new(db.clone(), rutis::Ctx::root().unwrap(), 0);
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    let denial = ApprovalRespondData {
+        approval_id: "ap-v66".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("keep v66 denial reason".into()),
+    };
+    append(
+        &store,
+        key("s1", "main"),
+        vec![record(1, EventKind::ApprovalRespond(denial.clone()))],
+    )
+    .await
+    .unwrap();
+    sessions
+        .add_grant(
+            "s1",
+            existing_path.clone(),
+            GrantKind::File,
+            GrantMode::Read,
+        )
+        .await
+        .unwrap();
+    drop(sessions);
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA legacy_alter_table=ON;
+             DROP TABLE workspace_grants;
+             ALTER TABLE session_grants RENAME TO session_grants_v67;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v67;
+             DROP TABLE session_grants_v67;
+             PRAGMA legacy_alter_table=OFF;
+             DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66));
+             INSERT INTO agent_store_format VALUES (66);",
+        )
+        .unwrap();
+    }
+
+    let upgraded = SqliteStorage::open(db_path.clone()).unwrap();
+    let version: u32 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, STORE_FORMAT);
+    let upgraded_sessions = dim_app_server::storage::SessionStore::new(
+        upgraded.clone(),
+        rutis::Ctx::root().unwrap(),
+        0,
+    );
+    let upgraded_store = SqliteTimelineStore::new(upgraded.clone());
+    assert!(
+        upgraded_store
+            .session_config_text("s1")
+            .await
+            .unwrap()
+            .is_some(),
+        "existing session must survive v66 -> v67 upgrade"
+    );
+    let rows = dim_agent_runtime::testing::store_records(
+        upgraded_store.as_ref(),
+        &key("s1", "main"),
+        1..=1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].event.kind,
+        EventKind::ApprovalRespond(denial.clone())
+    );
+    assert_eq!(
+        upgraded_sessions.grants("s1").await.unwrap(),
+        vec![SessionGrant {
+            path: existing_path.clone(),
+            kind: GrantKind::File,
+            mode: GrantMode::Read,
+        }]
+    );
+
+    upgraded_sessions
+        .add_grant("s1", shared_path.clone(), GrantKind::File, GrantMode::Write)
+        .await
+        .unwrap();
+    upgraded_sessions
+        .add_grant("s1", shared_path.clone(), GrantKind::Dir, GrantMode::Read)
+        .await
+        .unwrap();
+    upgraded_sessions
+        .add_workspace_grant(
+            workspace.clone(),
+            shared_path.clone(),
+            GrantKind::File,
+            GrantMode::Read,
+        )
+        .await
+        .unwrap();
+    upgraded_sessions
+        .add_workspace_grant(
+            workspace.clone(),
+            shared_path.clone(),
+            GrantKind::Dir,
+            GrantMode::Write,
+        )
+        .await
+        .unwrap();
+    drop(upgraded_sessions);
+    upgraded_store.close().await.unwrap();
+    upgraded.close().await.unwrap();
+
+    let reopened = SqliteStorage::open(db_path.clone()).unwrap();
+    let reopened_sessions = dim_app_server::storage::SessionStore::new(
+        reopened.clone(),
+        rutis::Ctx::root().unwrap(),
+        0,
+    );
+    let reopened_store = SqliteTimelineStore::new(reopened.clone());
+    let rows = dim_agent_runtime::testing::store_records(
+        reopened_store.as_ref(),
+        &key("s1", "main"),
+        1..=1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].event.kind, EventKind::ApprovalRespond(denial));
+    let session_grants = reopened_sessions.grants("s1").await.unwrap();
+    assert_eq!(session_grants.len(), 3);
+    assert!(session_grants.contains(&SessionGrant {
+        path: existing_path,
+        kind: GrantKind::File,
+        mode: GrantMode::Read,
+    }));
+    assert!(session_grants.contains(&SessionGrant {
+        path: shared_path.clone(),
+        kind: GrantKind::File,
+        mode: GrantMode::Write,
+    }));
+    assert!(session_grants.contains(&SessionGrant {
+        path: shared_path.clone(),
+        kind: GrantKind::Dir,
+        mode: GrantMode::Read,
+    }));
+    let ws_grants = reopened_sessions
+        .workspace_grants(Some(workspace))
+        .await
+        .unwrap();
+    assert_eq!(ws_grants.len(), 2);
+    assert!(ws_grants.iter().any(|grant| {
+        grant.path == shared_path && grant.kind == GrantKind::File && grant.mode == GrantMode::Read
+    }));
+    assert!(ws_grants.iter().any(|grant| {
+        grant.path == shared_path && grant.kind == GrantKind::Dir && grant.mode == GrantMode::Write
+    }));
+    drop(reopened_sessions);
+    reopened_store.close().await.unwrap();
+    reopened.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_v67_to_v68_and_persists_auto_review_facts() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v67-v68-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("native.sqlite");
+    let first = SqliteStorage::open(db_path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(first.clone());
+    let legacy = dim_agent_types::InputMessageData::text("legacy v67 prompt", None);
+    store
+        .create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(
+        &store,
+        key("s1", "main"),
+        vec![record(1, EventKind::InputMessage(legacy.clone()))],
+    )
+    .await
+    .unwrap();
+    store.close().await.unwrap();
+    first.close().await.unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 67));
+             INSERT INTO agent_store_format VALUES (67);",
+        )
+        .unwrap();
+    }
+
+    let upgraded = SqliteStorage::open(db_path.clone()).unwrap();
+    let version: u32 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(version, STORE_FORMAT);
+    let upgraded_store = SqliteTimelineStore::new(upgraded.clone());
+    let perm = dim_agent_types::PermissionChangedData {
+        policy: dim_agent_types::PermissionPolicy {
+            preset: dim_agent_types::PermissionPreset::AutoReview,
+            ..Default::default()
+        },
+    };
+    let review = dim_agent_types::ExtensionEvent::new(
+        "auto-review",
+        "decision",
+        serde_json::json!({
+            "callId": "c1",
+            "toolName": "exec",
+            "outcome": "require_user_approval",
+            "reason": "sandbox inactive",
+        }),
+    )
+    .unwrap();
+    append(
+        &upgraded_store,
+        key("s1", "main"),
+        vec![
+            record(2, EventKind::PermissionChanged(perm.clone())),
+            record(3, EventKind::Extension(review.clone())),
+        ],
+    )
+    .await
+    .unwrap();
+    upgraded_store.close().await.unwrap();
+    upgraded.close().await.unwrap();
+
+    let reopened = SqliteStorage::open(db_path.clone()).unwrap();
+    let reopened_store = SqliteTimelineStore::new(reopened.clone());
+    let rows = dim_agent_runtime::testing::store_records(
+        reopened_store.as_ref(),
+        &key("s1", "main"),
+        1..=3,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].event.kind, EventKind::InputMessage(legacy));
+    assert_eq!(rows[1].event.kind, EventKind::PermissionChanged(perm));
+    assert_eq!(rows[2].event.kind, EventKind::Extension(review));
+    reopened_store.close().await.unwrap();
+    reopened.close().await.unwrap();
+
+    let future = STORE_FORMAT + 1;
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    }
+    let refused = SqliteStorage::open(db_path.clone())
+        .err()
+        .expect("future v69 store must be rejected up front");
+    let message = refused.to_string();
+    assert!(message.contains("unsupported SQLite schema"), "{message}");
+    let note = read_startup_note(&db_path);
+    assert!(
+        note.contains(&format!("Store format: v{future}"))
+            && note.contains(&format!(
+                "store-newer found={future} supported={STORE_FORMAT}"
+            )),
+        "expected upfront newer-format rejection naming v{future} and v{STORE_FORMAT}: {note}"
     );
 }

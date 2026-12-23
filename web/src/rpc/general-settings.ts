@@ -74,6 +74,19 @@ export function readRules(value: unknown): RulesView {
     return { command: string(rule.command), match: choice(rule.match, ["exact", "prefix"]), decision: choice(rule.decision, ["allow", "deny"]) }
   }) }
 }
+export type WorkspaceGrant = { workspaceRoot: string; path: string; kind: "file" | "dir"; mode: "read" | "write" }
+export function readWorkspaceGrants(value: unknown): WorkspaceGrant[] {
+  const source = object(value)
+  return array(source.grants, (item) => {
+    const grant = object(item)
+    return {
+      workspaceRoot: string(grant.workspaceRoot),
+      path: string(grant.path),
+      kind: choice(grant.kind, ["file", "dir"]),
+      mode: choice(grant.mode, ["read", "write"]),
+    }
+  })
+}
 export function readRevision(value: unknown): string { return string(object(value).revision) }
 
 export type SkillEntry = { id: string; name: string; description: string; filePath: string; allowedTools: string[]; enabled: boolean; shadowedBy: string | undefined; userInvocable: boolean }
@@ -292,26 +305,31 @@ export function readModelRecording(value: unknown): ModelRecording {
   return { revision: string(source.revision), enabled: boolean(object(source.document).enabled) }
 }
 
-export type ExecutionSettings = { revision: string; sandbox: boolean; network: boolean; env?: string[] }
+export type ExecutionSettings = { revision: string; sandbox: boolean; network: boolean; strict?: boolean; env?: string[] }
 export function readExecutionSettings(value: unknown): ExecutionSettings {
   const source = object(value)
   const document = object(source.document)
+  const strict = document.strict === undefined ? undefined : boolean(document.strict)
   const env = document.env === undefined ? undefined : array(document.env, string)
   return {
     revision: string(source.revision),
     sandbox: boolean(document.sandbox),
     network: boolean(document.network),
+    ...(strict !== undefined ? { strict } : {}),
     ...(env !== undefined ? { env } : {}),
   }
 }
 export function buildIsolationDocument(
-  execution: Pick<ExecutionSettings, "env">,
+  execution: Pick<ExecutionSettings, "strict" | "env">,
   isolation: Pick<ExecutionSettings, "sandbox" | "network">,
   reset: boolean,
-): { sandbox: boolean; network: boolean; env?: string[] } {
-  const document: { sandbox: boolean; network: boolean; env?: string[] } = reset
-    ? { sandbox: false, network: false }
+): { sandbox: boolean; network: boolean; strict?: boolean; env?: string[] } {
+  const document: { sandbox: boolean; network: boolean; strict?: boolean; env?: string[] } = reset
+    ? { sandbox: true, network: true }
     : { sandbox: isolation.sandbox, network: isolation.network }
+  if (execution.strict) {
+    document.strict = true
+  }
   if (execution.env && execution.env.length > 0) {
     document.env = execution.env
   }
@@ -322,6 +340,24 @@ export type SandboxBackend = { available: true } | { available: false; reason: s
 export function readSandboxBackend(value: unknown): SandboxBackend {
   const source = object(value)
   return boolean(source.available) ? { available: true } : { available: false, reason: string(source.reason) }
+}
+
+export type ApprovalReviewSettings = { revision: string; model?: ModelId; decisionModel?: ModelId }
+function readOptionalModelId(value: unknown): ModelId | undefined {
+  if (value === undefined || value === null) return undefined
+  const model = object(value)
+  return { providerId: string(model.providerId), modelId: string(model.modelId) }
+}
+export function readApprovalReviewSettings(value: unknown): ApprovalReviewSettings {
+  const source = object(value)
+  const document = object(source.document)
+  const model = readOptionalModelId(document.model)
+  const decisionModel = readOptionalModelId(document.decisionModel)
+  return {
+    revision: string(source.revision),
+    ...(model === undefined ? {} : { model }),
+    ...(decisionModel === undefined ? {} : { decisionModel }),
+  }
 }
 
 export type ModalityReason = { dimension: string; detail: string }

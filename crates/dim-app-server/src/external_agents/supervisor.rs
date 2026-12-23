@@ -8,7 +8,7 @@ use dim_agent_capabilities::external_agent::{
 use dim_agent_runtime::{Names, PartRegistry, PartScope};
 use rutis::Ctx;
 use rutis::host::diagnostics::{ServiceChange, ServiceChanged};
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, Key, TypeKey};
 use rutis_bridge::session::{HostDispatch, host_key};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -31,10 +31,12 @@ struct DriverSlot {
 struct SupervisorState {
     next_generation: u64,
     drivers: BTreeMap<String, DriverSlot>,
+    watchers: BTreeMap<String, FiberView>,
 }
 
 struct SupervisorInner {
     root: Ctx,
+    plugin_ctx: Ctx,
     index: Arc<AgentIndex>,
     registry: Arc<ExternalTurnRegistry>,
     state: Mutex<SupervisorState>,
@@ -54,63 +56,102 @@ impl SupervisorInner {
                 if self.shutdown.is_cancelled() {
                     return;
                 }
-                let Some(dispatch) = self
+                self.ensure_watcher(&driver_id, &service_name);
+                if let Some(dispatch) = self
                     .root
                     .get_at::<dyn HostDispatch>(&host_key(&service_name))
-                else {
-                    return;
-                };
-                let (generation, cancel, replaced) = {
-                    let mut state = self.state.lock().unwrap();
-                    if state
-                        .drivers
-                        .get(&driver_id)
-                        .is_some_and(|slot| Arc::ptr_eq(&slot.dispatch, &dispatch))
-                    {
-                        return;
-                    }
-                    state.next_generation += 1;
-                    let generation = state.next_generation;
-                    let cancel = self.shutdown.child_token();
-                    let previous = state.drivers.insert(
-                        driver_id.clone(),
-                        DriverSlot {
-                            generation,
-                            dispatch: dispatch.clone(),
-                            cancel: cancel.clone(),
-                        },
-                    );
-                    if let Some(prev) = &previous {
-                        prev.cancel.cancel();
-                    }
-                    (generation, cancel, previous.map(|prev| prev.generation))
-                };
-                self.registry.register_driver(generation, dispatch.clone());
-                if let Some(previous_generation) = replaced {
-                    let agent_id = external_agent_id(&driver_id);
-                    self.index
-                        .retire_external_generation(&agent_id, previous_generation);
-                    let reason = format!("External agent driver `{driver_id}` replaced");
-                    self.registry.retire_driver(previous_generation, &reason);
-                    self.spawn_unregister(agent_id, previous_generation);
+                {
+                    self.activate_driver(driver_id, service_name, dispatch);
                 }
-                self.spawn_register(driver_id, service_name, generation, dispatch, cancel);
             }
             ServiceChange::Removed => {
-                let removed = self.state.lock().unwrap().drivers.remove(&driver_id);
-                let Some(slot) = removed else {
-                    return;
-                };
-                slot.cancel.cancel();
-                let agent_id = external_agent_id(&driver_id);
-                self.index
-                    .retire_external_generation(&agent_id, slot.generation);
-                let reason = format!("External agent driver `{driver_id}` disconnected");
-                self.registry.retire_driver(slot.generation, &reason);
-                self.spawn_unregister(agent_id, slot.generation);
+                self.retire_driver_slot(&driver_id, None);
             }
             _ => {}
         }
+    }
+
+    fn ensure_watcher(self: &Arc<Self>, driver_id: &str, service_name: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state.watchers.contains_key(driver_id) || self.shutdown.is_cancelled() {
+            return;
+        }
+        let view = self.plugin_ctx.plugin(ExternalDriverWatcherPlugin {
+            driver_id: driver_id.to_owned(),
+            service_name: service_name.to_owned(),
+            service_key: host_key(service_name),
+            supervisor: self.clone(),
+        });
+        state.watchers.insert(driver_id.to_owned(), view);
+    }
+
+    fn activate_driver(
+        self: &Arc<Self>,
+        driver_id: String,
+        service_name: String,
+        dispatch: Arc<dyn HostDispatch>,
+    ) -> Option<u64> {
+        if self.shutdown.is_cancelled() {
+            return None;
+        }
+        let (generation, cancel, replaced) = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(slot) = state.drivers.get(&driver_id)
+                && Arc::ptr_eq(&slot.dispatch, &dispatch)
+            {
+                return Some(slot.generation);
+            }
+            state.next_generation += 1;
+            let generation = state.next_generation;
+            let cancel = self.shutdown.child_token();
+            let previous = state.drivers.insert(
+                driver_id.clone(),
+                DriverSlot {
+                    generation,
+                    dispatch: dispatch.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
+            if let Some(prev) = &previous {
+                prev.cancel.cancel();
+            }
+            (generation, cancel, previous.map(|prev| prev.generation))
+        };
+        self.registry.register_driver(generation, dispatch.clone());
+        if let Some(previous_generation) = replaced {
+            let agent_id = external_agent_id(&driver_id);
+            self.index
+                .retire_external_generation(&agent_id, previous_generation);
+            let reason = format!("External agent driver `{driver_id}` replaced");
+            self.registry.retire_driver(previous_generation, &reason);
+            self.spawn_unregister(agent_id, previous_generation);
+        }
+        self.spawn_register(driver_id, service_name, generation, dispatch, cancel);
+        Some(generation)
+    }
+
+    fn retire_driver_slot(self: &Arc<Self>, driver_id: &str, expected_generation: Option<u64>) {
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            let matches = state.drivers.get(driver_id).is_some_and(|slot| {
+                expected_generation.is_none_or(|expected| slot.generation == expected)
+            });
+            if matches {
+                state.drivers.remove(driver_id)
+            } else {
+                None
+            }
+        };
+        let Some(slot) = removed else {
+            return;
+        };
+        slot.cancel.cancel();
+        let agent_id = external_agent_id(driver_id);
+        self.index
+            .retire_external_generation(&agent_id, slot.generation);
+        let reason = format!("External agent driver `{driver_id}` disconnected");
+        self.registry.retire_driver(slot.generation, &reason);
+        self.spawn_unregister(agent_id, slot.generation);
     }
 
     fn is_current(&self, driver_id: &str, generation: u64) -> bool {
@@ -250,6 +291,43 @@ impl SupervisorInner {
     }
 }
 
+struct ExternalDriverWatcherPlugin {
+    driver_id: String,
+    service_name: String,
+    service_key: Key<dyn HostDispatch>,
+    supervisor: Arc<SupervisorInner>,
+}
+
+impl DynPlugin for ExternalDriverWatcherPlugin {
+    fn name(&self) -> &str {
+        &self.service_name
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.service_key.erase()]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let dispatch = ctx.require_at(&self.service_key)?;
+            let generation = self.supervisor.activate_driver(
+                self.driver_id.clone(),
+                self.service_name.clone(),
+                dispatch,
+            );
+            let supervisor = self.supervisor.clone();
+            let driver_id = self.driver_id.clone();
+            ctx.effect(move || async move {
+                if let Some(generation) = generation {
+                    supervisor.retire_driver_slot(&driver_id, Some(generation));
+                }
+                Ok(())
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
 fn shared_host_name(key: &TypeKey) -> Option<&str> {
     let name = key.name()?;
     (key.instance_id().is_none() && host_key(name).erase() == *key).then_some(name)
@@ -305,6 +383,7 @@ impl DynPlugin for ExternalAgentsSupervisorPlugin {
 
             let inner = Arc::new(SupervisorInner {
                 root: root.clone(),
+                plugin_ctx: ctx.clone(),
                 index,
                 registry,
                 state: Mutex::new(SupervisorState::default()),
@@ -346,17 +425,22 @@ impl DynPlugin for ExternalAgentsSupervisorPlugin {
                 async move {
                     teardown.shutdown.cancel();
                     let _ = subscription.lock().unwrap().take();
-                    let generations: Vec<u64> = {
-                        let state = teardown.state.lock().unwrap();
-                        state
+                    let (generations, watchers): (Vec<u64>, Vec<FiberView>) = {
+                        let mut state = teardown.state.lock().unwrap();
+                        let generations = state
                             .drivers
                             .values()
                             .map(|slot| {
                                 slot.cancel.cancel();
                                 slot.generation
                             })
-                            .collect()
+                            .collect();
+                        let watchers = std::mem::take(&mut state.watchers).into_values().collect();
+                        (generations, watchers)
                     };
+                    for watcher in watchers {
+                        let _ = watcher.dispose().await;
+                    }
                     for generation in generations {
                         teardown
                             .registry

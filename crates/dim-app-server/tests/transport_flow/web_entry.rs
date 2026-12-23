@@ -12,6 +12,8 @@ const SCHEDULE_METHODS: &[&str] = &[
     "schedule.set_enabled",
     "schedule.run_now",
     "schedule.history",
+    "schedule.subscribe",
+    "schedule.unsubscribe",
 ];
 
 struct ScheduleMethods(Key<ManagementMethods>);
@@ -804,8 +806,8 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
         )
         .await;
     assert_ok(&execution);
-    assert_eq!(execution["result"]["document"]["sandbox"], false);
-    assert_eq!(execution["result"]["document"]["network"], false);
+    assert_eq!(execution["result"]["document"]["sandbox"], true);
+    assert_eq!(execution["result"]["document"]["network"], true);
     let backend = web.rpc("host.execution.backend", json!({})).await;
     assert_ok(&backend);
     assert!(backend["result"]["available"].is_boolean(), "{backend}");
@@ -814,12 +816,12 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
             "settings.update",
             json!({"source":"execution","scope":"user",
         "expectedRevision":execution["result"]["revision"],
-        "document":{"sandbox":true,"network":true}}),
+        "document":{"sandbox":false,"network":false}}),
         )
         .await;
     assert_ok(&updated);
-    assert_eq!(updated["result"]["document"]["sandbox"], true);
-    assert_eq!(updated["result"]["document"]["network"], true);
+    assert_eq!(updated["result"]["document"]["sandbox"], false);
+    assert_eq!(updated["result"]["document"]["network"], false);
     let mut bare = Client::new_version(&server, true, 3).await;
     for method in [
         "provider.management",

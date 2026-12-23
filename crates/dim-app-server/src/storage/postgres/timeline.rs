@@ -928,6 +928,29 @@ impl TimelineStore for PostgresTimelineStore {
             self.db.client().await?.query_opt("SELECT s.sequence,e.uuid_id,e.event_id,s.state FROM timeline_snapshots s JOIN timeline_events e USING(session_id,branch_id,sequence) WHERE s.session_id=$1 AND s.branch_id=$2 AND s.sequence<=$3 AND s.interpreter=$4 ORDER BY s.sequence DESC LIMIT 1",&[&key.session_id,&key.branch_id,&integer(through.min(i64::MAX as u64))?,&interpreter]).await.map_err(db_error)?.map(|r|Ok(RecoverySnapshot {sequence:r.get::<_,i64>(0) as u64,event_id:decode_id(r.get(1),r.get(2))?,interpreter:interpreter.into(),state:String::from_utf8(r.get(3)).map_err(|_|AgentError::Storage("invalid snapshot state".into()))?})).transpose()
         })
     }
+    fn set_branch_title<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        title: &'a str,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            dim_agent_runtime::validate_branch_title_update(&key.branch_id, title)?;
+            let updated = self
+                .db
+                .client()
+                .await?
+                .execute(
+                    "UPDATE timeline_branches SET title=$3 WHERE session_id=$1 AND branch_id=$2",
+                    &[&key.session_id, &key.branch_id, &title.as_bytes()],
+                )
+                .await
+                .map_err(db_error)?;
+            if updated == 0 {
+                return Err(AgentError::UnknownBranch(key.branch_id.clone()));
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1017,6 +1040,7 @@ mod tests {
                 },
             }),
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Tool {
                     turn_id: "t1".into(),
@@ -1071,5 +1095,231 @@ mod tests {
             let expected = expected_headers(&event);
             assert_eq!(extracted, expected, "mismatch on event {index}");
         }
+    }
+
+    #[tokio::test]
+    async fn postgres_set_branch_title_updates_bytea_column_and_validates_inputs() {
+        use deadpool_postgres::{Manager, Pool};
+        use std::sync::{Mutex, OnceLock};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_postgres::config::SslMode;
+        use tokio_postgres_rustls::MakeRustlsConnect;
+
+        fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(5 + payload.len());
+            out.push(tag);
+            out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn parse_bind_params(body: &[u8]) -> Vec<Vec<u8>> {
+            let mut cursor = 0;
+            while cursor < body.len() && body[cursor] != 0 {
+                cursor += 1;
+            }
+            cursor += 1;
+            while cursor < body.len() && body[cursor] != 0 {
+                cursor += 1;
+            }
+            cursor += 1;
+            let format_count = u16::from_be_bytes([body[cursor], body[cursor + 1]]) as usize;
+            cursor += 2 + format_count * 2;
+            let param_count = u16::from_be_bytes([body[cursor], body[cursor + 1]]) as usize;
+            cursor += 2;
+            let mut params = Vec::with_capacity(param_count);
+            for _ in 0..param_count {
+                let len = i32::from_be_bytes([
+                    body[cursor],
+                    body[cursor + 1],
+                    body[cursor + 2],
+                    body[cursor + 3],
+                ]) as usize;
+                cursor += 4;
+                params.push(body[cursor..cursor + len].to_vec());
+                cursor += len;
+            }
+            params
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured_sql = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_params = Arc::new(Mutex::new(Vec::<Vec<Vec<u8>>>::new()));
+        let sql_log = captured_sql.clone();
+        let params_log = captured_params.clone();
+
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut hdr = [0u8; 8];
+            if socket.read_exact(&mut hdr).await.is_err() {
+                return;
+            }
+            let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let mut startup = vec![0u8; len.saturating_sub(8)];
+            if socket.read_exact(&mut startup).await.is_err() {
+                return;
+            }
+            let mut ready = Vec::new();
+            ready.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+            ready.extend_from_slice(&[b'K', 0, 0, 0, 12, 0, 0, 0, 7, 0, 0, 0, 9]);
+            ready.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+            if socket.write_all(&ready).await.is_err() {
+                return;
+            }
+
+            let mut last_branch = Vec::new();
+            loop {
+                let mut msg = [0u8; 5];
+                if socket.read_exact(&mut msg).await.is_err() {
+                    break;
+                }
+                let tag = msg[0];
+                let body_len =
+                    u32::from_be_bytes([msg[1], msg[2], msg[3], msg[4]]).saturating_sub(4) as usize;
+                let mut body = vec![0u8; body_len];
+                if socket.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                let mut out = Vec::new();
+                match tag {
+                    b'P' => {
+                        let mut parts = body.split(|&b| b == 0);
+                        let _name = parts.next();
+                        let sql = String::from_utf8_lossy(parts.next().unwrap_or(&[])).into_owned();
+                        sql_log.lock().unwrap().push(sql);
+                        out.extend_from_slice(&frame(b'1', &[]));
+                    }
+                    b'D' => {
+                        let mut pdesc = Vec::new();
+                        pdesc.extend_from_slice(&3i16.to_be_bytes());
+                        for oid in [25u32, 25u32, 17u32] {
+                            pdesc.extend_from_slice(&oid.to_be_bytes());
+                        }
+                        out.extend_from_slice(&frame(b't', &pdesc));
+                        out.extend_from_slice(&frame(b'n', &[]));
+                    }
+                    b'B' => {
+                        let params = parse_bind_params(&body);
+                        last_branch = params.get(1).cloned().unwrap_or_default();
+                        params_log.lock().unwrap().push(params);
+                        out.extend_from_slice(&frame(b'2', &[]));
+                    }
+                    b'E' => {
+                        let tag = if last_branch == b"child-1" {
+                            b"UPDATE 1\0"
+                        } else {
+                            b"UPDATE 0\0"
+                        };
+                        out.extend_from_slice(&frame(b'C', tag));
+                    }
+                    b'S' => out.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']),
+                    b'X' => break,
+                    _ => {}
+                }
+                if !out.is_empty() && socket.write_all(&out).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut config: tokio_postgres::Config =
+            format!("postgres://dim@127.0.0.1:{port}/dim?sslmode=disable")
+                .parse()
+                .unwrap();
+        config.ssl_mode(SslMode::Disable);
+        let roots =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls = MakeRustlsConnect::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let pool = Pool::builder(Manager::new(config, tls.clone()))
+            .build()
+            .unwrap();
+        let storage = Arc::new(PostgresStorage {
+            pool,
+            tls,
+            store_id: "test-store".into(),
+            initialized: OnceLock::new(),
+            round_trip: Duration::from_millis(1),
+            output_root: OnceLock::new(),
+            launch_flights: Default::default(),
+        });
+        let store = PostgresTimelineStore::new(storage);
+
+        assert!(matches!(
+            store
+                .set_branch_title(
+                    &TimelineKey {
+                        session_id: "s1".into(),
+                        branch_id: "main".into(),
+                    },
+                    "forbidden"
+                )
+                .await,
+            Err(AgentError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .set_branch_title(
+                    &TimelineKey {
+                        session_id: "s1".into(),
+                        branch_id: "child-1".into(),
+                    },
+                    "bad\nline"
+                )
+                .await,
+            Err(AgentError::InvalidInput(_))
+        ));
+
+        store
+            .set_branch_title(
+                &TimelineKey {
+                    session_id: "s1".into(),
+                    branch_id: "child-1".into(),
+                },
+                "Renamed UTF-8 标题",
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            store
+                .set_branch_title(
+                    &TimelineKey {
+                        session_id: "s1".into(),
+                        branch_id: "missing".into(),
+                    },
+                    "valid"
+                )
+                .await,
+            Err(AgentError::UnknownBranch(ref branch)) if branch == "missing"
+        ));
+
+        let sql = captured_sql.lock().unwrap().clone();
+        assert!(
+            sql.iter().any(|q| q
+                == "UPDATE timeline_branches SET title=$3 WHERE session_id=$1 AND branch_id=$2"),
+            "{sql:?}"
+        );
+        let params = captured_params.lock().unwrap().clone();
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0][0], b"s1");
+        assert_eq!(params[0][1], b"child-1");
+        assert_eq!(params[0][2], "Renamed UTF-8 标题".as_bytes());
+        assert_eq!(params[1][1], b"missing");
+
+        store.shutdown().await.unwrap();
+        server.abort();
     }
 }

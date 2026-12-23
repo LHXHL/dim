@@ -606,6 +606,24 @@ fn a_reconnected_tui_registers_a_fresh_leaf_after_daemon_restart() {
     let first_leaf = wait_new_online(&mut rpc, &pty, &[]);
     let first_id = first_leaf["uiId"].as_str().unwrap().to_owned();
     let session_id = first_leaf["sessionId"].as_str().unwrap().to_owned();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        pty.drain(Duration::from_millis(25));
+        let summaries = rpc.ok("session.summaries", json!({}));
+        let committed = summaries.as_array().is_some_and(|summaries| {
+            summaries.iter().any(|summary| {
+                summary["sessionId"].as_str() == Some(session_id.as_str())
+                    && summary["preview"].as_str() == Some("before restart")
+            })
+        });
+        if committed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the first message was not committed: {summaries}"
+        );
+    }
 
     let shutdown = rpc.call(
         "daemon.shutdown",

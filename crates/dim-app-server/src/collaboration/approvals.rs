@@ -168,6 +168,10 @@ impl CollaborationSession {
     }
 
     fn forward_approval(self: &Arc<Self>, branch_id: &str, request: &ApprovalRequestData) {
+        if dim_agent_capabilities::workspace_tools::is_human_required_tool(&request.call.name) {
+            self.deny(branch_id, &request.approval_id);
+            return;
+        }
         {
             let state = self.state.lock().unwrap();
             let Some(branch) = state
@@ -415,7 +419,7 @@ impl CollaborationSession {
             },
         );
         self.deny_member(&route.descriptor).await;
-        if let Err(error) = self
+        let withdrawn = self
             .scope
             .line_call(LineCall::new(
                 branch_id.to_owned(),
@@ -430,7 +434,9 @@ impl CollaborationSession {
                     .expect("a withdrawal is data"),
                 ],
             ))
-            .await
+            .await;
+        if let Err(error) = withdrawn
+            && !self.closing_route_error(branch_id, &error).await
         {
             dispatcher.fail(dim_agent_runtime::SessionFault::from(AgentError::from(
                 error,
@@ -783,6 +789,9 @@ impl ToolHandler for DecisionTool {
                 {
                     "not_pending"
                 }
+                Err(RouteError::Owner { code, .. }) if code.as_deref() == Some("humanRequired") => {
+                    "human_required"
+                }
                 Err(_) => "unavailable",
             };
             let routes = self
@@ -803,7 +812,7 @@ pub(super) fn install(
     guide: &GuideEntries,
     methods: &SessionMethods,
 ) -> rutis::Result<()> {
-    if service.role == CollaborationRole::Leader {
+    if service.role == CollaborationRole::Leader && service.interactive {
         for (name, allow) in [
             (MEMBER_APPROVAL_ALLOW, true),
             (MEMBER_APPROVAL_REJECT, false),

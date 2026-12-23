@@ -1904,6 +1904,7 @@ fn preset(preset: &PermissionPreset) -> &'static str {
     match preset {
         PermissionPreset::ReadOnly => "read-only",
         PermissionPreset::WorkspaceWrite => "workspace-write",
+        PermissionPreset::AutoReview => "auto-review",
         PermissionPreset::FullAccess => "full-access",
     }
 }
@@ -2070,6 +2071,7 @@ mod stored_tests {
                     "bc-1",
                     8,
                     EventKind::BranchCreate(BranchCreateData {
+                        creation_key: None,
                         branch: "child".into(),
                         at: BranchCreateAt::Sequence { sequence: 7 },
                         source: BranchSource::Host {

@@ -261,6 +261,7 @@ mod tests {
         ViewRow {
             failure: None,
             reportable: false,
+            review: None,
             row_id: "r".into(),
             provisional_id: None,
             kind,

@@ -130,6 +130,9 @@ test("chat.allowForSession blocks remote approvals and connectAndAttachE2b deleg
   const calls = []
   connection.client.call = async (method, params, read, timeoutMs) => {
     calls.push({ method, params, timeoutMs })
+    if (method === "approval.respond") {
+      return read({ ok: true })
+    }
     if (method === "session.env.attach") {
       return read({
         envs: [
@@ -155,6 +158,24 @@ test("chat.allowForSession blocks remote approvals and connectAndAttachE2b deleg
     /verified local/,
   )
   assert.equal(calls.length, 0)
+
+  await chat.allowForSession("s1", {
+    requestId: "r2",
+    branchId: "main",
+    reason: "outside",
+    env: "local",
+    call: { name: "write", input: { path: "/tmp/x" } },
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].method, "approval.respond")
+  assert.deepEqual(calls[0].params, {
+    sessionId: "s1",
+    branchId: "main",
+    requestId: "r2",
+    decision: "allow",
+    grantScope: "session",
+  })
+  calls.length = 0
 
   const attached = await chat.connectAndAttachE2b("s1", true)
   assert.equal(attached.defaultEnv, "e2b-server1")

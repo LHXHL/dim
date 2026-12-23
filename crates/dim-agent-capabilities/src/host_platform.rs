@@ -410,6 +410,7 @@ pub struct HostPlatform {
     execution: Option<Arc<ExecutionSettings>>,
     toolchain: Option<Arc<ToolchainSourceHost>>,
     product_home: Option<PathBuf>,
+    strict_boundary: bool,
 }
 
 struct ResolvedShell {
@@ -458,8 +459,9 @@ pub(crate) struct Isolation;
 
 impl Isolation {
     pub(crate) fn failure_hint(&self, output: &str) -> Option<String> {
-        const DENIALS: [&str; 10] = [
+        const DENIALS: [&str; 11] = [
             "operation not permitted",
+            "permission denied",
             "blocked by sandbox",
             "read-only file system",
             "bwrap:",
@@ -471,20 +473,39 @@ impl Isolation {
             "network is unreachable",
         ];
         let lower = output.to_lowercase();
-        DENIALS.iter().any(|denial| lower.contains(denial)).then(
-            || {
-                "This command ran under the sandbox the user turned on, which may have caused the failure. It blocks network access and file access outside the workspace, $TMPDIR and system directories. Retrying or an approval does not lift it. Ask the user to change Process isolation in /settings.".into()
-            },
-        )
+        DENIALS.iter().any(|denial| lower.contains(denial)).then(|| {
+            "This command ran in the local workspace-write sandbox, which blocks writes outside the workspace, $TMPDIR, and granted paths, blocks reading protected credential stores, and blocks network when disabled. Sandboxed commands never auto-rerun. Use request_resource_access to ask the user for explicit path access, or ask the user to change Process isolation in /settings.".into()
+        })
     }
 }
 
-pub(crate) struct TemporaryDirectory(PathBuf);
+pub(crate) struct TemporaryDirectory {
+    pub(crate) path: PathBuf,
+    pub(crate) stubs: Option<PathBuf>,
+}
 impl Drop for TemporaryDirectory {
     fn drop(&mut self) {
-        let path = std::mem::take(&mut self.0);
+        let path = std::mem::take(&mut self.path);
+        let stubs = self.stubs.take();
         let remove = move || {
-            let _ = std::fs::remove_dir_all(path);
+            if let Some(stubs) = stubs {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&stubs, std::fs::Permissions::from_mode(0o700));
+                    for entry in ["d", "f"] {
+                        let _ = std::fs::set_permissions(
+                            stubs.join(entry),
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                }
+                let _ = std::fs::remove_dir_all(stubs);
+            }
+            if !path.as_os_str().is_empty() {
+                let _ = std::fs::remove_dir_all(path);
+            }
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => drop(runtime.spawn_blocking(remove)),
@@ -569,6 +590,14 @@ pub struct OutputPageReply {
     pub reset: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SandboxGrant {
+    pub path: String,
+    pub kind: dim_agent_types::grant::GrantKind,
+    pub mode: dim_agent_types::grant::GrantMode,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShellRequest {
@@ -576,9 +605,13 @@ pub struct ShellRequest {
     pub cwd: String,
     pub workspace: String,
     pub roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<SandboxGrant>,
     pub output_dir: String,
     pub cols: u16,
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "SpawnConfine::is_settings")]
+    pub confine: SpawnConfine,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -706,7 +739,14 @@ pub struct SpawnWithStdinReply {
 pub enum SpawnConfine {
     #[default]
     Settings,
+    Unsandboxed,
     None,
+}
+
+impl SpawnConfine {
+    fn is_settings(&self) -> bool {
+        matches!(self, Self::Settings)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -748,6 +788,8 @@ pub struct SpawnRequest {
     pub cwd: String,
     pub workspace: String,
     pub roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<SandboxGrant>,
     pub output_dir: String,
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -909,8 +951,16 @@ pub struct HostInfo {
     pub timezone: Option<String>,
     pub exec_root: String,
     pub platform_roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_product_homes: Vec<String>,
     pub backend: SandboxBackend,
     pub exec_shell: ShellStatus,
+}
+
+fn utf8_path(path: &Path, label: &str) -> Result<String, HostPlatformError> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| HostPlatformError::Invalid(format!("{label} must be valid UTF-8")))
 }
 
 #[rutis::service]
@@ -938,7 +988,11 @@ impl HostPlatform {
             execution: facts.execution.clone(),
             toolchain: facts.toolchain.map(Arc::new),
             product_home: None,
+            strict_boundary: false,
         })
+    }
+    pub(crate) fn has_strict_boundary(&self) -> bool {
+        self.strict_boundary
     }
     fn command(spec: &ProcessSpec, stdin: Stdio) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&spec.executable);
@@ -990,9 +1044,12 @@ impl HostPlatform {
         waiter.abort();
         let output = result.map_err(|error| match error {
             confined::ConfinedError::InvalidPath { path, reason } => {
-                HostPlatformError::InvalidPath {
-                    path: path.to_string_lossy().into_owned(),
-                    reason,
+                match path.into_os_string().into_string() {
+                    Ok(path) => HostPlatformError::InvalidPath { path, reason },
+                    Err(raw) => HostPlatformError::InvalidPath {
+                        path: String::new(),
+                        reason: format!("non-UTF-8 path {raw:?}: {reason}"),
+                    },
                 }
             }
             confined::ConfinedError::TimedOut => HostPlatformError::TimedOut,
@@ -1253,6 +1310,10 @@ impl HostPlatform {
                     .to_owned(),
             );
         }
+        let protected_product_homes = protected_product_homes(self)
+            .into_iter()
+            .filter_map(|path| path.into_os_string().into_string().ok())
+            .collect();
         Ok(HostInfo {
             os: self.os,
             arch: self.arch.clone(),
@@ -1260,6 +1321,7 @@ impl HostPlatform {
             timezone: self.timezone.clone(),
             exec_root: exec_root.to_owned(),
             platform_roots,
+            protected_product_homes,
             backend: self.sandbox_backend(),
             exec_shell: self.exec_shell().await,
         })
@@ -1314,6 +1376,10 @@ impl HostPlatform {
             || !workspace.is_absolute()
             || !output_dir.is_absolute()
             || roots.iter().any(|root| !root.is_absolute())
+            || request
+                .grants
+                .iter()
+                .any(|grant| !Path::new(&grant.path).is_absolute())
         {
             return Err(HostPlatformError::Invalid(
                 "execution paths must be absolute".into(),
@@ -1333,7 +1399,7 @@ impl HostPlatform {
                     .any(|prefix| env_name_has_prefix(OsStr::new("PATH"), prefix)));
         let policy_storage;
         let policy = match request.confine {
-            SpawnConfine::Settings => {
+            SpawnConfine::Settings | SpawnConfine::Unsandboxed => {
                 policy_storage = self
                     .execution_settings()
                     .await
@@ -1389,11 +1455,18 @@ impl HostPlatform {
             spec.env.retain(|(name, _)| !env_name_eq(name, "PATH"));
         }
         let output_path = matches!(request.stdout, StdoutSink::Capture)
-            .then(|| output_dir.join(format!("{}.log", request.task_id)));
+            .then(|| {
+                utf8_path(
+                    &output_dir.join(format!("{}.log", request.task_id)),
+                    "output path",
+                )
+            })
+            .transpose()?;
         self.start_command(command::StartCommand {
             task_id: &request.task_id,
             spec,
             roots: &roots,
+            grants: &request.grants,
             output_dir: &output_dir,
             timeout: request.timeout_ms,
             confine: request.confine,
@@ -1406,7 +1479,7 @@ impl HostPlatform {
         .map_err(Self::process_error)?;
         Ok(SpawnReply {
             task_id: request.task_id,
-            output_path: output_path.map(|path| path.to_string_lossy().into_owned()),
+            output_path,
         })
     }
 
@@ -1651,6 +1724,10 @@ impl HostPlatform {
             || !workspace.is_absolute()
             || !output_dir.is_absolute()
             || roots.iter().any(|root| !root.is_absolute())
+            || request
+                .grants
+                .iter()
+                .any(|grant| !Path::new(&grant.path).is_absolute())
         {
             return Err(HostPlatformError::Invalid(
                 "execution paths must be absolute".into(),
@@ -1664,7 +1741,9 @@ impl HostPlatform {
                 &request.task_id,
                 &cwd,
                 &roots,
+                &request.grants,
                 &output_dir,
+                request.confine,
                 PtySize {
                     cols: request.cols,
                     rows: request.rows,
@@ -1672,9 +1751,10 @@ impl HostPlatform {
             )
             .await
             .map_err(Self::process_error)?;
+        let output_path = utf8_path(shell.output_path(), "output path")?;
         Ok(SpawnReply {
             task_id: request.task_id,
-            output_path: Some(shell.output_path().to_string_lossy().into_owned()),
+            output_path: Some(output_path),
         })
     }
 
@@ -2107,12 +2187,12 @@ impl HostPlatform {
     ) -> Result<OutputPathReply, HostPlatformError> {
         if let Some(shell) = self.shell_task(&request.task_id) {
             return Ok(OutputPathReply {
-                output_path: shell.output_path().to_string_lossy().into_owned(),
+                output_path: utf8_path(shell.output_path(), "output path")?,
             });
         }
         if let Some(command) = self.shell_command(&request.task_id) {
             return Ok(OutputPathReply {
-                output_path: command.output_path().to_string_lossy().into_owned(),
+                output_path: utf8_path(command.output_path(), "output path")?,
             });
         }
         let output_path = self.retain_output_by_id(&request.task_id).await?;
@@ -2179,19 +2259,101 @@ impl HostPlatform {
 impl HostPlatform {
     async fn prepare_isolated_process(
         &self,
-        spec: ProcessSpec,
+        mut spec: ProcessSpec,
         _workspaces: &[PathBuf],
         _output_dir: Option<&Path>,
+        _grants: &[SandboxGrant],
     ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
     {
-        if !self.execution_settings().await?.sandbox {
+        let settings = self.execution_settings().await?;
+        if !settings.sandbox {
             return Ok((spec, None, None));
         }
-        Err(ProcessSpecError {
-            code: "isolation_unavailable",
-            reason: WINDOWS_SANDBOX_UNAVAILABLE.into(),
-        })
+        if settings.strict {
+            return Err(ProcessSpecError {
+                code: "isolation_unavailable",
+                reason: WINDOWS_SANDBOX_UNAVAILABLE.into(),
+            });
+        }
+        spec.env
+            .retain(|(name, value)| is_agent_allowed_env(name, value, &settings.env));
+        Ok((spec, None, None))
     }
+}
+
+fn overlaps_protected_homes<'a>(homes: impl IntoIterator<Item = &'a Path>, path: &Path) -> bool {
+    let canonical = crate::workspace_tools::files::canonical_prefix(path.to_path_buf()).ok();
+    homes.into_iter().any(|home| {
+        path.starts_with(home)
+            || home.starts_with(path)
+            || canonical
+                .as_ref()
+                .is_some_and(|resolved| resolved.starts_with(home) || home.starts_with(resolved))
+    })
+}
+
+pub fn is_protected_product_home_grant_write(protected_homes: &[String], path: &Path) -> bool {
+    overlaps_protected_homes(protected_homes.iter().map(Path::new), path)
+}
+
+pub(crate) fn protected_product_homes(platform: &HostPlatform) -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !path.is_absolute() {
+            return;
+        }
+        if !homes.contains(&path) {
+            homes.push(path.clone());
+        }
+        if let Ok(canonical) = crate::workspace_tools::files::canonical_prefix(path)
+            && !homes.contains(&canonical)
+        {
+            homes.push(canonical);
+        }
+    };
+    if let Some(product_home) = &platform.product_home {
+        push(product_home.clone());
+    }
+    if let Some(dimcode_home) = env_var(&platform.env, "DIMCODE_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        push(dimcode_home);
+    }
+    push(platform.home.join(".dimcode"));
+    homes
+}
+
+pub(crate) fn is_protected_product_home_path(platform: &HostPlatform, path: &Path) -> bool {
+    let canonical = crate::workspace_tools::files::canonical_prefix(path.to_path_buf()).ok();
+    protected_product_homes(platform).iter().any(|home| {
+        path.starts_with(home)
+            || canonical
+                .as_ref()
+                .is_some_and(|resolved| resolved.starts_with(home))
+    })
+}
+
+pub(crate) fn is_platform_protected_product_home_grant_write(
+    platform: &HostPlatform,
+    path: &Path,
+) -> bool {
+    let homes = protected_product_homes(platform);
+    overlaps_protected_homes(homes.iter().map(PathBuf::as_path), path)
+}
+
+pub(crate) fn is_managed_worktree_path(platform: &HostPlatform, path: &Path) -> bool {
+    let canonical = crate::workspace_tools::files::canonical_prefix(path.to_path_buf()).ok();
+    protected_product_homes(platform).iter().any(|home| {
+        let root = home.join("worktrees");
+        let under = |candidate: &Path| {
+            candidate
+                .strip_prefix(&root)
+                .ok()
+                .is_some_and(|rel| rel.components().any(|c| matches!(c, Component::Normal(_))))
+        };
+        under(path) || canonical.as_deref().is_some_and(under)
+    })
 }
 
 const RUNTIME_BIN_ENV_KEYS: [&str; 5] = [
@@ -2760,6 +2922,7 @@ pub struct HostPlatformPlugin {
     execution: Option<Key<ExecutionSettings>>,
     toolchain: Option<Key<ToolchainSourceHost>>,
     product_home: Option<PathBuf>,
+    strict_boundary: bool,
     target: crate::environment::MountTarget,
     plugin_name: String,
 }
@@ -2776,6 +2939,7 @@ impl HostPlatformPlugin {
             execution,
             toolchain,
             product_home: None,
+            strict_boundary: false,
             target: crate::environment::MountTarget::Local,
             plugin_name: "HostPlatform".into(),
         })
@@ -2794,6 +2958,7 @@ impl HostPlatformPlugin {
             execution: None,
             toolchain: None,
             product_home: None,
+            strict_boundary: false,
             target,
             plugin_name,
         }
@@ -2801,6 +2966,11 @@ impl HostPlatformPlugin {
 
     pub fn with_product_home(mut self, home: Option<PathBuf>) -> Self {
         self.product_home = home;
+        self
+    }
+
+    pub fn with_strict_boundary(mut self, strict: bool) -> Self {
+        self.strict_boundary = strict;
         self
     }
 
@@ -2860,10 +3030,11 @@ impl DynPlugin for HostPlatformPlugin {
                 platform.home = canonical;
             }
             platform.product_home = self.product_home.clone();
+            platform.strict_boundary = self.strict_boundary;
             platform.shell_file = shell_file;
             let execution = match &self.execution {
                 Some(key) => ctx.require_at(key)?,
-                None => Arc::new(ExecutionSettings::fixed(Switches::default())),
+                None => Arc::new(ExecutionSettings::fixed(Switches::unsandboxed())),
             };
             platform.execution = Some(execution);
             let toolchain = match &self.toolchain {
@@ -4807,12 +4978,18 @@ pub(crate) mod shell {
     }
 
     impl HostPlatform {
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "explicit shell launch inputs avoid a single-use parameter struct"
+        )]
         pub(super) async fn start_shell(
             &self,
             id: &str,
             cwd: &Path,
             roots: &[PathBuf],
+            grants: &[super::SandboxGrant],
             directory: &Path,
+            confine: super::SpawnConfine,
             size: PtySize,
         ) -> Result<(Arc<ShellTask>, ExecShellRuntime), ProcessSpecError> {
             if !tokio::fs::metadata(cwd)
@@ -4836,9 +5013,15 @@ pub(crate) mod shell {
                 }
                 _ => &["-i"],
             };
-            let settings = self.execution_settings().await?;
-            let mut env =
-                super::build_env_with_policy(self, super::EnvPolicy::Allowlist(&settings.env));
+            let policy_storage;
+            let env_policy = match confine {
+                super::SpawnConfine::Settings | super::SpawnConfine::Unsandboxed => {
+                    policy_storage = self.execution_settings().await?;
+                    super::EnvPolicy::Allowlist(&policy_storage.env)
+                }
+                super::SpawnConfine::None => super::EnvPolicy::Inherit,
+            };
+            let mut env = super::build_env_with_policy(self, env_policy);
             let runtime_entries =
                 super::runtime_path_entries(&self.env, runtime.edition == ShellEdition::GitBash);
             let toolchain: Vec<PathBuf> = self
@@ -4876,9 +5059,13 @@ pub(crate) mod shell {
                 cwd: cwd.into(),
                 env,
             };
-            let (spec, temporary, _) = self
-                .prepare_isolated_process(spec, roots, Some(directory))
-                .await?;
+            let (spec, temporary, _) = match confine {
+                super::SpawnConfine::Settings => {
+                    self.prepare_isolated_process(spec, roots, Some(directory), grants)
+                        .await?
+                }
+                super::SpawnConfine::Unsandboxed | super::SpawnConfine::None => (spec, None, None),
+            };
             let (shell, record, mut file) = {
                 let mut commands = self.commands.lock().unwrap();
                 if self.command_shutdown.is_cancelled() {
@@ -5792,6 +5979,7 @@ mod tests {
         facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
             sandbox: true,
             network: false,
+            strict: false,
             env: Vec::new(),
         })));
         facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
@@ -5804,7 +5992,7 @@ mod tests {
             .await
             .unwrap();
         let (spec, temporary, _) = platform
-            .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None)
+            .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None, &[])
             .await
             .unwrap();
         let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();
@@ -5845,5 +6033,57 @@ mod tests {
             "the bin directory is not a root of its own: {granted:?}"
         );
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn shell_request_omits_default_confine_and_empty_grants_for_previous_wire_contract() {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct PreviousShellRequest {
+            task_id: String,
+            cwd: String,
+            workspace: String,
+            roots: Vec<String>,
+            output_dir: String,
+            cols: u16,
+            rows: u16,
+        }
+
+        let request = ShellRequest {
+            task_id: "shell-1".into(),
+            cwd: "/workspace".into(),
+            workspace: "/workspace".into(),
+            roots: vec!["/workspace".into()],
+            grants: Vec::new(),
+            output_dir: "/tmp/out".into(),
+            cols: 80,
+            rows: 24,
+            confine: SpawnConfine::Settings,
+        };
+        let encoded = serde_json::to_value(&request).unwrap();
+        let map = encoded.as_object().unwrap();
+        assert!(!map.contains_key("confine"), "encoded={encoded}");
+        assert!(!map.contains_key("grants"), "encoded={encoded}");
+        let decoded: PreviousShellRequest = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded.task_id, "shell-1");
+        assert_eq!(decoded.cwd, "/workspace");
+        assert_eq!(decoded.workspace, "/workspace");
+        assert_eq!(decoded.roots, vec!["/workspace"]);
+        assert_eq!(decoded.output_dir, "/tmp/out");
+        assert_eq!(decoded.cols, 80);
+        assert_eq!(decoded.rows, 24);
+        let round_trip: ShellRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(round_trip.confine, SpawnConfine::Settings);
+        assert!(round_trip.grants.is_empty());
+
+        let unsandboxed = ShellRequest {
+            confine: SpawnConfine::Unsandboxed,
+            ..request
+        };
+        let encoded_unsandboxed = serde_json::to_value(&unsandboxed).unwrap();
+        assert_eq!(encoded_unsandboxed["confine"], "unsandboxed");
+        let decoded_unsandboxed: ShellRequest =
+            serde_json::from_value(encoded_unsandboxed).unwrap();
+        assert_eq!(decoded_unsandboxed.confine, SpawnConfine::Unsandboxed);
     }
 }

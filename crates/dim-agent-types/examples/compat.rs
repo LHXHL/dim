@@ -201,6 +201,7 @@ fn native_events() -> Vec<AgentEvent> {
             },
         }),
         EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Create {},
             source: BranchSource::Tool {
                 turn_id: turn(),

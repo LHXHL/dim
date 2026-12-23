@@ -246,6 +246,7 @@ mod tests {
         Arc::new(ViewRow {
             failure: None,
             reportable: false,
+            review: None,
             row_id: id.into(),
             provisional_id: None,
             kind,

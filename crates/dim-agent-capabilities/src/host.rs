@@ -2,7 +2,13 @@ use crate::history::HistoryEntry;
 use dim_agent_runtime::{AgentError, CAPABILITY_RELOADING, PromptSourceTarget};
 use dim_agent_types::*;
 use futures_util::Stream;
-use std::{collections::HashMap, future::Future, path::PathBuf, pin::Pin, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) use dim_agent_runtime::panic_message;
@@ -305,7 +311,7 @@ pub fn reasoning_config(
                     options.reasoning_effort = None;
                 }
             }
-            ModelProtocol::Bedrock => {}
+            ModelProtocol::Bedrock | ModelProtocol::Jev => {}
             ModelProtocol::Xai | ModelProtocol::XaiResponses => {
                 if let Some(options) = &mut options.xai {
                     options.reasoning_effort = None;
@@ -405,7 +411,7 @@ pub fn adopted_preferences(
             ModelProtocol::Xai | ModelProtocol::XaiResponses => options
                 .and_then(|options| options.xai.as_ref())
                 .and_then(|options| options.reasoning_effort.clone()),
-            ModelProtocol::Gemini | ModelProtocol::Bedrock => None,
+            ModelProtocol::Gemini | ModelProtocol::Bedrock | ModelProtocol::Jev => None,
         })
         .or_else(|| reasoning_off(options, protocol).then(|| "none".to_owned()));
     let service_tier = match protocol {
@@ -775,6 +781,48 @@ impl From<HostError> for AuxiliaryError {
         }
     }
 }
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecisionOption {
+    pub id: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecisionQuestionSpec {
+    pub id: String,
+    pub instructions: String,
+    pub options: Vec<DecisionOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelDecisionRequest {
+    pub provider_id: String,
+    pub model_id: String,
+    pub state: String,
+    pub questions: Vec<DecisionQuestionSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionChoiceAnswer {
+    pub choice: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probabilities: Option<BTreeMap<String, f64>>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelDecisionReply {
+    pub answers: BTreeMap<String, DecisionChoiceAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
 pub trait ModelDriver: Send + Sync + 'static {
     fn invoke(
         &self,
@@ -782,6 +830,21 @@ pub trait ModelDriver: Send + Sync + 'static {
         connection: ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream>;
+
+    fn decide(
+        &self,
+        request: Arc<ModelDecisionRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelDecisionReply> {
+        let _ = (request, connection, cancel);
+        Box::pin(async {
+            Err(HostError::classified(
+                HostErrorKind::Unsupported,
+                "Decision models are not supported by this driver",
+            ))
+        })
+    }
 }
 pub struct ModelHost(pub Arc<dyn ModelDriver>);
 

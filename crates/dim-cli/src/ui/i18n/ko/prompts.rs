@@ -48,6 +48,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow once" => "한 번 허용",
         "Allow always" => "항상 허용",
         "Allow for this session" => "이 세션에서 허용",
+        "Allow for workspace" => "이 워크스페이스에서 허용",
+        "y session · n reject · ←→/Tab move · Enter confirm" => {
+            "y 세션 허용 · n 거부 · ←→/Tab 이동 · Enter 확인"
+        }
         "Reject" => "거부",
         "Approve for me" => "스마트 권한",
         "Full access" => "전체 액세스",

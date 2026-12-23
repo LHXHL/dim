@@ -478,8 +478,9 @@ impl Collaboration {
         &self,
         session_id: &str,
         branch_id: &str,
-        request: dim_agent_capabilities::approval::DecideRequest,
+        mut request: dim_agent_capabilities::approval::DecideRequest,
     ) -> std::result::Result<(), RouteError> {
+        request.delegated = true;
         self.index
             .call(
                 CallRequest::line(
@@ -2641,14 +2642,15 @@ impl CollaborationSession {
             }
             CollaborationTarget::Temporary { .. } => {}
         }
-        let approval_tools = adopted
-            .as_ref()
-            .and_then(|config| config.tools.as_ref())
-            .map_or(self.approval_tools, |tools| {
-                [MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_REJECT]
-                    .into_iter()
-                    .all(|name| tools.iter().any(|tool| tool.name == name))
-            });
+        let approval_tools = self.interactive
+            && adopted
+                .as_ref()
+                .and_then(|config| config.tools.as_ref())
+                .map_or(self.approval_tools, |tools| {
+                    [MEMBER_APPROVAL_ALLOW, MEMBER_APPROVAL_REJECT]
+                        .into_iter()
+                        .all(|name| tools.iter().any(|tool| tool.name == name))
+                });
         let adopted = adopted.map(Self::adopted_model);
         let (peer, new) = match &data.target {
             CollaborationTarget::Agent { agent_id } => (
@@ -3548,7 +3550,10 @@ impl CollaborationSession {
             Err(AgentError::BranchEnded(_) | AgentError::Closed(_)) => return Some(true),
             Err(_) => None,
         };
-        if line.as_ref().is_some_and(|line| line.ended()) {
+        if line
+            .as_ref()
+            .is_some_and(|line| line.ended() || line.is_closing())
+        {
             return Some(true);
         }
         let reply = self
@@ -3563,6 +3568,21 @@ impl CollaborationSession {
             .ok()??;
         let status = serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply).ok()?;
         Some(status.closed || line.is_some_and(|line| line.ended()))
+    }
+
+    async fn closing_route_error(&self, branch_id: &str, error: &RouteError) -> bool {
+        match error {
+            RouteError::NoSession(_) | RouteError::SessionClosing(_) => true,
+            RouteError::NoLine { .. } | RouteError::LineEnded { .. } => {
+                self.line_closed(branch_id).await == Some(true)
+            }
+            RouteError::Owner {
+                code: Some(code), ..
+            } if matches!(code.as_str(), "Closed" | "closed" | "BranchEnded") => {
+                self.line_closed(branch_id).await == Some(true)
+            }
+            _ => false,
+        }
     }
 
     async fn adopt(
@@ -3632,19 +3652,7 @@ impl CollaborationSession {
             .await;
         match written {
             Ok(_) => Ok(()),
-            Err(RouteError::SessionClosing(_)) => Ok(()),
-            Err(RouteError::NoLine { .. } | RouteError::LineEnded { .. })
-                if self.line_closed(branch_id).await == Some(true) =>
-            {
-                Ok(())
-            }
-            Err(RouteError::Owner {
-                code: Some(code), ..
-            }) if matches!(code.as_str(), "Closed" | "closed" | "BranchEnded")
-                && self.line_closed(branch_id).await == Some(true) =>
-            {
-                Ok(())
-            }
+            Err(error) if self.closing_route_error(branch_id, &error).await => Ok(()),
             Err(error) => Err(AgentError::from(error)),
         }
     }
@@ -4617,10 +4625,11 @@ impl DynPlugin for CollaborationSessionPlugin {
                 model: ctx.get::<ProviderService>(),
                 state: Mutex::new(State::default()),
                 interactive: config.interactive,
-                approval_tools: config.tools.as_ref().is_none_or(|tools| {
-                    tools.iter().any(|name| name == MEMBER_APPROVAL_ALLOW)
-                        && tools.iter().any(|name| name == MEMBER_APPROVAL_REJECT)
-                }),
+                approval_tools: config.interactive
+                    && config.tools.as_ref().is_none_or(|tools| {
+                        tools.iter().any(|name| name == MEMBER_APPROVAL_ALLOW)
+                            && tools.iter().any(|name| name == MEMBER_APPROVAL_REJECT)
+                    }),
             });
             ToolRegistry::register_contribution(
                 &tools,
@@ -5240,7 +5249,7 @@ async fn restore(
             }
             let result = async {
                 for input_id in stale_inputs {
-                    service
+                    let withdrawn = service
                         .scope
                         .line_call(LineCall::new(
                             branch_id.clone(),
@@ -5255,8 +5264,12 @@ async fn restore(
                                 .expect("a withdrawal is data"),
                             ],
                         ))
-                        .await
-                        .map_err(AgentError::from)?;
+                        .await;
+                    if let Err(error) = withdrawn
+                        && !service.closing_route_error(&branch_id, &error).await
+                    {
+                        return Err(AgentError::from(error));
+                    }
                 }
                 Ok::<_, AgentError>(())
             }

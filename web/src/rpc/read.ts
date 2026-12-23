@@ -5,6 +5,7 @@
  */
 import type {
   ApprovalRequest,
+  ApprovalReviewOutcome,
   AskCall,
   AskQuestion,
   CompactResult,
@@ -37,9 +38,11 @@ import type {
   SessionEvent,
   SessionSummary,
   SessionTitle,
+  SessionUsageSummary,
   ToolMode,
   ToolModeState,
   ToolResult,
+  UsageTotals,
   UserInput,
   WithdrawResult,
 } from "./protocol"
@@ -263,6 +266,35 @@ export function readContextUsage(value: unknown): ContextUsage {
   }
 }
 
+function readUsageTotals(value: unknown, at: string): UsageTotals {
+  const source = obj(value, at)
+  const cacheReadTokens = source.cacheReadTokens === undefined || source.cacheReadTokens === null ? undefined : finite(source, "cacheReadTokens", at)
+  const cacheWriteTokens = source.cacheWriteTokens === undefined || source.cacheWriteTokens === null ? undefined : finite(source, "cacheWriteTokens", at)
+  const cost = source.cost === undefined || source.cost === null ? undefined : finite(source, "cost", at)
+  const currency = optStr(source, "currency", at)
+  return {
+    calls: num(source, "calls", at),
+    promptTokens: finite(source, "promptTokens", at),
+    completionTokens: finite(source, "completionTokens", at),
+    totalTokens: finite(source, "totalTokens", at),
+    ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
+    ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
+    ...(cost === undefined ? {} : { cost }),
+    ...(currency === undefined ? {} : { currency }),
+  }
+}
+
+export function readSessionUsageTotals(value: unknown): SessionUsageSummary {
+  const at = "session.context.totals"
+  const source = obj(value, at)
+  return {
+    total: readUsageTotals(source.total, `${at}.total`),
+    conversation: readUsageTotals(source.conversation, `${at}.conversation`),
+    compaction: readUsageTotals(source.compaction, `${at}.compaction`),
+    approvalReview: readUsageTotals(source.approvalReview, `${at}.approvalReview`),
+  }
+}
+
 /** `session.fork`: the new Session's id. */
 export function readForkedSessionId(value: unknown): string {
   return str(obj(value, "session.fork"), "sessionId", "session.fork")
@@ -391,7 +423,7 @@ export function readAdoptedConfiguration(value: unknown): AdoptedConfiguration {
 
 /** A permission preset as the server names it; anything else is a protocol error. */
 function readPreset(value: unknown, at: string): PermissionPreset {
-  if (value === "read-only" || value === "workspace-write" || value === "full-access") return value
+  if (value === "read-only" || value === "workspace-write" || value === "auto-review" || value === "full-access") return value
   return fail(at, "a permission preset")
 }
 
@@ -748,6 +780,20 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
       return { kind: "input-consumed", inputId: str(data, "input_id", at) }
     case "permission/changed":
       return { kind: "permission-changed", policy: readPermissionPolicy(data.policy, `${at}.policy`) }
+    case "auto-review/decision": {
+      const outcome = str(data, "outcome", at)
+      if (outcome !== "allow" && outcome !== "deny" && outcome !== "require_user_approval" && outcome !== "fallback") {
+        return fail(`${at}.outcome`, "a review outcome")
+      }
+      const callId = optStr(data, "callId", at)
+      return {
+        kind: "approval-review",
+        ...(callId === undefined ? {} : { callId }),
+        toolName: str(data, "toolName", at),
+        outcome: outcome as ApprovalReviewOutcome,
+        reason: str(data, "reason", at),
+      }
+    }
     case "input/deleted":
       return { kind: "input-deleted", inputId: str(data, "input_id", at) }
     case "branch/start":
@@ -851,6 +897,10 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
         ...(cancelled === undefined ? {} : { cancelled }),
       }
     }
+    case "display/compaction":
+      return { kind: "context-compacted" }
+    case "context/compaction":
+      return data.status === "completed" ? { kind: "context-compacted" } : { kind: "other" }
     case "context/configured": {
       const tools = data.tools === undefined || data.tools === null
         ? undefined

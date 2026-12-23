@@ -113,7 +113,8 @@ func (cfg tailnetSettings) listener(ctx context.Context, dir string) (tailnetLin
 func mountTailnet(ctx, startup context.Context, dir string, link tailnetLink, cfg tailnetSessionConfig) (*linkHost, error) {
 	isolate := map[string]string{"rutis/sessions": "dim-tailnet"}
 	rows := []linkRow{{ID: "terminal", Name: "go:dim-tailnet-sessions", Config: cfg, Isolate: isolate},
-		{ID: "tailscale", Name: "go:link-tailscale", Config: link, Isolate: isolate}}
+		{ID: "tailscale", Name: "go:link-tailscale", Config: link, Isolate: isolate},
+		{ID: "drain", Name: "go:dim-terminal-drain", Config: terminalDrainConfig{}}}
 	return mountLink(ctx, startup, dir, "tailnet", rows, link.Listen != "", link.ReadinessService)
 }
 

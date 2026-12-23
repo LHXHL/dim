@@ -141,12 +141,13 @@ pub enum Setting {
     SummaryPrompt,
     SkillsPrompt,
     Permission,
+    AutoReview,
     Isolation,
     ToolMode,
     RemoteAccess,
 }
 
-const ROWS: [(Setting, &str); 18] = [
+const ROWS: [(Setting, &str); 19] = [
     (Setting::Theme, "theme"),
     (Setting::Language, "language"),
     (Setting::StartupForm, "startup-form"),
@@ -162,6 +163,7 @@ const ROWS: [(Setting, &str); 18] = [
     (Setting::SummaryPrompt, "summary-prompt"),
     (Setting::SkillsPrompt, "skills-prompt"),
     (Setting::Permission, "permission"),
+    (Setting::AutoReview, "auto-review"),
     (Setting::Isolation, "isolation"),
     (Setting::ToolMode, "tool-mode"),
     (Setting::RemoteAccess, "remote-access"),
@@ -339,6 +341,7 @@ impl SettingsPanel {
         items.extend([
             Item::heading(t("Permissions")),
             row(Setting::Permission, "Permission", link(&values.permission)),
+            row(Setting::AutoReview, "Auto-review model", link("")),
             row(Setting::Isolation, "Process isolation", link("")),
         ]);
         items.push(Item::heading(t("Tools")));

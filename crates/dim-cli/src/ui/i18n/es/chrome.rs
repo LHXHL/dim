@@ -837,6 +837,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "Compresión del contexto omitida",
         "Context compaction failed" => "La compresión del contexto falló",
         "Context compaction cancelled" => "Compresión del contexto cancelada",
+        "Context" => "Contexto",
+        "Context unavailable until the model answers" => {
+            "Contexto no disponible hasta que responda el modelo"
+        }
+        "Context available after the next model request" => {
+            "Contexto disponible tras la próxima solicitud al modelo"
+        }
+        "Context usage unavailable" => "Uso del contexto no disponible",
         "near the compaction threshold" => "cerca del umbral de compresión",
         "This daemon does not support context compaction" => {
             "Este daemon no admite la compresión del contexto"
@@ -1129,8 +1137,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "User-wide command rules. Allow skips asks, never denials." => {
             "Reglas de comandos para todo el usuario. Permitir salta las preguntas, nunca las denegaciones."
         }
-        "Opens Settings; user-wide, for new processes; independent of permission mode." => {
-            "Abre Ajustes; para todo el usuario, para procesos nuevos; independiente del modo de permisos."
+        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
+            "Abre Ajustes; opciones de sandbox del host para modos limitados; no restringe Acceso total."
         }
         "keep mode" => "mantener modo",
         "use mode" => "usar modo",
@@ -1143,18 +1151,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "Escrituras y comandos denegados; las lecturas externas pueden preguntar."
         }
-        "Workspace writes allowed; commands, network and ungranted outside access usually ask." => {
-            "Se permiten escrituras en el espacio de trabajo; comandos, red y acceso externo no concedido suelen preguntar."
+        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
+            "Escritura en el espacio de trabajo y rutas autorizadas (aplicada a archivos y comandos); otros riesgos suelen preguntar."
         }
-        "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain." => {
-            "Salta la aprobación del preajuste; las llamadas pendientes en esta rama se reevalúan. Las denegaciones explícitas y el aislamiento se mantienen."
+        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
+            "Archivos y comandos sin restricciones ni confirmaciones (sin sandbox local). Las denegaciones explícitas siguen activas."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ mover · Enter elegir · Esc cerrar",
         "Loading process isolation…" => "Cargando el aislamiento de procesos…",
         "Sandbox is unavailable on this host: {reason}" => {
             "El aislamiento no está disponible en este host: {reason}"
         }
-        "Applies to new processes and shells." => "Se aplica a procesos y shells nuevos.",
+        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
+            "Se aplica a procesos y shells nuevos en modos de permisos limitados; Acceso total se ejecuta sin sandbox."
+        }
         "Off: commands use your OS permissions, not file-tool limits." => {
             "Desactivado: los comandos usan los permisos de tu sistema, no los límites de las herramientas de archivos."
         }
@@ -1175,8 +1185,28 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Yes (y)" => "Sí (y)",
         "Cancel (n)" => "Cancelar (n)",
         "y confirm · Enter/Esc cancel" => "y confirmar · Enter/Esc cancelar",
+        "No sandbox" => "Sin sandbox",
         "Read only" => "Solo lectura",
         "Workspace write" => "Escritura en espacio de trabajo",
+        "Auto review" => "Revisión automática",
+        "Auto-review model" => "Modelo de revisión automática",
+        "Choose the model used for Auto review." => {
+            "Elige el modelo usado para la revisión automática."
+        }
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "Las solicitudes seguras se revisan automáticamente; las riesgosas se escalan con un resumen."
+        }
+        "Loading auto-review settings…" => "Cargando configuración de revisión automática…",
+        "Follow session model" => "Seguir modelo de la sesión",
+        "Fast approval" => "Aprobación rápida",
+        "Optional decision model for faster approval checks." => {
+            "Modelo de decisión opcional para agilizar las aprobaciones."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "Si ocurre un error o tiempo agotado, pasa a aprobación manual."
+        }
+        "auto-approved" => "aprobado automáticamente",
+        "auto-denied" => "rechazado automáticamente",
         "Agent" => "Agente",
         "agent" => "agente",
         "command" => "comando",

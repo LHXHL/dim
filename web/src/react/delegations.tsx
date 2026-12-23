@@ -2,7 +2,8 @@ import { Button, Modal, Popover } from "@heroui/react"
 import { ArrowLeft, Bot, CalendarClock, ChevronDown, ChevronRight, Terminal } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { lineDisplayName } from "../lines"
-import { ROOT_BRANCH_ID, type Delegation } from "../rpc/protocol"
+import { RpcError } from "../rpc/client"
+import { ROOT_BRANCH_ID, type ContextUsage, type Delegation } from "../rpc/protocol"
 import { readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
 import { readScheduledJobs, type ScheduledJob } from "../rpc/scheduler"
 import type { SessionView } from "../stores/chat"
@@ -13,6 +14,8 @@ const readSummaries = () => sessions.summaries
 const labels = {
   en: {
     empty: "No tasks yet.",
+    context: "Context", near: "near the compaction threshold", unavailable: "unavailable",
+    unanswered: "the model has not answered yet", waiting: "waiting for the next model request",
     loading: "Loading delegations…", retry: "Retry", back: "Back", close: "Close",
     task: "Delegated task", member: "Open member conversation", subagents: "Subagents", background: "Background Tasks",
     reminders: "Scheduled reminders", enabled: "Enabled", invalid: "Invalid schedule",
@@ -20,11 +23,54 @@ const labels = {
   },
   zh: {
     empty: "暂无任务。",
+    context: "上下文", near: "接近压缩阈值", unavailable: "暂不可用",
+    unanswered: "模型尚未应答", waiting: "等待下一次模型请求",
     loading: "正在加载委派任务…", retry: "重试", back: "返回", close: "关闭",
     task: "委派任务", member: "打开成员会话", subagents: "子代理", background: "后台任务",
     reminders: "定时提醒", enabled: "已启用", invalid: "计划无效",
     starting: "正在启动", running: "进行中", completed: "已完成", failed: "失败", cancelled: "已取消",
   },
+}
+
+export function MemberUsage({ sessionId, branchId }: { sessionId: string; branchId?: string }) {
+  const target = useStoreValue(useCallback(() => {
+    const view = chat.views[sessionId]
+    const summary = sessions.byId.get(sessionId)
+    if (summary?.closed || view?.status === "closed") return
+    return branchId ?? view?.defaultBranchId ?? summary?.branches?.defaultBranchId ?? ROOT_BRANCH_ID
+  }, [sessionId, branchId]))
+  return target === undefined ? null : <UsageReading key={JSON.stringify([sessionId, target])} sessionId={sessionId} branchId={target} />
+}
+
+function UsageReading({ sessionId, branchId }: { sessionId: string; branchId: string }) {
+  const text = useStoreValue(readLocale) === "zh-CN" ? labels.zh : labels.en
+  const [reading, setReading] = useState<ContextUsage | "unanswered" | "waiting" | "unavailable">()
+  useEffect(() => {
+    let cancelled = false
+    const refresh = async () => {
+      try {
+        const result = await chat.usage(sessionId, branchId)
+        if (!cancelled) setReading(Math.round(result.contextWindow) > 0 ? result : "unavailable")
+      } catch (cause) {
+        const code = cause instanceof RpcError ? cause.appError : undefined
+        if (cancelled) return
+        setReading(code === "context_not_configured" ? "unanswered" : code === "context_usage_unavailable" ? "waiting" : "unavailable")
+        if (code === "session_closed" || code === "unknown_method" || code === "branch_ended") return
+      }
+      if (!cancelled) timer = window.setTimeout(refresh, 30_000)
+    }
+    let timer = window.setTimeout(refresh, 0)
+    return () => { cancelled = true; window.clearTimeout(timer) }
+  }, [sessionId, branchId])
+  if (!reading) return null
+  if (typeof reading === "string") return <small className="rw-member-usage">{text.context} · {text[reading]}</small>
+  const input = Math.round(reading.estimatedInputTokens)
+  const limit = Math.round(reading.contextWindow)
+  const threshold = Math.round(reading.thresholdTokens)
+  const near = threshold > 0 && input * 100 >= threshold * 90
+  return <small className="rw-member-usage" data-warning={near}>
+    {text.context} {input.toLocaleString()} / {limit.toLocaleString()} ({Math.floor(input * 100 / limit)}%){near && ` · ${text.near}`}
+  </small>
 }
 
 type LocatedTask<T> = T & { branchId: string; line?: string }
@@ -242,6 +288,8 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
     const line = taskLine(current)
     return <>
       <p className="rw-muted">{[line, "agentId" in current ? current.agentId : undefined, text[current.state]].filter(Boolean).join(" · ")}</p>
+      {connected && "memberId" in current && current.memberId && current.state === "running" &&
+        <MemberUsage key={JSON.stringify([current.branchId, current.id])} sessionId={current.memberId} />}
       {"prompt" in current && current.prompt && <p className="rw-delegation-text">{current.prompt}</p>}
       {"reason" in current && current.reason && <p className="rw-error">{current.reason}</p>}
       {"description" in current && current.description !== current.title && <p className="rw-delegation-text">{current.description}</p>}

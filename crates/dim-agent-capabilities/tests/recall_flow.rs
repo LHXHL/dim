@@ -1107,6 +1107,7 @@ fn identity(line: &str, parent: &str) -> EventKind {
 
 fn branch_create(turn: &str, request: &str, call: &str, branch: &str, prompt: &str) -> EventKind {
     EventKind::BranchCreate(BranchCreateData {
+        creation_key: None,
         at: BranchCreateAt::Create {},
         source: BranchSource::Tool {
             turn_id: turn.into(),

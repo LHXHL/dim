@@ -2499,15 +2499,26 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
     )
     .await
     .unwrap();
+    observer
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.session_grants (session_id, path, kind, mode) VALUES ('s1', '/tmp/existing-v6-grant', 'file', 'read')"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
     pg.shutdown().await.unwrap();
     drop(pg);
     drop(first);
 
     observer
-        .execute(
-            &format!("UPDATE {schema}.dim_store_format SET version = 5 WHERE singleton"),
-            &[],
-        )
+        .batch_execute(&format!(
+            "DROP TABLE {schema}.workspace_grants;
+             ALTER TABLE {schema}.session_grants DROP CONSTRAINT IF EXISTS session_grants_pkey;
+             ALTER TABLE {schema}.session_grants ADD PRIMARY KEY (session_id, path);
+             UPDATE {schema}.dim_store_format SET version = 6 WHERE singleton;"
+        ))
         .await
         .unwrap();
 
@@ -2522,6 +2533,17 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
         .get(0);
     assert_eq!(after, dim_app_server::storage::postgres::FORMAT);
     let pg = PostgresTimelineStore::new(upgraded.clone());
+    observer
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.session_grants (session_id, path, kind, mode) VALUES
+                ('s1', '/tmp/shared-v7', 'file', 'write'),
+                ('s1', '/tmp/shared-v7', 'dir', 'read');
+             INSERT INTO {schema}.workspace_grants (workspace_root, path, kind, mode, created_at_ms) VALUES
+                ('/tmp/ws-v7', '/tmp/shared-v7', 'file', 'read', 1),
+                ('/tmp/ws-v7', '/tmp/shared-v7', 'dir', 'write', 2);"
+        ))
+        .await
+        .unwrap();
     let with_reason = ApprovalRespondData {
         approval_id: "ap-reason".into(),
         decision: ApprovalDecision::Deny,
@@ -2584,6 +2606,26 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
         events[1].event.kind,
         EventKind::ApprovalRespond(with_reason)
     );
+    let reopened_grant_count: i64 = observer
+        .query_one(
+            &format!("SELECT COUNT(*) FROM {schema}.session_grants WHERE session_id = 's1'"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(reopened_grant_count, 3);
+    let reopened_ws_count: i64 = observer
+        .query_one(
+            &format!(
+                "SELECT COUNT(*) FROM {schema}.workspace_grants WHERE workspace_root = '/tmp/ws-v7'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(reopened_ws_count, 2);
     pg.shutdown().await.unwrap();
 
     let future = dim_app_server::storage::postgres::FORMAT + 1;
@@ -2606,7 +2648,221 @@ async fn postgres_upgrades_format_5_to_6_and_persists_approval_denial_reason() {
     );
 
     observer
+        .execute(
+            &format!("UPDATE {schema}.dim_store_format SET version = 7 WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let upgraded_v8 = PostgresStorage::open(&scoped).await.unwrap();
+    let after_v8: i32 = observer
+        .query_one(
+            &format!("SELECT version FROM {schema}.dim_store_format WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(after_v8, dim_app_server::storage::postgres::FORMAT);
+    let pg = PostgresTimelineStore::new(upgraded_v8.clone());
+    let review_fact = dim_agent_types::ExtensionEvent::new(
+        "auto-review",
+        "decision",
+        serde_json::json!({
+            "callId": "pg-c1",
+            "toolName": "exec",
+            "outcome": "allow",
+            "reason": "safe command",
+        }),
+    )
+    .unwrap();
+    let perm_fact = dim_agent_types::PermissionChangedData {
+        policy: dim_agent_types::PermissionPolicy {
+            preset: dim_agent_types::PermissionPreset::AutoReview,
+            ..Default::default()
+        },
+    };
+    publish(
+        pg.as_ref(),
+        &TimelineKey {
+            session_id: "s1".into(),
+            branch_id: "main".into(),
+        },
+        &[
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "pg-v8-perm".into(),
+                    sequence: 3,
+                    create_at: 3000,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::PermissionChanged(perm_fact.clone()),
+                }),
+                batch_end: 4,
+                trace: None,
+            },
+            StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "pg-v8-review".into(),
+                    sequence: 4,
+                    create_at: 3002,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::Extension(review_fact.clone()),
+                }),
+                batch_end: 4,
+                trace: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    pg.shutdown().await.unwrap();
+    drop(pg);
+    drop(upgraded_v8);
+
+    let reopened_v8 = PostgresStorage::open(&scoped).await.unwrap();
+    let pg = PostgresTimelineStore::new(reopened_v8);
+    let read = pg
+        .query(
+            &TimelineReadScope {
+                key: TimelineKey {
+                    session_id: "s1".into(),
+                    branch_id: "main".into(),
+                },
+                through: 4,
+                segments: vec![TimelineReadSegment {
+                    branch_id: "main".into(),
+                    from: 3,
+                    through: 4,
+                    stored_through: 4,
+                    tail: vec![],
+                }],
+            },
+            &query(None),
+            None,
+        )
+        .await
+        .unwrap();
+    let QueryOutput::Events { events } = read.result else {
+        panic!("expected events");
+    };
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[0].event.kind,
+        EventKind::PermissionChanged(perm_fact)
+    );
+    assert_eq!(events[1].event.kind, EventKind::Extension(review_fact));
+    pg.shutdown().await.unwrap();
+
+    observer
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn set_branch_title_matches_sqlite_and_preserves_branch_create_event() {
+    let url_file = PathBuf::from(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
+    );
+    let home = tempfile::tempdir().unwrap();
+    let postgres = PostgresStorage::open_url_file(&url_file).await.unwrap();
+    postgres.set_output_root(home.path().to_owned()).unwrap();
+    let pg = PostgresTimelineStore::new(postgres);
+    let sqlite = SqliteStorage::open(home.path().join("comparison.sqlite")).unwrap();
+    let local = SqliteTimelineStore::new(sqlite);
+    let session_id = Uuid::new_v4().to_string();
+    let main_key = TimelineKey {
+        session_id: session_id.clone(),
+        branch_id: "main".into(),
+    };
+    let child_key = TimelineKey {
+        session_id: session_id.clone(),
+        branch_id: "child-1".into(),
+    };
+    let create = StoredEvent {
+        event: Arc::new(AgentEvent {
+            id: Uuid::now_v7().to_string(),
+            sequence: 1,
+            create_at: 1,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                at: dim_agent_types::BranchCreateAt::Create {},
+                source: BranchSource::User {
+                    operation_id: "op-create".into(),
+                },
+                branch: "child-1".into(),
+                prompt: "initial prompt".into(),
+                title: Some("initial title".into()),
+                creation_key: None,
+            }),
+        }),
+        batch_end: 1,
+        trace: None,
+    };
+
+    for store in [pg.as_ref() as &dyn TimelineStore, local.as_ref()] {
+        store
+            .create_session(&session_id, &SessionConfig::default())
+            .await
+            .unwrap();
+        publish(store, &main_key, std::slice::from_ref(&create))
+            .await
+            .unwrap();
+        store
+            .set_branch_title(&child_key, "updated title")
+            .await
+            .unwrap();
+
+        let branches = store.branches(&session_id).await.unwrap();
+        let child = branches.iter().find(|b| b.info.id == "child-1").unwrap();
+        assert_eq!(child.info.title.as_deref(), Some("updated title"));
+        assert!(matches!(
+            store.set_branch_title(&main_key, "root").await,
+            Err(AgentError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store
+                .set_branch_title(
+                    &TimelineKey {
+                        session_id: session_id.clone(),
+                        branch_id: "unknown".into(),
+                    },
+                    "valid"
+                )
+                .await,
+            Err(AgentError::UnknownBranch(_))
+        ));
+
+        let read = store
+            .query(
+                &TimelineReadScope {
+                    key: main_key.clone(),
+                    through: 1,
+                    segments: vec![TimelineReadSegment {
+                        branch_id: "main".into(),
+                        from: 1,
+                        through: 1,
+                        stored_through: 1,
+                        tail: vec![],
+                    }],
+                },
+                &query(None),
+                None,
+            )
+            .await
+            .unwrap();
+        let QueryOutput::Events { events } = read.result else {
+            panic!("expected events");
+        };
+        let EventKind::BranchCreate(data) = &events[0].event.kind else {
+            panic!("expected branch/create");
+        };
+        assert_eq!(data.title.as_deref(), Some("initial title"));
+    }
+
+    pg.shutdown().await.unwrap();
 }

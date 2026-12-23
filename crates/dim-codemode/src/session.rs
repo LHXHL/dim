@@ -39,7 +39,7 @@ When a program spans several tools or feeds a count, sum, or comparison, compute
 No Node, filesystem, network, timers or console. The only host surface is `tools`.
 Return a JSON-serializable value; undefined becomes null. Do not JSON.stringify.
 Only the outer return enters model context. Its JSON must fit the UTF-8 byte limit before images are restored.
-For images, use `return result` on an unmodified tool result or `return result.content` for its block array. Only top-level block arrays and {content: blocks} alone pass images through. Each image must exactly match an image block delivered by a successful tools.call in this program. With a match, text blocks become text and unmatched items stay JSON text. Otherwise the whole return stays JSON text.";
+Images pass through from `return result`, `return result.content`, or nested inside returned arrays and named objects (preserving surrounding keys, delimiters, and sibling values as text). Each image must exactly match an image block delivered by a successful tools.call in this program; unmatched items stay JSON text, and if no image matches, the whole return stays JSON text.";
 
 pub struct CodeModeSessionPlugin {
     tools: Key<ToolRegistry>,
@@ -90,7 +90,8 @@ fn codemode_definition() -> dim_agent_types::ToolDefinition {
             "properties": {
                 "title": {
                     "type": "string",
-                    "description": "One short line, at most 20 characters, saying what the program does; the transcript shows it instead of `Ran code`."
+                    "minLength": 1,
+                    "description": "A single-line transcript label of at most 20 characters naming what the program does. Use a 2-5 word noun phrase such as \"CLI check\" or \"Diff review\", capitalizing the first word where appropriate."
                 },
                 "code": {
                     "type": "string",
@@ -98,7 +99,7 @@ fn codemode_definition() -> dim_agent_types::ToolDefinition {
                     "description": "Raw JavaScript async function body. Return a JSON-serializable value."
                 }
             },
-            "required": ["code"],
+            "required": ["code", "title"],
             "additionalProperties": false
         }),
     );

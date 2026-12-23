@@ -7,7 +7,9 @@ use aimux_provider::AiMuxError;
 use aimux_provider::video_model::VideoOperationStatus;
 use aimux_provider_utils::FetchFunction;
 use dim_agent_aimux::MediaTransport;
-use dim_agent_capabilities::host::{ModalityConnection, ModelConnection, ModelNetwork};
+use dim_agent_capabilities::host::{
+    CredentialRecoveryPhase, CredentialRejection, ModalityConnection, ModelConnection, ModelNetwork,
+};
 use dim_agent_runtime::AgentBuilder;
 use dim_agent_types::ModelId;
 use dim_modality::{
@@ -218,10 +220,14 @@ impl ModalityAdapter for MediaAdapter {
             )?;
             let model = media::video_model(&provider, &connection.model)?;
             let options = job::video_options(&job, &binding)?;
-            let started = model
-                .do_start(&options)
-                .await
-                .map_err(|error| failure(error, &cancel, &Secrets::of(&connection)))?;
+            let started = match model.do_start(&options).await {
+                Ok(started) => started,
+                Err(error) => {
+                    return Err(
+                        failure(error, &connection, &cancel, &Secrets::of(&connection)).await,
+                    );
+                }
+            };
             let handle = VideoHandle {
                 operation: started.operation,
                 job,
@@ -281,9 +287,13 @@ impl ModalityAdapter for MediaAdapter {
                     )?;
                     let model = media::image_model(&provider, &connection.model)?;
                     let options = job::image_options(&job, &binding)?;
-                    let result = aimux_core::generate_image::generate_image(&*model, options)
-                        .await
-                        .map_err(|error| failure(error, &cancel, &secrets))?;
+                    let result =
+                        match aimux_core::generate_image::generate_image(&*model, options).await {
+                            Ok(result) => result,
+                            Err(error) => {
+                                return Err(failure(error, &connection, &cancel, &secrets).await);
+                            }
+                        };
                     let files =
                         job::image_output(result, &job.work_dir, job::requested_format(&job))?;
                     Ok(AdapterOutput { files, data: None })
@@ -308,9 +318,16 @@ impl ModalityAdapter for MediaAdapter {
                     )?;
                     let model = media::speech_model(&provider, &connection.model)?;
                     let options = job::speech_options(&job, &binding)?;
-                    let result = aimux_core::generate_speech::generate_speech(&*model, options)
-                        .await
-                        .map_err(|error| failure(error, &cancel, &secrets))?;
+                    let result = match aimux_core::generate_speech::generate_speech(
+                        &*model, options,
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            return Err(failure(error, &connection, &cancel, &secrets).await);
+                        }
+                    };
                     let files =
                         job::speech_output(result, &job.work_dir, job::requested_format(&job))?;
                     Ok(AdapterOutput { files, data: None })
@@ -335,9 +352,12 @@ impl ModalityAdapter for MediaAdapter {
                     )?;
                     let model = media::transcription_model(&provider, &connection.model)?;
                     let options = job::transcription_options(&job, &binding)?;
-                    let result = aimux_core::transcribe::transcribe(&*model, options)
-                        .await
-                        .map_err(|error| failure(error, &cancel, &secrets))?;
+                    let result = match aimux_core::transcribe::transcribe(&*model, options).await {
+                        Ok(result) => result,
+                        Err(error) => {
+                            return Err(failure(error, &connection, &cancel, &secrets).await);
+                        }
+                    };
                     let data = job::transcription_data(&result);
                     let files = job::transcription_output(&result, &job.work_dir)?;
                     Ok(AdapterOutput {
@@ -429,15 +449,17 @@ impl MediaAdapter {
                     "the provider did not finish the job within 1 hour",
                 ));
             }
-            let status = tokio::time::timeout(
+            let status = match tokio::time::timeout(
                 Duration::from_secs(remaining),
                 model.do_status(&handle.operation, &options),
             )
             .await
             .map_err(|_| {
                 AdapterError::provider_error("the provider did not finish the job within 1 hour")
-            })?
-            .map_err(|error| failure(error, &cancel, &secrets))?;
+            })? {
+                Ok(status) => status,
+                Err(error) => return Err(failure(error, connection, &cancel, &secrets).await),
+            };
             match status {
                 VideoOperationStatus::Pending => {
                     tokio::select! {
@@ -616,14 +638,33 @@ fn strip_urls(message: &str) -> String {
     out
 }
 
-fn failure(error: AiMuxError, cancel: &CancellationToken, secrets: &Secrets) -> AdapterError {
+async fn failure(
+    error: AiMuxError,
+    connection: &ModalityConnection,
+    cancel: &CancellationToken,
+    secrets: &Secrets,
+) -> AdapterError {
     let unavailable = matches!(
         error,
         AiMuxError::NoSuchModel { .. }
             | AiMuxError::NoSuchProvider { .. }
             | AiMuxError::UnsupportedFunctionality(_)
     );
-    let message = secrets.redact(&dim_agent_aimux::failure(error, cancel).to_string());
+    let host_error = dim_agent_aimux::failure(error, cancel);
+    if !cancel.is_cancelled()
+        && let Some(recovery) = &connection.resolved.recovery
+    {
+        match recovery.rejection(&host_error, CredentialRecoveryPhase::Initial) {
+            CredentialRejection::Recoverable => {
+                let _ = recovery.recover(cancel.child_token()).await;
+            }
+            CredentialRejection::Terminal => {
+                let _ = recovery.finish_rejected(cancel.child_token()).await;
+            }
+            CredentialRejection::Unrelated => {}
+        }
+    }
+    let message = secrets.redact(&host_error.to_string());
     if unavailable {
         AdapterError::unavailable(message)
     } else {
@@ -717,6 +758,28 @@ fn minimax_image_schema() -> Value {
     })
 }
 
+fn codex_image_schema(model_id: &str) -> Value {
+    let mut properties = serde_json::Map::new();
+    properties.insert("prompt".into(), json!({"type": "string", "minLength": 1}));
+    properties.insert("n".into(), json!({"type": "integer", "enum": [1]}));
+    if model_id != "gpt-image-2" {
+        properties.insert(
+            "size".into(),
+            json!({"type": "string", "pattern": "^[0-9]+x[0-9]+$"}),
+        );
+    }
+    properties.insert(
+        "outputFormat".into(),
+        json!({"enum": ["png", "jpeg", "webp"], "description": OUTPUT_FORMAT_FALLBACK}),
+    );
+    json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": ["prompt"],
+        "additionalProperties": false
+    })
+}
+
 fn video_schema() -> Value {
     json!({
         "type": "object",
@@ -738,6 +801,7 @@ fn schema_for(binding: &Binding, model_id: &str, kind: Operation, operation: &st
     match (kind, operation) {
         (Operation::Image, "edit") => match binding.package {
             Package::Preset("bytedance") => seedream_image_schema(),
+            Package::Codex => codex_image_schema(model_id),
             _ => image_edit_schema(),
         },
         (Operation::Image, _) => match binding.package {
@@ -745,6 +809,7 @@ fn schema_for(binding: &Binding, model_id: &str, kind: Operation, operation: &st
             Package::Preset(
                 "minimax" | "minimax_cn" | "minimax_coding_plan" | "minimax_cn_coding_plan",
             ) => minimax_image_schema(),
+            Package::Codex => codex_image_schema(model_id),
             _ => image_generate_schema(),
         },
         (Operation::Video, _) => match binding.package {

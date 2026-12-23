@@ -5,7 +5,11 @@ pub mod files;
 pub mod mentions;
 mod pending;
 pub mod repository;
+pub mod resource_request;
 pub use pending::call_positions;
+pub use resource_request::{
+    REQUEST_RESOURCE_ACCESS_TOOL, ResourceAccessRequest, is_human_required_tool,
+};
 
 use crate::{
     environment::{ResolvedSessionEnv, SessionEnvError, SessionEnvironments},
@@ -28,7 +32,16 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::{path::PathBuf, sync::Arc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-pub const TOOL_NAMES: [&str; 7] = ["read", "write", "edit", "glob", "grep", "exec", "exec_stop"];
+pub const TOOL_NAMES: [&str; 8] = [
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "exec",
+    "exec_stop",
+    REQUEST_RESOURCE_ACCESS_TOOL,
+];
 const OUTPUT_METHOD: &str = "session.exec.output";
 const PAGE_OUTPUT_METHOD: &str = "session.exec.output.page";
 const OUTPUT_PAGE_BYTES: u64 = background::OUTPUT_PAGE_BYTES;
@@ -45,13 +58,8 @@ pub struct WorkspaceToolsConfig {
 pub use files::FileToolBoundary;
 
 pub fn install(builder: &mut AgentBuilder, config: WorkspaceToolsConfig) {
-    let coordinator = Arc::<FileWriteCoordinator>::default();
     builder.plugin(move |names| {
-        Ok(Box::new(WorkspaceToolsOwner::new(
-            names,
-            config.clone(),
-            coordinator.clone(),
-        )?) as Box<dyn DynPlugin>)
+        Ok(Box::new(WorkspaceToolsOwner::new(names, config.clone())?) as Box<dyn DynPlugin>)
     });
     builder.require_part("WorkspaceTools");
     builder.require_part("FileReads");
@@ -61,18 +69,12 @@ pub fn install(builder: &mut AgentBuilder, config: WorkspaceToolsConfig) {
 struct WorkspaceToolsOwner {
     parts: Key<PartRegistry>,
     config: WorkspaceToolsConfig,
-    coordinator: Arc<FileWriteCoordinator>,
 }
 impl WorkspaceToolsOwner {
-    fn new(
-        names: &Names<'_>,
-        config: WorkspaceToolsConfig,
-        coordinator: Arc<FileWriteCoordinator>,
-    ) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>, config: WorkspaceToolsConfig) -> rutis::Result<Self> {
         Ok(Self {
             parts: names.key()?,
             config,
-            coordinator,
         })
     }
 }
@@ -87,14 +89,13 @@ impl DynPlugin for WorkspaceToolsOwner {
         Box::pin(async move {
             let parts = ctx.require_at(&self.parts)?;
             ctx.provide_as::<mentions::MentionIndex>(Arc::new(mentions::MentionIndex::default()))?;
+            ctx.provide_as::<FileWriteCoordinator>(Arc::new(FileWriteCoordinator::default()))?;
             let config = self.config.clone();
-            let coordinator = self.coordinator.clone();
             parts.register(ctx, PartScope::Session, "WorkspaceTools", move |mount| {
-                Ok(Some(Box::new(WorkspaceToolsPlugin::new(
-                    mount.names,
-                    config.clone(),
-                    coordinator.clone(),
-                )?) as Box<dyn DynPlugin>))
+                Ok(Some(
+                    Box::new(WorkspaceToolsPlugin::new(mount.names, config.clone())?)
+                        as Box<dyn DynPlugin>,
+                ))
             })?;
             parts.register(ctx, PartScope::Branch, "FileReads", |mount| {
                 Ok(Some(
@@ -114,6 +115,7 @@ impl DynPlugin for WorkspaceToolsOwner {
 pub(crate) struct WorkspaceTools {
     ctx: Ctx,
     facts: Key<crate::file_access::FileAccessFacts>,
+    grants: Option<Key<crate::session_grants::SessionGrantsHost>>,
     platform: Arc<HostPlatform>,
     host: HostInfo,
     cwd: PathBuf,
@@ -121,6 +123,7 @@ pub(crate) struct WorkspaceTools {
     owner: Option<Arc<SessionFiles>>,
     session_id: String,
     member: bool,
+    interactive: bool,
     tree: Arc<TimelineTree>,
     scope: Arc<SessionScope>,
     files: FileTools,
@@ -138,6 +141,17 @@ fn tool_concurrency(name: &str) -> ToolConcurrency {
 }
 
 impl WorkspaceTools {
+    pub(crate) async fn local_sandbox_grants(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Vec<crate::host_platform::SandboxGrant>, HostError> {
+        let Some(grants) = self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) else {
+            return Ok(Vec::new());
+        };
+        let active = grants.0.grants(cancel).await?;
+        Ok(crate::session_grants::sandbox_grants(&active))
+    }
+
     fn environments(&self) -> Arc<SessionEnvironments> {
         self.environments_key
             .as_ref()
@@ -218,6 +232,8 @@ impl WorkspaceTools {
                     line_owner::<background::BackgroundExec>(&self.scope, &context.branch_id)
                         .map_err(|error| HostError::from_agent(error.into()))?;
                 exec::stop(&background, &call, &combined).await
+            } else if call.name == REQUEST_RESOURCE_ACCESS_TOOL {
+                resource_request::execute(self, &call, combined.clone()).await
             } else if FileTools::handles(&call.name) {
                 let reads = line_owner::<FileReads>(&self.scope, &context.branch_id)
                     .map_err(|error| HostError::from_agent(error.into()))?;
@@ -314,6 +330,9 @@ impl ToolDriver for WorkspaceTools {
         let mut definitions = FileTools::definitions();
         definitions.push(exec::definition_for(&self.host));
         definitions.push(exec::stop_definition());
+        if !self.member && self.interactive {
+            definitions.push(resource_request::definition());
+        }
         definitions
     }
     fn concurrency(&self, call: &ToolCall) -> ToolConcurrency {
@@ -382,6 +401,7 @@ impl ToolDriver for WorkspaceTools {
 
 struct WorkspaceToolsPlugin {
     facts: Key<crate::file_access::FileAccessFacts>,
+    grants: Option<Key<crate::session_grants::SessionGrantsHost>>,
     host: Key<ToolHost>,
     platform: Key<HostPlatform>,
     session_config: Key<SessionScope>,
@@ -391,16 +411,16 @@ struct WorkspaceToolsPlugin {
     mentions: Key<mentions::MentionIndex>,
     environments: Option<Key<SessionEnvironments>>,
     config: WorkspaceToolsConfig,
-    coordinator: Arc<FileWriteCoordinator>,
+    coordinator: Key<FileWriteCoordinator>,
 }
 impl WorkspaceToolsPlugin {
-    fn new(
-        names: &Names<'_>,
-        config: WorkspaceToolsConfig,
-        coordinator: Arc<FileWriteCoordinator>,
-    ) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>, config: WorkspaceToolsConfig) -> rutis::Result<Self> {
         Ok(Self {
             facts: names.key()?,
+            grants: names
+                .registered::<crate::session_grants::SessionGrantsHost>()
+                .then(|| names.key::<crate::session_grants::SessionGrantsHost>())
+                .transpose()?,
             host: names.key()?,
             platform: names.key()?,
             session_config: names.key()?,
@@ -413,7 +433,7 @@ impl WorkspaceToolsPlugin {
                 .then(|| names.key::<SessionEnvironments>())
                 .transpose()?,
             config,
-            coordinator,
+            coordinator: Key::of(),
         })
     }
 }
@@ -448,6 +468,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
             self.tree.erase(),
             self.methods.erase(),
             self.mentions.erase(),
+            self.coordinator.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -474,6 +495,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             let methods = ctx.require_at(&self.methods)?;
+            let coordinator = ctx.require_at(&self.coordinator)?;
             let cwd = PathBuf::from(&config.cwd);
             let output_dir = self.config.output_root.join(identity.session_id());
             let home = self.config.boundary.as_ref().map_or_else(
@@ -484,11 +506,12 @@ impl DynPlugin for WorkspaceToolsPlugin {
             let tools = Arc::new(WorkspaceTools {
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
+                grants: self.grants.clone(),
                 files: FileTools::with_coordinator(
                     cwd.clone(),
                     home,
                     output_dir.clone(),
-                    self.coordinator.clone(),
+                    coordinator,
                     self.config.boundary.clone(),
                 )
                 .with_fs_host_resolver({
@@ -514,6 +537,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 owner: ctx.get::<SessionFiles>(),
                 session_id: identity.session_id().clone(),
                 member: config.collaboration_role == CollaborationRole::Member,
+                interactive: config.interactive,
                 cwd,
                 platform,
                 host,

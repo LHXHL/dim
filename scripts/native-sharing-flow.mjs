@@ -395,9 +395,12 @@ test('a remembered shared link carries independent native streams, large frames 
     handshake.resume();
   });
   const beforeReset = await readFile(knownFile, 'utf8');
+  const resetStarted = Date.now();
   await share('reset');
+  const resetElapsed = Date.now() - resetStarted;
   await resetHandoff('revoked');
   await Promise.all([pendingClose, interrupted]);
+  assert.ok(resetElapsed < 1000, `revoking active streams waited ${resetElapsed}ms`);
   hold.stdin.end();
   const stale = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.notEqual(stale.code, 0);
@@ -1414,7 +1417,7 @@ test('account device lifecycle isolates two active computers', {
   }
 });
 
-async function exerciseStandaloneMobilePlugin(t, product) {
+async function exerciseStandaloneMobilePlugin(t, product, history = false) {
   const { temp, start } = await environment(t);
   const bin = path.dirname(helper);
   const appSocket = path.join(temp, 'app.sock');
@@ -1422,7 +1425,29 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const workspace = path.join(temp, 'project');
   const ledger = path.join(temp, 'receipts');
   await Promise.all([home, workspace, ledger].map(dir => mkdir(dir, { mode: 0o700 })));
-  const profile = product ? ['--product-home', home] : ['--model-config', model];
+  let modelPath = model;
+  let started, release;
+  if (history) {
+    const { startModelFixture, modelConfig } = await import('./tui-tmux/model.mjs');
+    const running = Promise.withResolvers();
+    const gate = Promise.withResolvers();
+    started = running.promise;
+    release = gate.resolve;
+    const fixture = await startModelFixture({ respond: async (request, { index }) => {
+      if (index === 0) {
+        running.resolve();
+        await gate.promise;
+        return { toolCalls: [{ name: 'read', arguments: { path: 'host-only/notes.txt' } }] };
+      }
+      return { text: index === 1 ? 'REPLY-A' : 'REPLY-B', chunkSize: 1 };
+    } });
+    t.after(() => { release(); return fixture.close(); });
+    modelPath = path.join(temp, 'model.json');
+    await writeFile(modelPath, JSON.stringify(modelConfig(fixture.url)));
+    await mkdir(path.join(workspace, 'host-only'));
+    await writeFile(path.join(workspace, 'host-only', 'notes.txt'), 'PRIVATE-FILE-BODY');
+  }
+  const profile = product ? ['--product-home', home] : ['--model-config', modelPath];
   async function startAppServer() {
     const child = start([...profile, '--unix', appSocket, '--home', home, '--no-ws'],
       process.env.DIM_TEST_MOBILE_APP_SERVER);
@@ -1432,7 +1457,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
     const readyBy = Date.now() + 15_000;
     while (!client && Date.now() < readyBy && child.exitCode === null && child.signalCode === null) {
       try {
-        client = await rpc(appSocket);
+        client = await rpc(appSocket, ['session.submit.authorization.binding', 'session.submit.authorization']);
       } catch {
         await delay(30);
       }
@@ -1445,6 +1470,8 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   }
   const initialApp = await startAppServer();
   let native = initialApp.client;
+  assert.ok(native.hello.features.includes('session.submit.authorization.binding'));
+  assert.equal(native.hello.features.includes('session.model.update.expectedModel'), product);
 
   if (product) {
     const providerId = '018ec73f-0000-7000-8000-000000000201';
@@ -1476,10 +1503,12 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   }), { mode: 0o600 });
 
   let writesAllowed = true;
+  let executionChecks = 0;
+  let delayEligibility = false;
   const storePolicy = {
     owner: 'fixture-owner',
     providerId: 'dimcode-api-oauth',
-    clientPolicy: { name: 'ios_store_v1', issuer: 'https://account.example.test', subject: 'fixture' },
+    clientPolicy: { name: 'ios_store_v1', issuer: 'https://account.example.test', subject: 'account' },
     allowedModels: ['fixture-model'],
   };
   async function plugin() {
@@ -1503,9 +1532,15 @@ async function exerciseStandaloneMobilePlugin(t, product) {
         if (frame.type === 'check') {
           const store = frame.request.admissionId === 'store-admission';
           const allowed = (store || frame.request.admissionId === 'test-admission') &&
-            (!frame.request.write || !store && writesAllowed);
-          const result = allowed ? { eligibility: store ? storePolicy : null } : null;
-          write({ type: 'admitted', id: frame.id, result });
+            (!frame.request.write || writesAllowed);
+          if (store && frame.request.write) executionChecks++;
+          const identity = frame.request.write ? storePolicy : { ...storePolicy, allowedModels: [] };
+          const result = allowed ? { eligibility: store ? identity : null } : null;
+          if (frame.request.write && delayEligibility) {
+            setTimeout(() => write({ type: 'admitted', id: frame.id, result }), 1500);
+          } else {
+            write({ type: 'admitted', id: frame.id, result });
+          }
           continue;
         }
         const request = pending.get(frame.id);
@@ -1536,7 +1571,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   }
 
   const admission = {
-    admissionId: 'test-admission', accountId: 'account', computerId: 'computer',
+    admissionId: 'test-admission', source: 'ordinary', accountId: 'account', computerId: 'computer',
     deviceId: 'device', grantId: 'grant', generation: 'one', input: true,
     controls: ['input_resume_v1', 'attachment_slot_resume_v1', 'worktree_group_read_v1', 'catalog_merge_v1', 'approval_withdraw_v1', 'history_resume_v1', 'question_replay_v1', 'session_fork_v1', 'session_fork_anchor_v1', 'permission_preset_read_v1'],
   };
@@ -1566,7 +1601,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   assert.equal(firstLink.ping.capabilities.includes('worktree_group_read_v1'),
     ['worktree.list', 'session.catalog.workspaces'].every(feature => native.hello.features.includes(feature)));
   assert.equal(firstLink.ping.capabilities.includes('approval_withdraw_v1'),
-    native.hello.features.includes('session.attach.mobile.approvals'));
+    native.hello.features.includes('session.history'));
   assert.ok(firstLink.ping.capabilities.includes('history_resume_v1'));
   assert.ok(firstLink.ping.capabilities.includes('question_replay_v1'));
   assert.ok(firstLink.ping.capabilities.includes('session_fork_v1'));
@@ -1582,6 +1617,93 @@ async function exerciseStandaloneMobilePlugin(t, product) {
     await receive(first, firstLink.connectionId, 'session.load', { sessionId, includeTarget: true, includeCheckpoint: true }));
   assert.equal(firstLoad.branchId, actualBranch);
   assert.ok(firstLoad.checkpoint);
+  if (history) {
+    const target = { sessionId, branchId: actualBranch };
+    const call = async (method, params) => {
+      const response = await native.call(method, { ...target, ...params });
+      assert.ifError(response.error);
+      return response.result;
+    };
+    const mobile = async (method, params) => reply(first, firstLink.connectionId,
+      await receive(first, firstLink.connectionId, method, params));
+    const submissionId = randomUUID();
+    await call('session.submit', { mode: 'queue', text: 'CHECK-A', submissionId });
+    await started;
+    const old = await call('session.submit', { mode: 'queue', text: 'EDIT-ME' });
+    const edit = await call('session.input.update', {
+      inputId: old.event.id, user: { content: [{ type: 'text', text: 'EDITED-B' }] },
+    });
+    assert.equal(edit.status, 'updated');
+    const drop = await call('session.submit', { mode: 'queue', text: 'WITHDRAW-ME' });
+    const withdrawn = await call('session.input.withdraw', { inputId: drop.event.id });
+    assert.notEqual(withdrawn.status, 'notHeld');
+    release();
+    const frames = [];
+    let ended = 0;
+    while (ended < 2 && frames.length < 128) {
+      const { frame } = await first.call('next', { connectionId: firstLink.connectionId });
+      frames.push(frame);
+      if (frame.method === 'event/run:ended') ended++;
+    }
+    assert.equal(ended, 2);
+    const users = frames.filter(f => f.method === 'event/message:user').map(f => f.params.message);
+    for (const text of ['EDIT-ME', 'WITHDRAW-ME']) {
+      const row = users.find(m => m.parts.some(part => part.text === text));
+      assert.ok(row);
+      assert.equal(frames.filter(f => f.method === 'event/message:removed' &&
+        f.params.messageId === row.messageId).length, 1);
+    }
+    const raw = await call('session.history', { after: 0, limit: 128 });
+    for (const value of [submissionId, 'host-only/notes.txt', 'PRIVATE-FILE-BODY', 'WITHDRAW-ME']) {
+      assert.ok(JSON.stringify(raw.events).includes(value), value);
+    }
+    const clean = payload => {
+      for (const value of [submissionId, 'host-only', 'PRIVATE-FILE-BODY', '<dim-state']) {
+        assert.ok(!JSON.stringify(payload).includes(value), value);
+      }
+    };
+    clean(frames);
+    assert.equal(frames.filter(f => f.method === 'event/tool:completed').length, 1);
+    const replay = await mobile('session.load', { sessionId });
+    clean(replay);
+    const output = JSON.stringify(replay.messages);
+    for (const value of ['CHECK-A', 'EDITED-B', 'REPLY-A', 'REPLY-B', 'notes.txt']) {
+      assert.ok(output.includes(value), value);
+    }
+    for (const value of ['EDIT-ME', 'WITHDRAW-ME']) assert.ok(!output.includes(value));
+    for (const row of replay.messages.filter(m => m.role === 'assistant')) {
+      const live = frames.filter(f => f.method === 'event/text:delta' && f.params.messageId === row.messageId);
+      assert.equal(live.map(f => f.params.delta).join(''), row.parts.filter(p => p.type === 'text').map(p => p.text).join(''));
+    }
+    let page = await mobile('session.load', { sessionId, limit: 1 });
+    const rows = [...page.messages];
+    while (page.hasMore) {
+      page = await mobile('session.messages.load_older', { sessionId, beforeMessageId: page.beforeMessageId, limit: 1 });
+      rows.unshift(...page.messages);
+    }
+    assert.deepEqual(rows, replay.messages);
+    const merged = new Map();
+    let checkpoint = firstLoad.checkpoint, continuation, removals = 0;
+    do {
+      const delta = await mobile('session.history.sync', { ...target, checkpoint, page: continuation });
+      assert.equal(delta.kind, 'delta');
+      clean(delta);
+      checkpoint = delta.checkpoint;
+      continuation = delta.nextPage;
+      for (const change of delta.changes) {
+        if (change.op === 'remove') {
+          removals++;
+          merged.delete(change.messageId);
+        } else {
+          merged.set(change.message.messageId, change.message);
+        }
+      }
+    } while (continuation);
+    assert.deepEqual([...merged.keys()].sort(), replay.messages.map(row => row.messageId).sort());
+    assert.equal(removals, 2);
+    await first.stop();
+    return;
+  }
   let permissionPreset;
   if (product) {
     const permission = await native.call('session.permission.get', { sessionId, branchId: actualBranch });
@@ -1611,11 +1733,12 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const copy = await reply(first, firstLink.connectionId,
     await receive(first, firstLink.connectionId, 'session.fork', { sessionId }));
   assert.ok(copy.session.id && copy.session.id !== sessionId);
-  const copiedHistory = await native.call('session.history.mobile', {
+  const copiedHistory = await native.call('session.history', {
+    after: 0,
     sessionId: copy.session.id, branchId: actualBranch,
   });
   assert.ifError(copiedHistory.error);
-  assert.ok(copiedHistory.result.items.every(item => item.kind !== 'user'));
+  assert.ok(copiedHistory.result.events.every(item => !item.data.user));
 
   const attachmentID = randomUUID();
   const file = Buffer.from('attachment through a reloaded Rutis plugin\n');
@@ -1828,6 +1951,15 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const separate = await reply(second, replacement.connectionId,
     await receive(second, replacement.connectionId, 'session.send_status', { clientMessageId: intent.clientMessageId }));
   assert.equal(separate.state, 'unknown');
+  const sameRow = restored.messages.find(m => m.parts.some(part => part.text === body));
+  assert.equal(sameRow.clientMessageId, intent.clientMessageId);
+  assert.equal(rows.get(sameRow.messageId)?.clientMessageId, intent.clientMessageId);
+  const foreign = await reply(second, replacement.connectionId,
+    await receive(second, replacement.connectionId, 'session.load', { sessionId }));
+  const foreignRow = foreign.messages.find(m => m.messageId === sameRow.messageId);
+  assert.ok(foreignRow);
+  assert.equal(foreignRow.clientMessageId, undefined);
+  assert.ok(!JSON.stringify(foreign).includes(entry.submissionId));
   const rejectedCheckpoint = await reply(second, replacement.connectionId,
     await receive(second, replacement.connectionId, 'session.history.sync', {
       sessionId, branchId: actualBranch, checkpoint,
@@ -1835,8 +1967,17 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   assert.deepEqual(rejectedCheckpoint, { kind: 'reset', reason: 'checkpoint_invalid' });
   await second.call('close', { connectionId: replacement.connectionId });
 
-  const storeAdmission = { ...admission, admissionId: 'store-admission', input: false };
-  if (native.hello.features.includes('provider.models.query')) {
+  writesAllowed = true;
+  const storeAdmission = { ...admission, admissionId: 'store-admission', source: 'restricted', input: false };
+  for (const mismatch of [
+    { ...admission, source: undefined },
+    { ...admission, source: 'restricted' },
+    { ...storeAdmission, source: 'ordinary' },
+  ]) {
+    await assert.rejects(second.call('open', mismatch), /Rutis open failed/);
+  }
+  {
+    const beforeRead = executionChecks;
     const store = await second.call('open', storeAdmission);
     assert.ok(!store.ping.capabilities.includes('input_accepted_v1'));
     assert.ok(!store.ping.capabilities.includes('attachment_slot_resume_v1'));
@@ -1856,17 +1997,79 @@ async function exerciseStandaloneMobilePlugin(t, product) {
       break;
     }
     await second.call('close', { connectionId: store.connectionId });
+    assert.equal(executionChecks, beforeRead);
+
+    delayEligibility = true;
+    const delayed = await second.call('open', { ...storeAdmission, input: true });
+    delayEligibility = false;
+    assert.ok(!delayed.ping.capabilities.includes('input_accepted_v1'));
+    await delay(1550);
+    const afterTimeout = await reply(second, delayed.connectionId,
+      await receive(second, delayed.connectionId, 'session.load', { sessionId }));
+    assert.ok(afterTimeout.messages.some(row => row.role === 'user'));
+    await second.call('close', { connectionId: delayed.connectionId });
+
+    writesAllowed = false;
+    const expired = await second.call('open', { ...storeAdmission, input: true });
+    for (const capability of ['input_accepted_v1', 'attachment_slot_resume_v1', 'approval_withdraw_v1']) {
+      assert.ok(!expired.ping.capabilities.includes(capability), capability);
+    }
+    const beforeHistory = executionChecks;
+    const history = await reply(second, expired.connectionId,
+      await receive(second, expired.connectionId, 'session.load', { sessionId }));
+    assert.ok(history.messages.some(row => row.role === 'user'));
+    const foreignReceipt = await reply(second, expired.connectionId,
+      await receive(second, expired.connectionId, 'session.send_status', { clientMessageId: intent.clientMessageId }));
+    assert.equal(foreignReceipt.state, 'unknown');
+    assert.equal(executionChecks, beforeHistory);
+    await second.call('close', { connectionId: expired.connectionId });
+
+    writesAllowed = true;
     const storeWithInput = await second.call('open', { ...storeAdmission, input: true });
-    assert.ok(storeWithInput.ping.capabilities.includes('permission_preset_read_v1'));
+    assert.ok(!native.hello.features.includes('session.submit.authorization'));
+    const { providerId, owner, clientPolicy } = storePolicy;
+    const bound = await rpc(appSocket, ['session.submit.authorization'], { providerId, claims: { owner, clientPolicy } });
+    bound.stream.destroy();
+    const authorized = bound.hello.features.includes('session.submit.authorization');
+    assert.equal(storeWithInput.ping.capabilities.includes('input_accepted_v1'), authorized);
+    assert.equal(storeWithInput.ping.capabilities.includes('attachment_slot_resume_v1'), authorized);
+    assert.equal(storeWithInput.ping.capabilities.includes('permission_preset_read_v1'), authorized);
     await reply(second, storeWithInput.connectionId,
       await receive(second, storeWithInput.connectionId, 'session.load', { sessionId }));
-    const storeSettings = await reply(second, storeWithInput.connectionId,
-      await receive(second, storeWithInput.connectionId, 'model.list', { sessionId }));
-    assert.equal(storeSettings.permissionPreset, permissionPreset);
-    assert.deepEqual(storeSettings.providers, []);
+    if (authorized) {
+      const storeSettings = await reply(second, storeWithInput.connectionId,
+        await receive(second, storeWithInput.connectionId, 'model.list', { sessionId }));
+      assert.equal(storeSettings.permissionPreset, permissionPreset);
+      assert.deepEqual(storeSettings.providers, []);
+      const blocked = { ...intent, clientMessageId: randomUUID(), message: 'must not use the ordinary provider' };
+      writesAllowed = false;
+      const expiredSend = await reply(second, storeWithInput.connectionId,
+        await receive(second, storeWithInput.connectionId, 'session.send_input', blocked));
+      assert.equal(expiredSend.state, 'notWritten');
+      const priorChecks = executionChecks;
+      const retained = await reply(second, storeWithInput.connectionId,
+        await receive(second, storeWithInput.connectionId, 'session.load', { sessionId }));
+      assert.ok(retained.messages.some(row => row.role === 'user'));
+      assert.equal(executionChecks, priorChecks);
+      writesAllowed = true;
+      const decision = await reply(second, storeWithInput.connectionId,
+        await receive(second, storeWithInput.connectionId, 'session.send_input', blocked));
+      assert.ok(['notWritten', 'executionRejected'].includes(decision.state), JSON.stringify(decision));
+      const restrictedHistory = await reply(second, storeWithInput.connectionId,
+        await receive(second, storeWithInput.connectionId, 'session.load', { sessionId }));
+      assert.ok(!restrictedHistory.messages.some(row => row.parts.some(part => part.text === blocked.message)));
+    } else {
+      const denied = await receive(second, storeWithInput.connectionId, 'session.send_input', {
+        ...intent, clientMessageId: randomUUID(),
+      });
+      for (;;) {
+        const message = await second.call('next', { connectionId: storeWithInput.connectionId });
+        if (message.frame.id !== denied) continue;
+        assert.equal(message.frame.error.code, -32601);
+        break;
+      }
+    }
     await second.call('close', { connectionId: storeWithInput.connectionId });
-  } else {
-    await assert.rejects(second.call('open', storeAdmission), /Rutis open failed/);
   }
   await second.call('close', { connectionId: secondLink.connectionId });
   assert.deepEqual(await second.call('next', { connectionId: secondLink.connectionId }), { ended: true });
@@ -1883,3 +2086,8 @@ for (const [configuration, product] of [['development', false], ['product', true
     timeout: 90_000,
   }, t => exerciseStandaloneMobilePlugin(t, product));
 }
+
+test('the standalone Rutis mobile plugin filters ordinary v4 events across replay, older pages and sync', {
+  skip: windows || !process.env.DIM_TEST_MOBILE_APP_SERVER,
+  timeout: 45_000,
+}, t => exerciseStandaloneMobilePlugin(t, false, true));

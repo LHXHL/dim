@@ -771,6 +771,13 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
              DROP TABLE provider_catalog_revision;
              DROP TABLE provider_bundle;
              DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
              DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 49));
              INSERT INTO agent_store_format VALUES(49);
@@ -932,12 +939,24 @@ async fn restore_upgrades_pre_upgrade_v65_backup_with_history_and_owned_files() 
                                   manifest_version: u32| {
         let db_path = archive.join("database.sqlite");
         let conn = Connection::open(&db_path).unwrap();
+        let grant_downgrade = if (62..67).contains(&db_version) {
+            "PRAGMA legacy_alter_table=ON;
+             DROP TABLE IF EXISTS workspace_grants;
+             ALTER TABLE session_grants RENAME TO session_grants_v67;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v67;
+             DROP TABLE session_grants_v67;
+             PRAGMA legacy_alter_table=OFF;"
+        } else {
+            ""
+        };
         conn.execute_batch(&format!(
-                "DROP TABLE agent_store_format;
+            "{grant_downgrade}
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {db_version}));
              INSERT INTO agent_store_format VALUES ({db_version});"
-            ))
-            .unwrap();
+        ))
+        .unwrap();
         drop(conn);
         let (bytes, sha256) = digest_of(&db_path);
         let manifest_path = archive.join("manifest.json");
@@ -1147,4 +1166,441 @@ async fn restore_upgrades_pre_upgrade_v65_backup_with_history_and_owned_files() 
         "{old_err}"
     );
     assert!(!rejected_dest.exists());
+}
+
+#[tokio::test]
+async fn restore_upgrades_main_v66_backup_keeping_grants_denial_reason_and_independent_kinds() {
+    use dim_agent_runtime::{StoredEvent, TimelineKey, testing::store_events};
+    use dim_agent_types::{
+        AgentEvent, ApprovalDecision, ApprovalRespondData, EventKind,
+        grant::{GrantKind, GrantMode, SessionGrant},
+    };
+    use dim_app_server::storage::{STORE_FORMAT, SqliteStorage, SqliteTimelineStore};
+    use sha2::{Digest, Sha256};
+
+    async fn append_one(store: &Arc<SqliteTimelineStore>, key: TimelineKey, record: StoredEvent) {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        store
+            .append(
+                key,
+                vec![record],
+                Box::new(move |result| {
+                    let _ = sender.send(result);
+                }),
+            )
+            .unwrap();
+        receiver.await.unwrap().unwrap();
+    }
+
+    let home = Home::new();
+    let store = Store::mount(&home, true).await;
+    store.session("v66-backup").await;
+    let payload = b"\x89PNG\r\n\x1a\nv66-owned-file-payload".to_vec();
+    let stored = store
+        .put("v66-backup", "evidence.png", &payload)
+        .await
+        .unwrap();
+    store.consumer.shutdown().await.unwrap();
+    store.root.shutdown().await.unwrap();
+    drop(store);
+
+    let denial = ApprovalRespondData {
+        approval_id: "approval-v66-backup".into(),
+        decision: ApprovalDecision::Deny,
+        reason: Some("blocked by operator".into()),
+    };
+    let key = TimelineKey {
+        session_id: "v66-backup".into(),
+        branch_id: "main".into(),
+    };
+    let existing_path = home.0.join("existing-v66-file");
+    let shared_path = home.0.join("shared-v67-path");
+    let workspace = home.0.join("workspace-v67");
+
+    let db = SqliteStorage::open(home.database()).unwrap();
+    let sessions =
+        dim_app_server::storage::SessionStore::new(db.clone(), rutis::Ctx::root().unwrap(), 0);
+    let timeline_store = SqliteTimelineStore::new(db.clone());
+    append_one(
+        &timeline_store,
+        key.clone(),
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "evt-v66-backup".into(),
+                sequence: 1,
+                create_at: 1,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::ApprovalRespond(denial.clone()),
+            }),
+            trace: None,
+            batch_end: 1,
+        },
+    )
+    .await;
+    sessions
+        .add_grant(
+            "v66-backup",
+            existing_path.clone(),
+            GrantKind::File,
+            GrantMode::Read,
+        )
+        .await
+        .unwrap();
+    drop(sessions);
+    timeline_store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let archive = home.0.join("v66-archive");
+    dim_app_server::storage::backup_store(home.database(), archive.clone()).unwrap();
+    {
+        let db_path = archive.join("database.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA legacy_alter_table=ON;
+             DROP TABLE workspace_grants;
+             ALTER TABLE session_grants RENAME TO session_grants_v67;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v67;
+             DROP TABLE session_grants_v67;
+             PRAGMA legacy_alter_table=OFF;
+             DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66));
+             INSERT INTO agent_store_format VALUES (66);",
+        )
+        .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&db_path).unwrap();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let manifest_path = archive.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["store_format"] = serde_json::json!(66);
+        manifest["database"]["bytes"] = serde_json::json!(bytes.len() as u64);
+        manifest["database"]["sha256"] = serde_json::json!(sha);
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    let archive_manifest_before = std::fs::read(archive.join("manifest.json")).unwrap();
+    let archive_db_before = std::fs::read(archive.join("database.sqlite")).unwrap();
+
+    let restored_parent = Home::new();
+    let restored_home = Home(restored_parent.0.join("restored-v66"));
+    dim_app_server::storage::restore_store(archive.clone(), restored_home.0.clone()).unwrap();
+    assert_eq!(
+        std::fs::read(archive.join("manifest.json")).unwrap(),
+        archive_manifest_before
+    );
+    assert_eq!(
+        std::fs::read(archive.join("database.sqlite")).unwrap(),
+        archive_db_before
+    );
+
+    let restored = Store::mount(&restored_home, true).await;
+    let upgraded_marker: i64 = Connection::open(restored_home.database())
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(upgraded_marker, i64::from(STORE_FORMAT));
+    let read_file = restored
+        .files
+        .0
+        .read(
+            "v66-backup".into(),
+            stored.file_id.clone(),
+            0,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_file, payload);
+    restored.consumer.shutdown().await.unwrap();
+    restored.root.shutdown().await.unwrap();
+    drop(restored);
+
+    let upgraded_db = SqliteStorage::open(restored_home.database()).unwrap();
+    let upgraded_sessions = dim_app_server::storage::SessionStore::new(
+        upgraded_db.clone(),
+        rutis::Ctx::root().unwrap(),
+        0,
+    );
+    let upgraded_store = SqliteTimelineStore::new(upgraded_db.clone());
+    let rows = store_events(upgraded_store.as_ref(), &key, 1..=1)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].kind, EventKind::ApprovalRespond(denial.clone()));
+    assert_eq!(
+        upgraded_sessions.grants("v66-backup").await.unwrap(),
+        vec![SessionGrant {
+            path: existing_path.clone(),
+            kind: GrantKind::File,
+            mode: GrantMode::Read,
+        }]
+    );
+    upgraded_sessions
+        .add_grant(
+            "v66-backup",
+            shared_path.clone(),
+            GrantKind::File,
+            GrantMode::Write,
+        )
+        .await
+        .unwrap();
+    upgraded_sessions
+        .add_grant(
+            "v66-backup",
+            shared_path.clone(),
+            GrantKind::Dir,
+            GrantMode::Read,
+        )
+        .await
+        .unwrap();
+    upgraded_sessions
+        .add_workspace_grant(
+            workspace.clone(),
+            shared_path.clone(),
+            GrantKind::File,
+            GrantMode::Read,
+        )
+        .await
+        .unwrap();
+    upgraded_sessions
+        .add_workspace_grant(
+            workspace.clone(),
+            shared_path.clone(),
+            GrantKind::Dir,
+            GrantMode::Write,
+        )
+        .await
+        .unwrap();
+    drop(upgraded_sessions);
+    upgraded_store.close().await.unwrap();
+    upgraded_db.close().await.unwrap();
+
+    let reopened_db = SqliteStorage::open(restored_home.database()).unwrap();
+    let reopened_sessions = dim_app_server::storage::SessionStore::new(
+        reopened_db.clone(),
+        rutis::Ctx::root().unwrap(),
+        0,
+    );
+    let reopened_store = SqliteTimelineStore::new(reopened_db.clone());
+    let rows = store_events(reopened_store.as_ref(), &key, 1..=1)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].kind, EventKind::ApprovalRespond(denial));
+    let grants = reopened_sessions.grants("v66-backup").await.unwrap();
+    assert_eq!(grants.len(), 3);
+    assert!(grants.contains(&SessionGrant {
+        path: existing_path,
+        kind: GrantKind::File,
+        mode: GrantMode::Read,
+    }));
+    assert!(grants.contains(&SessionGrant {
+        path: shared_path.clone(),
+        kind: GrantKind::File,
+        mode: GrantMode::Write,
+    }));
+    assert!(grants.contains(&SessionGrant {
+        path: shared_path.clone(),
+        kind: GrantKind::Dir,
+        mode: GrantMode::Read,
+    }));
+    let ws_grants = reopened_sessions
+        .workspace_grants(Some(workspace))
+        .await
+        .unwrap();
+    assert_eq!(ws_grants.len(), 2);
+    drop(reopened_sessions);
+    reopened_store.close().await.unwrap();
+    reopened_db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
+    use dim_agent_runtime::{StoredEvent, TimelineKey, testing::store_events};
+    use dim_agent_types::{
+        AgentEvent, EventKind, ExtensionEvent, InputMessageData, PermissionChangedData,
+        PermissionPolicy, PermissionPreset,
+    };
+    use dim_app_server::storage::{STORE_FORMAT, SqliteStorage, SqliteTimelineStore};
+    use sha2::{Digest, Sha256};
+
+    let home = Home::new();
+    let store = Store::mount(&home, true).await;
+    store.session("v67-backup").await;
+    let payload = b"\x89PNG\r\n\x1a\nv67-owned-file-payload".to_vec();
+    let stored = store
+        .put("v67-backup", "evidence.png", &payload)
+        .await
+        .unwrap();
+    store.consumer.shutdown().await.unwrap();
+    store.root.shutdown().await.unwrap();
+    drop(store);
+
+    let key = TimelineKey {
+        session_id: "v67-backup".into(),
+        branch_id: "main".into(),
+    };
+    let legacy_input = InputMessageData::text("v67 prompt", None);
+    let db = SqliteStorage::open(home.database()).unwrap();
+    let timeline_store = SqliteTimelineStore::new(db.clone());
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    timeline_store
+        .append(
+            key.clone(),
+            vec![StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "evt-v67-legacy".into(),
+                    sequence: 1,
+                    create_at: 1000,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::InputMessage(legacy_input.clone()),
+                }),
+                batch_end: 1,
+                trace: None,
+            }],
+            Box::new(move |result| {
+                let _ = sender.send(result);
+            }),
+        )
+        .unwrap();
+    receiver.await.unwrap().unwrap();
+    timeline_store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let archive = home.0.join("v67-archive");
+    dim_app_server::storage::backup_store(home.database(), archive.clone()).unwrap();
+    {
+        let db_path = archive.join("database.sqlite");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 67));
+             INSERT INTO agent_store_format VALUES (67);",
+        )
+        .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&db_path).unwrap();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let manifest_path = archive.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["store_format"] = serde_json::json!(67);
+        manifest["database"]["bytes"] = serde_json::json!(bytes.len() as u64);
+        manifest["database"]["sha256"] = serde_json::json!(sha);
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    let archive_manifest_before = std::fs::read(archive.join("manifest.json")).unwrap();
+    let archive_db_before = std::fs::read(archive.join("database.sqlite")).unwrap();
+
+    let restored_parent = Home::new();
+    let restored_home = Home(restored_parent.0.join("restored-v67"));
+    dim_app_server::storage::restore_store(archive.clone(), restored_home.0.clone()).unwrap();
+    assert_eq!(
+        std::fs::read(archive.join("manifest.json")).unwrap(),
+        archive_manifest_before
+    );
+    assert_eq!(
+        std::fs::read(archive.join("database.sqlite")).unwrap(),
+        archive_db_before
+    );
+
+    let restored = Store::mount(&restored_home, true).await;
+    let upgraded_marker: i64 = Connection::open(restored_home.database())
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(upgraded_marker, i64::from(STORE_FORMAT));
+    let read_file = restored
+        .files
+        .0
+        .read(
+            "v67-backup".into(),
+            stored.file_id.clone(),
+            0,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_file, payload);
+    restored.consumer.shutdown().await.unwrap();
+    restored.root.shutdown().await.unwrap();
+    drop(restored);
+
+    let upgraded_db = SqliteStorage::open(restored_home.database()).unwrap();
+    let upgraded_store = SqliteTimelineStore::new(upgraded_db.clone());
+    let auto_permission = PermissionChangedData {
+        policy: PermissionPolicy {
+            preset: PermissionPreset::AutoReview,
+            ..Default::default()
+        },
+    };
+    let review_event = ExtensionEvent::new(
+        "auto-review",
+        "decision",
+        serde_json::json!({
+            "callId": "c1",
+            "toolName": "exec",
+            "outcome": "require_user_approval",
+            "reason": "unsandboxed execution",
+        }),
+    )
+    .unwrap();
+    let batch = vec![
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "evt-v68-perm".into(),
+                sequence: 2,
+                create_at: 2000,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::PermissionChanged(auto_permission.clone()),
+            }),
+            batch_end: 3,
+            trace: None,
+        },
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "evt-v68-review".into(),
+                sequence: 3,
+                create_at: 2002,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::Extension(review_event.clone()),
+            }),
+            batch_end: 3,
+            trace: None,
+        },
+    ];
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    upgraded_store
+        .append(
+            key.clone(),
+            batch,
+            Box::new(move |result| {
+                let _ = sender.send(result);
+            }),
+        )
+        .unwrap();
+    receiver.await.unwrap().unwrap();
+    upgraded_store.close().await.unwrap();
+    upgraded_db.close().await.unwrap();
+
+    let reopened_db = SqliteStorage::open(restored_home.database()).unwrap();
+    let reopened_store = SqliteTimelineStore::new(reopened_db.clone());
+    let rows = store_events(reopened_store.as_ref(), &key, 1..=3)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].kind, EventKind::InputMessage(legacy_input));
+    assert_eq!(rows[1].kind, EventKind::PermissionChanged(auto_permission));
+    assert_eq!(rows[2].kind, EventKind::Extension(review_event));
+    reopened_store.close().await.unwrap();
+    reopened_db.close().await.unwrap();
 }

@@ -1439,141 +1439,6 @@ async fn fixed_history_pages_share_live_projection_and_advance_across_filtered_r
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mobile_history_resumes_at_a_fixed_head_across_empty_pages() {
-    let directory = tempfile::tempdir().unwrap();
-    let (server, _) = launch_with_agent(
-        Arc::new(MockTools),
-        ServerConfig {
-            database_path: Some(directory.path().join("native.sqlite")),
-            ..ServerConfig::default()
-        },
-    )
-    .await;
-    let mut local = Client::new_version(&server, false, 4).await;
-    let mut remote = Client::new_version(&server, true, 4).await;
-    let feature = json!("session.history.mobile.forward");
-    assert!(local.features.as_array().unwrap().contains(&feature));
-    assert!(!remote.features.as_array().unwrap().contains(&feature));
-    let mut params = create(json!([]));
-    params["systemPrompt"] = json!("private system prompt");
-    let created = local.rpc("session.create", params).await;
-    assert_ok(&created);
-    let session = created["result"]["sessionId"].as_str().unwrap();
-    let request = |after, limit, through: Option<u64>| {
-        let mut params = json!({"sessionId":session,"branchId":"main","after":after,"limit":limit});
-        if let Some(through) = through {
-            params["through"] = json!(through);
-        }
-        params
-    };
-    assert!(
-        remote
-            .rpc("session.history.mobile", request(0, 1, None))
-            .await
-            .get("error")
-            .is_some()
-    );
-    assert_ok(
-        &local
-            .rpc(
-                "session.submit",
-                json!({"sessionId":session,"branchId":"main","text":"first mobile resume"}),
-            )
-            .await,
-    );
-    assert_ok(
-        &local
-            .rpc(
-                "session.idle",
-                json!({"sessionId":session,"branchId":"main"}),
-            )
-            .await,
-    );
-    let first = local
-        .rpc("session.history.mobile", request(0, 1, None))
-        .await;
-    assert_ok(&first);
-    let through = first["result"]["through"].as_u64().unwrap();
-    assert_ok(
-        &local
-            .rpc(
-                "session.submit",
-                json!({"sessionId":session,"branchId":"main","text":"after the fixed head"}),
-            )
-            .await,
-    );
-    assert_ok(
-        &local
-            .rpc(
-                "session.idle",
-                json!({"sessionId":session,"branchId":"main"}),
-            )
-            .await,
-    );
-    let mut after = 0;
-    let mut had_empty_page = false;
-    let mut facts = Vec::new();
-    let mut page = first["result"].clone();
-    loop {
-        assert_eq!(page["through"], through);
-        assert_eq!(page["historySource"], "live_owner");
-        let next = page["nextAfter"].as_u64().unwrap();
-        assert!(after < next && next <= through, "{page}");
-        let items = page["items"].as_array().unwrap();
-        had_empty_page |= items.is_empty() && page["done"] == false;
-        facts.extend(items.iter().cloned());
-        after = next;
-        if page["done"] == true {
-            break;
-        }
-        let continued = local
-            .rpc("session.history.mobile", request(after, 1, Some(through)))
-            .await;
-        assert_ok(&continued);
-        page = continued["result"].clone();
-    }
-    assert!(
-        had_empty_page,
-        "filtered batches must advance without facts"
-    );
-    assert_eq!(after, through);
-    let snapshot = local
-        .rpc(
-            "session.history.mobile",
-            json!({"sessionId":session,"branchId":"main","through":through}),
-        )
-        .await;
-    assert_ok(&snapshot);
-    assert_eq!(&facts, snapshot["result"]["items"].as_array().unwrap());
-    let history = serde_json::to_string(&facts).unwrap();
-    assert!(history.contains("first mobile resume"), "{history}");
-    assert!(!history.contains("private system prompt"), "{history}");
-    assert!(!history.contains("after the fixed head"), "{history}");
-    drop(local);
-    let mut reconnected = Client::new_version(&server, false, 4).await;
-    let resumed = reconnected
-        .rpc("session.history.mobile", request(after, 256, None))
-        .await;
-    assert_ok(&resumed);
-    assert!(resumed["result"]["through"].as_u64().unwrap() > through);
-    let events = resumed["result"]["items"].as_array().unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["text"] == json!(["after the fixed head"]))
-            .count(),
-        1
-    );
-    assert!(
-        events
-            .iter()
-            .all(|event| event["sequence"].as_u64().unwrap() > after)
-    );
-    server.shutdown();
-    server.join().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_product_management_starts_without_configuration_and_isolates_invalid_sources() {
     let home = std::env::temp_dir().join(format!(
         "dim-p-{}",
@@ -1605,6 +1470,24 @@ async fn local_product_management_starts_without_configuration_and_isolates_inva
         !home.join("auth.json").exists(),
         "startup must not read or generate account state"
     );
+    let offers = [
+        "session.model.update.expectedModel",
+        "session.fork.resolve",
+        "session.submit.authorization",
+        "session.submit.authorization.binding",
+    ];
+    let disabled = Client::new_version_offering(&server, false, 4, &offers).await;
+    for feature in offers {
+        assert!(
+            !disabled
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!(feature)),
+            "{feature} requires session execution"
+        );
+    }
+    drop(disabled);
     let mut local = Client::new_version(&server, false, 3).await;
     assert!(
         local
@@ -1957,8 +1840,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     let home = home_dir.path().to_path_buf();
     std::fs::create_dir_all(home.join("user/.agents/skills")).unwrap();
     let native = home.join("rust");
-    let work = home.join("work");
-    std::fs::create_dir_all(&work).unwrap();
+    let work_dir = private_temp_dir("dp-work-");
+    let work = work_dir.path().to_path_buf();
     std::fs::write(work.join("AGENTS.md"), "Product prompt before refresh.\n").unwrap();
     let skill_dir = work
         .join(".agents/skills")
@@ -2516,7 +2399,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     assert_eq!(options.service_tier.as_deref(), Some("priority"));
     assert!(options.thinking.is_none());
     {
-        let mut remote = Client::new_version(&server, false, 4).await;
+        let mut remote = Client::new_version_without_features(&server, false, 4).await;
         assert!(
             remote
                 .features

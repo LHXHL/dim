@@ -937,7 +937,7 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-pub(crate) fn canonical_prefix(path: PathBuf) -> Result<PathBuf, String> {
+pub fn canonical_prefix(path: PathBuf) -> Result<PathBuf, String> {
     let mut existing = path.as_path();
     let mut missing = Vec::new();
     loop {

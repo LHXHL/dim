@@ -8,13 +8,47 @@ pub const SOURCE: &str = "execution";
 
 pub mod prompt;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+fn default_true() -> bool {
+    true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Switches {
+    #[serde(default = "default_true")]
     pub sandbox: bool,
+    #[serde(default = "default_true")]
     pub network: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strict: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
+}
+
+impl Default for Switches {
+    fn default() -> Self {
+        Self {
+            sandbox: true,
+            network: true,
+            strict: false,
+            env: Vec::new(),
+        }
+    }
+}
+
+impl Switches {
+    pub fn unsandboxed() -> Self {
+        Self {
+            sandbox: false,
+            network: true,
+            strict: false,
+            env: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, serde::Serialize, thiserror::Error)]

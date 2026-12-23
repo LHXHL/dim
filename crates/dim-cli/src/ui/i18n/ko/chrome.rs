@@ -769,6 +769,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "컨텍스트 압축을 건너뜀",
         "Context compaction failed" => "컨텍스트 압축 실패",
         "Context compaction cancelled" => "컨텍스트 압축 취소됨",
+        "Context" => "컨텍스트",
+        "Context unavailable until the model answers" => {
+            "모델이 응답하면 컨텍스트 사용량이 표시됩니다"
+        }
+        "Context available after the next model request" => {
+            "다음 모델 요청 후 컨텍스트 사용량이 표시됩니다"
+        }
+        "Context usage unavailable" => "컨텍스트 사용량을 확인할 수 없습니다",
         "near the compaction threshold" => "압축 임계값에 근접",
         "This daemon does not support context compaction" => {
             "이 데몬은 컨텍스트 압축을 지원하지 않습니다"
@@ -1041,8 +1049,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "User-wide command rules. Allow skips asks, never denials." => {
             "사용자 전체 명령 규칙. 허용은 확인을 건너뛰지만 거부를 넘지 않습니다."
         }
-        "Opens Settings; user-wide, for new processes; independent of permission mode." => {
-            "설정을 엽니다. 사용자 전체, 새 프로세스 대상, 권한 모드와 무관합니다."
+        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
+            "설정을 엽니다. 제한된 모드용 호스트 샌드박스 옵션이며 전체 액세스는 제한하지 않습니다."
         }
         "keep mode" => "모드 유지",
         "use mode" => "모드 사용",
@@ -1055,18 +1063,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "쓰기와 명령은 거부됩니다. 외부 읽기는 확인을 요청할 수 있습니다."
         }
-        "Workspace writes allowed; commands, network and ungranted outside access usually ask." => {
-            "작업 공간 쓰기는 허용됩니다. 명령, 네트워크, 허용되지 않은 외부 접근은 보통 확인을 요청합니다."
+        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
+            "작업 공간 및 허용된 경로 쓰기 가능(파일과 명령 모두 적용). 기타 위험은 보통 확인을 요청합니다."
         }
-        "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain." => {
-            "프리셋 승인을 건너뜁니다. 이 브랜치의 대기 중인 호출은 다시 평가됩니다. 명시적 거부와 격리는 그대로입니다."
+        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
+            "확인 없이 파일과 명령을 무제한 실행(로컬 샌드박스 없음). 명시적 거부는 유지됩니다."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ 이동 · Enter 선택 · Esc 닫기",
         "Loading process isolation…" => "프로세스 격리를 불러오는 중…",
         "Sandbox is unavailable on this host: {reason}" => {
             "이 호스트에서는 샌드박스를 사용할 수 없습니다: {reason}"
         }
-        "Applies to new processes and shells." => "새 프로세스와 셸에 적용됩니다.",
+        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
+            "제한된 권한 모드의 새 프로세스와 셸에 적용됩니다. 전체 액세스는 샌드박스 없이 실행됩니다."
+        }
         "Off: commands use your OS permissions, not file-tool limits." => {
             "끔: 명령은 파일 도구 제한이 아니라 OS 권한을 사용합니다."
         }
@@ -1083,8 +1093,26 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Yes (y)" => "예 (y)",
         "Cancel (n)" => "취소 (n)",
         "y confirm · Enter/Esc cancel" => "y 확인 · Enter/Esc 취소",
+        "No sandbox" => "샌드박스 없음",
         "Read only" => "읽기 전용",
         "Workspace write" => "작업 공간 쓰기",
+        "Auto review" => "자동 검토",
+        "Auto-review model" => "자동 검토 모델",
+        "Choose the model used for Auto review." => "자동 검토에 사용할 모델을 선택합니다.",
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "안전한 요청은 자동 검토되며 위험한 작업은 요약과 함께 확인을 요청합니다."
+        }
+        "Loading auto-review settings…" => "자동 검토 설정을 불러오는 중…",
+        "Follow session model" => "세션 모델 따르기",
+        "Fast approval" => "빠른 승인",
+        "Optional decision model for faster approval checks." => {
+            "승인 판단 속도를 높이기 위한 선택적 결정 모델입니다."
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "오류나 시간 초과 시 수동 승인으로 전환됩니다."
+        }
+        "auto-approved" => "자동 승인됨",
+        "auto-denied" => "자동 거부됨",
         "Agent" => "에이전트",
         "agent" => "에이전트",
         "command" => "명령",

@@ -69,7 +69,7 @@ fn tables(root: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
             if path_name(&area) == "mod.rs" {
                 continue;
             }
-            let name = area.display().to_string();
+            let name = display_path(root, &area);
             keys.extend(table_keys(&fs::read_to_string(&area)?, &name)?);
         }
         tables.insert(path_name(&path), keys);
@@ -121,11 +121,7 @@ fn calls(root: &Path) -> Result<CallKeys> {
         if path.starts_with(&tables) {
             continue;
         }
-        let site = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .display()
-            .to_string();
+        let site = display_path(root, &path);
         found.extend(call_keys(&fs::read_to_string(&path)?, &site)?);
     }
     Ok(found)
@@ -682,6 +678,14 @@ fn sources_in(directory: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+fn display_path(root: &Path, path: &Path) -> String {
+    normalize_slashes(&path.strip_prefix(root).unwrap_or(path).to_string_lossy())
+}
+
+fn normalize_slashes(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
 fn path_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1229,6 +1233,27 @@ mod tests {
                 "src.rs:5".to_owned(),
                 "src.rs:6".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn diagnostic_paths_use_forward_slashes_and_crlf_sources_keep_line_numbers() {
+        assert_eq!(
+            normalize_slashes(r"crates\dim-cli\src\ui\panel.rs"),
+            "crates/dim-cli/src/ui/panel.rs"
+        );
+        assert_eq!(
+            normalize_slashes("crates/dim-cli/src/ui/panel.rs"),
+            "crates/dim-cli/src/ui/panel.rs"
+        );
+
+        let crlf_table = TABLE.replace('\n', "\r\n");
+        let crlf_source = "fn draw() {\r\n    let _ = t(\"Kept\");\r\n    let _ = t(\"Missing in CRLF\");\r\n}\r\n";
+        let root = root("crlf-missing", &crlf_table, crlf_source);
+        let error = refusal(&root);
+        assert!(
+            error.contains("crates/dim-cli/src/ui/panel.rs:3: \"Missing in CRLF\" is not in zh_cn"),
+            "{error}"
         );
     }
 }

@@ -328,6 +328,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The probe ended: {status}." => "Die Probe endete: {status}.",
 
         "Command rules" => "Befehlsregeln",
+        "Workspace grants" => "Arbeitsbereich-Freigaben",
+        "workspace grants" => "Arbeitsbereich-Freigaben",
+        "workspace" => "Arbeitsbereich",
+        "Saved path grants for this workspace. Remove entries to revoke access." => {
+            "Gespeicherte Pfadfreigaben für diesen Arbeitsbereich. Einträge entfernen, um den Zugriff zu widerrufen."
+        }
+        "Grant removed: {path}." => "Freigabe entfernt: {path}.",
+        "Path: {path}" => "Pfad: {path}",
+        "Access: {mode} ({kind})" => "Zugriff: {mode} ({kind})",
+        "Applies to all sessions in this workspace." => {
+            "Gilt für alle Sitzungen in diesem Arbeitsbereich."
+        }
+        "No workspace grants." => "Keine Arbeitsbereich-Freigaben.",
         "user" => "Benutzer",
         "Matches only this command." => "Passt nur auf diesen Befehl.",
         "Matches commands whose first words are these." => {

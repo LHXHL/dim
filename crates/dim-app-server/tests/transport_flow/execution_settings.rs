@@ -10,7 +10,29 @@ async fn execution_settings_decide_the_next_process_boundary() {
     use dim_agent_types::{PermissionPolicy, PermissionPreset};
     use std::os::unix::fs::DirBuilderExt;
 
-    let home = std::path::PathBuf::from("/tmp").join(format!("ex-{}", uuid::Uuid::new_v4()));
+    let temp_root = {
+        #[cfg(target_os = "linux")]
+        {
+            let var_tmp = std::path::Path::new("/var/tmp");
+            let sys_tmp = std::env::temp_dir();
+            if var_tmp.is_dir()
+                && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize(&sys_tmp).ok()
+            {
+                var_tmp.to_path_buf()
+            } else {
+                sys_tmp
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::path::PathBuf::from("/tmp")
+        }
+    };
+    let root = temp_root.join(format!(
+        "ex-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let home = root.join("dimcode");
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -19,7 +41,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     let unreadable = home.join("execution.json");
     std::fs::create_dir(&unreadable).unwrap();
     let native = home.join("rust");
-    let work = home.join("work");
+    let work = root.join("work");
     std::fs::create_dir_all(work.join(".dimcode")).unwrap();
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_local_execution(
@@ -43,7 +65,8 @@ async fn execution_settings_decide_the_next_process_boundary() {
             session_defaults: SessionConfig {
                 tools: Some(vec!["exec".into()]),
                 permission_policy: PermissionPolicy {
-                    preset: PermissionPreset::FullAccess,
+                    preset: PermissionPreset::WorkspaceWrite,
+                    allowed_tools: vec!["exec".into()],
                     ..Default::default()
                 },
                 ..Default::default()
@@ -91,7 +114,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
 
     let branch = json!({"sessionId":sid,"branchId":"main"});
-    let outside = home.join("outside.txt");
+    let outside = root.join("outside.txt");
     macro_rules! run {
         ($input:expr) => {{
             assert_ok(
@@ -165,7 +188,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&initial);
     assert_eq!(
         initial["result"]["document"],
-        json!({"sandbox": false, "network": false})
+        json!({"sandbox": true, "network": true, "strict": false})
     );
     let first = initial["result"]["revision"].clone();
     let sandboxed = client
@@ -177,7 +200,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&sandboxed);
     assert_eq!(
         sandboxed["result"]["document"],
-        json!({"sandbox": true, "network": false})
+        json!({"sandbox": true, "network": false, "strict": false})
     );
     assert_ne!(sandboxed["result"]["revision"], first);
     assert_eq!(
@@ -227,7 +250,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
         assert_ok(&networked);
         assert_eq!(
             networked["result"]["document"],
-            json!({"sandbox": true, "network": true})
+            json!({"sandbox": true, "network": true, "strict": false})
         );
         revision = networked["result"]["revision"].clone();
         let denied = run!(json!({"command": format!(
@@ -239,7 +262,55 @@ async fn execution_settings_decide_the_next_process_boundary() {
         assert!(!work.join("networked.txt").exists());
         let allowed = run!(json!({"command":"printf inside > networked.txt"}));
         assert_eq!(allowed.is_error, None);
+
+        let current_perm = client.rpc("session.permission.get", branch.clone()).await;
+        assert_ok(&current_perm);
+        let perm_v = current_perm["result"]["version"].as_u64().unwrap();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.permission.update",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "expectedVersion": perm_v,
+                        "policy": {"preset": "full-access"}
+                    }),
+                )
+                .await,
+        );
+        let full_outside = root.join("full-access-outside.txt");
+        let full_written =
+            run!(json!({"command": format!("printf full > {}", full_outside.display())}));
+        assert_eq!(full_written.is_error, None, "{full_written:?}");
+        assert_eq!(std::fs::read_to_string(&full_outside).unwrap(), "full");
+        let current_perm = client.rpc("session.permission.get", branch.clone()).await;
+        assert_ok(&current_perm);
+        let perm_v = current_perm["result"]["version"].as_u64().unwrap();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.permission.update",
+                    json!({
+                        "sessionId": sid,
+                        "branchId": "main",
+                        "expectedVersion": perm_v,
+                        "policy": {"preset": "workspace-write", "allowedTools": ["exec"]}
+                    }),
+                )
+                .await,
+        );
     } else {
+        let degraded = run!(json!({"command":"printf x"}));
+        assert_eq!(degraded.is_error, None, "{degraded:?}");
+        let strict_doc = client
+            .rpc(
+                "settings.update",
+                json!({"source":"execution","scope":"user","expectedRevision":revision,"document":{"sandbox":true,"network":false,"strict":true}}),
+            )
+            .await;
+        assert_ok(&strict_doc);
+        revision = strict_doc["result"]["revision"].clone();
         let unavailable = run!(json!({"command":"printf x"}));
         assert_eq!(
             unavailable
@@ -277,7 +348,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_ok(&opted_in);
     assert_eq!(
         opted_in["result"]["document"],
-        json!({"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]})
+        json!({"sandbox": false, "network": false, "strict": false, "env": ["DIM_OPTIN_VAR"]})
     );
     let invalid_env = client
         .rpc(
@@ -294,5 +365,190 @@ async fn execution_settings_decide_the_next_process_boundary() {
 
     server.shutdown();
     server.join().await.unwrap();
-    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approval_review_settings_and_decision_model_query_flow() {
+    use dim_agent_capabilities::model_provider::ModelProviderPlugin;
+    use dim_agent_capabilities::timeline_tree::BranchToolConfig;
+    use dim_agent_capabilities::workspace_tools::WorkspaceToolsConfig;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let root = std::path::PathBuf::from("/tmp").join(format!(
+        "ar-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    let home = root.join("dimcode");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&home)
+        .unwrap();
+    let native = home.join("rust");
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: native.join("outputs"),
+        },
+        BranchToolConfig::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(native.clone()),
+            unix_path: Some(native.join("daemon.sock")),
+            websocket_address: Some(([127, 0, 0, 1], 0).into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let initial_rules = client.rpc("permission.rules", json!({})).await;
+    assert_ok(&initial_rules);
+
+    let review_read = client
+        .rpc(
+            "settings.read",
+            json!({"source": "approval-review", "scope": "user"}),
+        )
+        .await;
+    assert_ok(&review_read);
+    let revision = review_read["result"]["revision"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let updated = client
+        .rpc(
+            "settings.update",
+            json!({
+                "source": "approval-review",
+                "scope": "user",
+                "expectedRevision": revision,
+                "document": {
+                    "model": {"providerId": "openai-fix", "modelId": "gpt-mini"},
+                    "decisionModel": {"providerId": "jev-fix", "modelId": "jev-fast"}
+                }
+            }),
+        )
+        .await;
+    assert_ok(&updated);
+    let review_after = client
+        .rpc(
+            "settings.read",
+            json!({"source": "approval-review", "scope": "user"}),
+        )
+        .await;
+    assert_ok(&review_after);
+    assert_eq!(
+        review_after["result"]["document"],
+        json!({
+            "model": {"providerId": "openai-fix", "modelId": "gpt-mini"},
+            "decisionModel": {"providerId": "jev-fix", "modelId": "jev-fast"}
+        })
+    );
+    assert_ne!(review_after["result"]["revision"], revision);
+    let rules_after = client.rpc("permission.rules", json!({})).await;
+    assert_ok(&rules_after);
+    assert_eq!(
+        rules_after["result"]["revision"], initial_rules["result"]["revision"],
+        "approval-review.json updates must stay decoupled from permission.json"
+    );
+
+    let caps = dim_agent_types::CatalogCapabilities::with_limits(32000, 2048);
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000010",
+                    "displayName": "Jev Decision",
+                    "connection": {
+                        "driverKind": "jev",
+                        "baseUrl": "https://jev.example/v1",
+                        "auth": {"type": "bearer"},
+                        "credential": {"action": "set", "value": "jev-key"}
+                    },
+                    "models": [{
+                        "modelId": "jev-fast",
+                        "displayName": "Jev Fast",
+                        "status": "active",
+                        "capabilities": caps
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000011",
+                    "displayName": "OpenAI Chat",
+                    "connection": {
+                        "driverKind": "openai-responses",
+                        "baseUrl": "https://openai.example/v1",
+                        "auth": {"type": "bearer"},
+                        "credential": {"action": "set", "value": "oa-key"}
+                    },
+                    "models": [{
+                        "modelId": "gpt-mini",
+                        "displayName": "GPT Mini",
+                        "status": "active",
+                        "capabilities": caps
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+
+    let chat_page = client
+        .rpc("provider.models.query", json!({"selectableOnly": true}))
+        .await;
+    assert_ok(&chat_page);
+    let chat_ids: Vec<&str> = chat_page["result"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["model"]["id"].as_str())
+        .collect();
+    assert!(chat_ids.contains(&"gpt-mini"), "{chat_ids:?}");
+    assert!(
+        !chat_ids.contains(&"jev-fast"),
+        "decision-only jev model must not appear in chat selectableOnly picker: {chat_ids:?}"
+    );
+
+    let decision_page = client
+        .rpc("provider.models.query", json!({"decisionOnly": true}))
+        .await;
+    assert_ok(&decision_page);
+    let decision_ids: Vec<&str> = decision_page["result"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["model"]["id"].as_str())
+        .collect();
+    assert!(
+        decision_ids.contains(&"jev-fast"),
+        "jev decision model must appear in decisionOnly query: {decision_ids:?}"
+    );
+    assert!(
+        decision_ids.contains(&"gpt-mini"),
+        "openai decision-capable model must appear in decisionOnly query: {decision_ids:?}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -10960,3 +10960,350 @@ async fn host_config_routes_member_approval_from_the_delegating_branch() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_interactive_leaders_omit_member_approvals_and_partial_or_denied_allow_holds() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install(&mut builder);
+        dim_codemode::install(&mut builder);
+        defaults::mock_model_hosts_with_model(
+            &mut builder,
+            dim_agent_capabilities::history::HistoryRenderer::default(),
+            Arc::new(MemberApprovalModel),
+        );
+        defaults::tool_host(&mut builder, Arc::new(MemberApprovalTools(runs.clone())));
+        dim_app_server::collaboration::install(&mut builder);
+        let server = serve(
+            builder,
+            ServerConfig {
+                unix_path: Some(std::path::PathBuf::from(format!(
+                    "/tmp/dim-member-approval-surface-{}/s",
+                    uuid::Uuid::new_v4()
+                ))),
+                session_defaults: dim_agent_runtime::SessionConfig {
+                    tools: None,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let agent = server.agent().unwrap();
+        let mut client = Client::new_version(&server, false, 4).await;
+
+        let declared_names = |timeline: &[Arc<dim_agent_types::AgentEvent>]| -> Vec<String> {
+            timeline
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    EventKind::ModelCall(data) => Some(
+                        data.request
+                            .tools
+                            .as_ref()
+                            .map_or(&[][..], |tools| tools.as_slice())
+                            .iter()
+                            .map(|tool| tool.name.clone())
+                            .collect(),
+                    ),
+                    _ => None,
+                })
+                .expect("a model call is recorded")
+        };
+        let has_guide = |timeline: &[Arc<dim_agent_types::AgentEvent>]| -> bool {
+            timeline
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    EventKind::ModelCall(data) => Some(
+                        serde_json::to_string(&data.request.system)
+                            .unwrap()
+                            .contains("<dim-agent-approval>:"),
+                    ),
+                    _ => None,
+                })
+                .expect("a model call with system prompt is recorded")
+        };
+        let forwarded_count = |timeline: &[Arc<dim_agent_types::AgentEvent>]| -> usize {
+            timeline
+                .iter()
+                .filter(|event| match &event.kind {
+                    EventKind::InputMessage(input) => input
+                        .submission_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("collaboration-approval:")),
+                    _ => false,
+                })
+                .count()
+        };
+        let delegate = |input: Value| {
+            tool(json!({
+                "action": "request",
+                "profile": {
+                    "name": "surface-worker",
+                    "description": "approval fixture",
+                    "systemPrompt": "work",
+                    "tools": ["agent", "danger"]
+                },
+                "prompt": format!("tool:danger {input}")
+            }))
+        };
+
+        let explicit_tools = json!([
+            "agent",
+            "echo",
+            "codemode",
+            "member_approval_allow",
+            "member_approval_reject"
+        ]);
+        for (label, tools_spec) in [
+            ("default", None),
+            ("explicit", Some(explicit_tools.clone())),
+        ] {
+            let mut params = json!({
+                "cwd": std::env::temp_dir(),
+                "interactive": false,
+                "permissionPolicy": {
+                    "preset": "workspace-write",
+                    "allowedTools": ["agent", "echo", "codemode"]
+                }
+            });
+            if let Some(tools) = tools_spec {
+                params["tools"] = tools;
+            }
+            let created = client.rpc("session.create", params).await;
+            assert_ok(&created);
+            let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+            let session = agent.get_session(&id).unwrap();
+            say(&mut client, &id, delegate(json!({})), "queue").await;
+            returned(&mut client, &id, &session, 1).await;
+            idle(&mut client, &id).await;
+            let timeline = events(&session).await;
+            let names = declared_names(&timeline);
+            assert!(
+                !names.iter().any(|name| {
+                    name == "member_approval_allow" || name == "member_approval_reject"
+                }),
+                "{label} non-interactive normal surface must omit approval tools: {names:?}"
+            );
+            assert!(
+                !has_guide(&timeline),
+                "{label} non-interactive normal surface must omit approval guide"
+            );
+            assert_eq!(
+                forwarded_count(&timeline),
+                0,
+                "{label} non-interactive leader must not receive forwarded approvals"
+            );
+            assert!(
+                timeline.iter().any(|event| matches!(
+                    &event.kind,
+                    EventKind::CollaborationResult(data)
+                        if data.text.contains("leader Session is non-interactive")
+                )),
+                "{label} non-interactive member must receive the non-interactive denial reason"
+            );
+        }
+
+        for (label, tools_spec) in [("default", None), ("explicit", Some(explicit_tools))] {
+            let mut params = json!({
+                "cwd": std::env::temp_dir(),
+                "interactive": false,
+                "toolMode": "codemode",
+                "permissionPolicy": {
+                    "preset": "workspace-write",
+                    "allowedTools": ["agent", "echo", "codemode"]
+                }
+            });
+            if let Some(tools) = tools_spec {
+                params["tools"] = tools;
+            }
+            let created = client.rpc("session.create", params).await;
+            assert_ok(&created);
+            let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+            let session = agent.get_session(&id).unwrap();
+            let probe = json!({
+                "title": "Probe approval tools",
+                "code": r#"
+                    const listed = [];
+                    let cursor;
+                    do {
+                        const page = tools.list(cursor ? { cursor } : {});
+                        for (const item of page.tools) listed.push(item.name);
+                        cursor = page.hasMore ? page.nextCursor : undefined;
+                    } while (cursor);
+                    async function probeCall(name) {
+                        try {
+                            await tools.call(name, { approvalId: "stale" });
+                            return { ok: true };
+                        } catch (error) {
+                            return { ok: false, code: error.code };
+                        }
+                    }
+                    const allow = await probeCall("member_approval_allow");
+                    const reject = await probeCall("member_approval_reject");
+                    return { listed, allow, reject };
+                "#
+            });
+            say(&mut client, &id, format!("tool:codemode {probe}"), "queue").await;
+            idle(&mut client, &id).await;
+            let timeline = events(&session).await;
+            assert!(
+                !has_guide(&timeline),
+                "{label} non-interactive CodeMode must omit approval guide"
+            );
+            let result_text = timeline
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    EventKind::ToolResult(data) => {
+                        data.results
+                            .iter()
+                            .rev()
+                            .find_map(|entry| match &entry.result.content {
+                                dim_agent_types::ToolContent::Text(text) => Some(text.clone()),
+                                _ => None,
+                            })
+                    }
+                    _ => None,
+                })
+                .expect("codemode probe returned a text result");
+            let parsed: Value = serde_json::from_str(&result_text)
+                .unwrap_or_else(|error| panic!("{label} codemode returned {result_text}: {error}"));
+            let listed: Vec<&str> = parsed["listed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(
+                !listed.contains(&"member_approval_allow")
+                    && !listed.contains(&"member_approval_reject"),
+                "{label} non-interactive CodeMode must not list approval tools: {listed:?}"
+            );
+            assert_eq!(parsed["allow"]["ok"], false, "{parsed}");
+            assert_eq!(parsed["allow"]["code"], "not_allowed", "{parsed}");
+            assert_eq!(parsed["reject"]["ok"], false, "{parsed}");
+            assert_eq!(parsed["reject"]["code"], "not_allowed", "{parsed}");
+        }
+
+        let partial = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": std::env::temp_dir(),
+                    "interactive": true,
+                    "tools": ["agent", "echo", "member_approval_reject"],
+                    "permissionPolicy": {
+                        "preset": "workspace-write",
+                        "allowedTools": ["agent", "echo", "member_approval_reject"]
+                    }
+                }),
+            )
+            .await;
+        assert_ok(&partial);
+        let partial_id = partial["result"]["sessionId"].as_str().unwrap().to_owned();
+        let partial_session = agent.get_session(&partial_id).unwrap();
+        say(&mut client, &partial_id, delegate(json!({})), "queue").await;
+        returned(&mut client, &partial_id, &partial_session, 1).await;
+        idle(&mut client, &partial_id).await;
+        let partial_timeline = events(&partial_session).await;
+        assert!(
+            !has_guide(&partial_timeline),
+            "interactive leader missing one approval tool must omit approval guide"
+        );
+        assert_eq!(
+            forwarded_count(&partial_timeline),
+            0,
+            "interactive leader missing one approval tool must not forward"
+        );
+        assert!(
+            partial_timeline.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::CollaborationResult(data)
+                    if data.text.contains("approval decision tools are not mounted")
+            )),
+            "member must receive the missing-tools denial reason"
+        );
+
+        let deny_allow = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": std::env::temp_dir(),
+                    "interactive": true,
+                    "tools": [
+                        "agent",
+                        "echo",
+                        "member_approval_allow",
+                        "member_approval_reject"
+                    ],
+                    "permissionPolicy": {
+                        "preset": "workspace-write",
+                        "allowedTools": ["agent", "echo", "member_approval_reject"],
+                        "disallowedTools": ["member_approval_allow"]
+                    }
+                }),
+            )
+            .await;
+        assert_ok(&deny_allow);
+        let deny_id = deny_allow["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deny_session = agent.get_session(&deny_id).unwrap();
+        say(
+            &mut client,
+            &deny_id,
+            delegate(json!({"reject": true})),
+            "queue",
+        )
+        .await;
+        returned(&mut client, &deny_id, &deny_session, 1).await;
+        idle(&mut client, &deny_id).await;
+        let after_reject = events(&deny_session).await;
+        assert_eq!(forwarded_count(&after_reject), 1);
+        assert!(
+            after_reject.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult(data)
+                    if data.results.iter().any(|entry| {
+                        entry.result.is_error != Some(true)
+                            && matches!(
+                                &entry.result.content,
+                                dim_agent_types::ToolContent::Text(text)
+                                    if text.contains("\"decision\":\"deny\"")
+                                        && text.contains("\"code\":\"answered\"")
+                            )
+                    })
+            )),
+            "member_approval_reject succeeds even when member_approval_allow is disallowed"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        say(&mut client, &deny_id, delegate(json!({})), "queue").await;
+        returned(&mut client, &deny_id, &deny_session, 2).await;
+        idle(&mut client, &deny_id).await;
+        let after_allow = events(&deny_session).await;
+        assert_eq!(forwarded_count(&after_allow), 2);
+        assert!(
+            after_allow.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ToolResult(data)
+                    if data.results.iter().any(|entry| entry.result.is_error == Some(true))
+            )),
+            "member_approval_allow is denied by permission policy"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+        let socket = server.unix_path.clone().unwrap();
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the flow did not finish within {FLOW_GUARD:?}"));
+}

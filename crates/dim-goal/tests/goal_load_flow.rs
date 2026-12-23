@@ -250,6 +250,7 @@ async fn e2_an_inherited_check_skips_unrelated_inputs() {
     let create = seed.append(
         "main",
         dim_agent_types::EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Sequence { sequence: cut },
             source: BranchSource::Host {
                 operation_id: "test:child".into(),

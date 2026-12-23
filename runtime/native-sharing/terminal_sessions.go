@@ -12,11 +12,92 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/arcships/rutis-network/link/tcp"
 	"github.com/arcships/rutis/go/rutis"
 )
+
+const servingDrainTimeout = time.Second
+
+type servingTracker struct {
+	mu      sync.Mutex
+	next    int
+	cancels map[int]context.CancelFunc
+	idle    chan struct{}
+}
+
+var servingSessions servingTracker
+
+func (t *servingTracker) add(cancel context.CancelFunc) int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.cancels) == 0 {
+		t.idle = make(chan struct{})
+	}
+	if t.cancels == nil {
+		t.cancels = make(map[int]context.CancelFunc)
+	}
+	t.next++
+	t.cancels[t.next] = cancel
+	return t.next
+}
+
+func (t *servingTracker) done(id int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.cancels, id)
+	if len(t.cancels) == 0 {
+		close(t.idle)
+	}
+}
+
+func (t *servingTracker) wait(ctx context.Context) {
+	ctx, stop := context.WithTimeout(ctx, servingDrainTimeout)
+	defer stop()
+	for {
+		t.mu.Lock()
+		if len(t.cancels) == 0 {
+			t.mu.Unlock()
+			return
+		}
+		idle := t.idle
+		t.mu.Unlock()
+		select {
+		case <-idle:
+		case <-ctx.Done():
+			t.mu.Lock()
+			pending := make([]context.CancelFunc, 0, len(t.cancels))
+			for _, cancel := range t.cancels {
+				pending = append(pending, cancel)
+			}
+			t.mu.Unlock()
+			for _, cancel := range pending {
+				cancel()
+			}
+			return
+		}
+	}
+}
+
+type terminalDrainConfig struct{}
+
+type terminalDrain struct{}
+
+var terminalDrainRow = rutis.Define(rutis.Plugin[terminalDrainConfig]{
+	Name:     "dim-terminal-drain",
+	Provides: rutis.Provides{"terminalDrain": rutis.MethodsOf[*terminalDrain]()},
+	Apply: func(row *rutis.Ctx, _ terminalDrainConfig) error {
+		row.Provide("terminalDrain", &terminalDrain{})
+		return nil
+	},
+})
+
+func (d *terminalDrain) Wait(ctx context.Context) error {
+	servingSessions.wait(ctx)
+	return nil
+}
 
 type terminalSessionConfig struct {
 	clientOptions    methodOptions
@@ -94,7 +175,11 @@ func (s *terminalSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error
 
 func (s *terminalSessions) open(far tcp.Far, limit int, accountAdmitted bool) (tcp.Near, error) {
 	cfg := s.config
-	ctx, cancel := context.WithCancel(s.row)
+	parent := context.Context(s.row)
+	if cfg.SettingsDir != "" {
+		parent = context.WithoutCancel(s.row)
+	}
+	ctx, cancel := context.WithCancel(parent)
 	var deliver func(context.Context, []byte) error
 	var settled <-chan struct{}
 	if cfg.SettingsDir != "" {
@@ -118,7 +203,14 @@ func (s *terminalSessions) open(far tcp.Far, limit int, accountAdmitted bool) (t
 			err = errors.New(decision.Error)
 		}
 		if err == nil {
-			deliver, settled, err = startTerminalPeer(s.row, ctx, cancel, far, limit, "serve", cfg.Endpoint)
+			deliver, settled, err = startTerminalPeer(s.row, ctx, cancel, far, limit, true, "serve", cfg.Endpoint)
+			if err == nil {
+				id := servingSessions.add(cancel)
+				go func() {
+					<-settled
+					servingSessions.done(id)
+				}()
+			}
 		}
 		if err != nil {
 			cancel()
@@ -143,7 +235,7 @@ func (s *terminalSessions) open(far tcp.Far, limit int, accountAdmitted bool) (t
 			return errors.New(decision.Error)
 		}
 		var err error
-		deliver, settled, err = startTerminalPeer(s.row, ctx, cancel, far, limit, "connect", cfg.Endpoint, cfg.Ready)
+		deliver, settled, err = startTerminalPeer(s.row, ctx, cancel, far, limit, false, "connect", cfg.Endpoint, cfg.Ready)
 		return err
 	}, End: func(context.Context, tcp.CloseReason) error {
 		cancel()
@@ -160,7 +252,7 @@ func (s *terminalSessions) open(far tcp.Far, limit int, accountAdmitted bool) (t
 	}}, nil
 }
 
-func startTerminalPeer(row *rutis.Ctx, ctx context.Context, cancel context.CancelFunc, far tcp.Far, limit int, args ...string) (func(context.Context, []byte) error, <-chan struct{}, error) {
+func startTerminalPeer(row *rutis.Ctx, ctx context.Context, cancel context.CancelFunc, far tcp.Far, limit int, detached bool, args ...string) (func(context.Context, []byte) error, <-chan struct{}, error) {
 	if limit < maxFrame {
 		args = append(args, "--max-message", strconv.Itoa(limit))
 	}
@@ -181,7 +273,7 @@ func startTerminalPeer(row *rutis.Ctx, ctx context.Context, cancel context.Cance
 		return nil, nil, err
 	}
 	done := make(chan struct{})
-	row.Go(func(context.Context) error {
+	relay := func() error {
 		scanner := bufio.NewScanner(output)
 		scanner.Buffer(make([]byte, min(8192, limit+1)), limit+1)
 		for scanner.Scan() {
@@ -196,7 +288,12 @@ func startTerminalPeer(row *rutis.Ctx, ctx context.Context, cancel context.Cance
 		close(done)
 		far.Close(tcp.CloseReason{Kind: "done"})
 		return nil
-	})
+	}
+	if detached {
+		go func() { _ = relay() }()
+	} else {
+		row.Go(func(context.Context) error { return relay() })
+	}
 	return func(_ context.Context, frame []byte) error {
 		if len(frame) > limit || bytes.IndexByte(frame, '\n') >= 0 {
 			return errors.New("invalid rutis frame")

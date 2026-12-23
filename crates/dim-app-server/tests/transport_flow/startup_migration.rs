@@ -308,6 +308,13 @@ fn downgrade_v62_to_v61(connection: &Connection) {
     connection
         .execute_batch(
             "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);
@@ -429,14 +436,14 @@ fn after_copy_gate() -> &'static StallGate {
 
 fn stalls_after_copy(stage: &str) -> dim_agent_runtime::Result<()> {
     if stage == "after_copy" {
-        after_copy_gate().block(Duration::from_millis(1500));
+        after_copy_gate().block(Duration::from_secs(3));
     }
     Ok(())
 }
 
 fn stalls_before_quick_check(stage: &str) -> dim_agent_runtime::Result<()> {
     if stage == "before_quick_check" {
-        quick_check_gate().block(Duration::from_millis(2500));
+        quick_check_gate().block(Duration::from_secs(4));
     }
     Ok(())
 }
@@ -495,7 +502,7 @@ async fn a_stalled_startup_migration_times_out_and_recovers() {
     let config = ServerConfig {
         database_path: Some(database.clone()),
         output_root: Some(directory.path().join("output")),
-        startup_timeout: Duration::from_millis(500),
+        startup_timeout: Duration::from_secs(2),
         testing_migration_fault: Some(stalls_after_copy),
         ..ServerConfig::default()
     };
@@ -591,52 +598,17 @@ async fn a_progressing_migration_reports_until_it_finishes() {
     make_v61_store(&database, 6000).await;
 
     let external = ExternalProgress::testing();
-    let probe = external.clone();
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    let sampler = std::thread::spawn(move || {
-        let mut samples: Vec<Option<tokio::time::Instant>> = Vec::new();
-        loop {
-            samples.push(probe.last());
-            match stop_rx.recv_timeout(Duration::from_millis(100)) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        samples
-    });
-    struct SamplerJoin(
-        std::sync::mpsc::Sender<()>,
-        Option<std::thread::JoinHandle<Vec<Option<tokio::time::Instant>>>>,
-    );
-    impl SamplerJoin {
-        fn finish(mut self) -> Vec<Option<tokio::time::Instant>> {
-            let _ = self.0.send(());
-            self.1.take().unwrap().join().unwrap()
-        }
-    }
-    impl Drop for SamplerJoin {
-        fn drop(&mut self) {
-            let _ = self.0.send(());
-            if let Some(sampler) = self.1.take() {
-                let _ = sampler.join();
-            }
-        }
-    }
-    let sampler = SamplerJoin(stop_tx, Some(sampler));
-
     dim_app_server::storage::migrate_store_prepare_with_fault(
         database.clone(),
         None,
-        Some(external),
+        Some(external.clone()),
     )
     .unwrap();
     let finished = tokio::time::Instant::now();
-    let samples = sampler.finish();
 
-    let distinct: Vec<tokio::time::Instant> = samples
-        .iter()
-        .flatten()
-        .copied()
+    let distinct: Vec<tokio::time::Instant> = external
+        .reports()
+        .into_iter()
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -785,7 +757,7 @@ async fn a_lease_covers_the_post_commit_verification_of_the_installed_store() {
     let config = ServerConfig {
         database_path: Some(database),
         output_root: Some(directory.path().join("output")),
-        startup_timeout: Duration::from_millis(800),
+        startup_timeout: Duration::from_secs(2),
         testing_migration_fault: Some(stalls_before_quick_check),
         ..ServerConfig::default()
     };
@@ -840,7 +812,7 @@ async fn the_daemon_exits_within_a_bounded_time_when_startup_times_out() {
             .arg("--unix")
             .arg(&socket)
             .arg("--no-ws")
-            .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "800")
+            .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "2000")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         if stall {

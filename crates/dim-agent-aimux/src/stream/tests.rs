@@ -2079,3 +2079,19 @@ fn an_http_failure_keeps_its_reason_and_status() {
     assert_eq!(facts.status, Some(429));
     assert_eq!(facts.reason.as_deref(), Some("request failed"));
 }
+
+#[test]
+fn token_expired_classifies_as_http_401_auth_rejected() {
+    let (kind, facts) = classified(AiMuxError::TokenExpired("session expired".into()));
+    assert_eq!(
+        kind,
+        HostErrorKind::Http {
+            status: Some(401),
+            code: None,
+        }
+    );
+    assert_eq!(facts.kind, ModelFailureKind::AuthRejected);
+    assert_eq!(facts.status, Some(401));
+    assert!(facts.http_rejection);
+    assert_eq!(facts.reason.as_deref(), Some("session expired"));
+}

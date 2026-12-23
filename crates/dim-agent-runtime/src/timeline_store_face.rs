@@ -193,6 +193,13 @@ impl TimelineStore for TimelineStoreBinding {
     ) -> BoxFuture<'a, crate::Result<Option<RecoverySnapshot>>> {
         self.0.backend.latest_snapshot(key, through, interpreter)
     }
+    fn set_branch_title<'a>(
+        &'a self,
+        key: &'a TimelineKey,
+        title: &'a str,
+    ) -> BoxFuture<'a, crate::Result<()>> {
+        self.0.backend.set_branch_title(key, title)
+    }
 }
 
 #[derive(Deserialize)]
@@ -247,6 +254,13 @@ pub struct Snapshot {
     branch_id: String,
     through: u64,
     interpreter: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetBranchTitle {
+    pub session_id: String,
+    pub branch_id: String,
+    pub title: String,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -615,6 +629,22 @@ impl TimelineStoreFace {
             .await
             .map_err(StoreFault::from)
     }
+
+    pub async fn set_branch_title(
+        &self,
+        request: SetBranchTitle,
+    ) -> std::result::Result<(), StoreFault> {
+        self.binding
+            .set_branch_title(
+                &TimelineKey {
+                    session_id: request.session_id,
+                    branch_id: request.branch_id,
+                },
+                &request.title,
+            )
+            .await
+            .map_err(StoreFault::from)
+    }
 }
 fn error_code(error: &AgentError) -> &'static str {
     match error {
@@ -789,6 +819,84 @@ mod tests {
         assert_eq!(seen_unloaded.load(Ordering::SeqCst), 0);
 
         row.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_branch_title_face_updates_branch_and_surfaces_faults() {
+        let root = Ctx::root().unwrap();
+        let binding = TimelineStoreBinding::new(Arc::new(MemoryTimelineStore::default()));
+        binding.install(&root);
+        let face = TimelineStoreFace::new((*binding).clone());
+        let session_id = "session-rename-face".to_string();
+        face.create_session(TimelineCreateRequest {
+            session_id: session_id.clone(),
+            config: SessionConfig::default(),
+        })
+        .await
+        .unwrap();
+        face.append(TimelineAppend {
+            session_id: session_id.clone(),
+            branch_id: "main".into(),
+            batch_id: "b1".into(),
+            events: vec![StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: "ev-1".into(),
+                    sequence: 1,
+                    create_at: 1,
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                        at: dim_agent_types::BranchCreateAt::Create {},
+                        source: dim_agent_types::BranchSource::User {
+                            operation_id: "op-1".into(),
+                        },
+                        branch: "child".into(),
+                        prompt: "work".into(),
+                        title: Some("before".into()),
+                        creation_key: None,
+                    }),
+                }),
+                trace: None,
+                batch_end: 1,
+            }],
+        })
+        .unwrap();
+
+        face.set_branch_title(SetBranchTitle {
+            session_id: session_id.clone(),
+            branch_id: "child".into(),
+            title: "after".into(),
+        })
+        .await
+        .unwrap();
+        let branches = face
+            .branches(TimelineSessionRequest {
+                session_id: session_id.clone(),
+            })
+            .await
+            .unwrap();
+        let child = branches.iter().find(|b| b.info.id == "child").unwrap();
+        assert_eq!(child.info.title.as_deref(), Some("after"));
+
+        assert!(matches!(
+            face.set_branch_title(SetBranchTitle {
+                session_id: session_id.clone(),
+                branch_id: "main".into(),
+                title: "root".into(),
+            })
+            .await,
+            Err(StoreFault::Invalid(_))
+        ));
+        assert!(matches!(
+            face.set_branch_title(SetBranchTitle {
+                session_id,
+                branch_id: "missing".into(),
+                title: "valid".into(),
+            })
+            .await,
+            Err(StoreFault::Storage(_))
+        ));
         root.shutdown().await.unwrap();
     }
 }

@@ -1192,7 +1192,13 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
     let (uri, _, reply) = requests.recv().await.unwrap();
     assert_eq!(uri.path(), "/v1/models");
     reply
-        .send((StatusCode::OK, Json(json!({"data":[{"id":"narrow"}]}))))
+        .send((
+            StatusCode::OK,
+            Json(json!({"data":[
+                {"id":"narrow"},
+                {"id":"litellm","max_input_tokens":262144,"max_output_tokens":262144}
+            ]})),
+        ))
         .unwrap();
     let catalog = refresh.await.unwrap().unwrap();
     assert_eq!(catalog.models[0].id, "narrow");
@@ -1205,6 +1211,17 @@ async fn an_undeclared_model_limit_is_refused_until_a_source_declares_it() {
         Some("limits_undeclared")
     );
     assert_eq!(catalog.models[0].config.max_tokens, None);
+    let listed = &catalog.models[1];
+    assert_eq!(listed.capabilities.context_window, Some(262_144));
+    assert_eq!(listed.capabilities.max_output_tokens, Some(262_144));
+    let view = provider
+        .management(NARROW.into(), Some("litellm".into()), &cancel)
+        .await
+        .unwrap();
+    let saved = &view.providers[0].models.as_ref().unwrap()[0];
+    assert_eq!(saved.model.capabilities.context_window, Some(262_144));
+    assert!(saved.missing_limits.is_empty());
+    assert_eq!(saved.unavailable_reason, None);
     let narrow = || ModelId {
         provider_id: NARROW.into(),
         model_id: "narrow".into(),
@@ -3792,13 +3809,20 @@ async fn remote_catalog_refresh_preserves_edits_and_rejects_stale_or_partial_res
     reply
         .send((
             StatusCode::OK,
-            Json(json!({"data":[{"id":"unsaved","context_window":321,"max_output_tokens":123}]})),
+            Json(json!({"data":[
+                {"id":"unsaved","context_window":321,"max_input_tokens":512,"max_output_tokens":123},
+                {"id":"enriched","limit":{"context":4096,"output":512},"max_input_tokens":2048},
+                {"id":"litellm","max_input_tokens":8192,"max_output_tokens":1024}
+            ]})),
         ))
         .unwrap();
     let probed = probe.await.unwrap().unwrap();
     assert!(dim_app_server::provider::testing::catalog_client_initialized(&provider));
     assert_eq!(probed.models[0].model_id, "unsaved");
+    assert_eq!(probed.models[0].capabilities.context_window, Some(321));
     assert_eq!(probed.models[0].capabilities.max_output_tokens, Some(123));
+    assert_eq!(probed.models[1].capabilities.context_window, Some(4096));
+    assert_eq!(probed.models[2].capabilities.context_window, Some(8192));
     assert_eq!(
         serde_json::to_value(provider.list(&cancel).await.unwrap()).unwrap(),
         before_probe
@@ -3973,6 +3997,10 @@ async fn remote_catalog_refresh_preserves_edits_and_rejects_stale_or_partial_res
         (
             StatusCode::OK,
             json!({"data":[{"id":"bad","context_window":0}]}),
+        ),
+        (
+            StatusCode::OK,
+            json!({"data":[{"id":"bad","max_input_tokens":9007199254740992_u64}]}),
         ),
         (
             StatusCode::OK,
@@ -10915,6 +10943,7 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
                  DROP TABLE events_rows;
                  CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL;
                  CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+                 DROP TABLE IF EXISTS workspace_grants;
                  DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
                  CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 25));
                  INSERT INTO agent_store_format VALUES (25);",

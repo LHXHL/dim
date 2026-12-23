@@ -976,7 +976,7 @@ fn tui_commands_run_over_a_pending_question() {
 
         terminal.write(b"\x10");
         terminal.write(b"permissions\r");
-        terminal.until("Process isolation");
+        terminal.until("Permission mode");
         terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.until("production");
         terminal.write(b"\r");

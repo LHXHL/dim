@@ -1,13 +1,17 @@
 use crate::{
     clock::Clock,
     document::{
-        Job, JobView, MAX_TOOL_JOBS_PER_SESSION, Mode, Origin, Schedule, Target, canonical_instant,
+        Job, JobView, MAX_TOOL_JOBS_PER_SESSION, Mode, Origin, Schedule, ScheduleDocument, Target,
+        canonical_instant,
     },
     loops::Lookup,
     runs::{self, Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
 };
 use dim_agent_capabilities::{
-    methods::{Handler, Interruption, MethodCall, MethodDecl, RpcError, params},
+    methods::{
+        Caller as RpcCaller, Handler, Interruption, MethodCall, MethodDecl, NotifyError, RpcError,
+        params,
+    },
     settings::SettingsScope,
 };
 use dim_agent_runtime::{
@@ -19,19 +23,84 @@ use dim_app_server::{
     SessionsErrorKind,
     methods::ManagementMethods,
     plugin_files::PluginFiles,
-    settings::{Settings, SettingsError},
+    settings::{BusinessDocument, Settings, SettingsChanged, SettingsError, settings_changes},
 };
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{collections::HashSet, sync::Arc};
+use serde_json::{Map, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const NAMESPACE: &str = "schedule";
+const CHANGED_NOTIFICATION: &str = "schedule.changed";
 const DEFAULT_HISTORY_LIMIT: u32 = 20;
 const MAX_HISTORY_LIMIT: u32 = 50;
+
+struct SubscriberEntry {
+    entry_id: u64,
+    caller: RpcCaller,
+    replaced: CancellationToken,
+}
+
+#[derive(Default)]
+struct SubscriberState {
+    seq: u64,
+    closed: bool,
+    next_entry: u64,
+    entries: HashMap<String, SubscriberEntry>,
+    draining: HashMap<String, (u64, RpcCaller)>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ScheduleChanged<'a> {
+    Jobs {
+        seq: u64,
+    },
+    Run {
+        seq: u64,
+        job_id: &'a str,
+        run_id: &'a str,
+        state: DeliveryState,
+        terminal: bool,
+    },
+    Reset {
+        seq: u64,
+    },
+}
+
+fn encode_notification(event: ScheduleChanged<'_>) -> Map<String, Value> {
+    let Value::Object(map) = serde_json::to_value(event).expect("schedule notification serializes")
+    else {
+        unreachable!("ScheduleChanged serializes to a JSON object");
+    };
+    map
+}
+
+fn fan_out(entries: &mut HashMap<String, SubscriberEntry>, params: Map<String, Value>) {
+    entries.retain(
+        |_, entry| match entry.caller.notify(CHANGED_NOTIFICATION, params.clone()) {
+            Ok(()) => true,
+            Err(NotifyError::Gone) => {
+                entry.replaced.cancel();
+                false
+            }
+            Err(NotifyError::TooLarge) => {
+                tracing::warn!("schedule.changed notification exceeded frame limit");
+                true
+            }
+            Err(NotifyError::Undeclared) => {
+                debug_assert!(false, "schedule.changed must be declared on MethodDecl");
+                true
+            }
+        },
+    );
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct DeliveryHolds {
@@ -336,6 +405,7 @@ impl DynPlugin for SchedulerPlugin {
                     stop: apply_ctx.cancellation_token(),
                     tasks: TaskTracker::new(),
                     retention: Default::default(),
+                    subscribers: Mutex::default(),
                     #[cfg(feature = "testing")]
                     holds: testing.as_ref().map(|testing| testing.holds.clone()),
                     #[cfg(feature = "testing")]
@@ -367,9 +437,33 @@ impl DynPlugin for SchedulerPlugin {
                         MethodDecl::new("schedule.set_enabled", true, Interruption::Drain),
                         MethodDecl::new("schedule.history", false, Interruption::Report),
                         MethodDecl::new("schedule.run_now", true, Interruption::Drain),
+                        MethodDecl {
+                            name: "schedule.subscribe".into(),
+                            mutating: false,
+                            interruption: Interruption::Drain,
+                            progress: false,
+                            notifications: vec![CHANGED_NOTIFICATION.into()],
+                        },
+                        MethodDecl::new("schedule.unsubscribe", false, Interruption::Drain),
                     ],
                     handler(shared.clone()),
                 )?;
+                let jobs_notifier = shared.clone();
+                let settings_disposer = apply_ctx
+                    .listen::<SettingsChanged>()
+                    .name(settings_changes(ScheduleDocument::NAMESPACE))
+                    .on(move |_, _| {
+                        jobs_notifier.notify_jobs();
+                        async { Ok(None) }
+                    })?;
+                let reset_subscribers = shared.clone();
+                apply_ctx.effect(move || async move {
+                    if let Err(error) = settings_disposer.dispose().await {
+                        tracing::warn!(%error, "scheduler settings listener disposal failed");
+                    }
+                    reset_subscribers.close_subscribers_with_reset();
+                    Ok(())
+                })?;
                 let active = runs::read(&shared.files, &shared.stop)
                     .await
                     .map_err(|error| {
@@ -421,7 +515,6 @@ impl DynPlugin for SchedulerPlugin {
                         crate::engine::prune(owner).await;
                     });
                 }
-                let part_loops = loops.clone();
                 parts.register(
                     &apply_ctx,
                     PartScope::Session,
@@ -429,7 +522,6 @@ impl DynPlugin for SchedulerPlugin {
                     move |mount| {
                         Ok(Some(Box::new(crate::SchedulerSession::new(
                             mount.names,
-                            part_loops.clone(),
                             texts.description.clone(),
                         )?)))
                     },
@@ -500,6 +592,7 @@ pub(crate) struct Shared {
     pub(crate) stop: CancellationToken,
     pub(crate) tasks: TaskTracker,
     pub(crate) retention: std::sync::atomic::AtomicBool,
+    subscribers: Mutex<SubscriberState>,
     #[cfg(feature = "testing")]
     pub(crate) holds: Option<Arc<crate::testing::Holds>>,
     #[cfg(feature = "testing")]
@@ -570,6 +663,188 @@ impl Shared {
             activated = self.activity.activated() => activated,
         }
     }
+
+    async fn subscribe(
+        self: &Arc<Self>,
+        caller: RpcCaller,
+        cancel: &CancellationToken,
+    ) -> Result<SubscribeReply, SchedulerError> {
+        let connection_id = caller.id().to_owned();
+        let (seq, entry_id, replaced) = loop {
+            let wait_previous = {
+                let mut state = self.subscribers.lock().expect("scheduler subscribers");
+                if state.closed {
+                    return Err(SchedulerError::service_reloading("Scheduler is closing"));
+                }
+                if caller.is_closed() {
+                    return Ok(SubscribeReply { seq: state.seq });
+                }
+                if let Some(previous) = state.entries.get(&connection_id)
+                    && !previous.caller.is_released()
+                {
+                    Some(previous.caller.released())
+                } else if let Some((_, previous)) = state.draining.get(&connection_id)
+                    && !previous.is_released()
+                {
+                    Some(previous.released())
+                } else {
+                    state.draining.remove(&connection_id);
+                    let entry_id = state.next_entry;
+                    state.next_entry = state.next_entry.wrapping_add(1);
+                    let replaced = CancellationToken::new();
+                    if let Some(previous) = state.entries.insert(
+                        connection_id.clone(),
+                        SubscriberEntry {
+                            entry_id,
+                            caller: caller.clone(),
+                            replaced: replaced.clone(),
+                        },
+                    ) {
+                        previous.replaced.cancel();
+                    }
+                    break (state.seq, entry_id, replaced);
+                }
+            };
+            if let Some(previous_released) = wait_previous {
+                tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => {
+                        return Err(SchedulerError::service_reloading("Scheduler is closing"));
+                    }
+                    _ = cancel.cancelled() => {
+                        return Err(SchedulerError::cancelled("schedule.subscribe cancelled"));
+                    }
+                    _ = caller.closed() => {
+                        let state = self.subscribers.lock().expect("scheduler subscribers");
+                        return Ok(SubscribeReply { seq: state.seq });
+                    }
+                    _ = previous_released => {}
+                }
+            }
+        };
+        let owner = self.clone();
+        let stop = self.stop.clone();
+        self.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => {}
+                _ = replaced.cancelled() => {}
+                _ = caller.closed() => {
+                    owner.remove_subscriber_if_matches(&connection_id, entry_id);
+                }
+            }
+        });
+        Ok(SubscribeReply { seq })
+    }
+
+    fn unsubscribe(self: &Arc<Self>, caller: &RpcCaller) -> UnsubscribeReply {
+        let connection_id = caller.id().to_owned();
+        let (unsubscribed, draining) = {
+            let mut state = self.subscribers.lock().expect("scheduler subscribers");
+            match state.entries.remove(&connection_id) {
+                Some(entry) => {
+                    entry.replaced.cancel();
+                    let draining = if !entry.caller.is_released() {
+                        state.draining.insert(
+                            connection_id.clone(),
+                            (entry.entry_id, entry.caller.clone()),
+                        );
+                        Some((entry.entry_id, entry.caller))
+                    } else {
+                        None
+                    };
+                    (true, draining)
+                }
+                None => (false, None),
+            }
+        };
+        if let Some((entry_id, previous)) = draining {
+            let owner = self.clone();
+            let stop = self.stop.clone();
+            self.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => {}
+                    _ = previous.released() => {
+                        owner.clear_draining_if_matches(&connection_id, entry_id);
+                    }
+                }
+            });
+        }
+        UnsubscribeReply { unsubscribed }
+    }
+
+    fn clear_draining_if_matches(&self, connection_id: &str, entry_id: u64) {
+        let mut state = self.subscribers.lock().expect("scheduler subscribers");
+        if state
+            .draining
+            .get(connection_id)
+            .is_some_and(|(draining_id, _)| *draining_id == entry_id)
+        {
+            state.draining.remove(connection_id);
+        }
+    }
+
+    fn remove_subscriber_if_matches(&self, connection_id: &str, entry_id: u64) {
+        let mut state = self.subscribers.lock().expect("scheduler subscribers");
+        if state
+            .entries
+            .get(connection_id)
+            .is_some_and(|entry| entry.entry_id == entry_id)
+        {
+            state.entries.remove(connection_id);
+        }
+    }
+
+    pub(crate) fn notify_jobs(&self) {
+        let mut state = self.subscribers.lock().expect("scheduler subscribers");
+        if state.closed {
+            return;
+        }
+        state.seq = state.seq.saturating_add(1);
+        if state.entries.is_empty() {
+            return;
+        }
+        let params = encode_notification(ScheduleChanged::Jobs { seq: state.seq });
+        fan_out(&mut state.entries, params);
+    }
+
+    pub(crate) fn notify_run(&self, run: &Delivery) {
+        let mut state = self.subscribers.lock().expect("scheduler subscribers");
+        if state.closed {
+            return;
+        }
+        state.seq = state.seq.saturating_add(1);
+        if state.entries.is_empty() {
+            return;
+        }
+        let params = encode_notification(ScheduleChanged::Run {
+            seq: state.seq,
+            job_id: &run.job_id,
+            run_id: &run.run_id,
+            state: run.state,
+            terminal: run.state.is_terminal(),
+        });
+        fan_out(&mut state.entries, params);
+    }
+
+    fn close_subscribers_with_reset(&self) {
+        let mut state = self.subscribers.lock().expect("scheduler subscribers");
+        if state.closed {
+            return;
+        }
+        state.closed = true;
+        state.draining.clear();
+        state.seq = state.seq.saturating_add(1);
+        if state.entries.is_empty() {
+            return;
+        }
+        let params = encode_notification(ScheduleChanged::Reset { seq: state.seq });
+        for (_, entry) in state.entries.drain() {
+            let _ = entry.caller.notify(CHANGED_NOTIFICATION, params.clone());
+            entry.replaced.cancel();
+        }
+    }
 }
 
 fn sessions_error(kind: SessionsErrorKind, message: impl Into<String>) -> SchedulerError {
@@ -603,10 +878,10 @@ fn handler(shared: Arc<Shared>) -> Handler {
         let MethodCall {
             method,
             params: value,
-            ..
+            origin,
         } = call;
         let shared = shared.clone();
-        Box::pin(async move { dispatch(&shared, &method, value, &cancel).await })
+        Box::pin(async move { dispatch(&shared, &method, value, origin.caller, &cancel).await })
     })
 }
 
@@ -657,6 +932,7 @@ async fn dispatch(
     shared: &Arc<Shared>,
     method: &str,
     value: Value,
+    caller: Option<RpcCaller>,
     cancel: &CancellationToken,
 ) -> Result<Value, RpcError> {
     let jobs = ScheduleJobs {
@@ -723,6 +999,27 @@ async fn dispatch(
                 .await?;
             Ok(encode(&reply))
         }
+        "schedule.subscribe" => {
+            let _: SubscribeParams = params(value)?;
+            let caller = caller.ok_or_else(|| {
+                RpcError::service(
+                    "service_unavailable",
+                    "schedule.subscribe requires a client connection",
+                )
+            })?;
+            let reply = shared.subscribe(caller, cancel).await?;
+            Ok(encode(&reply))
+        }
+        "schedule.unsubscribe" => {
+            let _: UnsubscribeParams = params(value)?;
+            let reply = match caller {
+                Some(caller) => shared.unsubscribe(&caller),
+                None => UnsubscribeReply {
+                    unsubscribed: false,
+                },
+            };
+            Ok(encode(&reply))
+        }
         _ => Err(RpcError::unknown_method()),
     }
 }
@@ -730,6 +1027,24 @@ async fn dispatch(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListParams {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscribeParams {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnsubscribeParams {}
+
+#[derive(Serialize)]
+struct SubscribeReply {
+    seq: u64,
+}
+
+#[derive(Serialize)]
+struct UnsubscribeReply {
+    unsubscribed: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1567,5 +1882,153 @@ impl ScheduleJobs {
         Ok(JobReply {
             job: job.reported(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dim_agent_capabilities::methods::{CallSite, CallerConnection, Callers, MethodProvider};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    type Frames = Vec<(String, Map<String, Value>)>;
+
+    struct TestConnection {
+        id: String,
+        closed: AtomicBool,
+        fail_gone: AtomicBool,
+        received: Arc<Mutex<Frames>>,
+        notify_closed: CancellationToken,
+    }
+
+    impl TestConnection {
+        fn new(id: &str) -> Arc<Self> {
+            Arc::new(Self {
+                id: id.to_owned(),
+                closed: AtomicBool::new(false),
+                fail_gone: AtomicBool::new(false),
+                received: Arc::new(Mutex::new(Vec::new())),
+                notify_closed: CancellationToken::new(),
+            })
+        }
+    }
+
+    impl CallerConnection for TestConnection {
+        fn id(&self) -> &str {
+            &self.id
+        }
+        fn is_closed(&self) -> bool {
+            self.closed.load(Ordering::SeqCst)
+        }
+        fn notify(&self, method: &str, params: Map<String, Value>) -> Result<(), NotifyError> {
+            if self.fail_gone.load(Ordering::SeqCst) {
+                return Err(NotifyError::Gone);
+            }
+            self.received
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params));
+            Ok(())
+        }
+        fn closed(&self) -> BoxFuture<'static, ()> {
+            let token = self.notify_closed.clone();
+            Box::pin(async move { token.cancelled().await })
+        }
+    }
+
+    #[tokio::test]
+    async fn fan_out_removes_gone_subscriber_without_affecting_healthy_subscribers() {
+        let root = Ctx::root().unwrap();
+        let captured: Arc<Mutex<Vec<RpcCaller>>> = Arc::new(Mutex::new(Vec::new()));
+        let capture = captured.clone();
+        let provider = MethodProvider::new(
+            &root,
+            NAMESPACE,
+            vec![MethodDecl {
+                name: "schedule.subscribe".into(),
+                mutating: false,
+                interruption: Interruption::Drain,
+                progress: false,
+                notifications: vec![CHANGED_NOTIFICATION.into()],
+            }],
+            Arc::new(move |call, _, _| {
+                if let Some(caller) = call.origin.caller {
+                    capture.lock().unwrap().push(caller);
+                }
+                Box::pin(async { Ok(Value::Null) })
+            }),
+            false,
+        )
+        .unwrap();
+
+        let callers = Arc::new(Callers::default());
+        let slow = TestConnection::new("slow-a");
+        let healthy = TestConnection::new("healthy-b");
+        for connection in [&slow, &healthy] {
+            let site = CallSite {
+                connection: connection.clone(),
+                direct: connection.clone(),
+                callers: callers.clone(),
+                closed: CancellationToken::new(),
+            };
+            let accepted = provider
+                .accept(
+                    "schedule.subscribe".into(),
+                    serde_json::json!({}),
+                    Some(site),
+                    CancellationToken::new(),
+                    |_| {},
+                )
+                .unwrap();
+            accepted.reply.await.unwrap().unwrap();
+        }
+        let taken: Vec<RpcCaller> = captured.lock().unwrap().drain(..).collect();
+        let mut entries = HashMap::new();
+        let slow_replaced = CancellationToken::new();
+        let healthy_replaced = CancellationToken::new();
+        entries.insert(
+            "slow-a".into(),
+            SubscriberEntry {
+                entry_id: 1,
+                caller: taken[0].clone(),
+                replaced: slow_replaced.clone(),
+            },
+        );
+        entries.insert(
+            "healthy-b".into(),
+            SubscriberEntry {
+                entry_id: 2,
+                caller: taken[1].clone(),
+                replaced: healthy_replaced.clone(),
+            },
+        );
+
+        slow.fail_gone.store(true, Ordering::SeqCst);
+        fan_out(
+            &mut entries,
+            encode_notification(ScheduleChanged::Jobs { seq: 1 }),
+        );
+        assert!(
+            !entries.contains_key("slow-a"),
+            "Gone subscriber is pruned immediately"
+        );
+        assert!(slow_replaced.is_cancelled());
+        assert!(entries.contains_key("healthy-b"));
+        assert!(!healthy_replaced.is_cancelled());
+
+        fan_out(
+            &mut entries,
+            encode_notification(ScheduleChanged::Jobs { seq: 2 }),
+        );
+        {
+            let healthy_frames = healthy.received.lock().unwrap();
+            assert_eq!(healthy_frames.len(), 2);
+            assert_eq!(healthy_frames[0].0, CHANGED_NOTIFICATION);
+            assert_eq!(healthy_frames[0].1["seq"], serde_json::json!(1));
+            assert_eq!(healthy_frames[1].1["seq"], serde_json::json!(2));
+            assert!(slow.received.lock().unwrap().is_empty());
+        }
+
+        root.shutdown().await.unwrap();
     }
 }

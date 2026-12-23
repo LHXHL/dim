@@ -237,6 +237,12 @@ pub enum Effect {
         network: bool,
     },
     ResetIsolation(String),
+    ReadAutoReview,
+    SaveAutoReview {
+        expected_revision: String,
+        model: Option<dim_agent_types::ModelId>,
+        decision_model: Option<dim_agent_types::ModelId>,
+    },
     SetModelPolicy {
         expected_revision: String,
         policy: crate::model::session::SubagentModelPolicy,
@@ -422,6 +428,7 @@ pub enum PermissionAction {
     Retry,
     AllowAlways,
     AllowSession,
+    AllowWorkspace,
     Reject,
     Permissions,
 }
@@ -433,6 +440,7 @@ impl PermissionAction {
             Self::Retry => t("Retry"),
             Self::AllowAlways => t("Allow always"),
             Self::AllowSession => t("Allow for this session"),
+            Self::AllowWorkspace => t("Allow for workspace"),
             Self::Reject => t("Reject"),
             Self::Permissions => "Permissions",
         }
@@ -465,15 +473,32 @@ impl PermissionPrompt {
         input: Value,
         always: bool,
     ) -> Self {
-        let mut actions = vec![PermissionAction::AllowOnce];
-        if always {
-            actions.push(PermissionAction::AllowAlways);
-        }
-        if Self::grant_for(&tool_name, &input).is_some() {
-            actions.push(PermissionAction::AllowSession);
-        }
-        actions.push(PermissionAction::Reject);
-        actions.push(PermissionAction::Permissions);
+        let is_resource =
+            tool_name == dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL;
+        let actions = if is_resource {
+            vec![
+                PermissionAction::AllowSession,
+                PermissionAction::AllowWorkspace,
+                PermissionAction::Reject,
+            ]
+        } else {
+            let mut actions = vec![PermissionAction::AllowOnce];
+            if always {
+                actions.push(PermissionAction::AllowAlways);
+            }
+            if Self::grant_for(
+                &tool_name,
+                &input,
+                crate::model::session::GrantScope::Session,
+            )
+            .is_some()
+            {
+                actions.push(PermissionAction::AllowSession);
+            }
+            actions.push(PermissionAction::Reject);
+            actions.push(PermissionAction::Permissions);
+            actions
+        };
         Self {
             member: None,
             offset: Cell::new(0),
@@ -503,11 +528,17 @@ impl PermissionPrompt {
         }
     }
 
+    fn is_resource_request(&self) -> bool {
+        self.tool_name == dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL
+    }
+
     fn sync_session_grant_action(&mut self) {
-        if self.tool_name == dim_agent_types::MEMBER_APPROVAL_ALLOW {
+        if self.tool_name == dim_agent_types::MEMBER_APPROVAL_ALLOW || self.is_resource_request() {
             return;
         }
-        let allowed = self.grant().is_some();
+        let allowed = self
+            .grant(crate::model::session::GrantScope::Session)
+            .is_some();
         let has_action = self.actions.contains(&PermissionAction::AllowSession);
         if allowed && !has_action {
             let index = self
@@ -721,7 +752,9 @@ impl PermissionPrompt {
     }
 
     fn hint(&self, scrolls: bool, p: &Palette) -> String {
-        let keys = if self.always() {
+        let keys = if self.is_resource_request() {
+            t("y session · n reject · ←→/Tab move · Enter confirm")
+        } else if self.always() {
             t("y allow · a always · n reject · ←→/Tab move · Enter confirm")
         } else {
             t("y allow · n reject · ←→/Tab move · Enter confirm")
@@ -789,7 +822,22 @@ impl PermissionPrompt {
         bordered(&content, width, None, &p.border, Some(title), Some(hint))
     }
 
-    fn grant_for(tool: &str, input: &Value) -> Option<crate::model::session::GrantRequest> {
+    fn grant_for(
+        tool: &str,
+        input: &Value,
+        scope: crate::model::session::GrantScope,
+    ) -> Option<crate::model::session::GrantRequest> {
+        if tool == dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL {
+            let path = input.get("path")?.as_str()?.to_owned();
+            let kind = input.get("kind")?.as_str()?.to_owned();
+            let mode = input.get("mode")?.as_str()?.to_owned();
+            return Some(crate::model::session::GrantRequest {
+                path,
+                kind,
+                mode,
+                scope,
+            });
+        }
         if !matches!(tool, "read" | "write" | "edit") {
             return None;
         }
@@ -798,14 +846,20 @@ impl PermissionPrompt {
             path,
             kind: "file".into(),
             mode: if tool == "read" { "read" } else { "write" }.into(),
+            scope,
         })
     }
 
-    fn grant(&self) -> Option<crate::model::session::GrantRequest> {
-        if !crate::is_verified_local_approval(self.env.as_deref(), self.environments_supported) {
+    fn grant(
+        &self,
+        scope: crate::model::session::GrantScope,
+    ) -> Option<crate::model::session::GrantRequest> {
+        if !self.is_resource_request()
+            && !crate::is_verified_local_approval(self.env.as_deref(), self.environments_supported)
+        {
             return None;
         }
-        Self::grant_for(&self.tool_name, &self.input)
+        Self::grant_for(&self.tool_name, &self.input, scope)
     }
 
     fn always(&self) -> bool {
@@ -813,6 +867,15 @@ impl PermissionPrompt {
     }
 
     fn command_preview(&self) -> String {
+        if self.is_resource_request()
+            && let (Some(mode), Some(kind), Some(path)) = (
+                self.input.get("mode").and_then(Value::as_str),
+                self.input.get("kind").and_then(Value::as_str),
+                self.input.get("path").and_then(Value::as_str),
+            )
+        {
+            return format!("{mode} {kind} {path}");
+        }
         let field = |key: &str| self.input.get(key);
         match field("command").or_else(|| field("cmd")) {
             Some(Value::String(text)) => return collapse(text),
@@ -924,7 +987,17 @@ impl PermissionPrompt {
             _ => {}
         }
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') if plain(key) => self.decide(true, false, None),
+            KeyCode::Char('y') | KeyCode::Char('Y') if plain(key) => {
+                if self.is_resource_request() {
+                    self.decide(
+                        true,
+                        false,
+                        self.grant(crate::model::session::GrantScope::Session),
+                    )
+                } else {
+                    self.decide(true, false, None)
+                }
+            }
             KeyCode::Char('n') | KeyCode::Char('N') if plain(key) => {
                 self.decide(false, false, None)
             }
@@ -946,7 +1019,16 @@ impl PermissionPrompt {
                     branch_id: self.branch_id.clone(),
                 },
                 PermissionAction::AllowAlways => self.decide(true, true, None),
-                PermissionAction::AllowSession => self.decide(true, false, self.grant()),
+                PermissionAction::AllowSession => self.decide(
+                    true,
+                    false,
+                    self.grant(crate::model::session::GrantScope::Session),
+                ),
+                PermissionAction::AllowWorkspace => self.decide(
+                    true,
+                    false,
+                    self.grant(crate::model::session::GrantScope::Workspace),
+                ),
                 PermissionAction::Reject => self.decide(false, false, None),
                 PermissionAction::Permissions => Effect::OpenPermissions,
             },
@@ -1990,13 +2072,22 @@ mod tests {
             Effect::OpenPermissions
         ));
 
-        let read = PermissionPrompt::grant_for("read", &serde_json::json!({"path": "a"})).unwrap();
+        let read = PermissionPrompt::grant_for(
+            "read",
+            &serde_json::json!({"path": "a"}),
+            crate::model::session::GrantScope::Session,
+        )
+        .unwrap();
         assert_eq!(
             (read.path.as_str(), read.kind.as_str(), read.mode.as_str()),
             ("a", "file", "read")
         );
-        let write =
-            PermissionPrompt::grant_for("write", &serde_json::json!({"path": "a"})).unwrap();
+        let write = PermissionPrompt::grant_for(
+            "write",
+            &serde_json::json!({"path": "a"}),
+            crate::model::session::GrantScope::Session,
+        )
+        .unwrap();
         assert_eq!(
             (
                 write.path.as_str(),
@@ -2005,7 +2096,14 @@ mod tests {
             ),
             ("a", "file", "write")
         );
-        assert!(PermissionPrompt::grant_for("exec", &serde_json::json!({"path": "a"})).is_none());
+        assert!(
+            PermissionPrompt::grant_for(
+                "exec",
+                &serde_json::json!({"path": "a"}),
+                crate::model::session::GrantScope::Session,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2741,7 +2839,11 @@ mod tests {
         )
         .with_env(Some("e2b-1".into()), true);
         assert!(!remote.actions.contains(&PermissionAction::AllowSession));
-        assert!(remote.grant().is_none());
+        assert!(
+            remote
+                .grant(crate::model::session::GrantScope::Session)
+                .is_none()
+        );
 
         let unverified = PermissionPrompt::new(
             "req-u".into(),
@@ -2753,7 +2855,11 @@ mod tests {
         )
         .with_env(None, true);
         assert!(!unverified.actions.contains(&PermissionAction::AllowSession));
-        assert!(unverified.grant().is_none());
+        assert!(
+            unverified
+                .grant(crate::model::session::GrantScope::Session)
+                .is_none()
+        );
 
         let verified_local = PermissionPrompt::new(
             "req-l".into(),
@@ -2769,7 +2875,11 @@ mod tests {
                 .actions
                 .contains(&PermissionAction::AllowSession)
         );
-        assert!(verified_local.grant().is_some());
+        assert!(
+            verified_local
+                .grant(crate::model::session::GrantScope::Session)
+                .is_some()
+        );
 
         let legacy = PermissionPrompt::new(
             "req-legacy".into(),
@@ -2781,6 +2891,59 @@ mod tests {
         )
         .with_env(None, false);
         assert!(legacy.actions.contains(&PermissionAction::AllowSession));
-        assert!(legacy.grant().is_some());
+        assert!(
+            legacy
+                .grant(crate::model::session::GrantScope::Session)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn request_resource_access_offers_session_workspace_and_reject_only() {
+        let mut prompt = PermissionPrompt::new(
+            "req-res".into(),
+            "main".into(),
+            "Grant read access to directory /data: inspect dataset".into(),
+            dim_agent_capabilities::workspace_tools::REQUEST_RESOURCE_ACCESS_TOOL.into(),
+            serde_json::json!({
+                "path": "/data",
+                "kind": "dir",
+                "mode": "read",
+                "reason": "inspect dataset"
+            }),
+            false,
+        )
+        .with_env(None, true);
+        assert_eq!(
+            prompt.actions,
+            vec![
+                PermissionAction::AllowSession,
+                PermissionAction::AllowWorkspace,
+                PermissionAction::Reject,
+            ]
+        );
+        assert!(matches!(
+            prompt.handle_key(key(KeyCode::Char('y'))),
+            Effect::Approval {
+                allow: true,
+                grant: Some(crate::model::session::GrantRequest {
+                    scope: crate::model::session::GrantScope::Session,
+                    ..
+                }),
+                ..
+            }
+        ));
+        prompt.handle_key(key(KeyCode::Right));
+        assert!(matches!(
+            prompt.handle_key(key(KeyCode::Enter)),
+            Effect::Approval {
+                allow: true,
+                grant: Some(crate::model::session::GrantRequest {
+                    scope: crate::model::session::GrantScope::Workspace,
+                    ..
+                }),
+                ..
+            }
+        ));
     }
 }

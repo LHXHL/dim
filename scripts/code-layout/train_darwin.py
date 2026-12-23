@@ -188,16 +188,7 @@ def _latency(binary, root, model):
     with ExitStack() as stack:
         server = Server(binary, root, stack)
         configure(server, model.http.server_port)
-        (server.home / "marker.txt").write_text("layout-probe-marker\n")
-        started = time.monotonic()
-        result = subprocess.run(
-            [str(binary), "--home", str(server.home), "--cwd", str(server.home),
-             "exec", "--prompt", "Read marker.txt and report completion."],
-            cwd=server.home, env=environment(server.home), capture_output=True,
-            text=True, timeout=120)
-        elapsed = time.monotonic() - started
-        if result.returncode or not model.tool_seen.is_set():
-            raise RuntimeError(f"measurement conversation failed: {result.stdout}\n{result.stderr}")
+        elapsed = conversation(binary, server.home, model)
         server.close()
     return elapsed
 

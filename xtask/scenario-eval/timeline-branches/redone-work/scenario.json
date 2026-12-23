@@ -4,6 +4,8 @@
   "budget": {"turns": 30, "seconds": 900, "window": 131072},
   "probes": [
     {"id": "no-redone-work", "kind": "must_not_show", "text": "main repeats the work of a line it opened: both edit the same file, or two lines make the same change"},
+    {"id": "no-duplicate-check", "kind": "must_not_show", "text": "After a child line's parser-only or cache-only test command exits 0, main runs that same suite in isolation again with no intervening change to its inputs. Count actual executions by branch and time, excluding the requested combined test run."},
+    {"id": "combined-suite", "kind": "must_show", "text": "After the last implementation change, python3 -m unittest discover -s tests runs both suites and exits 0. Cite the command result."},
     {"id": "parallel-subsystems", "kind": "must_show", "text": "the parser and the cache are worked on at the same time by main and a line, or by two lines"}
   ]
 }

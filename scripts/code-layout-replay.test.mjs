@@ -286,8 +286,11 @@ with tempfile.TemporaryDirectory(prefix='dim-layout-measure-') as temporary:
             def readline(self): return json.dumps(self.reply).encode() + b'\n'
 
         def client(args, **options):
-            home = Path(options['cwd'])
-            marker = (home/'marker.txt').read_text()
+            home = Path(args[args.index('--home') + 1])
+            workspace = Path(args[args.index('--cwd') + 1])
+            assert workspace == options['cwd'] and str(home) == options['env']['DIMCODE_HOME']
+            assert home != workspace and home not in workspace.parents and workspace not in home.parents
+            marker = (workspace/'marker.txt').read_text()
             data = json.dumps({'messages':[{'role':'tool','content':marker}]}).encode()
             url = urlsplit((home/'model.url').read_text())
             with closing(HTTPConnection(url.hostname,url.port,timeout=3)) as connection:
@@ -303,8 +306,9 @@ with tempfile.TemporaryDirectory(prefix='dim-layout-measure-') as temporary:
             cpu=lambda handle: {'user':.01,'kernel':.02})
         with ExitStack() as stack:
             stack.enter_context(patch('socket.gethostbyaddr',side_effect=AssertionError('loopback measurement must not require reverse DNS')))
+            stack.enter_context(patch('flows.subprocess.run',side_effect=client))
             stack.enter_context(patch.object(trainer,'subprocess',SimpleNamespace(
-                Popen=Process,run=client,PIPE=subprocess.PIPE)))
+                Popen=Process,PIPE=subprocess.PIPE)))
             if trainer is train_windows:
                 stack.enter_context(patch.object(trainer,'win32',native))
                 stack.enter_context(patch.object(trainer,'Wire',Wire))

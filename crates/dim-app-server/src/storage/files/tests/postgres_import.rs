@@ -140,6 +140,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         &main,
         vec![(
             EventKind::BranchCreate(BranchCreateData {
+                creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 130 },
                 source: BranchSource::Host {
                     operation_id: "fork".into(),
@@ -178,6 +179,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         &fixture.timeline,
         &main,
         vec![EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Sequence { sequence: 131 },
             source: BranchSource::Host {
                 operation_id: "titled".into(),
@@ -472,6 +474,7 @@ fn untitled_create(at: u64, branch: &str, prompt: &str) -> EventKind {
 
 fn create_line(at: u64, branch: &str, prompt: &str, title: Option<&str>) -> EventKind {
     EventKind::BranchCreate(BranchCreateData {
+        creation_key: None,
         at: BranchCreateAt::Sequence { sequence: at },
         source: BranchSource::Host {
             operation_id: "fork".into(),
@@ -699,6 +702,13 @@ fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
              DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS workspace_grants;
+             PRAGMA legacy_alter_table=ON;
+             ALTER TABLE session_grants RENAME TO session_grants_v66;
+             CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
+             INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
+             DROP TABLE session_grants_v66;
+             PRAGMA legacy_alter_table=OFF;
              DROP INDEX IF EXISTS timeline_history_anchors;
              DROP INDEX IF EXISTS timeline_events_by_kind;
              DROP INDEX IF EXISTS timeline_policy_turns;
@@ -910,6 +920,7 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
         &upgraded,
         &main,
         vec![EventKind::BranchCreate(BranchCreateData {
+            creation_key: None,
             at: BranchCreateAt::Sequence { sequence: head },
             source: BranchSource::Host {
                 operation_id: "titled".into(),

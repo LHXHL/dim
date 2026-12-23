@@ -1,16 +1,23 @@
 import { FieldSelect } from "./field-select"
+import { ModelPicker } from "./composer-controls"
 import { useConfirmation } from "./confirmation"
 import { Button, Input, Label } from "@heroui/react"
 import { Plus, Trash2 } from "lucide-react"
 import { useEffect, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import {
-  buildIsolationDocument, readExecutionSettings, readRevision, readRules, readSandboxBackend,
-  type CommandRule, type ExecutionSettings, type RulesView, type SandboxBackend,
+  buildIsolationDocument, readApprovalReviewSettings, readExecutionSettings, readRevision, readRules, readSandboxBackend, readWorkspaceGrants,
+  type ApprovalReviewSettings, type CommandRule, type ExecutionSettings, type RulesView, type SandboxBackend, type WorkspaceGrant,
 } from "../rpc/general-settings"
+import type { ModelId } from "../rpc/protocol"
+import { readAck, readModelPage } from "../rpc/read"
 import { connection, errorMessage, readPhase, useDirtyGuard, useStoreValue } from "./stores"
 
 type Isolation = Pick<ExecutionSettings, "sandbox" | "network">
+
+function sameModel(a: ModelId | undefined, b: ModelId | undefined) {
+  return a?.providerId === b?.providerId && a?.modelId === b?.modelId
+}
 
 function sameRule(a: CommandRule, b: CommandRule) {
   return a.command === b.command && a.match === b.match && a.decision === b.decision
@@ -24,8 +31,16 @@ export function PermissionsSettings({ text, onDirty }: {
   const [rulesView, setRulesView] = useState<RulesView>()
   const [rules, setRules] = useState<CommandRule[]>([])
   const [execution, setExecution] = useState<ExecutionSettings>()
-  const [isolation, setIsolation] = useState<Isolation>({ sandbox: false, network: false })
+  const [isolation, setIsolation] = useState<Isolation>({ sandbox: true, network: true })
   const [backend, setBackend] = useState<SandboxBackend>()
+  const [workspaceGrants, setWorkspaceGrants] = useState<WorkspaceGrant[]>()
+  const [grantsError, setGrantsError] = useState("")
+  const [reviewSettings, setReviewSettings] = useState<ApprovalReviewSettings>()
+  const [reviewModel, setReviewModel] = useState<ModelId | undefined>()
+  const [decisionModel, setDecisionModel] = useState<ModelId | undefined>()
+  const [hasDecisionModels, setHasDecisionModels] = useState(false)
+  const [reviewError, setReviewError] = useState("")
+  const [reviewConflict, setReviewConflict] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [isolationError, setIsolationError] = useState("")
@@ -36,10 +51,12 @@ export function PermissionsSettings({ text, onDirty }: {
   const disabled = busy || !connected
   const canSetRules = connection.supports("permission.set_rules")
   const canSetIsolation = connection.supports("settings.update")
+  const canRemoveGrants = connection.supports("workspace.grants.remove")
   const rulesDirty = rulesView !== undefined && (rules.length !== rulesView.commandRules.length
     || rules.some((rule, index) => !sameRule(rule, rulesView.commandRules[index]!)))
   const isolationDirty = execution !== undefined && (isolation.sandbox !== execution.sandbox || isolation.network !== execution.network)
-  const dirty = rulesDirty || isolationDirty
+  const reviewDirty = reviewSettings !== undefined && (!sameModel(reviewModel, reviewSettings.model) || !sameModel(decisionModel, reviewSettings.decisionModel))
+  const dirty = rulesDirty || isolationDirty || reviewDirty
 
   useDirtyGuard(dirty, onDirty)
   const [confirm, dialog] = useConfirmation()
@@ -50,14 +67,22 @@ export function PermissionsSettings({ text, onDirty }: {
     setBusy(true)
     setError("")
     setIsolationError("")
+    setGrantsError("")
+    setReviewError("")
     setStatus("")
-    const [rulesResult, executionResult, backendResult] = await Promise.allSettled([
+    const [rulesResult, executionResult, backendResult, grantsResult, reviewResult, decisionModelsResult] = await Promise.allSettled([
       connection.supports("permission.rules") ? connection.client.call("permission.rules", {}, readRules)
         : Promise.reject(new Error(text("Command rules are unavailable on this server.", "当前服务器不支持命令规则。"))),
       connection.supports("settings.read") ? connection.client.call("settings.read", { source: "execution", scope: "user" }, readExecutionSettings)
         : Promise.reject(new Error(text("Process isolation settings are unavailable on this server.", "当前服务器不支持进程隔离设置。"))),
       connection.supports("host.execution.backend") ? connection.client.call("host.execution.backend", {}, readSandboxBackend)
         : Promise.reject(new Error(text("Sandbox status is unavailable on this server.", "当前服务器不支持查询沙盒状态。"))),
+      connection.supports("workspace.grants.list") ? connection.client.call("workspace.grants.list", {}, readWorkspaceGrants)
+        : Promise.resolve(undefined),
+      connection.supports("settings.read") ? connection.client.call("settings.read", { source: "approval-review", scope: "user" }, readApprovalReviewSettings)
+        : Promise.resolve(undefined),
+      connection.supports("provider.models.query") ? connection.client.call("provider.models.query", { decisionOnly: true, limit: 1 }, readModelPage)
+        : Promise.resolve(undefined),
     ])
     if (rulesResult.status === "fulfilled") {
       setRulesView(rulesResult.value)
@@ -73,6 +98,24 @@ export function PermissionsSettings({ text, onDirty }: {
     }
     if (backendResult.status === "fulfilled") setBackend(backendResult.value)
     else setBackend(undefined)
+    if (grantsResult.status === "fulfilled") {
+      setWorkspaceGrants(grantsResult.value)
+    } else {
+      setGrantsError(errorMessage(grantsResult.reason))
+    }
+    if (reviewResult.status === "fulfilled" && reviewResult.value !== undefined) {
+      setReviewSettings(reviewResult.value)
+      setReviewModel(reviewResult.value.model)
+      setDecisionModel(reviewResult.value.decisionModel)
+      setReviewConflict(false)
+    } else if (reviewResult.status === "rejected") {
+      setReviewError(errorMessage(reviewResult.reason))
+    }
+    if (decisionModelsResult.status === "fulfilled" && decisionModelsResult.value !== undefined) {
+      setHasDecisionModels(decisionModelsResult.value.models.some((row) => !row.disabled))
+    } else {
+      setHasDecisionModels(false)
+    }
     const isolationFailure = executionResult.status === "rejected" ? executionResult : backendResult
     if (isolationFailure.status === "rejected") {
       setIsolationError(errorMessage(isolationFailure.reason))
@@ -124,7 +167,7 @@ export function PermissionsSettings({ text, onDirty }: {
     const document = buildIsolationDocument(execution, isolation, reset)
     const widens = execution.sandbox && (!document.sandbox || (!execution.network && document.network))
     if ((reset || widens) && !await confirm(reset
-      ? text("Reset process isolation to Off? New commands will run without sandbox isolation.", "将进程隔离恢复为关闭？新命令将不使用沙盒隔离。")
+      ? text("Reset process isolation to default (Sandboxed · Network allowed)?", "将进程隔离恢复为默认（沙盒隔离 · 允许网络）？")
       : text("Run new commands with less isolation? Running processes keep their current boundary.", "降低新命令的隔离级别？正在运行的进程保留当前边界。"))) return
     setBusy(true)
     setIsolationError("")
@@ -146,6 +189,53 @@ export function PermissionsSettings({ text, onDirty }: {
     }
   }
 
+  async function saveReviewSettings(reset = false) {
+    if (!reviewSettings || disabled || reviewConflict || !canSetIsolation || (!reset && !reviewDirty)) return
+    setBusy(true)
+    setReviewError("")
+    setStatus("")
+    const nextModel = reset ? undefined : reviewModel
+    const nextDecision = reset ? undefined : decisionModel
+    const document: Record<string, unknown> = {}
+    if (nextModel !== undefined) document.model = nextModel
+    if (nextDecision !== undefined) document.decisionModel = nextDecision
+    try {
+      const next = await connection.client.call("settings.update", {
+        source: "approval-review", scope: "user", expectedRevision: reviewSettings.revision, document,
+      }, readApprovalReviewSettings)
+      setReviewSettings(next)
+      setReviewModel(next.model)
+      setDecisionModel(next.decisionModel)
+      setStatus(text("Auto-review settings saved.", "自动审批设置已保存。"))
+    } catch (cause) {
+      const conflict = cause instanceof RpcError && cause.appError === "settings_conflict"
+      setReviewConflict(conflict)
+      setReviewError(conflict ? text("Auto-review settings changed. Reload before saving again. Your draft is still here.", "自动审批设置已变更。请重新加载后再保存，当前草稿已保留。")
+        : errorMessage(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function removeGrant(grant: WorkspaceGrant) {
+    if (disabled || !canRemoveGrants) return
+    setBusy(true)
+    setGrantsError("")
+    setStatus("")
+    try {
+      await connection.client.call("workspace.grants.remove", {
+        workspaceRoot: grant.workspaceRoot,
+        path: grant.path,
+      }, readAck)
+      setWorkspaceGrants((current) => current?.filter((item) => !(item.workspaceRoot === grant.workspaceRoot && item.path === grant.path)))
+      setStatus(text("Workspace grant removed.", "工作区路径授权已移除。"))
+    } catch (cause) {
+      setGrantsError(errorMessage(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   function editRule(index: number, change: Partial<CommandRule>) {
     setRules((current) => current.map((rule, position) => position === index ? { ...rule, ...change } : rule))
     setStatus("")
@@ -162,8 +252,8 @@ export function PermissionsSettings({ text, onDirty }: {
     {execution && <form className="rw-settings-card" onSubmit={(event) => { event.preventDefault(); void saveIsolation() }}>
       <h2>{text("Process isolation", "进程隔离")}</h2>
       <p>{text(
-        "User setting for new commands on this execution host, independent of the session permission preset. Running processes and persistent shells keep their boundary. Without a sandbox backend, sandboxed commands fail rather than run unisolated.",
-        "此执行主机上新命令的用户设置，独立于会话权限预设。已运行的进程和持久 Shell 保留原边界。没有沙盒后端时，需要沙盒的命令会失败，不会降级为无隔离运行。",
+        "Host-level local sandbox options for bounded permission modes (Workspace write and Auto review). Full access runs local commands directly on the host without the local sandbox. Running processes keep their boundary; idle local shells refresh when permission mode or grants change. Default is workspace-write sandbox with network allowed; on hosts without a sandbox backend, default mode degrades visibly unless strict mode is enabled.",
+        "用于受限权限模式（工作区读写与智能审批）的主机级本地沙盒选项。完全访问模式下本地命令不经沙盒直接本机运行。已运行的进程保留原边界；空闲本地 Shell 会在权限模式或授权变化时自动重建。默认为工作区可写沙盒并允许网络；在无沙盒后端的主机上，默认模式会明确降级，除非开启严格模式。",
       )}</p>
       {backend?.available === false && <p className="rw-error">
         {text("Sandbox unavailable on this host", "此主机上沙盒不可用")} · {backend.reason}
@@ -183,10 +273,55 @@ export function PermissionsSettings({ text, onDirty }: {
       </div>
       <div className="rw-setting-options">
         <Button type="button" size="sm" variant="secondary"
-          isDisabled={disabled || isolationConflict || !canSetIsolation || (!execution.sandbox && !execution.network)}
+          isDisabled={disabled || isolationConflict || !canSetIsolation || (execution.sandbox && execution.network)}
           onPress={() => void saveIsolation(true)}>{text("Reset to default", "恢复默认")}</Button>
         <Button type="submit" size="sm" isDisabled={disabled || isolationConflict || !isolationDirty || !canSetIsolation}>
           {text("Save isolation settings", "保存隔离设置")}
+        </Button>
+      </div>
+    </form>}
+    {reviewError && <p className="rw-error" role="alert">{reviewError}</p>}
+    {reviewSettings && <form className="rw-settings-card" onSubmit={(event) => { event.preventDefault(); void saveReviewSettings() }}>
+      <h2>{text("Auto review", "智能审批")}</h2>
+      <p>{text(
+        "Choose the model used when permission mode is set to Auto review. Falls back to manual approval on error or timeout.",
+        "选择智能审批模式下使用的模型。模型出错或超时时会直接回退为人工审批。",
+      )}</p>
+      <div className="rw-select-field">
+        <span>{text("Auto-review model", "自动审批模型")}</span>
+        <ModelPicker
+          model={reviewModel}
+          disabled={disabled || !canSetIsolation}
+          label={text("Auto-review model", "自动审批模型")}
+          placeholder={text("Follow session model", "跟随当前会话模型")}
+          follow={() => { setReviewModel(undefined); setStatus("") }}
+          followLabel={text("Follow session model", "跟随当前会话模型")}
+          choose={(model) => { setReviewModel(model); setStatus("") }}
+        />
+      </div>
+      {(hasDecisionModels || decisionModel !== undefined) && <div className="rw-select-field">
+        <span>{text("Fast approval", "加速审批")}</span>
+        <small className="rw-muted">{text(
+          "Optional decision model to speed up approval checks before invoking the review model.",
+          "可选的决策模型，用于在调用审批模型前加速判断。",
+        )}</small>
+        <ModelPicker
+          model={decisionModel}
+          disabled={disabled || !canSetIsolation}
+          decisionOnly
+          label={text("Fast approval", "加速审批")}
+          placeholder={text("Off", "关闭")}
+          follow={() => { setDecisionModel(undefined); setStatus("") }}
+          followLabel={text("Off", "关闭")}
+          choose={(model) => { setDecisionModel(model); setStatus("") }}
+        />
+      </div>}
+      <div className="rw-setting-options">
+        <Button type="button" size="sm" variant="secondary"
+          isDisabled={disabled || reviewConflict || !canSetIsolation || (reviewSettings.model === undefined && reviewSettings.decisionModel === undefined)}
+          onPress={() => void saveReviewSettings(true)}>{text("Reset to default", "恢复默认")}</Button>
+        <Button type="submit" size="sm" isDisabled={disabled || reviewConflict || !reviewDirty || !canSetIsolation}>
+          {text("Save auto-review settings", "保存自动审批设置")}
         </Button>
       </div>
     </form>}
@@ -241,5 +376,23 @@ export function PermissionsSettings({ text, onDirty }: {
         <Button type="submit" size="sm" isDisabled={disabled || rulesConflict || !rulesDirty || !canSetRules}>{text("Save rules", "保存规则")}</Button>
       </div>
     </form>}
+    {grantsError && <p className="rw-error" role="alert">{grantsError}</p>}
+    {workspaceGrants !== undefined && <section className="rw-settings-card">
+      <h2>{text("Workspace grants", "工作区路径授权")}</h2>
+      <p>{text(
+        "Saved path grants apply to all sessions in the matching workspace across file tools and local sandboxed commands.",
+        "已保存的路径授权适用于对应工作区中的所有会话，覆盖文件工具与本地沙盒命令。",
+      )}</p>
+      {workspaceGrants.length === 0 ? <p>{text("No workspace grants.", "尚无工作区路径授权。")}</p> : <div className="rw-permission-rules">
+        {workspaceGrants.map((grant) => <div className="rw-field-row rw-permission-rule" key={`${grant.workspaceRoot}\0${grant.path}`}>
+          <div className="grid w-full gap-1">
+            <code>[{grant.mode} {grant.kind}] {grant.path}</code>
+            <small>{grant.workspaceRoot}</small>
+          </div>
+          <Button type="button" size="sm" variant="tertiary" isIconOnly aria-label={`${text("Remove workspace grant", "移除工作区路径授权")} ${grant.path}`}
+            isDisabled={disabled || !canRemoveGrants} onPress={() => void removeGrant(grant)}><Trash2 size={15} /></Button>
+        </div>)}
+      </div>}
+    </section>}
   </article>
 }

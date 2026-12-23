@@ -388,6 +388,8 @@ struct ExternalState {
     reported: Option<tokio::time::Instant>,
     lease_deadline: Option<tokio::time::Instant>,
     clock: StartupClockSlot,
+    #[cfg(feature = "testing")]
+    reports: Vec<tokio::time::Instant>,
 }
 
 #[derive(Clone)]
@@ -398,6 +400,8 @@ impl ExternalProgress {
         let mut state = self.0.lock().unwrap();
         let now = slot_now(&state.clock);
         state.reported = Some(now);
+        #[cfg(feature = "testing")]
+        state.reports.push(now);
     }
 
     pub fn lease(&self, budget: Duration) {
@@ -411,6 +415,8 @@ impl ExternalProgress {
         let now = slot_now(&state.clock);
         state.lease_deadline = None;
         state.reported = Some(now);
+        #[cfg(feature = "testing")]
+        state.reports.push(now);
     }
 
     #[cfg(feature = "testing")]
@@ -434,6 +440,11 @@ impl ExternalProgress {
     #[cfg(feature = "testing")]
     pub fn last(&self) -> Option<tokio::time::Instant> {
         self.0.lock().unwrap().reported
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn reports(&self) -> Vec<tokio::time::Instant> {
+        self.0.lock().unwrap().reports.clone()
     }
 }
 

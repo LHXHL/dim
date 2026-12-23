@@ -338,6 +338,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The probe ended: {status}." => "La sonda terminó: {status}.",
 
         "Command rules" => "Reglas de comandos",
+        "Workspace grants" => "Permisos de espacio",
+        "workspace grants" => "permisos de espacio",
+        "workspace" => "espacio de trabajo",
+        "Saved path grants for this workspace. Remove entries to revoke access." => {
+            "Permisos de ruta guardados para este espacio de trabajo. Elimina entradas para revocar el acceso."
+        }
+        "Grant removed: {path}." => "Permiso eliminado: {path}.",
+        "Path: {path}" => "Ruta: {path}",
+        "Access: {mode} ({kind})" => "Acceso: {mode} ({kind})",
+        "Applies to all sessions in this workspace." => {
+            "Se aplica a todas las sesiones de este espacio de trabajo."
+        }
+        "No workspace grants." => "No hay permisos de espacio de trabajo.",
         "user" => "usuario",
         "Matches only this command." => "Solo coincide con este comando.",
         "Matches commands whose first words are these." => {

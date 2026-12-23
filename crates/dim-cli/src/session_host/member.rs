@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::*;
-use crate::model::view::{Earlier, MemberConversationState};
+use crate::model::session::MemberContext;
+use crate::model::view::{Earlier, MemberConversationState, MemberTarget, TaskKind};
 
 pub(super) enum Notice {
     Event(Event),
@@ -54,6 +55,10 @@ struct Observation {
     goal_available: bool,
     tool_available: bool,
     goal_stale: bool,
+    context_available: bool,
+    context_stale: bool,
+    context_request: Option<u64>,
+    context: Option<MemberContext>,
     cursor: u64,
     live: Vec<Notice>,
 }
@@ -80,6 +85,13 @@ impl Observation {
         if event.sequence > self.cursor {
             self.cursor = event.sequence;
             self.goal_stale |= crate::goal::changed(&event.content);
+            self.context_stale |= matches!(
+                event.content,
+                EventContent::ModelEnd(_)
+                    | EventContent::Compaction(_)
+                    | EventContent::CompactionSummary(_)
+                    | EventContent::Configuration(_)
+            );
             match replayed {
                 true => self.projection.replay(DEFAULT_BRANCH_ID, &event),
                 false => self.projection.apply(DEFAULT_BRANCH_ID, &event),
@@ -89,6 +101,8 @@ impl Observation {
 
     fn release(&mut self) {
         self.closing = true;
+        self.context_request = None;
+        self.context = None;
         self.projection = Projection::default();
         self.model = None;
         self.window = Default::default();
@@ -100,7 +114,7 @@ impl Observation {
 #[derive(Default)]
 pub(super) struct Members {
     observations: HashMap<String, Observation>,
-    pub(super) selected: Option<(u64, String)>,
+    pub(super) selected: Option<(u64, String, TaskTarget)>,
     pages: VecDeque<String>,
     unavailable: HashSet<String>,
     agents: Option<(u64, u64, Vec<String>)>,
@@ -120,18 +134,19 @@ impl Members {
 
     fn request(&self, request_id: u64) -> Option<String> {
         self.observations.iter().find_map(|(id, observation)| {
-            matches!(
-                observation.pending,
-                Some(
-                    Pending::Attach(at)
-                        | Pending::History(at)
-                        | Pending::Detach(at)
-                        | Pending::Turn(at)
-                        | Pending::Methods(at)
-                        | Pending::Goal(at)
-                        | Pending::Tool(at, _, _)
-                ) if at == request_id
-            )
+            (observation.context_request == Some(request_id)
+                || matches!(
+                    observation.pending,
+                    Some(
+                        Pending::Attach(at)
+                            | Pending::History(at)
+                            | Pending::Detach(at)
+                            | Pending::Turn(at)
+                            | Pending::Methods(at)
+                            | Pending::Goal(at)
+                            | Pending::Tool(at, _, _)
+                    ) if at == request_id
+                ))
             .then(|| id.clone())
         })
     }
@@ -155,13 +170,18 @@ impl Worker {
             .map(|observation| &mut observation.projection)
     }
 
-    pub(super) fn watch_member(&mut self, member_id: Option<String>) {
-        let selected = member_id.map(|id| (self.projection_id, id));
+    pub(super) fn watch_member(&mut self, member: Option<(String, TaskTarget)>) {
+        let selected = member.map(|(id, task)| (self.projection_id, id, task));
         if selected == self.members.selected {
             return;
         }
-        if let Some((_, id)) = &selected {
+        if let Some((_, id, _)) = &selected {
             self.members.unavailable.remove(id);
+            if let Some(observation) = self.members.observations.get_mut(id) {
+                observation.context_request = None;
+                observation.context = None;
+                observation.context_stale = true;
+            }
         }
         self.members.selected = selected;
         self.publish_member();
@@ -184,7 +204,7 @@ impl Worker {
     }
 
     pub(super) fn earlier_observation(&self) -> Earlier {
-        let Some((_, id)) = &self.members.selected else {
+        let Some((_, id, _)) = &self.members.selected else {
             return Earlier::AtStart;
         };
         self.members
@@ -212,13 +232,30 @@ impl Worker {
         } else {
             needed.extend(self.members.observations.keys().cloned());
         }
-        if let Some((projection_id, id)) = &self.members.selected
+        if let Some((projection_id, id, _)) = &self.members.selected
             && *projection_id == self.projection_id
         {
             needed.insert(id.clone());
         }
         needed.retain(|id| !self.members.unavailable.contains(id));
         needed
+    }
+
+    fn active_member(&self, id: &str) -> bool {
+        let Some((generation, selected, target)) = &self.members.selected else {
+            return false;
+        };
+        *generation == self.projection_id
+            && selected == id
+            && self.projection.tasks().iter().any(|task| {
+                let TaskKind::Member(MemberTarget::Session(session)) = &task.kind else {
+                    return false;
+                };
+                session == id
+                    && task.id == target.task_id
+                    && task.branch_id == target.branch_id
+                    && task.finished.is_none()
+            })
     }
 
     pub(super) async fn poll_member(&mut self) -> crate::Result<()> {
@@ -247,6 +284,10 @@ impl Worker {
                         goal_available: false,
                         tool_available: false,
                         goal_stale: false,
+                        context_available: false,
+                        context_stale: true,
+                        context_request: None,
+                        context: None,
                         cursor: 0,
                         live: Vec::new(),
                     },
@@ -257,6 +298,20 @@ impl Worker {
         let ids: Vec<String> = self.members.observations.keys().cloned().collect();
         for id in ids {
             let observation = &self.members.observations[&id];
+            if !observation.closing
+                && observation.state == MemberConversationState::Live
+                && observation.context_available
+                && observation.context_stale
+                && observation.context_request.is_none()
+                && self.active_member(&id)
+            {
+                let params = json!({"sessionId":id, "branchId":DEFAULT_BRANCH_ID});
+                let request = self.client.send("session.context.usage", params).await?;
+                let observation = self.members.observations.get_mut(&id).unwrap();
+                observation.context_request = Some(request);
+                observation.context_stale = false;
+            }
+            let observation = &self.members.observations[&id];
             if observation.pending.is_some() {
                 continue;
             }
@@ -264,7 +319,7 @@ impl Worker {
                 .members
                 .selected
                 .as_ref()
-                .is_some_and(|(_, selected)| selected == &id)
+                .is_some_and(|(_, selected, _)| selected == &id)
                 && observation.state == MemberConversationState::Live
                 && observation.tool_available)
                 .then(|| observation.projection.missing_tool())
@@ -434,6 +489,29 @@ impl Worker {
             .members
             .request(request_id)
             .expect("matched member request");
+        if self.members.observations[&id].context_request == Some(request_id) {
+            let active = self.active_member(&id);
+            let observation = self.members.observations.get_mut(&id).unwrap();
+            observation.context_request = None;
+            if !active {
+                return;
+            }
+            observation.context = Some(match result {
+                Ok(value) => serde_json::from_value::<ContextUsage>(value)
+                    .ok()
+                    .filter(|usage| usage.window() > 0)
+                    .map_or(MemberContext::Unavailable, |usage| {
+                        MemberContext::Reading(usage.reading())
+                    }),
+                Err(error) => match app_error(&error) {
+                    Some("context_not_configured") => MemberContext::Unanswered,
+                    Some("context_usage_unavailable") => MemberContext::Waiting,
+                    _ => MemberContext::Unavailable,
+                },
+            });
+            self.publish_member();
+            return;
+        }
         let mut next = None;
         let mut ready = false;
         let observation = self
@@ -505,6 +583,10 @@ impl Worker {
                 });
                 match read {
                     Ok(table) => {
+                        observation.context_available = table
+                            .methods
+                            .iter()
+                            .any(|method| method.name == "session.context.usage");
                         observation.tool_available = table
                             .methods
                             .iter()
@@ -653,7 +735,7 @@ impl Worker {
     }
 
     pub(super) fn earlier_member(&mut self, report_start: bool) -> bool {
-        let Some((_, id)) = &self.members.selected else {
+        let Some((_, id, _)) = &self.members.selected else {
             return false;
         };
         let Some(observation) = self.members.observations.get_mut(id) else {
@@ -696,6 +778,10 @@ impl Worker {
         observation.window = Default::default();
         observation.model_through = 0;
         observation.earlier = EarlierRead::None;
+        observation.context_request = None;
+        observation.context = None;
+        observation.context_available = false;
+        observation.context_stale = true;
         observation.goal_available = false;
         observation.tool_available = false;
         observation.goal_stale = false;
@@ -764,7 +850,7 @@ impl Worker {
     }
 
     pub(super) fn publish_member(&self) {
-        let Some((projection_id, session_id)) = &self.members.selected else {
+        let Some((projection_id, session_id, target)) = &self.members.selected else {
             return;
         };
         if let Some(observation) = self.members.observations.get(session_id)
@@ -775,9 +861,11 @@ impl Worker {
             self.send(Update::MemberConversation {
                 projection_id: *projection_id,
                 session_id: session_id.clone(),
+                target: target.clone(),
                 snapshot: Box::new(observation.projection.snapshot()),
                 state: observation.state.clone(),
                 model: observation.model.clone(),
+                context: observation.context,
             });
         }
     }
@@ -810,14 +898,25 @@ mod tests {
             goal_available: false,
             tool_available: false,
             goal_stale: false,
+            context_available: false,
+            context_stale: true,
+            context_request: None,
+            context: None,
             cursor: 0,
             live: Vec::new(),
         }
     }
 
+    fn task() -> TaskTarget {
+        TaskTarget {
+            branch_id: "leader-line".into(),
+            task_id: "task".into(),
+        }
+    }
+
     fn select(worker: &mut Worker, observation: Observation) {
         worker.session_id = "s1".into();
-        worker.members.selected = Some((worker.projection_id, "member".into()));
+        worker.members.selected = Some((worker.projection_id, "member".into(), task()));
         worker
             .members
             .observations
@@ -970,7 +1069,7 @@ mod tests {
         let mut expected_requests = 0;
         for iteration in 0..12 {
             worker.session_id = format!("leader-{iteration}");
-            worker.watch_member(Some("member".into()));
+            worker.watch_member(Some(("member".into(), task())));
             worker.poll_member().await.unwrap();
             let Some(Pending::Attach(attach)) = worker.members.observations["member"].pending
             else {
@@ -1020,7 +1119,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(worker.members.observations["member"].live.is_empty());
-            worker.watch_member(Some("member".into()));
+            worker.watch_member(Some(("member".into(), task())));
             worker.poll_member().await.unwrap();
             assert_eq!(worker.members.observations.len(), 1);
             worker
@@ -1044,7 +1143,7 @@ mod tests {
             };
             expected_requests += 1;
             worker.invalidate_projection();
-            worker.watch_member(Some("member".into()));
+            worker.watch_member(Some(("member".into(), task())));
             worker.poll_member().await.unwrap();
             assert!(matches!(
                 worker.members.observations["member"].pending,
@@ -1338,6 +1437,162 @@ mod tests {
                     && text == "secret"
                     && row_id == "scan-thought-assistant-text-2"),
             "the thought keeps the scan id: {rows:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_selected_unfinished_delegation_reads_member_context() {
+        let (mut worker, receiver, sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        for data in [
+            json!({"id":"task", "sequence":1,"create_at":1,"type":"collaboration","name":"request",
+                "data":{"turn_id":"t1","request_id":"r1","call_id":"c1","target":{"kind":"agent","agent_id":"agent"},"prompt":"look"}}),
+            json!({"id":"delivered","sequence":2,"create_at":2,"type":"collaboration","name":"delivered",
+                "data":{"op_event_id":"task","status":"ok","agent_id":"agent","session_id":"member"}}),
+        ] {
+            worker
+                .projection
+                .apply("leader-line", &serde_json::from_value(data).unwrap());
+        }
+        let mut live = observation(None, Some(Pending::Methods(42)));
+        live.state = MemberConversationState::Loading;
+        select(&mut worker, live);
+        worker
+            .member_reply(
+                42,
+                Ok(json!({"methods":[{"name":"session.context.usage","mutating":false}]})),
+            )
+            .await;
+        worker.watch_member(None);
+        worker.poll_member().await.unwrap();
+        assert!(
+            worker.members.observations["member"]
+                .context_request
+                .is_none()
+        );
+        worker.watch_member(Some(("member".into(), task())));
+        worker.poll_member().await.unwrap();
+        let request = worker.members.observations["member"]
+            .context_request
+            .unwrap();
+        let call = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(value) = sent
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|value| value["id"] == request)
+                    .cloned()
+                {
+                    break value;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(call["method"], "session.context.usage");
+        assert_eq!(
+            call["params"],
+            json!({"sessionId":"member", "branchId":"main"})
+        );
+        worker.member_notice(
+            "member",
+            Notice::Event(serde_json::from_value(member_output_end(5, "r")).unwrap()),
+        );
+        worker.poll_member().await.unwrap();
+        assert_eq!(
+            worker.members.observations["member"].context_request,
+            Some(request)
+        );
+        worker
+            .message(Message::Response {
+                id: request,
+                result: Err(client::RpcError {
+                    code: -1,
+                    message: String::new(),
+                    data: Some(json!({"appError":"context_not_configured"})),
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(receiver.try_iter().any(|update| matches!(
+            update,
+            Update::MemberConversation {
+                context: Some(MemberContext::Unanswered),
+                ..
+            }
+        )));
+        worker.poll_member().await.unwrap();
+        let usage = json!({"estimatedInputTokens":71999.9, "contextWindow":100000,"outputTokens":0,"thresholdTokens":80000,"baselineSource":"model"});
+        worker
+            .message(Message::Response {
+                id: worker.members.observations["member"]
+                    .context_request
+                    .unwrap(),
+                result: Ok(usage.clone()),
+            })
+            .await
+            .unwrap();
+        let mut seen = false;
+        for update in receiver.try_iter() {
+            assert!(!matches!(update, Update::Context(_)));
+            if let Update::MemberConversation {
+                context: Some(MemberContext::Reading(reading)),
+                ..
+            } = update
+            {
+                assert_eq!(
+                    reading,
+                    ContextReading {
+                        input: 72000,
+                        window: 100000,
+                        threshold: 80000
+                    }
+                );
+                seen = true;
+            }
+        }
+        assert!(seen);
+        worker.member_notice(
+            "member",
+            Notice::Event(serde_json::from_value(member_output_end(6, "r2")).unwrap()),
+        );
+        worker.poll_member().await.unwrap();
+        let stale = worker.members.observations["member"]
+            .context_request
+            .unwrap();
+        worker.watch_member(Some((
+            "member".into(),
+            TaskTarget {
+                task_id: "previous".into(),
+                ..task()
+            },
+        )));
+        worker
+            .message(Message::Response {
+                id: stale,
+                result: Ok(usage),
+            })
+            .await
+            .unwrap();
+        worker.poll_member().await.unwrap();
+        assert!(
+            worker.members.observations["member"]
+                .context_request
+                .is_none()
+        );
+        assert!(worker.members.observations["member"].context.is_none());
+        worker.projection.apply("leader-line", &serde_json::from_value(json!({
+            "sequence":3,"create_at":3,"type":"collaboration","name":"result",
+            "data":{"request_event_id":"task","agent_id":"agent","session_id":"member","text":"done","status":"completed"}
+        })).unwrap());
+        worker.watch_member(Some(("member".into(), task())));
+        worker.poll_member().await.unwrap();
+        assert!(
+            worker.members.observations["member"]
+                .context_request
+                .is_none()
         );
     }
 

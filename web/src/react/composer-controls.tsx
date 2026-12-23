@@ -12,17 +12,19 @@ export function renderCandidate(id: string): ComponentProps<typeof ListBox.Item>
   return props => "href" in props ? <a {...props} id={id} /> : <div {...props} id={id} />
 }
 
-const presets: PermissionPreset[] = ["read-only", "workspace-write", "full-access"]
+const presets: PermissionPreset[] = ["read-only", "workspace-write", "auto-review", "full-access"]
 
 export type PickerHandle = { open: (onApply: () => void, onClose?: () => void) => void }
 
-export function ModelPicker({ model, disabled, choose, efforts, chooseEffort, follow, label = translate("composer.command.models"), placeholder = translate("composer.notConfigured"), ref }: {
+export function ModelPicker({ model, disabled, choose, efforts, chooseEffort, follow, followLabel = translate("composer.followDefaults"), decisionOnly = false, label = translate("composer.command.models"), placeholder = translate("composer.notConfigured"), ref }: {
   model: ModelId | undefined
   disabled: boolean
   choose: (value: ModelId) => void | Promise<void>
   efforts?: readonly string[]
   chooseEffort?: (value: string) => Promise<void>
   follow?: () => void
+  followLabel?: string
+  decisionOnly?: boolean
   label?: string
   placeholder?: string
   ref?: Ref<PickerHandle>
@@ -57,12 +59,12 @@ export function ModelPicker({ model, disabled, choose, efforts, chooseEffort, fo
 
   useEffect(() => {
     if (!open) return
-    const timer = setTimeout(() => { void models.load({ query: query.trim() }) }, query === "" ? 0 : 180)
+    const timer = setTimeout(() => { void models.load({ query: query.trim(), ...(decisionOnly ? { decisionOnly: true } : {}) }) }, query === "" ? 0 : 180)
     return () => {
       clearTimeout(timer)
       models.clear()
     }
-  }, [open, query, models])
+  }, [open, query, decisionOnly, models])
 
   function changeOpen(next: boolean) {
     setOpen(next)
@@ -130,9 +132,9 @@ export function ModelPicker({ model, disabled, choose, efforts, chooseEffort, fo
           <legend>{modelName} · {translate("composer.supportedEfforts")}</legend>
           {modelEfforts.map(value => <Button key={value} size="sm" variant="tertiary" onPress={() => { void apply(() => chooseEffort(value)) }}>{value}</Button>)}
         </fieldset>}
-        {follow && <Button size="sm" variant="tertiary" onPress={() => { follow(); changeOpen(false) }}>{translate("composer.followDefaults")}</Button>}
+        {follow && <Button size="sm" variant="tertiary" onPress={() => { follow(); changeOpen(false) }}>{followLabel}</Button>}
         {(catalog.error || error) && <p className="rw-error" role="alert">{error || catalog.error}</p>}
-        {catalog.error && <Button size="sm" variant="tertiary" onPress={() => { void models.load({ query: query.trim() }) }}>{translate("composer.modelRetry")}</Button>}
+        {catalog.error && <Button size="sm" variant="tertiary" onPress={() => { void models.load({ query: query.trim(), ...(decisionOnly ? { decisionOnly: true } : {}) }) }}>{translate("composer.modelRetry")}</Button>}
         {catalog.loading && <p className="rw-muted" role="status">{translate("composer.modelLoading")}</p>}
         {catalog.providers?.length === 0 && !catalog.loading && <p className="rw-muted">{translate("composer.noMatches")}</p>}
         <div className="rw-control-options" ref={results} onKeyDown={(event) => {
@@ -251,7 +253,6 @@ export function PermissionPicker({ policy, disabled, choose, openSettings, ref }
         {policy.allowedTools.length > 0 && <p className="rw-muted">{translate("composer.permission.allowedTools")} · {policy.allowedTools.join(", ")}</p>}
         {policy.disallowedTools.length > 0 && <p className="rw-muted">{translate("composer.permission.disallowedTools")} · {policy.disallowedTools.join(", ")}</p>}
         {error && <p className="rw-error" role="alert">{error}</p>}
-        <p className="rw-muted">{translate("composer.permission.isolation")}</p>
         {openSettings !== undefined && <Button size="sm" variant="tertiary"
           onPress={() => { openSettings("/settings/permissions"); changeOpen(false) }}>{translate("composer.permission.processIsolation")}</Button>}
       </Popover.Dialog>

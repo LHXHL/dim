@@ -15,6 +15,7 @@ concurrency:
 env:
   # CI only needs pass/fail; skipping debug info shortens compiling and linking.
   CARGO_PROFILE_DEV_DEBUG: "0"
+  DIM_CI_PUSH_BEFORE: ${{ github.event.before }}
   # Self-hosted runner egress to GitHub drops for minutes at a time; the
   # pre-checkout wait rides out an outage window instead of failing the job.
   DIM_GITHUB_WAIT_SECONDS: "600"
@@ -68,8 +69,6 @@ jobs:
           package-manager-cache: false
       - name: Select check groups for ${{ github.event.pull_request.number || github.ref_name }} at ${{ github.event.pull_request.base.sha || github.sha }}
         id: groups
-        env:
-          DIM_CI_PUSH_BEFORE: ${{ github.event.before }}
         run: node scripts/ci-changes.mjs
   dependencies:
     needs: changes
@@ -157,6 +156,7 @@ jobs:
       - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@c8ff772090ab9d00f7f7bd7b388f3c3032282e3b
         with:
@@ -325,6 +325,7 @@ jobs:
       - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
@@ -457,7 +458,7 @@ jobs:
           # The TypeScript test tool runs plugins on a real rutis-host; the
           # tests run from the repository root, so name it explicitly.
           export RUTIS_HOST="$PWD/runtime/node_modules/.bin/rutis-host"
-          node --test runtime/plugin-sdk.test.mjs runtime/light-ocr-*.test.mjs
+          node --test runtime/plugin-sdk.test.mjs runtime/light-ocr-*.test.mjs runtime/codex-driver.test.mjs runtime/claude-code-driver.test.mjs runtime/gemini-cli-driver.test.mjs
           export DIM_TEST_NODE="$(command -v node)"
           export DIM_TEST_JS_RUNTIME="$PWD/runtime/node_modules/@arcships/rutis-runtime"
           export DIM_TEST_RUTIS_SDK="$PWD/runtime/node_modules/@arcships/rutis/src/index.mjs"

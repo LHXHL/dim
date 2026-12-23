@@ -61,15 +61,28 @@ async fn until_block(session: &Session, needle: &str) {
     .expect("execution settings were adopted");
 }
 
+fn available_backend_env(dirs: &Dirs) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let bin = dirs.dir("bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bwrap = bin.join("bwrap");
+        std::fs::write(&bwrap, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    vec![("PATH".into(), bin.into_os_string())]
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     let dirs = Dirs::new();
     let cwd = dirs.dir("work");
-    let execution = Arc::new(Execution(Arc::new(Mutex::new(Switches::default()))));
+    let execution = Arc::new(Execution(Arc::new(Mutex::new(Switches::unsandboxed()))));
     let env = env(
         &dirs,
         Options {
             execution: Some(execution.host()),
+            platform_env: available_backend_env(&dirs),
             ..Options::default()
         },
     )
@@ -93,21 +106,22 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     execution.set(Switches {
         sandbox: true,
         network: false,
+        strict: false,
         env: Vec::new(),
     });
     changed(&env, "1");
     run(&session, "sandbox").await;
-    until_block(&session, "Execution sandbox: on; network: off.").await;
+    until_block(&session, "network: off.").await;
     run(&session, "after").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "<dim-state source=\"dim/settings/execution\">Execution sandbox: on; network: off. New processes only; a running shell keeps its original boundary.</dim-state>"
+            "<dim-state source=\"dim/settings/execution\">Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: off. New processes only; an idle local shell refreshes on grant or mode changes.</dim-state>"
         ),
         "{text}"
     );
     assert_eq!(
-        text.matches("Execution sandbox: on; network: off.").count(),
+        text.matches("network: off.").count(),
         1,
         "an unchanged value must not write another block:\n{text}"
     );
@@ -115,19 +129,20 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     execution.set(Switches {
         sandbox: true,
         network: true,
+        strict: false,
         env: Vec::new(),
     });
     changed(&env, "2");
     run(&session, "network").await;
-    until_block(&session, "Execution sandbox: on; network: on.").await;
+    until_block(&session, "network: on.").await;
     run(&session, "after-network").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
-        text.contains("Execution sandbox: on; network: on."),
+        text.contains("Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: on."),
         "{text}"
     );
 
-    execution.set(Switches::default());
+    execution.set(Switches::unsandboxed());
     changed(&env, "3");
     run(&session, "off").await;
     until_block(&session, "Execution sandbox: off.").await;
@@ -201,12 +216,15 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     let held = Held::new(Switches {
         sandbox: true,
         network: false,
+        strict: false,
         env: Vec::new(),
     });
+    let platform_env = available_backend_env(&dirs);
     let store = Arc::new(dim_agent_runtime::MemoryTimelineStore::default());
     let options = || Options {
         store: Some(store.clone()),
         execution: Some(held.host()),
+        platform_env: platform_env.clone(),
         ..Options::default()
     };
     let first = env(&dirs, options()).await;
@@ -253,7 +271,7 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     held.release();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on; network: off.",
+        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: off.",
     )
     .await;
     assert_eq!(
@@ -271,12 +289,14 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     let held = Held::new(Switches {
         sandbox: true,
         network: false,
+        strict: false,
         env: Vec::new(),
     });
     let env = env(
         &dirs,
         Options {
             execution: Some(held.host()),
+            platform_env: available_backend_env(&dirs),
             startup_timeout: Some(Duration::from_millis(500)),
             ..Options::default()
         },
@@ -294,7 +314,7 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     held.release();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on; network: off.",
+        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: off.",
     )
     .await;
     assert_eq!(
@@ -302,5 +322,36 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
         1,
         "the released read appends one snapshot after activation"
     );
+    env.agent.close().await.unwrap();
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unavailable_backend_adopts_degraded_execution_state() {
+    let dirs = Dirs::new();
+    let cwd = dirs.dir("work");
+    let execution = Arc::new(Execution(Arc::new(Mutex::new(Switches {
+        sandbox: true,
+        network: false,
+        strict: false,
+        env: Vec::new(),
+    }))));
+    let env = env(
+        &dirs,
+        Options {
+            execution: Some(execution.host()),
+            ..Options::default()
+        },
+    )
+    .await;
+    let session = env.session(&cwd, "").await.unwrap();
+    until_block(
+        &session,
+        "<dim-state source=\"dim/settings/execution\">Execution sandbox: unavailable",
+    )
+    .await;
+    run(&session, "hello").await;
+    let text = request_text(requests(&session).await.last().unwrap());
+    assert!(text.contains("Execution sandbox: unavailable"), "{text}");
     env.agent.close().await.unwrap();
 }

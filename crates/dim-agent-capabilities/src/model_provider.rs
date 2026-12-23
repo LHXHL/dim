@@ -136,6 +136,26 @@ struct NativeModelProvider {
     progress: Arc<StateCell<ModelProgress>>,
 }
 
+struct ConversationAttempt {
+    output: Output,
+    context: Arc<ContextPreparation>,
+    request_id: String,
+}
+
+impl RetryObserver for ConversationAttempt {
+    fn waiting(&mut self, retry: Option<RetryWaiting<'_>>) {
+        self.output.waiting(retry);
+    }
+
+    fn retrying(&mut self) {
+        self.output.retrying();
+    }
+
+    fn reduced_history_pixels(&mut self) {
+        self.context.exclude_calibration(&self.request_id);
+    }
+}
+
 pub(crate) struct TurnReservation<'a>(std::sync::MutexGuard<'a, ModelState>);
 
 impl<'a> TurnReservation<'a> {
@@ -602,7 +622,11 @@ impl NativeModelProvider {
             &call.request_id,
             call.request.tools.as_deref().map(Vec::as_slice),
         );
-        let mut output = Output::new(self.timeline.clone(), self.progress.clone(), call.clone());
+        let mut attempt = ConversationAttempt {
+            output: Output::new(self.timeline.clone(), self.progress.clone(), call.clone()),
+            context: self.context.clone(),
+            request_id: call.request_id.clone(),
+        };
         let (result, fault) = if cancel.is_cancelled() {
             let reason = self
                 .state
@@ -642,9 +666,14 @@ impl NativeModelProvider {
                     RecoveryContext::Conversation(call.failure_chain.as_ref()),
                     &mut resolved,
                     &cancel,
-                    &mut output,
-                    |stream, output, attempt, replay_safe| {
-                        Box::pin(consume_output(stream, output, attempt, replay_safe))
+                    &mut attempt,
+                    |stream, attempt, cancel, replay_safe| {
+                        Box::pin(consume_output(
+                            stream,
+                            &mut attempt.output,
+                            cancel,
+                            replay_safe,
+                        ))
                     },
                 )
                 .await;
@@ -668,6 +697,7 @@ impl NativeModelProvider {
                 }
             }
         };
+        let mut output = attempt.output;
         let (outcome, submitted) = {
             let mut state = self.state.lock().unwrap();
             let result = match result {

@@ -103,6 +103,7 @@ impl HooksRuntime {
         let preset = match self.config.permission_policy.preset {
             PermissionPreset::ReadOnly => "read-only",
             PermissionPreset::WorkspaceWrite => "workspace-write",
+            PermissionPreset::AutoReview => "auto-review",
             PermissionPreset::FullAccess => "full-access",
         };
         json!({
@@ -2178,7 +2179,10 @@ impl Branch {
                 }
             },
         );
-        if let Some(decision) = decision {
+        if let Some(decision) = decision
+            && !(decision == ApprovalDecision::Allow
+                && crate::workspace_tools::is_human_required_tool(&data.call.name))
+        {
             let _ = self
                 .approval
                 .decide(DecideRequest::new(data.approval_id.clone(), decision))

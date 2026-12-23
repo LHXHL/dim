@@ -18,8 +18,8 @@ import (
 
 const (
 	mobileHistoryResumeCapability = "history_resume_v1"
-	mobileHistoryForwardFeature   = "session.history.mobile.forward"
-	mobileHistorySyncPageLimit    = 32
+
+	mobileHistorySyncPageLimit = 32
 )
 
 var errMobileHistoryAuthorization = errors.New("The authorization for this conversation is no longer current.")
@@ -38,7 +38,7 @@ type mobileHistoryPosition struct {
 
 func newMobileHistoryTokens(historyKey []byte, ticket accountTicket) mobileHistoryTokens {
 	signer := hmac.New(sha256.New, historyKey)
-	signer.Write([]byte("dim-mobile-history-v2:" + mobileTicketScope(ticket)))
+	signer.Write([]byte("dim-mobile-history-v3:" + mobileTicketScope(ticket)))
 	return mobileHistoryTokens{key: signer.Sum(nil), link: rand.Text()}
 }
 
@@ -150,7 +150,7 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 	}
 
 	var page v4MobilePage
-	if err := b.call(ctx, "session.history.mobile", request, &page); err != nil {
+	if err := b.readHistory(ctx, request, &page); err != nil {
 		if errors.Is(err, errMobileBackendInvalidParams) {
 			return mobileHistoryReset{"reset", "checkpoint_invalid"}, nil
 		}
@@ -160,25 +160,12 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 		}
 		return nil, err
 	}
-	if page.Items == nil || page.Through == nil || page.NextAfter == nil || page.Done == nil || page.NextBefore != nil ||
-		(page.Source != "live_owner" && page.Source != "persisted") ||
-		(request.Through != nil && *request.Through != *page.Through) ||
-		*page.NextAfter < after || *page.NextAfter > *page.Through || *page.Done != (*page.NextAfter == *page.Through) ||
-		(!*page.Done && *page.NextAfter == after) {
-		return nil, errMobileHistoryIncomplete
-	}
-
 	changes := []mobileHistoryChange{}
 	changed := make(map[string]bool)
 	needsContext := false
 	endedAfter := false
 	next := *page.NextAfter
-	previous := after
 	for _, fact := range page.Items {
-		if !fact.valid() || fact.Sequence <= previous || fact.Sequence > next {
-			return nil, errMobileHistoryIncomplete
-		}
-		previous = fact.Sequence
 		switch fact.Kind {
 		case "user":
 			changed[mobileMessageID(target, "user", fact.ID)] = true
@@ -196,6 +183,7 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 			changed[mobileMessageID(target, "assistant", fact.RequestID)] = true
 			needsContext = true
 		case "tool_results":
+			needsContext = true
 			changed[mobileMessageID(target, "result", fact.ID)] = true
 		case "turn_end":
 			endedAfter = endedAfter || b.control(mobileArtifactCapability)
@@ -223,7 +211,7 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 			if err != nil {
 				return nil, err
 			}
-			b.projectInputIDs(target, rows)
+			b.projectInputIDs(ctx, target, rows)
 		}
 		for _, row := range rows {
 			published := endedAfter && row.artifactWindow != nil && row.artifactWindow.sequence > after &&

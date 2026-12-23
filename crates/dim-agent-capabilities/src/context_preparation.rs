@@ -812,6 +812,10 @@ impl ContextPreparationOwner {
         );
         AgentError::aggregate(submitted.err().into_iter().chain(fault).collect())
     }
+    pub(crate) fn exclude_calibration(&self, request_id: &str) {
+        self.usage.exclude_calibration(request_id);
+    }
+
     pub async fn validate(
         &self,
         request_id: &str,

@@ -7,9 +7,7 @@ import { dimMarkPath } from "../components/brand-mark"
 import homeIcon from "../components/home-icon.png"
 import { useNewSessionModel } from "../features/chat/new-session-model"
 import { linkMentions, type FileMention } from "../mentions"
-import { readSkills } from "../rpc/general-settings"
 import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID } from "../rpc/protocol"
-import { SKILL_TOKEN_PREFIX } from "../skill-token"
 import type { SessionView } from "../stores/chat"
 import { useModels } from "../stores/models"
 import { groupWorkspaces, workspaceName, type CreateSessionEnv } from "../stores/sessions"
@@ -20,11 +18,11 @@ import { AgentSettings } from "./agent-settings"
 import { AppearanceSettings } from "./appearance-settings"
 import { ArchiveSettings } from "./archive-settings"
 import { Composer, DraftImage, type ComposerHandle } from "./composer"
-import { CommandPalette, useCommandPalette, type CommandName, type SkillChoice } from "./composer-commands"
+import { CommandPalette, useCommandPalette } from "./composer-commands"
 import { ModelPicker, type PickerHandle } from "./composer-controls"
 import { DiagnosticsSettings } from "./diagnostics-settings"
 import { NewSessionEnvPicker } from "./env-picker"
-import { readDelegationInventory, useDelegations, type TaskReference } from "./delegations"
+import { MemberUsage, readDelegationInventory, useDelegations, type TaskReference } from "./delegations"
 import { ErrorReport, type ErrorReportTarget } from "./error-report"
 import { ExtensionMenu, ExtensionPanel, useExtensionDirectory } from "./extensions"
 import { FileMentions, projectFileSearch, useFileMentions } from "./file-mentions"
@@ -539,8 +537,7 @@ export function WorkspaceApp() {
         </header>
         <div className="rw-panes">
           {route.kind === "new" && <NewSession key={route.cwd ?? ""} preferredWorkspace={route.cwd} workspaces={workspaces.map(({ cwd }) => cwd)}
-            enabled={phase === "connected"} onCreated={select}
-            openScheduled={(cwd) => openSettingsPath(`/settings/scheduled?${new URLSearchParams({ cwd })}`)} />}
+            enabled={phase === "connected"} onCreated={select} openSettings={openSettingsPath} />}
           {route.kind === "settings" && <div className="rw-settings-layout" data-index={settingsIndex}>
             <header className="rw-settings-header">
               <Button variant="ghost" size="sm" className="rw-sidebar-action rw-settings-back-workspace" onPress={returnToWorkspace}>
@@ -652,6 +649,7 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
   const width = useStoreValue(readDetailWidth)
   const extensionTrigger = useRef<HTMLButtonElement>(null)
   const overviewTrigger = useRef<HTMLButtonElement>(null)
+  const branchList = useRef<HTMLHeadingElement>(null)
   const locale = useStoreValue(readLocale)
   const text = (en: string, zh: string) => locale === "zh-CN" ? zh : en
   const showExtension = active && selected !== undefined && !readOnly
@@ -663,6 +661,10 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
   const center = branch ?? view?.defaultBranchId ?? ROOT_BRANCH_ID
   const centerLine = view?.lines.find(({ id }) => id === center)
   const centerExists = center === ROOT_BRANCH_ID || center === view?.defaultBranchId || centerLine !== undefined
+  const visible = center === view?.defaultBranchId ? view : view?.branches[center]
+  const showMemberUsage = readOnly && memberParentId && active && connected && centerExists && visible?.status === "ready"
+    && visible.running && (!centerLine || centerLine.state.kind === ROOT_BRANCH_ID || centerLine.state.kind === "working")
+    && view?.methods.includes("session.context.usage")
   const parentBranch = centerLine?.parentId
   const centerName = center === ROOT_BRANCH_ID
     ? view && view.defaultBranchId !== ROOT_BRANCH_ID ? translate("lines.rootBranch") : undefined
@@ -707,7 +709,7 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
   const detailsLabel = text("Overview", "概览")
   const details = <>
     {hasBranches && <section className="rw-details-section" aria-labelledby={branchHeading}>
-      <h2 id={branchHeading}>{text("Branches", "分支")}</h2>
+      <h2 id={branchHeading} tabIndex={-1} ref={branchList}>{text("Branches", "分支")}</h2>
       <ul>{visibleLines.map((line) => {
         const name = line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : lineDisplayName(line) || translate("lines.untitledBranch")
         return <li key={line.id}>
@@ -752,6 +754,7 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
                 : <p className="rw-centered-line" title={centerName}><GitBranch size={15} aria-hidden="true" /> <span>{centerName}</span></p>)}
               {(parent || readOnly || sessionDirectoryError || compactDetails && showDetails) && <div className="rw-conversation-header rw-conversation-tools">
                 {parent && <ParentSessionLink {...parent} open={openSession} />}
+                {showMemberUsage && <MemberUsage sessionId={id} branchId={center} />}
                 {readOnly && <span className="rw-muted rw-member-readonly">{text("Read-only", "只读")}</span>}
                 {sessionDirectoryError && <span className="rw-extension-error">
                   <small className="rw-error" role="alert">{text("Could not load the session directory", "无法加载会话目录")}: {sessionDirectoryError}</small>
@@ -788,6 +791,7 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
                 <BranchConversation session={view} branchId={branchId} sessionReadOnly={readOnly} active={active && branchId === center}
                   connected={connected} openLine={openBranch} openSession={openSession} newSession={newSession} scheduled={scheduled}
                   openSettings={openSettings} taskChips={branchId === center ? delegations.chips : undefined}
+                  showLines={hasBranches && showDetails ? () => compactDetails ? setSheet(true) : branchList.current?.focus() : undefined}
                   taskReference={branchId === center ? delegations.reference : undefined} />
               </div>)}
             </div>
@@ -809,7 +813,7 @@ type ConversationAction =
   | { kind: "branch"; cut: number; text: string }
   | { kind: "fork"; cut: number; scope: "before-message" | "after-turn" | "latest-turn"; onApply?: () => void }
 
-function BranchConversation({ session, branchId, active, sessionReadOnly, connected, openLine, openSession, newSession, scheduled, openSettings, taskChips, taskReference }: {
+function BranchConversation({ session, branchId, active, sessionReadOnly, connected, openLine, openSession, newSession, scheduled, openSettings, showLines, taskChips, taskReference }: {
   session: SessionView
   branchId: string
   active: boolean
@@ -820,6 +824,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   newSession: () => void
   scheduled: () => void
   openSettings: (path: string) => void
+  showLines?: () => void
   taskChips?: ReactNode
   taskReference?: TaskReference
 }) {
@@ -842,7 +847,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   const canCompose = ready && !readOnly && !sessionReadOnly && !pending
   const canBranch = canCompose && (branchId === ROOT_BRANCH_ID || branchId === session.defaultBranchId) && connection.supports("session.branch_create")
   const canForkMessage = ready && !sessionReadOnly && branchId === ROOT_BRANCH_ID && connection.supports("session.fork")
-  const forkCut = branch?.lastTurnEnd
+  const turnEnd = branch?.lastTurnEnd
   const canReport = active && connected && session.status === "ready" &&
     ["session.report.prepare", "session.report.plan", "session.report.generate", "session.report.cancel"].every((method) => session.methods.includes(method))
 
@@ -880,13 +885,13 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
     {sessionReadOnly ? taskChips && <div className="rw-composer-chips">{taskChips}</div> : <Composer ref={composer} session={session} branchId={branchId} connected={connected} active={active} readOnly={readOnly}
       taskChips={taskChips}
       revealCitation={(origin) => timeline.current?.revealCitation(origin) === true} actions={{
-      newSession, scheduled,
-      branch: canBranch ? async (words) => {
-        if (branch?.lastTurnEnd === undefined) throw new Error(translate("lines.noFinishedTurn"))
-        openLine(await chat.createLine(session.sessionId, branchId, branch.lastTurnEnd, words))
+      newSession, scheduled, lines: showLines,
+      earlier: branch?.earlier && !branch.loadingEarlier ? async () => timeline.current?.readHistory() : undefined,
+      branch: canBranch && turnEnd !== undefined ? async (words) => {
+        openLine(await chat.createLine(session.sessionId, branchId, turnEnd, words))
       } : undefined,
-      fork: forkCut !== undefined && branchId === ROOT_BRANCH_ID && connection.supports("session.fork")
-        ? (onApply) => setAction({ kind: "fork", cut: forkCut, scope: "latest-turn", onApply })
+      fork: turnEnd !== undefined && canForkMessage
+        ? (onApply) => setAction({ kind: "fork", cut: turnEnd, scope: "latest-turn", onApply })
         : undefined,
       settings: openSettings,
     }} />}
@@ -994,12 +999,12 @@ function OpeningPrompt({ value, onChange, readOnly, autoFocus }: {
 
 const absoluteWorkspacePath = /^(?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/
 
-function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openScheduled }: {
+function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSettings }: {
   workspaces: string[]
   preferredWorkspace?: string
   enabled: boolean
   onCreated: (id: string) => void
-  openScheduled: (cwd: string) => void
+  openSettings: (path: string) => void
 }) {
   const [cwd, setCwd] = useState(preferredWorkspace ?? workspaces[0])
   const [selectedEnvs, setSelectedEnvs] = useState<CreateSessionEnv[]>([{ target: "local" }])
@@ -1015,7 +1020,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
   const [focused, setFocused] = useState(false)
   const [composing, setComposing] = useState(false)
   const [fileMentions, setFileMentions] = useState<FileMention[]>([])
-  const [catalog, setCatalog] = useState<{ cwd: string; skills: SkillChoice[] }>()
+  const [literalSlash, setLiteralSlash] = useState(false)
   const workspaceOptions = useRef<HTMLDivElement>(null)
   const picker = useRef<HTMLInputElement>(null)
   const messageField = useRef<HTMLTextAreaElement>(null)
@@ -1038,32 +1043,21 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
   const fixedModelConfig = useStoreValue(readFixedModelConfig)
   const canChooseModel = connection.supports("provider.models.query")
   const canChooseEnvs = connection.supports("session.create.envs")
-  const canReadSkills = enabled && absolute && connection.supports("skills.catalog")
   const autocomplete = enabled && !busy && !composing
-  const available = new Set<CommandName>()
-  if (canChooseModel && !setupLocked) available.add("models")
-  if (absolute && connection.supports("schedule.list")) available.add("scheduled")
   const mentions = useFileMentions({ cwd: directory }, autocomplete && absolute && connection.supports(projectFileSearch), replace)
   const fileOptionsOpen = mentions.open && !mentions.searching && mentions.options.length > 0
-  const palette = useCommandPalette(draft, autocomplete, true, available, catalog?.cwd === directory ? catalog.skills : [], canReadSkills, replace,
-    (choice, complete) => {
-      if (choice.skill || complete) replace(0, draft.length, choice.skill ? `${SKILL_TOKEN_PREFIX}${choice.name} ` : `/${choice.name}`)
-      else if (choice.name === "models") modelPicker.current?.open(() => setDraft(""), () => messageField.current?.focus())
-      else if (choice.name === "scheduled") openScheduled(directory)
-    })
+  const palette = useCommandPalette(draft, autocomplete, !literalSlash, {
+    cwd: absolute ? directory : undefined, online: enabled, focused: focused && !busy, operate, replace,
+    fill: value => replace(0, draft.length, value),
+    apply: () => setDraft(current => current === draft ? "" : current),
+    settings: openSettings,
+    scheduled: absolute ? () => openSettings(`/settings/scheduled?${new URLSearchParams({ cwd: directory })}`) : undefined,
+    models: canChooseModel && !setupLocked ? apply => modelPicker.current?.open(apply, () => messageField.current?.focus()) : undefined,
+  })
   const firstWorkspace = workspaces[0]
   useEffect(() => {
     if (firstWorkspace !== undefined) setCwd((current) => current ?? firstWorkspace)
   }, [firstWorkspace])
-
-  useEffect(() => {
-    if (!canReadSkills || !focused || catalog?.cwd === directory) return
-    let current = true
-    void connection.client.call("skills.catalog", { cwd: directory }, readSkills).then(({ entries }) => {
-      if (current) setCatalog({ cwd: directory, skills: entries.filter((skill) => skill.enabled && skill.userInvocable && skill.shadowedBy === undefined) })
-    }, () => {})
-    return () => { current = false }
-  }, [catalog, canReadSkills, directory, focused])
 
   useEffect(() => {
     if (!enabled || !connection.supports("session.model.preview")) return
@@ -1110,13 +1104,20 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
     setError(files.length + added.length > 20 ? translate("composer.attachmentLimit") : "")
   }
 
-  async function send(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    if (busy || !canSend) return
-    const form = event.currentTarget
+  async function operate(action: () => Promise<void>) {
+    if (busy) return
     setBusy(true)
     setError("")
-    try {
+    try { await action() }
+    catch (cause) { setError(errorMessage(cause)) }
+    finally { setBusy(false); setUploadProgress(undefined) }
+  }
+
+  function send(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (busy || composing || palette.submit() || !canSend) return
+    const form = event.currentTarget
+    void operate(async () => {
       const envOptions = hasCustomEnvs
         ? {
           envs: selectedEnvs.map((entry) => entry.target === "local" ? { ...entry, cwd: directory } : entry),
@@ -1132,9 +1133,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
         pastes: [], onProgress: setUploadProgress,
       } : undefined, "queue", submissionId)
       if (form.isConnected) onCreated(id)
-    }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setBusy(false); setUploadProgress(undefined) }
+    })
   }
 
   return <section className="rw-new">
@@ -1150,7 +1149,7 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
       if (!event.dataTransfer.types.includes("Files")) return
       event.preventDefault()
       addFiles(event.dataTransfer.files)
-    }} onSubmit={(event) => { void send(event) }}>
+    }} onSubmit={send}>
       {palette.open ? <CommandPalette {...palette} /> : <FileMentions state={mentions} />}
       <TextArea ref={messageField} aria-label={translate("chat.composer")} placeholder={translate("composer.sendMessage")}
         aria-controls={palette.open ? palette.id : fileOptionsOpen ? mentions.listId : undefined}
@@ -1159,12 +1158,25 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSc
         onFocus={(event) => { setFocused(true); updateSelection(event.currentTarget) }}
         onBlur={() => { setFocused(false); setComposing(false); palette.update(); mentions.blur() }}
         onSelect={(event) => updateSelection(event.currentTarget)}
-        onChange={(event) => { setDraft(event.currentTarget.value); updateSelection(event.currentTarget) }}
+        onChange={(event) => {
+          if (!event.currentTarget.value.startsWith("/")) setLiteralSlash(false)
+          setDraft(event.currentTarget.value)
+          updateSelection(event.currentTarget)
+        }}
         onCompositionStart={() => setComposing(true)}
         onCompositionEnd={() => setComposing(false)}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || event.keyCode === 229 || composing || busy) return
-          if (mentions.keyDown(event.nativeEvent) || palette.keyDown(event.nativeEvent, true)) { event.preventDefault(); return }
+          if (mentions.keyDown(event.nativeEvent) || palette.keyDown(event.nativeEvent)) { event.preventDefault(); return }
+          if (event.key === "Escape" && draft.startsWith("/") && !literalSlash) {
+            event.preventDefault()
+            event.stopPropagation()
+            if (palette.open && draft !== "/") {
+              setDraft("/")
+              palette.update({ before: "/", at: 1, spaceAfter: false })
+            } else setLiteralSlash(true)
+            return
+          }
           if (event.key !== "Enter" || event.shiftKey || event.altKey) return
           event.preventDefault()
           if (palette.open) palette.choose(palette.selected)

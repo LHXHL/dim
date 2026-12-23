@@ -125,29 +125,31 @@ fn root() -> PathBuf {
         .unwrap()
         .to_path_buf()
 }
-fn diagnostics(mut d: RuntimeDiagnostics, scopes: &[(rutis::host::InstanceId, &str)]) -> Value {
-    let describe = |key: &rutis::host::TypeKey| {
-        let text = key.describe();
-        match key.instance_id() {
-            Some(id) => {
-                let scope = scopes
-                    .iter()
-                    .find(|(instance, _)| *instance == id)
-                    .map_or("?", |(_, name)| name);
-                text.replace(&format!("@{id}"), &format!("@{scope}"))
-            }
-            None => text,
+fn describe_key(key: &rutis::host::TypeKey, scopes: &[(rutis::host::InstanceId, &str)]) -> String {
+    let text = key.describe();
+    match key.instance_id() {
+        Some(id) => {
+            let scope = scopes
+                .iter()
+                .find(|(instance, _)| *instance == id)
+                .map_or("?", |(_, name)| name);
+            text.replace(&format!("@{id}"), &format!("@{scope}"))
         }
-    };
+        None => text,
+    }
+}
+
+fn diagnostics(mut d: RuntimeDiagnostics, scopes: &[(rutis::host::InstanceId, &str)]) -> Value {
+    let describe = |key: &rutis::host::TypeKey| describe_key(key, scopes);
     for p in &mut d.plugins {
         p.injects
-            .sort_by_key(|i| (i.key.describe(), i.scope.clone()));
+            .sort_by_key(|i| (describe(&i.key), i.scope.clone()));
         p.resolved_dependencies
-            .sort_by_key(|i| (i.key.describe(), i.scope.clone(), i.provider));
+            .sort_by_key(|i| (describe(&i.key), i.scope.clone(), i.provider));
         p.accesses
-            .sort_by_key(|i| (i.key.describe(), i.scope.clone(), i.provider));
+            .sort_by_key(|i| (describe(&i.key), i.scope.clone(), i.provider));
     }
-    d.bindings.sort_by_key(|b| (b.key.describe(), b.provider));
+    d.bindings.sort_by_key(|b| (describe(&b.key), b.provider));
     json!({"shuttingDown":d.shutting_down,"plugins":d.plugins.into_iter().map(|p|json!({
         "id":p.id.0,"parent":p.parent.map(|id|id.0),"name":p.name,"state":format!("{:?}",p.state),"generation":p.generation,
         "injects":p.injects.into_iter().map(|i|json!({"service":describe(&i.key),"scope":i.scope,"status":format!("{:?}",i.status)})).collect::<Vec<_>>(),
@@ -325,6 +327,7 @@ async fn graph() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
             .create(
                 dim_agent_capabilities::timeline_tree::CreateLine {
+                    creation_key: None,
                     parent: "main".into(),
                     at: 0,
                     options: BranchOptions {
@@ -345,7 +348,7 @@ async fn graph() -> std::result::Result<(), Box<dyn std::error::Error>> {
     agent.close().await?;
     if !native {
         plugins::write(&out, &plugins::local_graph().await?)?;
-        app_server::write(&out, app_server::graph().await?)?;
+        app_server::write(&out, &app_server::graph().await?)?;
         std::fs::write(out.join("catalog.md"), catalog::collect().await?.render())?;
     }
     xtask_check::boundaries::write(&root(), &out)?;
@@ -394,6 +397,7 @@ async fn measure() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
                     .create(
                         dim_agent_capabilities::timeline_tree::CreateLine {
+                            creation_key: None,
                             parent: "main".into(),
                             at: 0,
                             options: BranchOptions {

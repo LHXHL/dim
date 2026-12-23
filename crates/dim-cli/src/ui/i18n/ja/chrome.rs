@@ -791,6 +791,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "コンテキストの圧縮をスキップしました",
         "Context compaction failed" => "コンテキストの圧縮に失敗しました",
         "Context compaction cancelled" => "コンテキストの圧縮をキャンセルしました",
+        "Context" => "コンテキスト",
+        "Context unavailable until the model answers" => {
+            "モデルの応答後にコンテキスト使用量を表示します"
+        }
+        "Context available after the next model request" => {
+            "次のモデルリクエスト後にコンテキスト使用量を表示します"
+        }
+        "Context usage unavailable" => "コンテキスト使用量を取得できません",
         "near the compaction threshold" => "圧縮しきい値に接近",
         "This daemon does not support context compaction" => {
             "このデーモンはコンテキストの圧縮に対応していません"
@@ -1073,8 +1081,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "User-wide command rules. Allow skips asks, never denials." => {
             "ユーザー全体のコマンドルール。許可は確認を省略しますが、拒否を越えることはありません。"
         }
-        "Opens Settings; user-wide, for new processes; independent of permission mode." => {
-            "設定を開きます。ユーザー全体、新しいプロセス向けで、権限モードとは独立しています。"
+        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
+            "設定を開きます。制限付きモード向けのホストサンドボックス設定で、フルアクセスは制限しません。"
         }
         "keep mode" => "モードを維持",
         "use mode" => "モードを使用",
@@ -1087,18 +1095,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "書き込みとコマンドは拒否されます。外部の読み取りは確認を求めることがあります。"
         }
-        "Workspace writes allowed; commands, network and ungranted outside access usually ask." => {
-            "ワークスペースへの書き込みは許可されます。コマンド、ネットワーク、未許可の外部アクセスは通常確認を求めます。"
+        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
+            "ワークスペースと許可済みパスに書き込み可能（ファイルとコマンド両方に適用）。その他のリスクは通常確認します。"
         }
-        "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain." => {
-            "プリセットの承認を省略します。このブランチの保留中の呼び出しは再評価されます。明示的な拒否と分離は残ります。"
+        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
+            "確認なしでファイルとコマンドを無制限に実行（ローカルサンドボックスなし）。明示的な拒否は有効です。"
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ 移動 · Enter 選択 · Esc 閉じる",
         "Loading process isolation…" => "プロセス分離を読み込んでいます…",
         "Sandbox is unavailable on this host: {reason}" => {
             "このホストではサンドボックスを利用できません：{reason}"
         }
-        "Applies to new processes and shells." => "新しいプロセスとシェルに適用されます。",
+        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
+            "制限付き権限モードの新しいプロセスとシェルに適用されます。フルアクセスはサンドボックスなしで実行されます。"
+        }
         "Off: commands use your OS permissions, not file-tool limits." => {
             "オフ：コマンドはファイルツールの制限ではなく OS の権限を使います。"
         }
@@ -1115,8 +1125,26 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Yes (y)" => "はい (y)",
         "Cancel (n)" => "キャンセル (n)",
         "y confirm · Enter/Esc cancel" => "y 確認 · Enter/Esc キャンセル",
+        "No sandbox" => "サンドボックスなし",
         "Read only" => "読み取り専用",
         "Workspace write" => "ワークスペース書き込み",
+        "Auto review" => "自動レビュー",
+        "Auto-review model" => "自動レビューモデル",
+        "Choose the model used for Auto review." => "自動レビューに使用するモデルを選択します。",
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "安全な確認は自動承認され、リスクのある操作は要約付きで確認を求めます。"
+        }
+        "Loading auto-review settings…" => "自動レビュー設定を読み込んでいます…",
+        "Follow session model" => "セッションモデルに従う",
+        "Fast approval" => "高速承認",
+        "Optional decision model for faster approval checks." => {
+            "承認判定を高速化するためのオプション判定モデル。"
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "エラーまたはタイムアウト時は手動承認にフォールバックします。"
+        }
+        "auto-approved" => "自動承認",
+        "auto-denied" => "自動拒否",
         "Agent" => "エージェント",
         "agent" => "エージェント",
         "command" => "コマンド",

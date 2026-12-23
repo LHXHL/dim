@@ -2,6 +2,7 @@ pub mod account;
 mod agent_records;
 mod agents;
 mod approval;
+pub mod auto_review;
 pub mod cli;
 mod close;
 pub mod codex_oauth;
@@ -27,7 +28,6 @@ pub mod managed_provider;
 pub mod mcp;
 mod mcp_identity;
 pub mod methods;
-mod mobile_projection;
 pub mod model_catalog;
 pub mod model_log;
 mod outbound;
@@ -291,6 +291,7 @@ pub struct AttachCheckHold {
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct AttachPublishHold {
+    pub(crate) after_reply: bool,
     pub entered: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
 }
@@ -547,7 +548,13 @@ impl RunningServer {
     pub fn hold_next_attach_publish(&self) -> Option<Arc<AttachPublishHold>> {
         self.root
             .get::<ConnectionHub>()
-            .map(|hub| hub.hold_next_attach_publish())
+            .map(|hub| hub.hold_next_attach_publish(false))
+    }
+    #[cfg(feature = "testing")]
+    pub fn hold_next_attach_replay(&self) -> Option<Arc<AttachPublishHold>> {
+        self.root
+            .get::<ConnectionHub>()
+            .map(|hub| hub.hold_next_attach_publish(true))
     }
     #[cfg(feature = "testing")]
     pub fn fail_next_attach_before_registration(&self) {
@@ -1493,6 +1500,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(prompt_settings::PromptSettingsPlugin::new(names)?))
         })?);
+        let strict_boundary = config.workspace_boundary.is_some();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1507,7 +1515,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                             home: platform_home.clone(),
                         },
                     )?
-                    .with_product_home(product_home.clone()),
+                    .with_product_home(product_home.clone())
+                    .with_strict_boundary(strict_boundary),
                 ))
             },
         )?);
@@ -1541,10 +1550,20 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
+        let has_store = config.database_path.is_some();
+        rows.push(register_part(
+            &mut builtins,
+            builder.catalog(),
+            move |names| {
+                Ok(Box::new(
+                    permission_rules::PermissionRulesPlugin::with_workspace_grants(
+                        names, has_store,
+                    )?,
+                ))
+            },
+        )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
-            Ok(Box::new(permission_rules::PermissionRulesPlugin::new(
-                names,
-            )?))
+            Ok(Box::new(auto_review::AutoReviewPlugin::new(names)?))
         })?);
         let product_home = config.product_home.clone();
         rows.push(register_part(

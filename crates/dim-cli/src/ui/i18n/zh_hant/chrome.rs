@@ -739,6 +739,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Context compaction skipped" => "上下文壓縮已跳過",
         "Context compaction failed" => "上下文壓縮失敗",
         "Context compaction cancelled" => "上下文壓縮已取消",
+        "Context" => "上下文",
+        "Context unavailable until the model answers" => "上下文 · 模型尚未回應",
+        "Context available after the next model request" => "上下文 · 等待下一次模型請求",
+        "Context usage unavailable" => "上下文用量暫時無法取得",
         "near the compaction threshold" => "接近壓縮閾值",
         "This daemon does not support context compaction" => "此守護進程不支援上下文壓縮",
         "compact the context of the shown line" => "壓縮目前顯示線的上下文",
@@ -985,8 +989,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "User-wide command rules. Allow skips asks, never denials." => {
             "使用者層級指令規則。允許只會跳過詢問，不會越過拒絕。"
         }
-        "Opens Settings; user-wide, for new processes; independent of permission mode." => {
-            "開啟設定；使用者層級，作用於新進程；與權限模式無關。"
+        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
+            "開啟設定；用於受限模式的主機沙箱選項；不限制完全存取。"
         }
         "keep mode" => "保持模式",
         "use mode" => "使用模式",
@@ -999,16 +1003,18 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "寫入和指令一律拒絕；外部讀取可能會詢問。"
         }
-        "Workspace writes allowed; commands, network and ungranted outside access usually ask." => {
-            "允許工作區寫入；指令、網路和未獲授權的外部存取通常會詢問。"
+        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
+            "工作區與已授權路徑可寫（檔案和命令共同受限）；其他風險通常會詢問。"
         }
-        "Skips preset approval; pending calls on this branch are reevaluated. Explicit denies and isolation remain." => {
-            "跳過預設核准；此分支上待處理的呼叫會重新評估。明確的拒絕和隔離仍然有效。"
+        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
+            "不限路徑、跳過審批，且本機命令無沙箱執行；明確的拒絕仍然有效。"
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ 移動 · Enter 選擇 · Esc 關閉",
         "Loading process isolation…" => "正在讀取進程隔離…",
         "Sandbox is unavailable on this host: {reason}" => "此主機上沙箱不可用：{reason}",
-        "Applies to new processes and shells." => "作用於新進程和 shell。",
+        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
+            "作用於受限權限模式下的新進程和 shell；完全存取無沙箱執行。"
+        }
         "Off: commands use your OS permissions, not file-tool limits." => {
             "關閉：指令使用作業系統的權限，不受檔案工具限制。"
         }
@@ -1025,8 +1031,26 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Yes (y)" => "是 (y)",
         "Cancel (n)" => "取消 (n)",
         "y confirm · Enter/Esc cancel" => "y 確認 · Enter/Esc 取消",
+        "No sandbox" => "無沙箱",
         "Read only" => "唯讀",
         "Workspace write" => "工作區寫入",
+        "Auto review" => "智慧審批",
+        "Auto-review model" => "自動審批模型",
+        "Choose the model used for Auto review." => "選擇用於智慧審批的模型。",
+        "Safe asks are auto-reviewed; risky actions escalate to you with a summary." => {
+            "安全請求會自動審批；有風險的操作會附帶摘要交由你確認。"
+        }
+        "Loading auto-review settings…" => "正在讀取智慧審批設定…",
+        "Follow session model" => "跟隨目前會話模型",
+        "Fast approval" => "加速審批",
+        "Optional decision model for faster approval checks." => {
+            "可選的決策模型，用於加快審批判斷。"
+        }
+        "Auto-review model falls back to manual approval on error or timeout." => {
+            "自動審批模型出錯或逾時時會退回人工審批。"
+        }
+        "auto-approved" => "自動核准",
+        "auto-denied" => "自動拒絕",
         "Agent" => "智慧代理",
         "agent" => "智慧代理",
         "command" => "指令",

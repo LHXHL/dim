@@ -4,7 +4,7 @@ import type { ModelId, ProviderModel } from "../rpc/protocol"
 import { useConnectionStore } from "./connection"
 
 export type ProviderModels = { providerId: string; name: string; models: ProviderModel[] }
-export type ModelQuery = { providerId?: string; modelId?: string; query?: string }
+export type ModelQuery = { providerId?: string; modelId?: string; query?: string; decisionOnly?: boolean }
 
 /** Results belong to the view that requested them and are released with it. */
 export function useModels() {
@@ -26,7 +26,7 @@ export function useModels() {
       if (request !== generation) return
       const grouped = new Map<string, ProviderModels>(more ? providers.value?.map((p) => [p.providerId, { ...p, models: [...p.models] }]) : [])
       for (const row of page.models) {
-        if (row.disabled || row.model.unavailableReason !== undefined) continue
+        if (row.disabled || (!input.decisionOnly && row.model.unavailableReason !== undefined)) continue
         let provider = grouped.get(row.providerId)
         if (!provider) { provider = { providerId: row.providerId, name: row.providerName, models: [] }; grouped.set(row.providerId, provider) }
         provider.models.push(row.model)

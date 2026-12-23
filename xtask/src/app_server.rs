@@ -9,15 +9,15 @@ use dim_agent_capabilities::{
     summary_strategy::ProductSummaryStrategyConfig,
     workspace_tools::WorkspaceToolsConfig,
 };
-use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature};
-use dim_agent_types::ModelSelection;
+use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, SessionConfig, SessionLines};
+use dim_agent_types::{ModelSelection, ROOT_BRANCH_ID};
 use dim_app_server::{
     RunningServer, ServerConfig, serve, session_typescript::SessionTypeScriptConfig,
 };
-use rutis::host::diagnostics::RuntimeDiagnostics;
+use rutis::host::{InstanceId, PluginId, diagnostics::RuntimeDiagnostics};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -254,37 +254,197 @@ pub async fn serve_home(
     Ok(serve(builder, config).await?)
 }
 
-pub async fn graph() -> Result<Value> {
+pub async fn graph() -> Result<BTreeMap<&'static str, Value>> {
     let dir = scratch("server")?;
-    let server = serve_product(&dir, |_| {}).await?;
-    let mut snapshot = process_layer(server.diagnostics());
-    let mut ids: Vec<_> = snapshot.plugins.iter().map(|plugin| plugin.id).collect();
-    ids.sort_unstable();
-    let graph_id = |mut id: rutis::host::PluginId| {
-        id.0 = ids
-            .binary_search(&id)
-            .expect("provider in the process graph") as u64
-            + 1;
-        id
-    };
-    for plugin in &mut snapshot.plugins {
-        plugin.id = graph_id(plugin.id);
-        plugin.parent = plugin.parent.map(graph_id);
-        for dep in &mut plugin.resolved_dependencies {
-            dep.provider = graph_id(dep.provider);
-        }
-        for read in &mut plugin.accesses {
-            read.provider = read.provider.map(graph_id);
-        }
+    let result = graph_in(&dir).await;
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+struct LiveAssembly {
+    full: RuntimeDiagnostics,
+    process: RuntimeDiagnostics,
+    session: RuntimeDiagnostics,
+    branch: RuntimeDiagnostics,
+}
+
+async fn capture_live(dir: &Path) -> Result<LiveAssembly> {
+    let server = serve_product(dir, |_| {}).await?;
+    let assembly = async {
+        let agent = server
+            .agent()
+            .ok_or("the product profile has no default Agent")?;
+        let session = agent
+            .create_session(
+                SessionConfig {
+                    cwd: dir.to_string_lossy().into_owned(),
+                    tools: None,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await?;
+        let full = server.diagnostics();
+        let process = process_layer(full.clone());
+        let session_diagnostics = session.diagnostics()?;
+        let branch_diagnostics = session.branch_diagnostics(ROOT_BRANCH_ID)?;
+        session.close().await?;
+        Ok::<_, Box<dyn std::error::Error>>(LiveAssembly {
+            full,
+            process,
+            session: session_diagnostics,
+            branch: branch_diagnostics,
+        })
     }
-    for binding in &mut snapshot.bindings {
-        binding.provider = graph_id(binding.provider);
-    }
-    let graph = crate::diagnostics(snapshot, &[]);
+    .await;
     server.shutdown();
     server.join().await?;
-    let _ = std::fs::remove_dir_all(&dir);
-    Ok(graph)
+    assembly
+}
+
+async fn graph_in(dir: &Path) -> Result<BTreeMap<&'static str, Value>> {
+    let live = capture_live(dir).await?;
+    build_three_layer_graph(&live.full, live.process, live.session, live.branch)
+}
+
+fn scope_instance(diagnostics: &RuntimeDiagnostics, name: &str) -> Result<InstanceId> {
+    let scope = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == name)
+        .ok_or_else(|| format!("missing scope plugin {name}"))?;
+    diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| Some(plugin.id) == scope.parent)
+        .map(|plugin| plugin.instance)
+        .ok_or_else(|| format!("missing scope group for {name}").into())
+}
+
+fn build_three_layer_graph(
+    full: &RuntimeDiagnostics,
+    mut process: RuntimeDiagnostics,
+    mut session: RuntimeDiagnostics,
+    mut branch: RuntimeDiagnostics,
+) -> Result<BTreeMap<&'static str, Value>> {
+    let mut scopes = vec![
+        (scope_instance(&session, "SessionScope")?, "session"),
+        (scope_instance(&branch, "BranchScope")?, "branch"),
+    ];
+    if let Ok(agent_instance) = scope_instance(full, "AgentScope") {
+        scopes.push((agent_instance, "agent"));
+    }
+
+    let mut plugin_meta: BTreeMap<PluginId, (Option<PluginId>, String)> = BTreeMap::new();
+    let mut provided_services: BTreeMap<PluginId, BTreeSet<String>> = BTreeMap::new();
+    for snapshot in [full, &process, &session, &branch] {
+        for plugin in &snapshot.plugins {
+            plugin_meta
+                .entry(plugin.id)
+                .or_insert_with(|| (plugin.parent, plugin.name.clone()));
+        }
+        for binding in &snapshot.bindings {
+            provided_services
+                .entry(binding.provider)
+                .or_default()
+                .insert(crate::describe_key(&binding.key, &scopes));
+        }
+    }
+
+    let structural_key = |id: PluginId| {
+        let mut chain = Vec::new();
+        let mut current = Some(id);
+        let mut seen = BTreeSet::new();
+        while let Some(node) = current {
+            if !seen.insert(node) {
+                break;
+            }
+            if let Some((parent, name)) = plugin_meta.get(&node) {
+                chain.push(name.clone());
+                current = *parent;
+            } else {
+                break;
+            }
+        }
+        chain.reverse();
+        let services: Vec<String> = provided_services
+            .get(&id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        (chain, services)
+    };
+
+    let mut id_map: BTreeMap<PluginId, PluginId> = BTreeMap::new();
+    let mut next_id: u64 = 1;
+    for snapshot in [&process, &session, &branch] {
+        let mut layer_ids: Vec<PluginId> =
+            snapshot.plugins.iter().map(|plugin| plugin.id).collect();
+        layer_ids.sort_by_key(|&id| (structural_key(id), id));
+        layer_ids.dedup();
+        for id in layer_ids {
+            id_map.entry(id).or_insert_with(|| {
+                let assigned = PluginId(next_id);
+                next_id += 1;
+                assigned
+            });
+        }
+    }
+
+    let mut referenced = BTreeSet::new();
+    for snapshot in [&process, &session, &branch] {
+        for plugin in &snapshot.plugins {
+            if let Some(parent) = plugin.parent {
+                referenced.insert(parent);
+            }
+            for dep in &plugin.resolved_dependencies {
+                referenced.insert(dep.provider);
+            }
+            for read in &plugin.accesses {
+                if let Some(provider) = read.provider {
+                    referenced.insert(provider);
+                }
+            }
+        }
+        for binding in &snapshot.bindings {
+            referenced.insert(binding.provider);
+        }
+    }
+    let mut external_ids: Vec<PluginId> = referenced
+        .into_iter()
+        .filter(|id| !id_map.contains_key(id))
+        .collect();
+    external_ids.sort_by_key(|&id| (structural_key(id), id));
+    for id in external_ids {
+        id_map.insert(id, PluginId(next_id));
+        next_id += 1;
+    }
+
+    let remap = |snapshot: &mut RuntimeDiagnostics| {
+        let map_id = |id: PluginId| *id_map.get(&id).expect("mapped plugin id");
+        for plugin in &mut snapshot.plugins {
+            plugin.id = map_id(plugin.id);
+            plugin.parent = plugin.parent.map(map_id);
+            for dep in &mut plugin.resolved_dependencies {
+                dep.provider = map_id(dep.provider);
+            }
+            for read in &mut plugin.accesses {
+                read.provider = read.provider.map(map_id);
+            }
+        }
+        snapshot.plugins.sort_by_key(|plugin| plugin.id);
+        for binding in &mut snapshot.bindings {
+            binding.provider = map_id(binding.provider);
+        }
+    };
+    remap(&mut process);
+    remap(&mut session);
+    remap(&mut branch);
+
+    Ok(BTreeMap::from([
+        ("process", crate::diagnostics(process, &scopes)),
+        ("session", crate::diagnostics(session, &scopes)),
+        ("branch", crate::diagnostics(branch, &scopes)),
+    ]))
 }
 
 pub fn process_layer(mut snapshot: RuntimeDiagnostics) -> RuntimeDiagnostics {
@@ -316,21 +476,234 @@ pub fn process_layer(mut snapshot: RuntimeDiagnostics) -> RuntimeDiagnostics {
     snapshot
 }
 
-pub fn write(out: &Path, graph: Value) -> Result<()> {
+pub fn write(out: &Path, graphs: &BTreeMap<&'static str, Value>) -> Result<()> {
     let out = out.join("app-server");
     std::fs::create_dir_all(&out)?;
-    let graphs = BTreeMap::from([("process", graph)]);
     std::fs::write(
         out.join("services.json"),
-        serde_json::to_string_pretty(&graphs)? + "\n",
+        serde_json::to_string_pretty(graphs)? + "\n",
     )?;
-    let mermaid = crate::mermaid(&graphs);
+    let mermaid = crate::mermaid(graphs);
     std::fs::write(out.join("services.mmd"), &mermaid)?;
     std::fs::write(
         out.join("services.md"),
         format!(
-            "# App Server 进程组合\n\n由 `serve` 以产品配置（`--product-home`）真实装配生成，只含进程层，不含 Agent 实例。重新生成：`cargo run -p xtask -- graph`。\n\n```mermaid\n{mermaid}```\n"
+            "# App Server 产品三层组合\n\n由 `serve` 以产品配置（`--product-home`）真实装配生成，包含 `process`、`session`、`branch` 三层依赖关系与统一节点编号。重新生成：`cargo run -p xtask -- graph`。\n\n```mermaid\n{mermaid}```\n"
         ),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_json_difference(left: &Value, right: &Value, path: &str) -> Option<String> {
+        match (left, right) {
+            (Value::Object(left), Value::Object(right)) => {
+                for key in left
+                    .keys()
+                    .chain(right.keys().filter(|key| !left.contains_key(*key)))
+                {
+                    match (left.get(key), right.get(key)) {
+                        (Some(left), Some(right)) => {
+                            if let Some(found) =
+                                first_json_difference(left, right, &format!("{path}.{key}"))
+                            {
+                                return Some(found);
+                            }
+                        }
+                        (left, right) => {
+                            return Some(format!("{path}.{key}: {left:?} vs {right:?}"));
+                        }
+                    }
+                }
+                None
+            }
+            (Value::Array(left), Value::Array(right)) => {
+                if left.len() != right.len() {
+                    return Some(format!(
+                        "{path}: {} entries vs {} entries",
+                        left.len(),
+                        right.len()
+                    ));
+                }
+                left.iter()
+                    .zip(right)
+                    .enumerate()
+                    .find_map(|(index, (left, right))| {
+                        first_json_difference(left, right, &format!("{path}[{index}]"))
+                    })
+            }
+            (left, right) if left != right => Some(format!("{path}: {left} vs {right}")),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn product_three_layer_graph_unifies_ids_and_is_deterministic() {
+        let dir_a = scratch("server-graph-a").unwrap();
+        let dir_b = scratch("server-graph-b").unwrap();
+
+        let live_a = capture_live(&dir_a).await.unwrap();
+        let raw_process_host_platform = live_a
+            .process
+            .plugins
+            .iter()
+            .find(|plugin| {
+                live_a.process.bindings.iter().any(|binding| {
+                    binding.provider == plugin.id
+                        && binding.key.describe()
+                            == "dim_agent_capabilities::host_platform::HostPlatform"
+                })
+            })
+            .expect("live process layer provides HostPlatform")
+            .name
+            .clone();
+        let raw_workspace_tools_dep = live_a
+            .session
+            .plugins
+            .iter()
+            .find(|plugin| plugin.name == "WorkspaceTools")
+            .and_then(|plugin| {
+                plugin.resolved_dependencies.iter().find(|dep| {
+                    dep.key.describe() == "dim_agent_capabilities::host_platform::HostPlatform"
+                })
+            })
+            .expect("live session WorkspaceTools resolves HostPlatform");
+        assert!(
+            live_a
+                .process
+                .plugins
+                .iter()
+                .any(|plugin| plugin.id == raw_workspace_tools_dep.provider),
+            "live runtime diagnostic places HostPlatform provider in process layer"
+        );
+
+        let graphs_a =
+            build_three_layer_graph(&live_a.full, live_a.process, live_a.session, live_a.branch)
+                .unwrap();
+        let graphs_b = graph_in(&dir_b).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+
+        let json_a = serde_json::to_string_pretty(&graphs_a).unwrap();
+        let json_b = serde_json::to_string_pretty(&graphs_b).unwrap();
+        if json_a != json_b {
+            let left: Value = serde_json::from_str(&json_a).unwrap();
+            let right: Value = serde_json::from_str(&json_b).unwrap();
+            panic!(
+                "product 3-layer JSON must be deterministic across isolated directories: {}",
+                first_json_difference(&left, &right, "$")
+                    .unwrap_or_else(|| "serialized text differs".into())
+            );
+        }
+        let mermaid_a = crate::mermaid(&graphs_a);
+        let mermaid_b = crate::mermaid(&graphs_b);
+        if mermaid_a != mermaid_b {
+            let line = mermaid_a
+                .lines()
+                .zip(mermaid_b.lines())
+                .position(|(left, right)| left != right);
+            panic!(
+                "product 3-layer Mermaid must be deterministic across isolated directories: first differing line {line:?}"
+            );
+        }
+        assert!(
+            json_a.contains("@session") && json_a.contains("@branch"),
+            "session and branch scopes must be named in serialized service keys"
+        );
+
+        let mut layer_of_id: BTreeMap<u64, (&'static str, String)> = BTreeMap::new();
+        for layer in ["process", "session", "branch"] {
+            let plugins = graphs_a[layer]["plugins"]
+                .as_array()
+                .expect("layer has plugins array");
+            assert!(!plugins.is_empty(), "layer {layer} must not be empty");
+            assert!(
+                mermaid_a.contains(&format!("  subgraph {layer}[\"{layer}\"]\n")),
+                "mermaid must render subgraph {layer}"
+            );
+            for plugin in plugins {
+                let id = plugin["id"].as_u64().unwrap();
+                let name = plugin["name"].as_str().unwrap().to_owned();
+                let prev = layer_of_id.insert(id, (layer, name.clone()));
+                assert!(
+                    prev.is_none(),
+                    "plugin id {id} ({name} in {layer}) collided with {prev:?}"
+                );
+                assert!(
+                    mermaid_a.contains(&format!("    p{id}[\"{}\"]\n", name.replace('"', "'"))),
+                    "mermaid must declare node p{id} ({name})"
+                );
+            }
+        }
+
+        let verify_cross_layer =
+            |consumer_layer: &str,
+             consumer_name: &str,
+             service: &str,
+             expected_provider_layer: &str,
+             expected_provider_name: Option<&str>| {
+                let consumer = graphs_a[consumer_layer]["plugins"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|plugin| plugin["name"].as_str() == Some(consumer_name))
+                    .unwrap_or_else(|| {
+                        panic!("missing consumer {consumer_name} in {consumer_layer}")
+                    });
+                let consumer_id = consumer["id"].as_u64().unwrap();
+                let edge = consumer["resolved"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|dep| dep["service"].as_str() == Some(service))
+                    .unwrap_or_else(|| {
+                        panic!("{consumer_name} missing resolved dependency on {service}")
+                    });
+                let provider_id = edge["provider"].as_u64().unwrap();
+                let (provider_layer, provider_name) = layer_of_id
+                    .get(&provider_id)
+                    .expect("provider id must belong to a layer in the unified graph");
+                assert_eq!(*provider_layer, expected_provider_layer);
+                if let Some(expected_name) = expected_provider_name {
+                    assert_eq!(provider_name, expected_name);
+                }
+                assert!(
+                    graphs_a[expected_provider_layer]["bindings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|binding| {
+                            binding["provider"].as_u64() == Some(provider_id)
+                                && binding["service"].as_str() == Some(service)
+                        }),
+                    "provider p{provider_id} ({provider_name}) must bind {service} in {expected_provider_layer}"
+                );
+                let mermaid_edge = format!(
+                    "  p{provider_id} -->|\"{}\"| p{consumer_id}\n",
+                    service.replace('"', "'")
+                );
+                assert!(
+                    mermaid_a.contains(&mermaid_edge),
+                    "cross-layer edge missing from Mermaid: {mermaid_edge}"
+                );
+            };
+
+        verify_cross_layer(
+            "session",
+            "WorkspaceTools",
+            "dim_agent_capabilities::host_platform::HostPlatform",
+            "process",
+            Some(&raw_process_host_platform),
+        );
+        verify_cross_layer(
+            "branch",
+            "ToolExecutor",
+            "dim_agent_capabilities::tool_registry::ToolRegistry@session",
+            "session",
+            None,
+        );
+    }
 }

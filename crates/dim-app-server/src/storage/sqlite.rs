@@ -18,9 +18,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 66;
+pub const FORMAT: u32 = 68;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 const FORMAT_MEMBER_INDEX: u32 = 64;
+const FORMAT_WORKSPACE_GRANTS: u32 = 67;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
@@ -100,7 +101,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 68))",
     ),
     (
         "settings_documents",
@@ -260,7 +261,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "session_grants",
-        "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path))",
+        "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path, kind))",
     ),
     (
         "session_output_owners",
@@ -309,6 +310,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
 ];
 
 const LEGACY_V61_OVERRIDES: &[(&str, &str)] = &[
+    ("session_grants", SESSION_GRANTS_BEFORE_V67),
     (
         "timeline_content",
         "CREATE TABLE timeline_content (session_id TEXT NOT NULL, hash TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session_id, hash), FOREIGN KEY (session_id) REFERENCES agent_sessions(session_id))",
@@ -508,6 +510,25 @@ const UPGRADES: [(u32, &[&str]); 47] = [
     (60, &[]),
 ];
 
+pub(super) const WORKSPACE_GRANTS_SCHEMA: &[(&str, &str)] = &[
+    (
+        "workspace_grants",
+        "CREATE TABLE workspace_grants (workspace_root TEXT NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), created_at_ms INTEGER NOT NULL, last_used_ms INTEGER, PRIMARY KEY (workspace_root, path, kind))",
+    ),
+    (
+        "workspace_grants_by_workspace",
+        "CREATE INDEX workspace_grants_by_workspace ON workspace_grants (workspace_root)",
+    ),
+];
+
+const SESSION_GRANTS_BEFORE_V67: &str = "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path))";
+const V67_SESSION_GRANTS: &str = "PRAGMA legacy_alter_table=ON;
+ALTER TABLE session_grants RENAME TO session_grants_v66;
+CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path, kind));
+INSERT INTO session_grants (session_id, path, kind, mode) SELECT session_id, path, kind, mode FROM session_grants_v66;
+DROP TABLE session_grants_v66;
+PRAGMA legacy_alter_table=OFF;";
+
 pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u32) -> Result<()> {
     debug_assert!((FORMAT_BEFORE_CONTENT_COMPRESSION..FORMAT).contains(&from));
     let actual = schema(connection)?;
@@ -517,7 +538,18 @@ pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u3
     {
         connection.execute_batch(V63_COLUMNS).map_err(storage)?;
     }
-    for (name, sql) in super::members::INDEXES {
+    if actual
+        .iter()
+        .any(|(name, sql)| name == "session_grants" && sql == SESSION_GRANTS_BEFORE_V67)
+    {
+        connection
+            .execute_batch(V67_SESSION_GRANTS)
+            .map_err(storage)?;
+    }
+    for (name, sql) in super::members::INDEXES
+        .iter()
+        .chain(WORKSPACE_GRANTS_SCHEMA)
+    {
         if !actual.iter().any(|(existing, _)| existing == name) {
             connection.execute_batch(sql).map_err(storage)?;
         }
@@ -560,6 +592,11 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
                     .iter()
                     .filter(|_| version >= FORMAT_MEMBER_INDEX),
             )
+            .chain(
+                WORKSPACE_GRANTS_SCHEMA
+                    .iter()
+                    .filter(|_| version >= FORMAT_WORKSPACE_GRANTS),
+            )
             .chain(super::arrays::SCHEMA)
             .chain(super::identities::SCHEMA)
             .map(|(name, sql)| {
@@ -567,6 +604,9 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
                     "agent_store_format" => format_table(version),
                     "timeline_content" if version == FORMAT_BEFORE_CONTENT_COMPRESSION => {
                         TIMELINE_CONTENT_BEFORE_V63.to_owned()
+                    }
+                    "session_grants" if version < FORMAT_WORKSPACE_GRANTS => {
+                        SESSION_GRANTS_BEFORE_V67.to_owned()
                     }
                     _ => (*sql).to_owned(),
                 };
@@ -1892,6 +1932,7 @@ impl SqliteStorage {
                 .chain(super::text::SCHEMA)
                 .chain(super::members::SCHEMA)
                 .chain(super::members::INDEXES)
+                .chain(WORKSPACE_GRANTS_SCHEMA)
                 .chain(super::arrays::SCHEMA)
                 .chain(super::identities::SCHEMA)
             {

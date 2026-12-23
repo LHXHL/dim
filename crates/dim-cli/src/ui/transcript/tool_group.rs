@@ -4,7 +4,7 @@ use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::model::view::{
-    MemberCard, MemberConversationState, MemberTarget, RowKind, TaskKind, ViewRow,
+    MemberCard, MemberConversationState, MemberTarget, RowKind, TaskKind, ToolReviewBadge, ViewRow,
 };
 use crate::ui::i18n::{t, tf};
 use crate::ui::text::{DONE_MARK, FAILED_MARK, RUNNING_MARK, SHELL_MARK, display_width};
@@ -190,6 +190,7 @@ struct Call<'a> {
     diff: Option<&'a str>,
     exit_code: Option<i64>,
     member: Option<&'a MemberCard>,
+    review: Option<ToolReviewBadge>,
 }
 
 impl<'a> Call<'a> {
@@ -210,6 +211,7 @@ impl<'a> Call<'a> {
             diff: row.diff.as_deref(),
             exit_code: row.exit_code,
             member: row.member.as_deref(),
+            review: row.review,
         }
     }
 
@@ -820,6 +822,19 @@ fn append_interactive(
             header
                 .spans
                 .push(span(format!(" · {}", t("Running…")), Tone::Muted));
+        } else if let Some(badge) = call.review {
+            match badge {
+                ToolReviewBadge::AutoApproved => {
+                    header
+                        .spans
+                        .push(span(format!(" · {}", t("auto-approved")), Tone::Muted));
+                }
+                ToolReviewBadge::AutoDenied => {
+                    header
+                        .spans
+                        .push(span(format!(" · {}", t("auto-denied")), Tone::Muted));
+                }
+            }
         }
         lines.push(header);
         if !foldable || !open {

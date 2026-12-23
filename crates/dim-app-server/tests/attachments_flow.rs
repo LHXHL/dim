@@ -125,14 +125,17 @@ impl Client {
     async fn connect(server: &RunningServer) -> Self {
         Self::version(server, 3).await
     }
-    async fn version(server: &RunningServer, version: u32) -> Self {
+    async fn open(server: &RunningServer) -> Self {
         let stream = UnixStream::connect(server.unix_path.as_ref().unwrap())
             .await
             .unwrap();
-        let mut client = Self {
+        Self {
             stream: BufReader::new(stream),
             id: 0,
-        };
+        }
+    }
+    async fn version(server: &RunningServer, version: u32) -> Self {
+        let mut client = Self::open(server).await;
         let hello = client
             .rpc(
                 "hello",
@@ -826,6 +829,157 @@ async fn attachment_put_rejects_bad_requests_and_reports_store_failures() {
         .await;
     assert_eq!(failure(&reply), (-32000, "session_closed"));
     drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bound_connection_without_an_authorizer_cannot_upload_to_a_readable_session() {
+    use dim_agent_types::native_files::{READY, UPLOAD};
+    let home = Home::new();
+    let server = launch(&home, true).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let hello = json!({
+        "protocolVersion":4, "clientKind":"other", "features":["session.submit.authorization"],
+        "submissionAuthorization":{"providerId":"absent","claims":{}}
+    });
+    let mut restricted = Client::open(&server).await;
+    let handshake = restricted.rpc("hello", hello.clone()).await;
+    let features = handshake["result"]["features"].as_array().unwrap();
+    assert!(features.contains(&json!("session.history")));
+    assert!(!features.contains(&json!("session.submit.authorization")));
+    let header = json!({"sessionId":session,"name":"test.txt","byteLength":1,"image":false});
+    let request = json!({"jsonrpc":"2.0","id":2,"method":UPLOAD,"params":header});
+    let wire = format!("{request}\n");
+    restricted
+        .stream
+        .get_mut()
+        .write_all(wire.as_bytes())
+        .await
+        .unwrap();
+    let mut line = String::new();
+    restricted.stream.read_line(&mut line).await.unwrap();
+    let refused: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        refused["id"], 2,
+        "upload must be refused before ready: {refused}"
+    );
+    assert_eq!(failure(&refused), (-32601, "unknown_method"));
+    assert!(!features.contains(&json!(UPLOAD)));
+    for name in [
+        "session.create",
+        "session.create.worktree",
+        "session.submit",
+        "session.fork",
+        "session.delete",
+        "approval.respond",
+        "session.stop",
+        "session.branch_create",
+        "session.branch_end",
+        "session.branch_set_default",
+        "session.model.update",
+        "session.permission.update",
+        "provider.refresh",
+    ] {
+        assert!(
+            !features.contains(&json!(name)),
+            "{name} advertised on a read-only connection"
+        );
+    }
+
+    let mut reader = Client::open(&server).await;
+    reader.rpc("hello", hello).await;
+    let history = reader
+        .rpc(
+            "session.history",
+            json!({"sessionId":session,"branchId":"main","limit":10}),
+        )
+        .await;
+    assert!(history["result"].is_object(), "{history}");
+    let inventory = reader
+        .rpc("session.methods", json!({"sessionId":session}))
+        .await;
+    assert!(
+        inventory["result"]["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["mutating"] == false),
+        "{inventory}"
+    );
+    let target = json!({"sessionId":session,"branchId":"main"});
+    for (method, params) in [
+        ("session.create", json!({"cwd":home.0.join("work")})),
+        (
+            "session.create",
+            json!({"cwd":home.0.join("work"),"worktree":{}}),
+        ),
+        ("session.stop", target.clone()),
+        ("session.branch_end", target.clone()),
+        ("session.delete", json!({"sessionId":session})),
+        (
+            "approval.respond",
+            json!({"sessionId":session,"branchId":"main","requestId":"r","decision":"allow"}),
+        ),
+        (
+            "session.input.update",
+            json!({"sessionId":session,"branchId":"main","inputId":"i","user":{"content":[{"type":"text","text":"replacement"}]}}),
+        ),
+        (
+            "session.input.withdraw",
+            json!({"sessionId":session,"branchId":"main","inputId":"i"}),
+        ),
+        (
+            "session.question.respond",
+            json!({"sessionId":session,"branchId":"main","requestId":"r","callId":"c","declined":true}),
+        ),
+        ("provider.refresh", json!({"providerId":"absent"})),
+        ("daemon.shutdown", json!({})),
+    ] {
+        let denied = reader.rpc(method, params).await;
+        assert_eq!(
+            failure(&denied),
+            (-32601, "unknown_method"),
+            "{method}: {denied}"
+        );
+    }
+    let path = home.0.join("work/test.txt");
+    std::fs::write(&path, "x").unwrap();
+    for (method, params) in [
+        (
+            "attachment.import",
+            json!({"sessionId":session,"path":path,"image":false}),
+        ),
+        ("attachment.put", json!({"sessionId":session,"text":"x"})),
+    ] {
+        let denied = reader.rpc(method, params).await;
+        assert_eq!(failure(&denied), (-32601, "unknown_method"), "{denied}");
+    }
+    assert_eq!(home.owned(&session), 0);
+    assert!(home.entries().is_empty());
+
+    let mut ordinary = Client::version(&server, 4).await;
+    ordinary
+        .stream
+        .get_mut()
+        .write_all(wire.as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    ordinary.stream.read_line(&mut line).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&line).unwrap()["method"],
+        READY
+    );
+    ordinary.stream.get_mut().write_all(b"x").await.unwrap();
+    line.clear();
+    ordinary.stream.read_line(&mut line).await.unwrap();
+    assert!(
+        serde_json::from_str::<Value>(&line).unwrap()["result"]["attachmentId"].is_string(),
+        "{line}"
+    );
+    assert_eq!(home.owned(&session), 1);
     server.shutdown();
     server.join().await.unwrap();
 }

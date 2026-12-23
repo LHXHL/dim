@@ -45,7 +45,7 @@ impl Worker {
                     .members
                     .selected
                     .as_ref()
-                    .is_some_and(|(generation, session)| {
+                    .is_some_and(|(generation, session, _)| {
                         *generation == self.projection_id && *session == target.session_id
                     })
         }
