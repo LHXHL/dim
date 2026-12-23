@@ -351,6 +351,14 @@ fn history(through: u64, before: Option<u64>, replace: bool) -> acp::Meta {
     meta
 }
 
+const UNAVAILABLE_IMAGE: &str = "[Image omitted: the stored file could not be read.]";
+
+fn stored_file_unreadable(error: &Error) -> bool {
+    error.data.as_ref().is_some_and(|data| {
+        data["code"] == "native_error" && data["nativeAppError"] == "storage_failed"
+    })
+}
+
 fn establishment(cwd: &Path, roots: usize) -> Result<(), Error> {
     if !cwd.is_absolute() {
         return Err(Error::invalid_params());
@@ -544,13 +552,21 @@ impl Gateway {
         }
         let mut bytes = Vec::new();
         loop {
-            let chunk: Chunk = self
+            let chunk: Chunk = match self
                 .rpc
                 .typed(
                     "attachment.read",
                     json!({"sessionId":id,"fileId":file_id,"offset":bytes.len()}),
                 )
-                .await?;
+                .await
+            {
+                Ok(chunk) => chunk,
+                Err(error) if stored_file_unreadable(&error) => {
+                    *block = acp::ContentBlock::Text(acp::TextContent::new(UNAVAILABLE_IMAGE));
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
             if chunk.eof {
                 break;
             }
