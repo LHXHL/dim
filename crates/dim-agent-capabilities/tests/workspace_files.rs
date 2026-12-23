@@ -517,6 +517,24 @@ fn ok(result: &ToolResult) -> &str {
     assert_eq!(result.is_error, None, "{}", text(result));
     text(result)
 }
+
+fn displayed(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        let Some(tail) = text.strip_prefix(r"\\?\") else {
+            return text.into_owned();
+        };
+        let Some(unc) = tail.strip_prefix(r"UNC\") else {
+            return tail.to_owned();
+        };
+        format!(r"\\{unc}")
+    }
+    #[cfg(not(windows))]
+    {
+        path.display().to_string()
+    }
+}
 fn utf16le(text: &str) -> Vec<u8> {
     text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
@@ -3174,6 +3192,570 @@ fn the_mention_index_drops_roots_whose_walk_is_past_its_ttl() {
     let _ = fs::remove_dir_all(&second);
 }
 
+#[tokio::test]
+async fn search_path_failures_are_distinguished_and_name_the_working_directory() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    let missing = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "ghost.txt" }),
+        )
+        .await;
+    assert_eq!(code(&missing), "file_not_found");
+    assert_eq!(
+        text(&missing),
+        format!(
+            "Search path not found: {}\nSearched from: {}",
+            displayed(&workspace.path("ghost.txt")),
+            displayed(&workspace.root),
+        )
+    );
+    let glob_missing = workspace
+        .call(
+            &reads,
+            "glob",
+            json!({ "pattern": "*.txt", "path": "ghost-dir" }),
+        )
+        .await;
+    assert_eq!(code(&glob_missing), "file_not_found");
+    assert_eq!(
+        text(&glob_missing),
+        format!(
+            "Search path not found: {}\nSearched from: {}",
+            displayed(&workspace.path("ghost-dir")),
+            displayed(&workspace.root),
+        )
+    );
+    let malformed = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "bad\0name.txt" }),
+        )
+        .await;
+    assert_eq!(code(&malformed), "invalid_input");
+    assert!(
+        text(&malformed).contains("Search path is not a valid path:")
+            && text(&malformed).contains("Searched from:"),
+        "{}",
+        text(&malformed)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        workspace.put("secret.txt", b"needle\n");
+        fs::set_permissions(
+            workspace.path("secret.txt"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        if fs::read(workspace.path("secret.txt")).is_err() {
+            let denied = workspace
+                .call(
+                    &reads,
+                    "grep",
+                    json!({ "pattern": "needle", "path": "secret.txt" }),
+                )
+                .await;
+            assert_eq!(code(&denied), "permission_denied");
+            assert_eq!(
+                text(&denied),
+                format!(
+                    "Search path permission denied: {}\nSearched from: {}",
+                    displayed(&workspace.path("secret.txt")),
+                    displayed(&workspace.root),
+                )
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_path_spellings_resolve_existing_targets_in_every_file_tool() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    workspace.put("sub/notes.txt", b"needle\n");
+    let root = workspace.root.to_string_lossy();
+    let canonical = root.strip_prefix(r"\\?\").unwrap();
+    assert!(
+        canonical.as_bytes().get(1) == Some(&b':'),
+        "the Windows path fixture needs a drive-backed temp directory, got {root}"
+    );
+    let drive = canonical;
+    let drive_forward = drive.replace('\\', "/");
+    let cygdrive = format!(
+        "/cygdrive/{}{}",
+        drive[..1].to_ascii_lowercase(),
+        &drive_forward[2..]
+    );
+    let file_spellings = [
+        "sub/notes.txt".to_owned(),
+        format!(r"{drive}\sub\notes.txt"),
+        format!("{drive_forward}/sub/notes.txt"),
+        format!(r"{root}\sub\notes.txt"),
+        format!(r"\\?\{drive_forward}\sub\notes.txt"),
+        format!("/{drive_forward}/sub/notes.txt"),
+        format!("{cygdrive}/sub/notes.txt"),
+        format!(r"{drive}\sub/notes.txt"),
+    ];
+    for spelling in &file_spellings {
+        let read = workspace
+            .call(&reads, "read", json!({ "path": spelling }))
+            .await;
+        assert_eq!(read.is_error, None, "{spelling}: {read:?}");
+        assert!(
+            text(&read).contains("needle"),
+            "{spelling}: {}",
+            text(&read)
+        );
+        let edited = workspace
+            .call(
+                &reads,
+                "edit",
+                json!({ "path": spelling, "oldText": "needle", "newText": "needles" }),
+            )
+            .await;
+        assert_eq!(edited.is_error, None, "{spelling}: {edited:?}");
+        let reverted = workspace
+            .call(
+                &reads,
+                "edit",
+                json!({ "path": spelling, "oldText": "needles", "newText": "needle" }),
+            )
+            .await;
+        assert_eq!(reverted.is_error, None, "{spelling}: {reverted:?}");
+        let written = workspace
+            .call(
+                &reads,
+                "write",
+                json!({ "path": spelling, "content": "written\n" }),
+            )
+            .await;
+        assert_eq!(written.is_error, None, "{spelling}: {written:?}");
+        assert_eq!(
+            workspace.bytes("sub/notes.txt"),
+            b"written\n",
+            "{spelling} must have rewritten the fixture file"
+        );
+        let grep = workspace
+            .call(
+                &reads,
+                "grep",
+                json!({ "pattern": "written", "path": spelling }),
+            )
+            .await;
+        assert_eq!(grep.is_error, None, "{spelling}: {grep:?}");
+        assert!(
+            text(&grep).contains("written"),
+            "{spelling}: {}",
+            text(&grep)
+        );
+        let glob = workspace
+            .call(
+                &reads,
+                "glob",
+                json!({ "pattern": "*.txt", "path": spelling }),
+            )
+            .await;
+        assert_eq!(glob.is_error, None, "{spelling}: {glob:?}");
+        assert!(
+            text(&glob).contains("notes.txt"),
+            "{spelling}: {}",
+            text(&glob)
+        );
+        let restored = workspace
+            .call(
+                &reads,
+                "write",
+                json!({ "path": spelling, "content": "needle\n" }),
+            )
+            .await;
+        assert_eq!(restored.is_error, None, "{spelling}: {restored:?}");
+        assert_eq!(
+            workspace.bytes("sub/notes.txt"),
+            b"needle\n",
+            "{spelling} must have restored the fixture file"
+        );
+    }
+    let dir_spellings = [
+        "sub".to_owned(),
+        format!(r"{drive}\sub"),
+        format!(r"{root}\sub"),
+        format!(r"\\?\{drive_forward}\sub"),
+        format!("/{drive_forward}/sub"),
+        format!("{cygdrive}/sub"),
+    ];
+    for spelling in &dir_spellings {
+        let glob = workspace
+            .call(
+                &reads,
+                "glob",
+                json!({ "pattern": "*.txt", "path": spelling }),
+            )
+            .await;
+        assert_eq!(glob.is_error, None, "{spelling}: {glob:?}");
+        assert!(
+            text(&glob).contains("notes.txt"),
+            "{spelling}: {}",
+            text(&glob)
+        );
+        let grep = workspace
+            .call(
+                &reads,
+                "grep",
+                json!({ "pattern": "needle", "path": spelling }),
+            )
+            .await;
+        assert_eq!(grep.is_error, None, "{spelling}: {grep:?}");
+        assert!(
+            text(&grep).contains("needle"),
+            "{spelling}: {}",
+            text(&grep)
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_drive_relative_paths_are_rejected_by_every_file_tool() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    workspace.put("notes.txt", b"needle\n");
+    let root = workspace.root.to_string_lossy();
+    let canonical = root.strip_prefix(r"\\?\").unwrap();
+    assert!(
+        canonical.as_bytes().get(1) == Some(&b':'),
+        "the Windows path fixture needs a drive-backed temp directory, got {root}"
+    );
+    let drive = &canonical[..2];
+    for path in [format!("{drive}relative"), format!(r"\\?\{drive}relative")] {
+        for tool in ["read", "edit", "write", "glob", "grep"] {
+            let input = match tool {
+                "read" => json!({ "path": path }),
+                "edit" => json!({ "path": path, "oldText": "needle", "newText": "needles" }),
+                "write" => json!({ "path": path, "content": "needle\n" }),
+                "glob" => json!({ "pattern": "*.txt", "path": path }),
+                "grep" => json!({ "pattern": "needle", "path": path }),
+                _ => unreachable!(),
+            };
+            let result = workspace.call(&reads, tool, input).await;
+            assert_eq!(code(&result), "invalid_input", "{tool} {path}");
+            assert!(
+                text(&result).contains("Drive-relative path is not supported"),
+                "{tool} {path}: {}",
+                text(&result)
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_search_reports_missing_and_locked_paths_separately() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let workspace = Workspace::new();
+    let reads = branch();
+    workspace.put("locked.txt", b"needle\n");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(workspace.path("locked.txt"))
+        .unwrap();
+    let locked = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "locked.txt" }),
+        )
+        .await;
+    assert_eq!(code(&locked), "read_error");
+    let message = text(&locked);
+    assert!(
+        message.contains("Search path is unreadable:")
+            && message.contains("Searched from:")
+            && !message.contains(r"\\?\"),
+        "{message}"
+    );
+    drop(lock);
+    let missing = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "ghost.txt" }),
+        )
+        .await;
+    assert_eq!(code(&missing), "file_not_found");
+    let message = text(&missing);
+    assert!(!message.contains(r"\\?\"), "{message}");
+    assert!(
+        message.contains(r"Searched from: ") && message.contains(&displayed(&workspace.root)),
+        "{message}"
+    );
+    let root = workspace.root.to_string_lossy();
+    let canonical = root.strip_prefix(r"\\?\").unwrap();
+    assert!(
+        canonical.as_bytes().get(1) == Some(&b':'),
+        "the Windows path fixture needs a drive-backed temp directory, got {root}"
+    );
+    let wildcard = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": format!(r"{canonical}\*.txt") }),
+        )
+        .await;
+    assert_eq!(code(&wildcard), "invalid_input");
+    assert!(
+        text(&wildcard).contains("Search path is not a valid path:")
+            && text(&wildcard).contains("Searched from:"),
+        "{}",
+        text(&wildcard)
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn bounded_paths_keep_the_previous_windows_spelling_rules() {
+    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    let workspace = Workspace::new();
+    let reads = branch();
+    workspace.put("cygdrive/c/work/notes.txt", b"needle\n");
+    let root = workspace.root.to_string_lossy();
+    let canonical = root.strip_prefix(r"\\?\").unwrap();
+    assert!(
+        canonical.as_bytes().get(1) == Some(&b':'),
+        "the Windows path fixture needs a drive-backed temp directory, got {root}"
+    );
+    let letter = canonical[..1].to_ascii_lowercase();
+    let spelling = format!("/cygdrive/{letter}\\work\\notes.txt");
+    let home = workspace.root.parent().unwrap().to_path_buf();
+    let tools = FileTools::with_boundary(
+        workspace.root.clone(),
+        home.join("outputs"),
+        FileToolBoundary {
+            workspace: workspace.root.clone(),
+            home: home.clone(),
+            write_roots: Vec::new(),
+            read_only_roots: Vec::new(),
+        },
+    );
+    let read = tools
+        .execute(
+            &ToolCall {
+                id: "bounded".into(),
+                name: "read".into(),
+                input: json!({ "path": spelling }).as_object().unwrap().clone(),
+            },
+            &reads,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.is_error, None, "{}", text(&read));
+    assert!(text(&read).contains("needle"), "{}", text(&read));
+    let grep = tools
+        .execute(
+            &ToolCall {
+                id: "bounded".into(),
+                name: "grep".into(),
+                input: json!({ "pattern": "needle", "path": spelling })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            &reads,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grep.is_error, None, "{}", text(&grep));
+    assert!(text(&grep).contains("notes.txt"), "{}", text(&grep));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unbounded_search_outcomes_follow_the_resolution_table() {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = Workspace::new();
+    let reads = branch();
+    let outside = workspace.root.parent().unwrap().join("outside");
+    fs::create_dir_all(outside.join("priv")).unwrap();
+    for path in ["sub/leaf.txt", "notes.txt", "priv/a.txt"] {
+        workspace.put(path, b"needle\n");
+    }
+    fs::write(outside.join("secret.txt"), "needle\n").unwrap();
+    fs::write(outside.join("priv/a.txt"), "needle\n").unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(workspace.path("fifo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (from, to) in [
+        ("link_out", "../outside"),
+        ("loop", "loop"),
+        ("link_in_missing", "ghost.txt"),
+        ("dir_link_out", "../outside"),
+    ] {
+        std::os::unix::fs::symlink(to, workspace.path(from)).unwrap();
+    }
+    std::os::unix::fs::symlink("../work/notes.txt", outside.join("back")).unwrap();
+    std::os::unix::fs::symlink("../work/sub", outside.join("back_dir")).unwrap();
+    std::os::unix::fs::symlink("../work/ghost.txt", outside.join("dangling_in")).unwrap();
+    fs::set_permissions(workspace.path("priv"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(outside.join("priv"), fs::Permissions::from_mode(0o000)).unwrap();
+    let cases: &[(&str, Option<&str>)] = &[
+        ("notes.txt", None),
+        ("sub", None),
+        ("gone/mid/leaf.txt", Some("file_not_found")),
+        ("priv/a.txt", Some("permission_denied")),
+        ("notes.txt/child", Some("read_error")),
+        ("fifo", Some("invalid_input")),
+        ("/", Some("invalid_input")),
+        ("~", Some("file_not_found")),
+        ("../outside", None),
+        ("../outside/secret.txt", None),
+        ("../outside/ghost.txt", Some("file_not_found")),
+        ("../outside/priv/a.txt", Some("permission_denied")),
+        ("../outside/secret.txt/child", Some("read_error")),
+        ("link_out/secret.txt", None),
+        ("dir_link_out/../ghost2.txt", Some("file_not_found")),
+        ("../outside/back", None),
+        ("../outside/back_dir/missing.txt", Some("file_not_found")),
+        ("../outside/dangling_in", Some("file_not_found")),
+        ("loop", Some("read_error")),
+        ("link_in_missing", Some("file_not_found")),
+    ];
+    for (path, expected) in cases {
+        let readable = fs::metadata(workspace.path(path))
+            .is_ok_and(|metadata| metadata.is_file() && fs::read(workspace.path(path)).is_ok());
+        let expected = match expected {
+            Some("permission_denied") if readable => None,
+            other => *other,
+        };
+        let mut texts = Vec::new();
+        for tool in ["grep", "glob"] {
+            let input = if tool == "grep" {
+                json!({ "pattern": "needle", "path": path })
+            } else {
+                json!({ "pattern": "*.txt", "path": path })
+            };
+            let result = workspace.call(&reads, tool, input).await;
+            match expected {
+                Some(expected_code) => {
+                    assert_eq!(code(&result), expected_code, "{tool} {path}");
+                    texts.push(text(&result).to_owned());
+                }
+                None => assert_eq!(result.is_error, None, "{tool} {path}: {}", text(&result)),
+            }
+        }
+        if texts.len() == 2 {
+            assert_eq!(texts[0], texts[1], "{path}");
+        }
+    }
+    fs::set_permissions(workspace.path("priv"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(outside.join("priv"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(workspace.root.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bounded_search_failures_keep_the_previous_release_messages() {
+    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("dim-bounded-messages-{}", uuid::Uuid::new_v4()));
+    for dir in ["workspace/priv", "home"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("workspace/notes.txt"), "needle\n").unwrap();
+    fs::write(root.join("workspace/denied.txt"), "needle\n").unwrap();
+    fs::write(root.join("workspace/priv/a.txt"), "needle\n").unwrap();
+    fs::set_permissions(
+        root.join("workspace/denied.txt"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    fs::set_permissions(
+        root.join("workspace/priv"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let root = root.canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let tools = FileTools::with_boundary(
+        workspace.clone(),
+        workspace.join("out"),
+        FileToolBoundary {
+            workspace: workspace.clone(),
+            home: root.join("home"),
+            write_roots: Vec::new(),
+            read_only_roots: Vec::new(),
+        },
+    );
+    let reads = branch();
+    let unreadable = |path: &str| {
+        format!(
+            "Search path is missing or unreadable: {}",
+            workspace.join(path).display()
+        )
+    };
+    let found = tools
+        .execute(
+            &ToolCall {
+                id: "bounded".into(),
+                name: "grep".into(),
+                input: json!({ "pattern": "needle", "path": "notes.txt" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            &reads,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.is_error, None, "{}", text(&found));
+    for (name, path) in [
+        ("grep", "ghost.txt"),
+        ("grep", "gone/mid/leaf.txt"),
+        ("glob", "ghost.txt"),
+        ("glob", "gone/mid/leaf.txt"),
+        ("grep", "denied.txt"),
+        ("glob", "priv/a.txt"),
+    ] {
+        let denied = path == "denied.txt" || path == "priv/a.txt";
+        if denied && fs::read(workspace.join(path)).is_ok() {
+            continue;
+        }
+        let input = if name == "grep" {
+            json!({ "pattern": "needle", "path": path })
+        } else {
+            json!({ "pattern": "*.txt", "path": path })
+        };
+        let result = tools
+            .execute(
+                &ToolCall {
+                    id: "bounded".into(),
+                    name: name.into(),
+                    input: input.as_object().unwrap().clone(),
+                },
+                &reads,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(code(&result), "invalid_input", "{name} {path}");
+        assert_eq!(text(&result), unreadable(path), "{name} {path}");
+        assert!(!text(&result).contains("Searched from:"), "{name} {path}");
+    }
+    fs::set_permissions(workspace.join("priv"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[cfg(unix)]
 mod boundary {
     use super::*;
@@ -3780,7 +4362,7 @@ mod boundary {
                 .structured_content
                 .as_ref()
                 .and_then(|it| it["code"].as_str()),
-            Some("invalid_input"),
+            Some("file_not_found"),
             "{result:?}"
         );
         remove(&fixture);

@@ -709,7 +709,7 @@ pub(crate) fn resolve_path(
 ) -> Result<PathBuf, PathError> {
     let expanded = match expand_tilde(input, home) {
         Some(path) => path,
-        None => windows_path(input)?,
+        None => windows_path(input, boundary.is_some())?,
     };
     match canonical_prefix(lexical(&cwd.join(expanded))) {
         Ok(path) if boundary.is_some_and(|boundary| !inside(boundary, &path, access)) => {
@@ -887,18 +887,84 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-#[cfg(windows)]
-fn windows_path(input: &str) -> Result<PathBuf, String> {
-    let corrected = if let Some(rest) = input.strip_prefix("/cygdrive/")
+#[cfg(any(test, windows))]
+fn normalize_windows_path(input: &str) -> String {
+    if let Some(rest) = input.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest
+            .strip_prefix(r"UNC\")
+            .or_else(|| rest.strip_prefix("UNC/"))
+        {
+            return format!(r"\\?\UNC\{}", unc.replace('/', "\\"));
+        }
+        if let [drive, b':', b'\\' | b'/', ..] = rest.as_bytes()
+            && drive.is_ascii_alphabetic()
+        {
+            return format!(r"\\?\{}:\{}", *drive as char, rest[3..].replace('/', "\\"));
+        }
+        return input.to_owned();
+    }
+    if let Some(rest) = input.strip_prefix("/cygdrive/")
         && let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic)
-        && (rest.len() == 1 || rest.as_bytes()[1] == b'/')
+        && (rest.len() == 1 || matches!(rest.as_bytes()[1], b'/' | b'\\'))
     {
         let tail = rest.get(2..).unwrap_or("");
-        format!(
+        return format!(
             "{}:\\{}",
             drive.to_ascii_uppercase(),
             tail.replace('/', "\\")
-        )
+        );
+    }
+    if input.len() >= 3
+        && input.as_bytes()[0] == b'/'
+        && input.as_bytes()[1].is_ascii_alphabetic()
+        && input.as_bytes()[2] == b':'
+    {
+        return format!("{}{}", &input[1..3], input[3..].replace('/', "\\"));
+    }
+    input.to_owned()
+}
+
+#[cfg(windows)]
+fn windows_path(input: &str, bounded: bool) -> Result<PathBuf, String> {
+    if bounded {
+        return legacy_windows_path(input);
+    }
+    let corrected = normalize_windows_path(input);
+    let tail = corrected.strip_prefix(r"\\?\").unwrap_or(&corrected);
+    let bytes = tail.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || !matches!(bytes[2], b'\\' | b'/'))
+    {
+        return Err(format!(
+            "Drive-relative path is not supported: {input}. Use an absolute path such as C:\\dir\\file."
+        ));
+    }
+    Ok(PathBuf::from(corrected))
+}
+#[cfg(not(windows))]
+fn windows_path(input: &str, _bounded: bool) -> Result<PathBuf, String> {
+    Ok(PathBuf::from(input))
+}
+
+#[cfg(windows)]
+fn legacy_windows_path(input: &str) -> Result<PathBuf, String> {
+    let corrected = if let Some(rest) = input.strip_prefix("/cygdrive/") {
+        if let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic) {
+            if rest.len() == 1 || rest.as_bytes()[1] == b'/' {
+                let tail = rest.get(2..).unwrap_or("");
+                format!(
+                    "{}:\\{}",
+                    drive.to_ascii_uppercase(),
+                    tail.replace('/', "\\")
+                )
+            } else {
+                input.to_owned()
+            }
+        } else {
+            input.to_owned()
+        }
     } else if input.len() >= 3
         && input.as_bytes()[0] == b'/'
         && input.as_bytes()[1].is_ascii_alphabetic()
@@ -916,9 +982,32 @@ fn windows_path(input: &str) -> Result<PathBuf, String> {
     }
     Ok(path)
 }
-#[cfg(not(windows))]
-fn windows_path(input: &str) -> Result<PathBuf, String> {
-    Ok(PathBuf::from(input))
+
+#[cfg(any(test, windows))]
+fn display_text(text: &str) -> String {
+    if let Some(tail) = text.strip_prefix(r"\\?\") {
+        if let Some(unc) = tail.strip_prefix(r"UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if matches!(
+            tail.as_bytes(),
+            [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+        ) {
+            return tail.to_owned();
+        }
+    }
+    text.to_owned()
+}
+
+fn display_path(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        display_text(&path.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        path.display().to_string()
+    }
 }
 
 fn lexical(path: &Path) -> PathBuf {
@@ -950,7 +1039,9 @@ pub fn canonical_prefix(path: PathBuf) -> Result<PathBuf, String> {
                 if error.kind() == std::io::ErrorKind::NotFound
                     && std::fs::symlink_metadata(existing)
                         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
-            Err(error) => return Err(format!("Failed to resolve {}: {error}", existing.display())),
+            Err(error) => {
+                return Err(format!("Failed to resolve {}: {error}", existing.display()));
+            }
         }
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
@@ -3355,5 +3446,85 @@ mod bounded_search_tests {
             "{structured:?}"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod path_format_tests {
+    use super::{display_text, normalize_windows_path};
+
+    #[test]
+    fn normalize_windows_path_accepts_every_absolute_spelling() {
+        assert_eq!(
+            normalize_windows_path(r"\\?\D:\work\app\src\a.rs"),
+            r"\\?\D:\work\app\src\a.rs"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\D:\work\app/src/a.rs"),
+            r"\\?\D:\work\app\src\a.rs"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\D:/work/app"),
+            r"\\?\D:\work\app"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC\server\share\dir"),
+            r"\\?\UNC\server\share\dir"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC\server\share/dir"),
+            r"\\?\UNC\server\share\dir"
+        );
+        assert_eq!(normalize_windows_path(r"/D:/work/app"), r"D:\work\app");
+        assert_eq!(normalize_windows_path(r"/D:\work/app"), r"D:\work\app");
+        assert_eq!(
+            normalize_windows_path(r"/cygdrive/d/work/app"),
+            r"D:\work\app"
+        );
+        assert_eq!(
+            normalize_windows_path(r"/cygdrive/d\work/app"),
+            r"D:\work\app"
+        );
+        assert_eq!(
+            normalize_windows_path(r"/cygdrive/d\work\app"),
+            r"D:\work\app"
+        );
+        assert_eq!(normalize_windows_path("src/a.rs"), "src/a.rs");
+    }
+
+    #[test]
+    fn normalize_windows_path_fixes_separators_at_the_unc_boundary() {
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC/server/share/目录/notes.txt"),
+            r"\\?\UNC\server\share\目录\notes.txt"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC/server\share/dir"),
+            r"\\?\UNC\server\share\dir"
+        );
+    }
+
+    #[test]
+    fn normalize_windows_path_leaves_other_forms_alone() {
+        assert_eq!(normalize_windows_path(r"\\?\D:rel"), r"\\?\D:rel");
+        assert_eq!(
+            normalize_windows_path(r"\\?\Volume{abc}\x"),
+            r"\\?\Volume{abc}\x"
+        );
+        assert_eq!(normalize_windows_path(r"\\?\D:"), r"\\?\D:");
+    }
+
+    #[test]
+    fn display_text_strips_only_drive_and_unc_prefixes() {
+        assert_eq!(
+            display_text(r"\\?\D:\work\app\src\a.rs"),
+            r"D:\work\app\src\a.rs"
+        );
+        assert_eq!(
+            display_text(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(display_text(r"\\?\Volume{abc}\x"), r"\\?\Volume{abc}\x");
+        assert_eq!(display_text(r"D:\work\app"), r"D:\work\app");
     }
 }

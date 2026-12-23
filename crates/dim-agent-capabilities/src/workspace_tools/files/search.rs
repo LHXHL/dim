@@ -1,8 +1,8 @@
 #[cfg(test)]
 use super::SearchHook;
 use super::{
-    Access, FileTools, NotRegular, Target, TargetError, blocking, cancelled, expand_tilde, failed,
-    field, inside, js_len, lexical, succeeded,
+    Access, FileTools, NotRegular, Target, TargetError, blocking, cancelled, display_path,
+    expand_tilde, failed, field, inside, js_len, lexical, succeeded, windows_path,
 };
 use crate::host::HostError;
 use dim_agent_types::{JsonObject, ToolResult};
@@ -240,10 +240,11 @@ fn resolve_scope(
     path: Option<&str>,
 ) -> Result<Scope, SearchError> {
     let path = path.unwrap_or("");
-    let expanded = match boundary {
-        Some(_) => expand_tilde(path, home).unwrap_or_else(|| PathBuf::from(path)),
-        None => PathBuf::from(path),
+    let Some(boundary) = boundary else {
+        let expanded = windows_path(path, false).map_err(input_error)?;
+        return resolve_unbounded(&lexical(&cwd.join(expanded)), cwd, home);
     };
+    let expanded = expand_tilde(path, home).unwrap_or_else(|| PathBuf::from(path));
     let absolute = lexical(&cwd.join(expanded));
     let unreadable = || {
         input_error(format!(
@@ -254,14 +255,11 @@ fn resolve_scope(
     let metadata = std::fs::metadata(&absolute).map_err(|_| unreadable())?;
     if metadata.is_file() {
         std::fs::File::open(&absolute).map_err(|_| unreadable())?;
-        if let Some(boundary) = boundary {
-            let canonical = std::fs::canonicalize(&absolute).map_err(|_| unreadable())?;
-            if !inside(boundary, &canonical, Access::Read) {
-                return Err(refused_scope(&canonical));
-            }
-            return Ok(Scope::File(canonical));
+        let canonical = std::fs::canonicalize(&absolute).map_err(|_| unreadable())?;
+        if !inside(boundary, &canonical, Access::Read) {
+            return Err(refused_scope(&canonical));
         }
-        return Ok(Scope::File(absolute));
+        return Ok(Scope::File(canonical));
     }
     if !metadata.is_dir() {
         return Err(input_error(format!(
@@ -276,13 +274,63 @@ fn resolve_scope(
             "Open-ended searches cannot use the filesystem root or user home",
         ));
     }
-    if let Some(boundary) = boundary {
-        if !inside(boundary, &canonical, Access::Read) {
-            return Err(refused_scope(&canonical));
-        }
-        return Ok(Scope::Directory(canonical));
+    if !inside(boundary, &canonical, Access::Read) {
+        return Err(refused_scope(&canonical));
     }
-    Ok(Scope::Directory(absolute))
+    Ok(Scope::Directory(canonical))
+}
+
+fn resolve_unbounded(absolute: &Path, cwd: &Path, home: &Path) -> Result<Scope, SearchError> {
+    let metadata =
+        std::fs::metadata(absolute).map_err(|error| scope_failure(&error, absolute, cwd))?;
+    if metadata.is_file() {
+        std::fs::File::open(absolute).map_err(|error| scope_failure(&error, absolute, cwd))?;
+        return Ok(Scope::File(absolute.to_owned()));
+    }
+    if !metadata.is_dir() {
+        return Err(input_error(format!(
+            "Search path is not a file or directory: {}\nSearched from: {}",
+            display_path(absolute),
+            display_path(cwd),
+        )));
+    }
+    std::fs::read_dir(absolute).map_err(|error| scope_failure(&error, absolute, cwd))?;
+    let canonical =
+        std::fs::canonicalize(absolute).map_err(|error| scope_failure(&error, absolute, cwd))?;
+    if canonical.parent().is_none() || std::fs::canonicalize(home).ok() == Some(canonical.clone()) {
+        return Err(input_error(
+            "Open-ended searches cannot use the filesystem root or user home",
+        ));
+    }
+    Ok(Scope::Directory(absolute.to_owned()))
+}
+
+fn scope_code(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "file_not_found",
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidFilename => "invalid_input",
+        _ => "read_error",
+    }
+}
+
+fn scope_failure(error: &std::io::Error, path: &Path, cwd: &Path) -> SearchError {
+    let code = scope_code(error);
+    let message = match code {
+        "file_not_found" => format!("Search path not found: {}", display_path(path)),
+        "permission_denied" => {
+            format!("Search path permission denied: {}", display_path(path))
+        }
+        "invalid_input" => format!(
+            "Search path is not a valid path: {}: {error}",
+            display_path(path)
+        ),
+        _ => format!("Search path is unreadable: {}: {error}", display_path(path)),
+    };
+    SearchError::Search(
+        code,
+        format!("{message}\nSearched from: {}", display_path(cwd)),
+    )
 }
 
 fn refused_scope(path: &Path) -> SearchError {
