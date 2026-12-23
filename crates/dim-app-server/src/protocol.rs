@@ -72,6 +72,22 @@ impl From<crate::agents::AgentOpError> for RpcError {
     fn from(error: crate::agents::AgentOpError) -> Self {
         match error {
             crate::agents::AgentOpError::Unknown(_) => agent_unknown(),
+            crate::agents::AgentOpError::Default => Self::app(
+                -32000,
+                "agent_default",
+                "The default Agent cannot be modified or deleted",
+            ),
+            crate::agents::AgentOpError::DriverManaged => Self::app(
+                -32000,
+                "agent_driver_managed",
+                "External driver agents are managed by their plugin",
+            ),
+            crate::agents::AgentOpError::InUse(_) => Self::app(
+                -32000,
+                "agent_in_use",
+                "Agent is still referenced by one or more sessions",
+            ),
+            crate::agents::AgentOpError::InvalidProfile(message) => Self::invalid(message),
             crate::agents::AgentOpError::Build(_) => {
                 Self::app(-32000, "agent_build_failed", "Agent initialization failed")
             }
@@ -189,6 +205,9 @@ pub enum Call {
     BranchRename(BranchRename),
     AgentCreate(AgentCreate),
     AgentList,
+    AgentGet(AgentGet),
+    AgentUpdate(AgentUpdate),
+    AgentDelete(AgentDelete),
     AgentClose(AgentClose),
     AgentDriverProbe(AgentDriverProbe),
     AgentDriverConfigList(AgentDriverConfigList),
@@ -763,6 +782,22 @@ pub struct AgentCreate {
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentGet {
+    pub agent_id: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentUpdate {
+    pub agent_id: String,
+    pub profile: crate::agents::AgentProfile,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDelete {
+    pub agent_id: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentClose {
     pub agent_id: String,
 }
@@ -1279,7 +1314,7 @@ pub struct BranchCreate {
     pub creation_key: Option<String>,
 }
 
-const BUILTIN_METHODS: [&str; 54] = [
+const BUILTIN_METHODS: [&str; 57] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1329,6 +1364,9 @@ const BUILTIN_METHODS: [&str; 54] = [
     "session.branch.rename",
     "agent.create",
     "agent.list",
+    "agent.get",
+    "agent.update",
+    "agent.delete",
     "agent.close",
     "agent.driver.probe",
     "agent.driver.config.list",
@@ -1467,6 +1505,9 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                 let _: Empty = params(raw_params)?;
                 Call::AgentList
             }
+            "agent.get" => Call::AgentGet(params(raw_params)?),
+            "agent.update" => Call::AgentUpdate(params(raw_params)?),
+            "agent.delete" => Call::AgentDelete(params(raw_params)?),
             "agent.close" => Call::AgentClose(params(raw_params)?),
             "agent.driver.probe" => Call::AgentDriverProbe(params(raw_params)?),
             "agent.driver.config.list" => Call::AgentDriverConfigList(params(raw_params)?),
@@ -1937,6 +1978,18 @@ pub struct AgentInfo {
     pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
 }
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDetail {
+    pub agent_id: String,
+    pub default: bool,
+    pub name: String,
+    pub description: String,
+    pub sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    pub profile: crate::agents::AgentProfile,
+}
+#[derive(Debug, Serialize)]
 pub struct SubmitResult {
     pub event: crate::tree_protocol::ProductEvent,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1989,6 +2042,7 @@ pub enum Reply {
     Barrier(crate::tree_protocol::BarrierResult),
     AgentCreated(AgentCreated),
     Agents(Vec<AgentInfo>),
+    AgentDetail(AgentDetail),
     AgentDriverProbe(dim_agent_capabilities::external_agent::ProbeReply),
     AgentDriverConfigList(dim_agent_capabilities::external_agent::ConfigListReply),
     AgentDriverConfigPatch(dim_agent_capabilities::external_agent::ConfigPatchReply),

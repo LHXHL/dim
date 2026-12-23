@@ -897,6 +897,9 @@ impl Connection {
                                                 "session.input_lookup",
                                                 "session.create",
                                                 "session.delete",
+                                                "agent.get",
+                                                "agent.update",
+                                                "agent.delete",
                                                 "session.export",
                                                 "session.model.progress",
                                                 dim_agent_types::SESSION_LAGGED_FEATURE,
@@ -1525,6 +1528,7 @@ impl Connection {
             Call::Stop(_)
                 | Call::Close(_)
                 | Call::Delete(_)
+                | Call::AgentDelete(_)
                 | Call::AgentClose(_)
                 | Call::ExecStop(_)
                 | Call::Detach(_)
@@ -1591,6 +1595,7 @@ impl Connection {
                     | Call::Fork(_)
                     | Call::Import(_)
                     | Call::AgentCreate(_)
+                    | Call::AgentUpdate(_)
                     | Call::AgentDriverConfigPatch(_)
                     | Call::Attach(_)
                     | Call::Submit(..)
@@ -1872,6 +1877,9 @@ impl Connection {
             }
             Call::AgentCreate(_)
             | Call::AgentList
+            | Call::AgentGet(_)
+            | Call::AgentUpdate(_)
+            | Call::AgentDelete(_)
             | Call::AgentClose(_)
             | Call::AgentDriverProbe(_)
             | Call::AgentDriverConfigList(_)
@@ -2721,7 +2729,8 @@ impl Connection {
             }
         };
         let envs_plan = plan_create_environments(rpc, &params).await?;
-        let mut config = crate::agents::session_config(&host.profile, &rpc.config.session_defaults);
+        let host_profile = host.profile();
+        let mut config = crate::agents::session_config(&host_profile, &rpc.config.session_defaults);
         config.cwd = envs_plan.pre_provision_cwd();
         config.instructions = params.instructions();
         if let Some(prompt) = params.system_prompt {
@@ -2895,7 +2904,7 @@ impl Connection {
             config.cwd = cwd;
             config.environments = environments;
             let target = params.model.unwrap_or_else(|| {
-                host.profile
+                host_profile
                     .model
                     .clone()
                     .map(|model| ModelSelection {
@@ -3083,7 +3092,7 @@ impl Connection {
             } else {
                 rpc.session_model(
                     &mut config,
-                    &host.profile,
+                    &host_profile,
                     params.model,
                     params.model_preferences.unwrap_or_default(),
                     None,
@@ -5136,6 +5145,42 @@ impl RpcService {
                 })
                 .map_err(RpcError::from),
             Call::AgentList => Ok(Reply::Agents(self.index.list())),
+            Call::AgentGet(params) => {
+                if let Some(reason) = self.index.unavailable_agent(&params.agent_id) {
+                    return Some(Err(RpcError::from(AgentError::Storage(reason))));
+                }
+                match self.index.get(&params.agent_id).await {
+                    Ok(Some(detail)) => Ok(Reply::AgentDetail(detail)),
+                    Ok(None) => Err(agent_unknown()),
+                    Err(error) => Err(RpcError::from(error)),
+                }
+            }
+            Call::AgentUpdate(params) => {
+                if let Some(reason) = self.index.unavailable_agent(&params.agent_id) {
+                    return Some(Err(RpcError::from(AgentError::Storage(reason))));
+                }
+                self.index
+                    .update_profile(&params.agent_id, params.profile)
+                    .await
+                    .map(Reply::AgentDetail)
+                    .map_err(RpcError::from)
+            }
+            Call::AgentDelete(params) => {
+                if let Some(reason) = self.index.unavailable_agent(&params.agent_id) {
+                    return Some(Err(RpcError::from(AgentError::Storage(reason))));
+                }
+                match self.index.delete_agent(&params.agent_id).await {
+                    Ok(()) => Ok(Reply::empty()),
+                    Err(
+                        error @ (crate::agents::AgentOpError::Unload(_)
+                        | crate::agents::AgentOpError::Settle(_)),
+                    ) => {
+                        tracing::error!(%error, agent_id=%params.agent_id, "Agent delete failed");
+                        Err(RpcError::from(error))
+                    }
+                    Err(error) => Err(RpcError::from(error)),
+                }
+            }
             Call::AgentClose(params) => {
                 if let Some(reason) = self.index.unavailable_agent(&params.agent_id) {
                     return Some(Err(RpcError::from(AgentError::Storage(reason))));
@@ -5245,13 +5290,14 @@ impl RpcService {
             .index
             .host(params.agent_id.as_deref())
             .ok_or_else(agent_unknown)?;
+        let host_profile = host.profile();
         let mut config =
-            crate::agents::session_config(&host.profile, &self.config.session_defaults);
+            crate::agents::session_config(&host_profile, &self.config.session_defaults);
         config.cwd = cwd;
         let admission = self
             .session_model(
                 &mut config,
-                &host.profile,
+                &host_profile,
                 params.model,
                 params.model_preferences.unwrap_or_default().into(),
                 params.startup,
