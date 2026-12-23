@@ -37,20 +37,45 @@ pub(super) fn estimate_request(request: &ModelRequest) -> RequestSize {
         }
         None => {}
     }
+    if let Some(tools) = &request.tools {
+        for tool in tools.iter() {
+            bytes += json_bytes(tool);
+        }
+    }
     for message in &request.messages {
+        if let Some(output) = &message.response_output {
+            bytes += json_bytes(output);
+        }
         match &message.content {
             MessageContent::Text(text) => bytes += text.len(),
             MessageContent::Parts(parts) => {
                 for part in parts {
                     match part {
-                        MessagePart::Text { text, .. } => bytes += text.len(),
+                        MessagePart::Text {
+                            provider_metadata,
+                            text,
+                            ..
+                        } => {
+                            bytes += text.len();
+                            if let Some(metadata) = provider_metadata {
+                                bytes += json_bytes(metadata);
+                            }
+                        }
                         MessagePart::Image { source } => {
                             images = true;
                             bytes += image_bytes(source);
                         }
-                        MessagePart::ToolUse { name, input, .. } => {
+                        MessagePart::ToolUse {
+                            provider_metadata,
+                            name,
+                            input,
+                            ..
+                        } => {
                             bytes += name.len();
                             bytes += json_bytes(input);
+                            if let Some(metadata) = provider_metadata {
+                                bytes += json_bytes(metadata);
+                            }
                         }
                         MessagePart::ToolResult {
                             content,
@@ -77,7 +102,16 @@ pub(super) fn estimate_request(request: &ModelRequest) -> RequestSize {
                                 bytes += json_bytes(structured);
                             }
                         }
-                        MessagePart::Thinking { thinking, .. } => bytes += thinking.len(),
+                        MessagePart::Thinking {
+                            provider_metadata,
+                            thinking,
+                            ..
+                        } => {
+                            bytes += thinking.len();
+                            if let Some(metadata) = provider_metadata {
+                                bytes += json_bytes(metadata);
+                            }
+                        }
                     }
                 }
             }
@@ -141,6 +175,63 @@ struct CapacityWait<'a> {
     cancel_message: &'static str,
     generation: &'a CancellationToken,
     cancel: &'a CancellationToken,
+}
+
+struct PendingWait<'a> {
+    provider_id: &'a str,
+    model_id: &'a str,
+    requested_bytes: usize,
+    scope: &'static str,
+    started: tokio::time::Instant,
+    settled: bool,
+}
+
+impl PendingWait<'_> {
+    fn settle(&mut self, outcome: &'static str) {
+        self.settled = true;
+        log_wait(
+            self.provider_id,
+            self.model_id,
+            self.requested_bytes,
+            self.scope,
+            self.started.elapsed().as_millis(),
+            outcome,
+        );
+    }
+}
+
+impl Drop for PendingWait<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            log_wait(
+                self.provider_id,
+                self.model_id,
+                self.requested_bytes,
+                self.scope,
+                self.started.elapsed().as_millis(),
+                "dropped",
+            );
+        }
+    }
+}
+
+fn log_wait(
+    provider_id: &str,
+    model_id: &str,
+    requested_bytes: usize,
+    scope: &'static str,
+    waited_ms: u128,
+    outcome: &'static str,
+) {
+    tracing::warn!(
+        provider_id,
+        model_id,
+        requested_bytes,
+        scope,
+        waited_ms,
+        outcome,
+        "model request waited for response capacity"
+    );
 }
 
 impl RequestBudget {
@@ -227,9 +318,9 @@ impl RequestBudget {
         let units = size
             .bytes
             .min(MAX_REQUEST_BODY_BYTES)
+            .div_ceil(BUDGET_UNIT_BYTES)
             .min(self.process_units)
-            .min(self.provider_units)
-            .div_ceil(BUDGET_UNIT_BYTES) as u32;
+            .min(self.provider_units) as u32;
         let provider_permit = self.wait(provider, units, &size, "provider", wait).await?;
         let process_permit = self.wait(process, units, &size, "process", wait).await?;
         Ok(RequestPermit {
@@ -256,13 +347,6 @@ impl RequestBudget {
         scope: &'static str,
         wait: &CapacityWait<'_>,
     ) -> Result<OwnedSemaphorePermit, HostError> {
-        let CapacityWait {
-            provider_id,
-            model_id,
-            cancel_message,
-            generation,
-            cancel,
-        } = wait;
         match semaphore.clone().try_acquire_many_owned(units) {
             Ok(permit) => return Ok(permit),
             Err(TryAcquireError::Closed) => {
@@ -270,67 +354,41 @@ impl RequestBudget {
             }
             Err(TryAcquireError::NoPermits) => {}
         }
-        let started = tokio::time::Instant::now();
+        let mut pending = PendingWait {
+            provider_id: wait.provider_id,
+            model_id: wait.model_id,
+            requested_bytes: size.bytes,
+            scope,
+            started: tokio::time::Instant::now(),
+            settled: false,
+        };
         let outcome = tokio::select! {
             biased;
-            _ = generation.cancelled() => Outcome::OwnerClosed,
-            _ = cancel.cancelled() => Outcome::Cancelled,
+            _ = wait.generation.cancelled() => Outcome::OwnerClosed,
+            _ = wait.cancel.cancelled() => Outcome::Cancelled,
             permit = semaphore.acquire_many_owned(units) => match permit {
                 Ok(permit) => Outcome::Acquired(permit),
                 Err(_) => Outcome::CapacityClosed,
             },
         };
-        let waited_ms = started.elapsed().as_millis();
         match outcome {
             Outcome::Acquired(permit) => {
-                tracing::warn!(
-                    provider_id,
-                    model_id,
-                    requested_bytes = size.bytes,
-                    scope,
-                    waited_ms,
-                    outcome = "acquired",
-                    "model request waited for response capacity"
-                );
+                pending.settle("acquired");
                 Ok(permit)
             }
             Outcome::Cancelled => {
-                tracing::warn!(
-                    provider_id,
-                    model_id,
-                    requested_bytes = size.bytes,
-                    scope,
-                    waited_ms,
-                    outcome = "cancelled",
-                    "model request waited for response capacity"
-                );
-                Err(HostError::Cancelled((*cancel_message).into()))
+                pending.settle("cancelled");
+                Err(HostError::Cancelled(wait.cancel_message.into()))
             }
             Outcome::OwnerClosed => {
-                tracing::warn!(
-                    provider_id,
-                    model_id,
-                    requested_bytes = size.bytes,
-                    scope,
-                    waited_ms,
-                    outcome = "closed",
-                    "model request waited for response capacity"
-                );
+                pending.settle("closed");
                 Err(HostError::classified(
                     HostErrorKind::OwnerClosed,
                     "Aimux owner is closed",
                 ))
             }
             Outcome::CapacityClosed => {
-                tracing::warn!(
-                    provider_id,
-                    model_id,
-                    requested_bytes = size.bytes,
-                    scope,
-                    waited_ms,
-                    outcome = "closed",
-                    "model request waited for response capacity"
-                );
+                pending.settle("closed");
                 Err(HostError::failed("Model request capacity is closed"))
             }
         }

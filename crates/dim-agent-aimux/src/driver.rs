@@ -1087,7 +1087,7 @@ impl ModelDriver for AimuxDriver {
                 .requests
                 .acquire_decision(
                     &request,
-                    &http.base_url,
+                    &base_url,
                     "Decision invocation cancelled",
                     &self.generation,
                     &cancel,
