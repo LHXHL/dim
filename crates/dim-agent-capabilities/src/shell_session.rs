@@ -1,5 +1,7 @@
 use crate::workspace_tools::background::{AdoptError, AdoptRequest, BackgroundExec, WaitError};
-use crate::workspace_tools::files::{env_not_allowed_result, env_offline_result};
+use crate::workspace_tools::files::{
+    env_not_allowed_result, env_offline_result, env_unknown_result,
+};
 use crate::{
     environment::{
         MountTarget, RemoteEnvError, RemotePlatformClient, RemoteShellStatus, SessionEnvError,
@@ -384,9 +386,18 @@ impl ShellSession {
         }
     }
 
-    async fn remote_shell(&self, ctx: &Ctx, target: &MountTarget, cwd: &str) -> RemoteShellLookup {
+    async fn remote_shell(
+        &self,
+        ctx: &Ctx,
+        target: &MountTarget,
+        cwd: &str,
+        on_demand: bool,
+    ) -> RemoteShellLookup {
         let client = match RemotePlatformClient::resolve(ctx, target) {
             Ok(client) => client,
+            Err(_) if on_demand => {
+                return RemoteShellLookup::Offline(Box::new(env_unknown_result(target)));
+            }
             Err(_) => return RemoteShellLookup::Offline(Box::new(env_offline_result(target))),
         };
         let desired_cwd = PathBuf::from(cwd);
@@ -406,6 +417,9 @@ impl ShellSession {
         }
         let info = match client.info().await {
             Ok(info) => info,
+            Err(RemoteEnvError::Offline { .. }) if on_demand => {
+                return RemoteShellLookup::Offline(Box::new(env_unknown_result(target)));
+            }
             Err(RemoteEnvError::Offline { .. }) => {
                 return RemoteShellLookup::Offline(Box::new(env_offline_result(target)));
             }
@@ -502,7 +516,7 @@ impl ShellSession {
             };
             if !resolved.target.is_local() {
                 let remote = match self
-                    .remote_shell(ctx, &resolved.target, &resolved.cwd)
+                    .remote_shell(ctx, &resolved.target, &resolved.cwd, resolved.on_demand)
                     .await
                 {
                     RemoteShellLookup::Ready(remote) => remote,
@@ -517,7 +531,11 @@ impl ShellSession {
                             if let Some(stale) = stale {
                                 stale.close_session().await;
                             }
-                            Ok(env_offline_result(&resolved.target))
+                            Ok(if resolved.on_demand {
+                                env_unknown_result(&resolved.target)
+                            } else {
+                                env_offline_result(&resolved.target)
+                            })
                         } else {
                             Err(error)
                         }
@@ -675,6 +693,9 @@ impl ShellSession {
                     return Err(Box::new(ToolResult::error(format!(
                         "Execution environment `{target}` was replaced after approval; resend the tool call."
                     ))));
+                }
+                Err(_) if resolved.on_demand => {
+                    return Err(Box::new(env_unknown_result(target)));
                 }
                 Err(_) => return Err(Box::new(env_offline_result(target))),
             }

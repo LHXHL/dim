@@ -248,6 +248,11 @@ impl WorkspaceTools {
                 } else {
                     match crate::environment::RemoteFsClient::resolve(&self.ctx, &resolved.target) {
                         Ok(client) => Some(files::FsHost::Remote(client)),
+                        Err(crate::environment::RemoteEnvError::Offline { target })
+                            if resolved.on_demand =>
+                        {
+                            return Ok(files::env_unknown_result(&target));
+                        }
                         Err(crate::environment::RemoteEnvError::Offline { target }) => {
                             return Ok(files::env_offline_result(&target));
                         }
@@ -262,6 +267,7 @@ impl WorkspaceTools {
                             remote_host,
                             session_id: &self.session_id,
                             show_env,
+                            on_demand: resolved.on_demand,
                         },
                         &call,
                         &reads,

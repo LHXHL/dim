@@ -1,7 +1,7 @@
 use super::{
     WorkspaceTools,
     background::{AdoptError, AdoptRequest, BackgroundExec},
-    files::env_offline_result,
+    files::{env_offline_result, env_unknown_result},
 };
 use crate::{
     environment::{
@@ -1811,6 +1811,7 @@ pub(super) async fn execute(
             &input,
             &resolved_env.target,
             &resolved_env.cwd,
+            resolved_env.on_demand,
             cancel,
         )
         .await;
@@ -2320,14 +2321,19 @@ async fn execute_remote(
     input: &Input,
     target: &MountTarget,
     env_cwd: &str,
+    on_demand: bool,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
     let remote = match RemotePlatformClient::resolve(&tools.ctx, target) {
         Ok(remote) => remote,
+        Err(_) if on_demand => return Ok(env_unknown_result(target)),
         Err(_) => return Ok(env_offline_result(target)),
     };
     let info = match remote.info().await {
         Ok(info) => info,
+        Err(RemoteEnvError::Offline { .. }) if on_demand => {
+            return Ok(env_unknown_result(target));
+        }
         Err(RemoteEnvError::Offline { .. }) => return Ok(env_offline_result(target)),
         Err(RemoteEnvError::Cancelled) => {
             return Err(HostError::Cancelled("Tool execution cancelled.".into()));
@@ -2401,6 +2407,9 @@ async fn execute_remote(
         .await
     {
         Ok(spawn) => spawn,
+        Err(RemoteEnvError::Offline { .. }) if on_demand => {
+            return Ok(env_unknown_result(target));
+        }
         Err(RemoteEnvError::Offline { .. }) => return Ok(env_offline_result(target)),
         Err(RemoteEnvError::Cancelled) => {
             return Err(HostError::Cancelled("Tool execution cancelled.".into()));
@@ -2478,6 +2487,7 @@ async fn execute_remote(
                 };
                 (res, None)
             }
+            Err(RemoteEnvError::Offline { .. }) if on_demand => (env_unknown_result(target), None),
             Err(RemoteEnvError::Offline { .. }) => (env_offline_result(target), None),
             Err(error) => {
                 let _ = remote.kill(spawn.task_id.clone()).await;

@@ -464,6 +464,7 @@ pub(crate) struct StageContext<'a> {
 struct StageTarget<'a> {
     cache: &'a RemoteStageCache,
     default_env: &'a crate::environment::MountTarget,
+    on_demand: bool,
     remote: Option<crate::environment::RemoteFsClient>,
     mount: Option<crate::environment::EnvMountIdentity>,
     files: Option<&'a SessionFiles>,
@@ -621,6 +622,7 @@ fn format_attachment_text(
     mention: &AttachmentMention,
     outcome: &StagedOutcome,
     local_allowed: bool,
+    on_demand: bool,
 ) -> String {
     let paste_lines = extract_paste_lines(original);
     let local_path = local_allowed
@@ -653,7 +655,13 @@ fn format_attachment_text(
         },
         StagedOutcome::Offline { target } | StagedOutcome::Failed { target } => {
             let status = if matches!(outcome, StagedOutcome::Offline { .. }) {
-                format!("unavailable on offline env {target}")
+                if on_demand {
+                    format!(
+                        "unavailable until the on-demand env {target} starts; start it per the host's instructions"
+                    )
+                } else {
+                    format!("unavailable on offline env {target}")
+                }
             } else {
                 format!("unavailable on env {target}")
             };
@@ -864,6 +872,7 @@ pub(crate) async fn stage_for_environment(
     let target = StageTarget {
         cache: stage.cache,
         default_env,
+        on_demand: snapshot.on_demand_envs.contains(default_env),
         remote,
         mount,
         files: stage.files,
@@ -889,13 +898,25 @@ pub(crate) async fn stage_for_environment(
             let outcome = stage_one(&target, &mention.file_id, &mention.name, cancel).await?;
             match (&mut updated.content, mention.part_index) {
                 (MessageContent::Text(text), None) => {
-                    *text = format_attachment_text(text, mention, &outcome, local_allowed);
+                    *text = format_attachment_text(
+                        text,
+                        mention,
+                        &outcome,
+                        local_allowed,
+                        target.on_demand,
+                    );
                     handled_parts.push(None);
                     changed = true;
                 }
                 (MessageContent::Parts(parts), Some(part_index)) => {
                     if let Some(MessagePart::Text { text, .. }) = parts.get_mut(part_index) {
-                        *text = format_attachment_text(text, mention, &outcome, local_allowed);
+                        *text = format_attachment_text(
+                            text,
+                            mention,
+                            &outcome,
+                            local_allowed,
+                            target.on_demand,
+                        );
                         handled_parts.push(Some(part_index));
                         changed = true;
                     }
@@ -943,7 +964,13 @@ pub(crate) async fn stage_for_environment(
                     bytes,
                 };
                 let outcome = stage_one(&target, &file_id, &name, cancel).await?;
-                let replacement = format_attachment_text(&text, &mention, &outcome, local_allowed);
+                let replacement = format_attachment_text(
+                    &text,
+                    &mention,
+                    &outcome,
+                    local_allowed,
+                    target.on_demand,
+                );
                 match (&mut updated.content, part_idx) {
                     (MessageContent::Text(target), None) => {
                         *target = replacement;
