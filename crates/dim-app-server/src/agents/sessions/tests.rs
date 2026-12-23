@@ -674,70 +674,95 @@ async fn sessions_face_matches_its_typed_rust_binding() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn launch_inherits_profile_skills_unless_the_request_selects() {
+async fn a_launch_prefers_its_request_then_the_profile_selection() {
     use crate::agents::AgentProfile;
 
-    let home = tempfile::tempdir().unwrap();
-    let server = crate::serve(
-        crate::agents::tests::builder(),
-        crate::ServerConfig {
-            database_path: Some(home.path().join("dimcode.sqlite")),
-            startup_timeout: Duration::from_secs(30),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let index = server.root.get::<AgentIndex>().unwrap();
-    let profile = AgentProfile {
-        name: "docs".into(),
+    let profile = |name: &str, skills| AgentProfile {
+        name: name.into(),
         description: String::new(),
         system_prompt: String::new(),
         tools: None,
-        skills: Some(vec!["docs-style".into()]),
-        model: None,
-    };
-    let agent_id = index
-        .create(uuid::Uuid::new_v4(), Some(profile), None)
-        .await
-        .unwrap()
-        .agent_id
-        .clone();
-    let cwd = home.path().to_string_lossy().into_owned();
-    let request = |skills| LaunchRequest {
-        launch_id: None,
-        agent: Some(agent_id.clone()),
-        cwd: cwd.clone(),
-        model: None,
-        reasoning_effort: None,
-        policy: None,
-        starter: None,
-        origin: None,
-        title: None,
-        tools: None,
         skills,
-        worktree: None,
+        model: None,
     };
-    let inherited = index.launch(request(None)).await.unwrap();
-    let inherited = index
-        .acquire(&inherited.session_id)
+    for default in [Some(Vec::new()), Some(vec!["host-default".into()])] {
+        let home = tempfile::tempdir().unwrap();
+        let server = crate::serve(
+            crate::agents::tests::builder(),
+            crate::ServerConfig {
+                database_path: Some(home.path().join("dimcode.sqlite")),
+                session_defaults: dim_agent_runtime::SessionConfig {
+                    skills: default,
+                    ..Default::default()
+                },
+                startup_timeout: Duration::from_secs(30),
+                ..Default::default()
+            },
+        )
         .await
-        .unwrap()
-        .session
-        .config()
-        .skills
-        .clone();
-    assert_eq!(inherited, Some(vec!["docs-style".into()]));
-    let selected = index.launch(request(Some(vec![]))).await.unwrap();
-    let selected = index
-        .acquire(&selected.session_id)
-        .await
-        .unwrap()
-        .session
-        .config()
-        .skills
-        .clone();
-    assert_eq!(selected, Some(vec![]));
-    server.shutdown();
-    server.join().await.unwrap();
+        .unwrap();
+        let index = server.root.get::<AgentIndex>().unwrap();
+        let docs = index
+            .create(
+                uuid::Uuid::new_v4(),
+                Some(profile("docs", Some(vec!["docs-style".into()]))),
+                None,
+            )
+            .await
+            .unwrap()
+            .agent_id
+            .clone();
+        let empty = index
+            .create(
+                uuid::Uuid::new_v4(),
+                Some(profile("empty", Some(Vec::new()))),
+                None,
+            )
+            .await
+            .unwrap()
+            .agent_id
+            .clone();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let request = |agent: Option<String>, skills: Option<Vec<String>>| LaunchRequest {
+            launch_id: None,
+            agent,
+            cwd: cwd.clone(),
+            model: None,
+            reasoning_effort: None,
+            policy: None,
+            starter: None,
+            origin: None,
+            title: None,
+            tools: None,
+            skills,
+            worktree: None,
+        };
+        let launched = async |agent: Option<String>, skills: Option<Vec<String>>| {
+            let launched = index.launch(request(agent, skills)).await.unwrap();
+            index
+                .acquire(&launched.session_id)
+                .await
+                .unwrap()
+                .session
+                .config()
+                .skills
+                .clone()
+        };
+        assert_eq!(
+            launched(Some(docs.clone()), Some(vec!["release-ops".into()])).await,
+            Some(vec!["release-ops".into()])
+        );
+        assert_eq!(
+            launched(Some(docs.clone()), Some(Vec::new())).await,
+            Some(Vec::new())
+        );
+        assert_eq!(
+            launched(Some(docs), None).await,
+            Some(vec!["docs-style".into()])
+        );
+        assert_eq!(launched(Some(empty), None).await, Some(Vec::new()));
+        assert_eq!(launched(None, None).await, None);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
 }

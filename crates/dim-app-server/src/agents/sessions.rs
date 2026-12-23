@@ -686,7 +686,8 @@ impl AgentIndex {
                             "tool {name} is disallowed by the Session's policy"
                         )));
                     }
-                    let mut config = super::session_config(&host.profile(), &self.session_defaults);
+                    let profile = host.profile();
+                    let mut config = super::session_config(&profile, &self.session_defaults);
                     config.cwd = cwd;
                     config.permission_policy = policy.clone();
                     config.interactive = false;
@@ -694,9 +695,7 @@ impl AgentIndex {
                     if let Some(tools) = request.tools.clone() {
                         config.tools = Some(tools);
                     }
-                    if let Some(skills) = request.skills.clone() {
-                        config.skills = Some(skills);
-                    }
+                    config.skills = request.skills.clone().or_else(|| profile.skills.clone());
                     if self.selects_models {
                         config.model = self
                             .resolve_launch_model(

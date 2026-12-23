@@ -1,20 +1,27 @@
 use super::*;
+use dim_agent_runtime::Session;
+use dim_agent_types::ToolContent;
 
 const SKILLS_FEATURE: &str = "session.host_config.skills";
 
+fn write_skill(home: &Path, name: &str, description: &str, body: &str) {
+    let dir = home.join("work/.agents/skills").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n"),
+    )
+    .unwrap();
+}
+
 fn write_project_skills(home: &Path) {
-    for (name, description) in [
-        ("docs-style", "Writes product documentation"),
-        ("release-ops", "Ships releases"),
-    ] {
-        let dir = home.join("work/.agents/skills").join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("SKILL.md"),
-            format!("---\nname: {name}\ndescription: {description}\n---\n\nFollow {name}.\n"),
-        )
-        .unwrap();
-    }
+    write_skill(
+        home,
+        "docs-style",
+        "Writes product documentation",
+        "Follow docs-style.",
+    );
+    write_skill(home, "release-ops", "Ships releases", "Follow release-ops.");
 }
 
 async fn select_model(client: &mut Client) {
@@ -54,7 +61,7 @@ async fn negotiated_client(server: &RunningServer) -> Client {
     client
 }
 
-async fn skill_names(client: &mut Client, session: &str, branch: &str) -> Vec<String> {
+async fn skill_rows(client: &mut Client, session: &str, branch: &str) -> Vec<Value> {
     let listed = client
         .rpc(
             "session.skills",
@@ -62,14 +69,139 @@ async fn skill_names(client: &mut Client, session: &str, branch: &str) -> Vec<St
         )
         .await;
     assert_ok(&listed);
-    let mut names: Vec<String> = listed["result"]["skills"]
+    listed["result"]["skills"]
         .as_array()
         .unwrap_or_else(|| panic!("{listed}"))
+        .clone()
+}
+
+async fn skill_names(client: &mut Client, session: &str, branch: &str) -> Vec<String> {
+    let mut names: Vec<String> = skill_rows(client, session, branch)
+        .await
         .iter()
         .map(|skill| skill["name"].as_str().unwrap().to_owned())
         .collect();
     names.sort();
     names
+}
+
+async fn wait_skill_description(
+    client: &mut Client,
+    session: &str,
+    branch: &str,
+    name: &str,
+    description: &str,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let rows = skill_rows(client, session, branch).await;
+        if rows
+            .iter()
+            .any(|row| row["name"] == name && row["description"] == description)
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the selected Skill never showed {description:?}: {rows:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn latest_skill_list(session: &Session) -> Option<String> {
+    chain_events(session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::InputMessage(data) => data.blocks.iter().find_map(|block| {
+                let dim_agent_types::InputBlock::Raw { text, .. } = block;
+                text.starts_with("<dim-state source=\"dim/skills/list\"")
+                    .then(|| text.clone())
+            }),
+            _ => None,
+        })
+}
+
+async fn turn_input_blocks(session: &Session, text: &str) -> Vec<String> {
+    chain_events(session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::InputMessage(data)
+                if data.user.as_ref().is_some_and(|user| {
+                    user.content.iter().any(|block| {
+                        matches!(
+                            block,
+                            dim_agent_types::ContentBlock::Text { text: value } if value == text
+                        )
+                    })
+                }) =>
+            {
+                Some(
+                    data.user
+                        .as_ref()
+                        .unwrap()
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            dim_agent_types::ContentBlock::Text { text } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no input blocks for {text:?}"))
+}
+
+async fn adopted_reference(session: &Session, text: &str, name: &str) -> bool {
+    let prefix = format!("<dim-skill name=\"{name}\">");
+    turn_input_blocks(session, text)
+        .await
+        .iter()
+        .any(|block| block.starts_with(&prefix))
+}
+
+async fn wait_skill_list_adopted(session: &Session, expected: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let adopted = latest_skill_list(session).await;
+        if adopted
+            .as_deref()
+            .is_some_and(|text| text.contains(expected))
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the selected Skill list was not adopted with {expected:?}: {adopted:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+async fn last_tool_result(session: &Session, branch: &str) -> (bool, String) {
+    chain_events(session, branch, ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(data.results.clone()),
+            _ => None,
+        })
+        .flatten()
+        .last()
+        .map(|result| match result.result.content {
+            ToolContent::Text(text) => (result.result.is_error == Some(true), text),
+            other => panic!("unexpected tool content {other:?}"),
+        })
+        .expect("a tool result")
 }
 
 fn model_texts(recorder: &Recorder) -> (String, String) {
@@ -100,7 +232,12 @@ async fn a_creation_selection_filters_lists_references_and_host_config() {
     select_model(&mut plain).await;
     let mut client = negotiated_client(&server).await;
 
-    let selected = create(&mut client, home.path(), json!({"skills":["docs-style"]})).await;
+    let selected = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
     assert_eq!(
         skill_names(&mut client, &selected, "main").await,
         ["docs-style"]
@@ -120,20 +257,56 @@ async fn a_creation_selection_filters_lists_references_and_host_config() {
         messages.contains("docs-style") && !messages.contains("release-ops"),
         "{messages}"
     );
-    deletion::turn(&mut client, &selected, "$skill: release-ops").await;
-    let (_, messages) = model_texts(&model);
+    let selected_session = server.agent().unwrap().get_session(&selected).unwrap();
+    for (text, name) in [
+        ("$skill: release-ops", "release-ops"),
+        ("/skill:release-ops", "release-ops"),
+    ] {
+        deletion::turn(&mut client, &selected, text).await;
+        assert!(
+            !adopted_reference(&selected_session, text, name).await,
+            "{text} adopted {name}"
+        );
+    }
+    for (text, name) in [
+        ("$skill: docs-style", "docs-style"),
+        ("/skill:docs-style", "docs-style"),
+    ] {
+        deletion::turn(&mut client, &selected, text).await;
+        assert!(
+            adopted_reference(&selected_session, text, name).await,
+            "{text} did not adopt {name}"
+        );
+    }
+    deletion::turn(
+        &mut client,
+        &selected,
+        "tool:skill {\"skill_name\":\"release-ops\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&selected_session, "main").await;
     assert!(
-        !messages.contains("<dim-skill name=\\\"release-ops\\\">"),
-        "{messages}"
+        error && text.contains("Skill release-ops is not offered by this Session"),
+        "{error}: {text}"
     );
-    deletion::turn(&mut client, &selected, "$skill: docs-style").await;
-    let (_, messages) = model_texts(&model);
+    deletion::turn(
+        &mut client,
+        &selected,
+        "tool:skill {\"skill_name\":\"docs-style\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&selected_session, "main").await;
     assert!(
-        messages.contains("<dim-skill name=\\\"docs-style\\\">"),
-        "{messages}"
+        !error && text.contains("Skill: docs-style"),
+        "{error}: {text}"
     );
 
-    let none = create(&mut client, home.path(), json!({"skills":[]})).await;
+    let none = create(
+        &mut client,
+        home.path(),
+        json!({"skills":[],"tools":["skill"]}),
+    )
+    .await;
     assert!(skill_names(&mut client, &none, "main").await.is_empty());
     let config = client.rpc(GET, json!({"sessionId":none})).await;
     assert_eq!(config["result"]["skills"], json!([]));
@@ -144,6 +317,25 @@ async fn a_creation_selection_filters_lists_references_and_host_config() {
     assert!(
         !messages.contains("docs-style") && !messages.contains("release-ops"),
         "{messages}"
+    );
+    let none_session = server.agent().unwrap().get_session(&none).unwrap();
+    for text in ["/skill:docs-style", "$skill: docs-style"] {
+        deletion::turn(&mut client, &none, text).await;
+        assert!(
+            !adopted_reference(&none_session, text, "docs-style").await,
+            "{text} adopted docs-style"
+        );
+    }
+    deletion::turn(
+        &mut client,
+        &none,
+        "tool:skill {\"skill_name\":\"docs-style\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&none_session, "main").await;
+    assert!(
+        error && text.contains("Skill docs-style is not offered by this Session"),
+        "{error}: {text}"
     );
 
     let all = create(&mut client, home.path(), json!({})).await;
@@ -163,6 +355,116 @@ async fn a_creation_selection_filters_lists_references_and_host_config() {
 
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_defaults_fill_sessions_without_being_stored_on_agents() {
+    for (default, expected) in [
+        (Some(Vec::new()), Vec::<&str>::new()),
+        (Some(vec!["release-ops".to_string()]), vec!["release-ops"]),
+    ] {
+        let home = private_temp_dir("dh-skills-default-");
+        write_project_skills(home.path());
+        let (server, mut client, _) = product_with_defaults(
+            home.path(),
+            None,
+            dim_agent_runtime::SessionConfig {
+                skills: default,
+                ..Default::default()
+            },
+        )
+        .await;
+        select_model(&mut client).await;
+
+        let legacy = create(&mut client, home.path(), json!({})).await;
+        assert_eq!(skill_names(&mut client, &legacy, "main").await, expected);
+
+        let created = client
+            .rpc(
+                "agent.create",
+                json!({"profile":{"name":"plain","description":""}}),
+            )
+            .await;
+        assert_ok(&created);
+        let plain = created["result"]["agentId"].as_str().unwrap().to_owned();
+        let custom = create(&mut client, home.path(), json!({"agentId":plain})).await;
+        assert_eq!(skill_names(&mut client, &custom, "main").await, expected);
+
+        let empty = client
+            .rpc(
+                "agent.create",
+                json!({"profile":{"name":"empty","description":"","skills":[]}}),
+            )
+            .await;
+        assert_ok(&empty);
+        let empty = empty["result"]["agentId"].as_str().unwrap().to_owned();
+        let empty_session = create(&mut client, home.path(), json!({"agentId":empty})).await;
+        assert!(
+            skill_names(&mut client, &empty_session, "main")
+                .await
+                .is_empty()
+        );
+
+        let chosen = client
+            .rpc(
+                "agent.create",
+                json!({"profile":{"name":"chosen","description":"","skills":["docs-style"]}}),
+            )
+            .await;
+        assert_ok(&chosen);
+        let chosen = chosen["result"]["agentId"].as_str().unwrap().to_owned();
+        let chosen_session = create(&mut client, home.path(), json!({"agentId":chosen})).await;
+        assert_eq!(
+            skill_names(&mut client, &chosen_session, "main").await,
+            ["docs-style"]
+        );
+
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_default_is_not_stored_on_the_default_agent() {
+    for default in [Some(Vec::new()), Some(vec!["release-ops".to_string()])] {
+        let home = private_temp_dir("dh-skills-default-row-");
+        let (server, mut client, _) = product_with_defaults(
+            home.path(),
+            None,
+            dim_agent_runtime::SessionConfig {
+                skills: default,
+                ..Default::default()
+            },
+        )
+        .await;
+        let listed = client.rpc("agent.list", json!({})).await;
+        assert_ok(&listed);
+        let default_id = listed["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|agent| agent["default"].as_bool() == Some(true))
+            .and_then(|agent| agent["agentId"].as_str())
+            .unwrap()
+            .to_owned();
+        let detail = client.rpc("agent.get", json!({"agentId":default_id})).await;
+        assert_ok(&detail);
+        assert!(
+            detail["result"]["profile"].get("skills").is_none(),
+            "{detail}"
+        );
+        let connection =
+            rusqlite::Connection::open(home.path().join("native/dimcode.sqlite")).unwrap();
+        let stored: String = connection
+            .query_row("SELECT profile FROM agents WHERE is_default=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert!(!stored.contains("\"skills\""), "{stored}");
+        drop(connection);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -251,14 +553,101 @@ async fn invalid_skill_selections_are_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_selection_survives_branches_forks_and_restarts() {
+async fn a_selection_holds_every_surface_after_refresh_branches_forks_and_restart() {
     let home = private_temp_dir("dh-skills-");
     write_project_skills(home.path());
-    let (server, mut client, _) = product(home.path(), None).await;
+    let (server, mut client, model) = product(home.path(), None).await;
     select_model(&mut client).await;
-    let id = create(&mut client, home.path(), json!({"skills":["docs-style"]})).await;
-    let line = json!({"sessionId":id,"branchId":"main"});
-    let at = client.rpc("session.idle", line).await["result"]["sequence"].clone();
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill","branch"]}),
+    )
+    .await;
+
+    write_skill(
+        home.path(),
+        "docs-style",
+        "Writes product documentation, refreshed",
+        "Follow the refreshed docs-style.",
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "skills.refresh",
+                json!({"cwd":home.path().join("work").to_string_lossy()}),
+            )
+            .await,
+    );
+    wait_skill_description(
+        &mut client,
+        &id,
+        "main",
+        "docs-style",
+        "Writes product documentation, refreshed",
+    )
+    .await;
+    assert_eq!(skill_names(&mut client, &id, "main").await, ["docs-style"]);
+
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    wait_skill_list_adopted(&session, "Writes product documentation, refreshed").await;
+    deletion::turn(&mut client, &id, "after the catalog refresh").await;
+    let (system, messages) = model_texts(&model);
+    assert!(system.contains("<skills_instructions>"), "{system}");
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(
+        list.contains("docs-style")
+            && list.contains("Writes product documentation, refreshed")
+            && !list.contains("release-ops"),
+        "{list}"
+    );
+    assert!(
+        messages.contains("Writes product documentation, refreshed"),
+        "{messages}"
+    );
+    for text in ["/skill:release-ops", "$skill: release-ops"] {
+        deletion::turn(&mut client, &id, text).await;
+        assert!(
+            !adopted_reference(&session, text, "release-ops").await,
+            "{text} adopted release-ops"
+        );
+    }
+    for text in ["/skill:docs-style", "$skill: docs-style"] {
+        deletion::turn(&mut client, &id, text).await;
+        assert!(
+            adopted_reference(&session, text, "docs-style").await,
+            "{text} did not adopt docs-style"
+        );
+    }
+    deletion::turn(
+        &mut client,
+        &id,
+        "tool:skill {\"skill_name\":\"release-ops\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        error && text.contains("Skill release-ops is not offered by this Session"),
+        "{error}: {text}"
+    );
+    deletion::turn(
+        &mut client,
+        &id,
+        "tool:skill {\"skill_name\":\"docs-style\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        !error && text.contains("Skill: docs-style"),
+        "{error}: {text}"
+    );
+
+    let at = client
+        .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+        .await["result"]["sequence"]
+        .clone();
     let branch = client
         .rpc(
             "session.branch_create",
@@ -289,7 +678,7 @@ async fn a_selection_survives_branches_forks_and_restarts() {
     server.shutdown();
     server.join().await.unwrap();
 
-    let (server, _, _) = product(home.path(), None).await;
+    let (server, _, model) = product(home.path(), None).await;
     let mut restarted_client = negotiated_client(&server).await;
     for key in [&id, &fork_id] {
         assert_eq!(
@@ -299,6 +688,60 @@ async fn a_selection_survives_branches_forks_and_restarts() {
         let config = restarted_client.rpc(GET, json!({"sessionId":key})).await;
         assert_eq!(config["result"]["skills"], json!(["docs-style"]));
     }
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    deletion::turn(&mut restarted_client, &id, "after the restart").await;
+    let (system, messages) = model_texts(&model);
+    assert!(system.contains("<skills_instructions>"), "{system}");
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(
+        list.contains("docs-style")
+            && list.contains("Writes product documentation, refreshed")
+            && !list.contains("release-ops"),
+        "{list}"
+    );
+    assert!(
+        messages.contains("Writes product documentation, refreshed"),
+        "{messages}"
+    );
+    for text in ["/skill:release-ops", "$skill: release-ops"] {
+        deletion::turn(&mut restarted_client, &id, text).await;
+        assert!(
+            !adopted_reference(&session, text, "release-ops").await,
+            "{text} adopted release-ops"
+        );
+    }
+    for text in ["/skill:docs-style", "$skill: docs-style"] {
+        deletion::turn(&mut restarted_client, &id, text).await;
+        assert!(
+            adopted_reference(&session, text, "docs-style").await,
+            "{text} did not adopt docs-style"
+        );
+    }
+    deletion::turn(
+        &mut restarted_client,
+        &id,
+        "tool:skill {\"skill_name\":\"release-ops\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        error && text.contains("Skill release-ops is not offered by this Session"),
+        "{error}: {text}"
+    );
+    deletion::turn(
+        &mut restarted_client,
+        &id,
+        "tool:skill {\"skill_name\":\"docs-style\"}",
+    )
+    .await;
+    let (error, text) = last_tool_result(&session, "main").await;
+    assert!(
+        !error && text.contains("Skill: docs-style"),
+        "{error}: {text}"
+    );
+
     server.shutdown();
     server.join().await.unwrap();
 }

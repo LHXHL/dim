@@ -196,7 +196,7 @@ fn process_default(defaults: &SessionConfig) -> AgentProfile {
         description: String::new(),
         system_prompt: defaults.system_prompt.clone(),
         tools: defaults.tools.clone(),
-        skills: defaults.skills.clone(),
+        skills: None,
         model: None,
     }
 }
@@ -214,7 +214,9 @@ pub(crate) fn session_config(profile: &AgentProfile, defaults: &SessionConfig) -
     let mut config = defaults.clone();
     config.system_prompt = profile.system_prompt.clone();
     config.tools = profile.tools.clone();
-    config.skills = profile.skills.clone();
+    if let Some(skills) = &profile.skills {
+        config.skills = Some(skills.clone());
+    }
     if let Some(model) = &profile.model {
         config.model = dim_agent_types::ModelSelection {
             provider_id: model.provider_id.clone(),

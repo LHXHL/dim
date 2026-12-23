@@ -15,6 +15,47 @@ use tokio::sync::oneshot;
 
 mod slots;
 
+#[test]
+fn a_session_uses_the_profile_selection_before_the_host_default() {
+    use super::{AgentProfile, session_config};
+    use dim_agent_runtime::SessionConfig;
+
+    let profile = |skills| AgentProfile {
+        name: "profile".into(),
+        description: String::new(),
+        system_prompt: String::new(),
+        tools: None,
+        skills,
+        model: None,
+    };
+    let defaults = |skills| SessionConfig {
+        skills,
+        ..Default::default()
+    };
+    let names = |skills: &[&str]| {
+        Some(
+            skills
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    assert_eq!(
+        session_config(&profile(None), &defaults(names(&["host"]))).skills,
+        names(&["host"])
+    );
+    assert_eq!(
+        session_config(&profile(names(&[])), &defaults(names(&["host"]))).skills,
+        names(&[])
+    );
+    assert_eq!(
+        session_config(&profile(names(&["profile"])), &defaults(names(&["host"]))).skills,
+        names(&["profile"])
+    );
+    assert_eq!(session_config(&profile(None), &defaults(None)).skills, None);
+}
+
 type Hold = (String, oneshot::Sender<Ctx>, oneshot::Receiver<()>);
 static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 

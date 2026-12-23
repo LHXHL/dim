@@ -1968,6 +1968,7 @@ async fn cross_app_server_members_over_rutis_bridge_link_and_recursion_guard() {
         |cfg| {
             cfg.peer_id = Some("app-b".into());
             cfg.expose_env = Some("peer-b".into());
+            cfg.session_defaults.skills = Some(Vec::new());
         },
     )
     .await;
@@ -2068,6 +2069,11 @@ async fn cross_app_server_members_over_rutis_bridge_link_and_recursion_guard() {
     assert!(
         !remote_session.config().interactive,
         "remote member on B must run non-interactively (fail-closed approvals)"
+    );
+    assert_eq!(
+        remote_session.config().skills,
+        Some(Vec::new()),
+        "the remote member takes the host's empty Skill default"
     );
 
     submit_agent_tool(
