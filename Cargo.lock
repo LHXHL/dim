@@ -1140,6 +1140,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "wiremock",
@@ -1255,6 +1256,7 @@ dependencies = [
 name = "dim-agent-scheduler"
 version = "0.6.0-beta.0"
 dependencies = [
+ "base64 0.22.1",
  "croner",
  "dim-agent-capabilities",
  "dim-agent-runtime",

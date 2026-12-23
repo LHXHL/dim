@@ -14,6 +14,7 @@ name = "scheduler_flow"
 path = "tests/scheduler_flow.rs"
 
 [dependencies]
+base64 = "0.22"
 dim-agent-runtime.workspace = true
 dim-agent-capabilities.workspace = true
 dim-agent-types.workspace = true
