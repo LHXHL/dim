@@ -84,6 +84,7 @@ pub struct ShellCommandError {
 struct QueuedScope {
     target: MountTarget,
     cwd: PathBuf,
+    on_demand: bool,
 }
 
 enum ShellReady {
@@ -288,7 +289,6 @@ pub struct ShellSession {
     session_id: String,
     branch_id: String,
     background: Arc<BackgroundExec>,
-    on_demand: bool,
     tasks: Arc<tokio::sync::Mutex<TaskTracker>>,
     this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
@@ -348,7 +348,6 @@ impl ShellSession {
             session_id,
             branch_id,
             background,
-            on_demand: false,
             tasks: Arc::new(tokio::sync::Mutex::new(TaskTracker::new())),
             this: std::sync::OnceLock::new(),
         }
@@ -453,7 +452,6 @@ impl ShellSession {
             self.background.clone(),
         );
         child.env_routing = self.env_routing.clone();
-        child.on_demand = on_demand;
         let child = Arc::new(child);
         child.bind();
         let mut map = self.remote_shells.lock().await;
@@ -516,6 +514,7 @@ impl ShellSession {
             let scope = QueuedScope {
                 target: resolved.target.clone(),
                 cwd: PathBuf::from(&resolved.cwd),
+                on_demand: resolved.on_demand,
             };
             if !resolved.target.is_local() {
                 let remote = match self
@@ -727,9 +726,9 @@ impl ShellSession {
         if let Err(refused) = self.verify_scope(queued.scope.as_ref()) {
             return Ok(*refused);
         }
+        let on_demand = queued.scope.as_ref().is_some_and(|scope| scope.on_demand);
         let mut result = if queued.run_in_background && !self.config.member {
-            self.run_background(&queued.command, queued.title.as_deref(), &queued.context)
-                .await?
+            self.run_background(queued, on_demand).await?
         } else {
             self.run_foreground(
                 &queued.command,
@@ -737,6 +736,7 @@ impl ShellSession {
                 &queued.context,
                 queued.timeout_ms,
                 &queued.cancel,
+                on_demand,
             )
             .await?
         };
@@ -1471,6 +1471,7 @@ impl ShellSession {
         context: &CallContext,
         timeout_ms: u64,
         cancel: &CancellationToken,
+        on_demand: bool,
     ) -> Result<ToolResult, String> {
         let (start, end) = marker_pair();
         let start_marker = start.full();
@@ -1549,9 +1550,16 @@ impl ShellSession {
                         .await
                         .map(|result| ran(result, command, None))
                 } else {
-                    self.occupy_current(command, title, &command_id, &output_path, context)
-                        .await
-                        .map(|result| ran(result, command, None))
+                    self.occupy_current(
+                        command,
+                        title,
+                        &command_id,
+                        &output_path,
+                        context,
+                        on_demand,
+                    )
+                    .await
+                    .map(|result| ran(result, command, None))
                 }
             }
             Err(HostPlatformError::Cancelled) => self
@@ -1721,6 +1729,7 @@ impl ShellSession {
         command_id: &str,
         output_path: &Path,
         context: &CallContext,
+        on_demand: bool,
     ) -> Result<ToolResult, String> {
         if self.lifecycle.is_cancelled() {
             return Err("shell session closed".into());
@@ -1757,7 +1766,7 @@ impl ShellSession {
                     output_path: output_path_text.clone(),
                     env: self.env_label(),
                 },
-                self.on_demand,
+                on_demand,
             )
             .await
             .map_err(|error| match error {
@@ -1803,10 +1812,11 @@ impl ShellSession {
 
     async fn run_background(
         self: &Arc<Self>,
-        command: &str,
-        title: Option<&str>,
-        context: &CallContext,
+        queued: &QueuedCommand,
+        on_demand: bool,
     ) -> Result<ToolResult, String> {
+        let command = queued.command.as_str();
+        let context = &queued.context;
         let task_id = format!("exec-{}", uuid::Uuid::new_v4().simple());
         let output_path = self.config.output_dir.join(format!("{task_id}.log"));
         let output_path_text = output_path
@@ -1870,11 +1880,11 @@ impl ShellSession {
                     task_id: task_id.clone(),
                     host_task_id: task_id,
                     description,
-                    title: title.map(str::to_owned),
+                    title: queued.title.clone(),
                     output_path: output_path_text,
                     env: self.env_label(),
                 },
-                self.on_demand,
+                on_demand,
             )
             .await
             .map_err(|error| match error {

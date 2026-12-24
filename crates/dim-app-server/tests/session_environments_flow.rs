@@ -6857,7 +6857,6 @@ mod background_disconnect {
                         "handoff-io-lost"
                             | "handoff-close-lost"
                             | "handoff-close-missing"
-                            | "handoff-timeline-lost"
                             | "stop-unload-probe-missing"
                             | "retain-success-cancel"
                             | "retain-success-cancel-missing"
@@ -8209,6 +8208,129 @@ mod background_disconnect {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remote_shell_background_disconnect_keeps_offline_wording() {
         shell_background_disconnect(false).await;
+    }
+
+    async fn shell_background_uses_current_on_demand(
+        initial: bool,
+        current: bool,
+        immediate: bool,
+    ) {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![]);
+        let server = launch_server(&home, model.clone(), true).await;
+        let (view, task) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": ["local", {"target": "worker-a", "cwd": home.worker_a(), "onDemand": initial}],
+                    "defaultEnv": "local",
+                    "toolMode": "shell",
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        let sid = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_owned();
+        attach(&mut client, &sid).await;
+        model.push_turn(vec![
+            vec![(
+                "execute",
+                json!({"command": "export DIM_REVIEW3=alive; printf ready", "env": "worker-a"}),
+            )],
+            vec![],
+        ]);
+        run_turn(&mut client, &sid, "open remote shell").await;
+        let (failed, text, _) = last_tool_result(&server, &sid).await;
+        assert!(!failed && text.contains("ready"), "{text}");
+        if initial != current {
+            if initial {
+                let detached = client
+                    .rpc(
+                        "session.env.detach",
+                        json!({"sessionId": sid, "target": "worker-a"}),
+                    )
+                    .await;
+                assert!(detached.get("error").is_none(), "{detached}");
+            }
+            let updated = client
+                .rpc(
+                    "session.env.attach",
+                    json!({
+                        "sessionId": sid,
+                        "target": "worker-a",
+                        "cwd": home.worker_a(),
+                        "onDemand": current
+                    }),
+                )
+                .await;
+            let env = updated["result"]["envs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|env| env["target"] == "worker-a")
+                .unwrap();
+            assert_eq!(env["onDemand"], current, "{updated}");
+            assert_eq!(env["online"], true, "{updated}");
+        }
+        model.push_turn(vec![
+            vec![(
+                "execute",
+                json!({"command": "printf '%s' \"$DIM_REVIEW3\"", "env": "worker-a"}),
+            )],
+            vec![],
+        ]);
+        run_turn(&mut client, &sid, "the shell survived the mark change").await;
+        let (failed, text, _) = last_tool_result(&server, &sid).await;
+        assert!(
+            !failed && text.contains("alive"),
+            "the shell was recreated: {text}"
+        );
+        let command = "mkfifo gate && read value <gate";
+        model.push_turn(vec![
+            vec![(
+                "execute",
+                json!({
+                    "command": command,
+                    "env": "worker-a",
+                    "runInBackground": immediate,
+                    "timeoutMs": 10
+                }),
+            )],
+            vec![],
+        ]);
+        run_turn(&mut client, &sid, "run on the existing shell").await;
+        let task_id = started_task(&server, &sid, command).await;
+        tokio::time::timeout(WAIT_TIMEOUT, view.dispose())
+            .await
+            .expect("remote dispose timed out")
+            .expect("dispose failed");
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+        wait_exec_ended(&mut client, &task_id).await;
+        let ended = ended_data(&server, &sid, &task_id).await;
+        server.shutdown();
+        server.join().await.unwrap();
+        assert_eq!(ended.status, dim_agent_types::ExecStatus::Failed);
+        assert_disconnect_text(&result_text(&ended.result), "worker-a", current);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shell_background_uses_new_on_demand_after_mark_added() {
+        shell_background_uses_current_on_demand(false, true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shell_background_uses_new_offline_after_mark_removed() {
+        shell_background_uses_current_on_demand(true, false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shell_background_foreground_uses_new_on_demand() {
+        shell_background_uses_current_on_demand(false, true, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
