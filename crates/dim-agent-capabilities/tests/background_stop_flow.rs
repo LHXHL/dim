@@ -311,7 +311,10 @@ async fn handoff_interrupted_with_unsettled_wait(disconnected: bool) {
     if disconnected {
         assert!(text.contains("its outcome is unknown"), "{text}");
     } else {
-        assert!(text.contains("Environment `remote`"), "{text}");
+        assert!(
+            text.contains("The command in environment `remote` was not confirmed to stop."),
+            "{text}"
+        );
         assert!(text.contains("its outcome is unknown"), "{text}");
         assert!(text.contains("may still be running"), "{text}");
         assert!(!text.contains("Tool execution cancelled."), "{text}");
@@ -351,7 +354,10 @@ impl HostDispatch for SettleRunning {
 async fn handoff_interrupt_after_settle_remains_running_is_unconfirmed() {
     let target = MountTarget::remote("remote").unwrap();
     let (text, structured) = cancel_after_retention_for_test(target, Arc::new(SettleRunning)).await;
-    assert!(text.contains("Environment `remote`"), "{text}");
+    assert!(
+        text.contains("The command in environment `remote` was not confirmed to stop."),
+        "{text}"
+    );
     assert!(text.contains("its outcome is unknown"), "{text}");
     assert!(text.contains("may still be running"), "{text}");
     assert!(!text.contains("Tool execution cancelled."), "{text}");

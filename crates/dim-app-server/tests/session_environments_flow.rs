@@ -8915,7 +8915,10 @@ mod background_disconnect {
             "handoff-io-kill-refused" | "handoff-io-settle-running"
         ) {
             assert!(text.contains("exec output offload failed"), "{text}");
-            assert!(text.contains("Environment `worker-a`"), "{text}");
+            assert!(
+                text.contains("The command in environment `worker-a` was not confirmed to stop."),
+                "{text}"
+            );
             assert!(text.contains("its outcome is unknown"), "{text}");
             assert!(text.contains("may still be running"), "{text}");
             assert!(!text.contains("Tool execution cancelled."), "{text}");

@@ -1761,7 +1761,7 @@ fn offload_failed_after_disconnect(
 
 fn stop_unconfirmed_message(target: &MountTarget) -> String {
     format!(
-        "Environment `{target}` was not confirmed to stop; the command may still be running and its outcome is unknown. Check the result before deciding to repeat it."
+        "The command in environment `{target}` was not confirmed to stop. It may still be running, and its outcome is unknown. Check before repeating it."
     )
 }
 
