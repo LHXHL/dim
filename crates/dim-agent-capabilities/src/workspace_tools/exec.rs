@@ -2,6 +2,7 @@ use super::{
     WorkspaceTools,
     background::{
         AdoptRefusal, AdoptRequest, BackgroundExec, StopReport, adopt_target as adopt_background,
+        stop_remote,
     },
     files::{disconnected_command_message, env_offline_result, env_unknown_result},
 };
@@ -2230,15 +2231,23 @@ async fn hand_off(
                 start_failed(
                     "the execution host is not connected",
                     StopReport::Unconfirmed,
+                    &MountTarget::Local,
+                    false,
                 ),
                 None,
             ));
         }
         Err(AdoptRefusal::Closing { stop }) => {
-            return Ok((start_failed("the branch is closing", stop), None));
+            return Ok((
+                start_failed("the branch is closing", stop, &MountTarget::Local, false),
+                None,
+            ));
         }
         Err(AdoptRefusal::Timeline { reason, stop }) => {
-            return Ok((start_failed(&reason, stop), None));
+            return Ok((
+                start_failed(&reason, stop, &MountTarget::Local, false),
+                None,
+            ));
         }
     };
     let preview = match platform
@@ -2350,8 +2359,14 @@ fn spawn_failed(error: HostPlatformError) -> ToolResult {
     };
     failed(message, code)
 }
-fn start_failed(reason: &str, stop: StopReport) -> ToolResult {
+fn start_failed(
+    reason: &str,
+    stop: StopReport,
+    target: &MountTarget,
+    on_demand: bool,
+) -> ToolResult {
     let outcome = match stop {
+        StopReport::Disconnected => return disconnected_result(target, on_demand),
         StopReport::Stopped => "The command was stopped; retry it.",
         StopReport::Ended => "The command ended; check its result before deciding to repeat it.",
         StopReport::Unconfirmed => {
@@ -2574,6 +2589,34 @@ async fn finish_remote_foreground(
     result
 }
 
+async fn cancel_after_retention(
+    remote: &RemotePlatformClient,
+    target: &MountTarget,
+    host_task_id: &str,
+    on_demand: bool,
+) -> ToolResult {
+    let stop = stop_remote(remote, host_task_id).await;
+    if matches!(stop, StopReport::Disconnected) {
+        disconnected_result(target, on_demand)
+    } else {
+        cancelled_result()
+    }
+}
+
+#[cfg(feature = "testing")]
+pub async fn cancel_after_retention_for_test(
+    target: MountTarget,
+    dispatch: Arc<dyn rutis_bridge::session::HostDispatch>,
+) -> (String, Option<Value>) {
+    let remote = RemotePlatformClient::from_dispatch(target.clone(), dispatch);
+    let result = cancel_after_retention(&remote, &target, "task", false).await;
+    let text = match &result.content {
+        ToolContent::Text(text) => text.clone(),
+        ToolContent::Blocks(_) => String::new(),
+    };
+    (text, result.structured_content.map(Value::Object))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per input a remote handoff carries"
@@ -2607,9 +2650,10 @@ async fn hand_off_remote(
         }
     };
     if cancel.is_cancelled() {
-        let _ = remote.kill(host_task_id.to_owned()).await;
-        let _ = remote.settle(host_task_id.to_owned()).await;
-        return Ok((cancelled_result(), None));
+        return Ok((
+            cancel_after_retention(remote, target, host_task_id, on_demand).await,
+            None,
+        ));
     }
     let started = adopt_background(
         background,
@@ -2642,10 +2686,13 @@ async fn hand_off_remote(
             return Ok((disconnected_result(target, on_demand), None));
         }
         Err(AdoptRefusal::Closing { stop }) => {
-            return Ok((start_failed("the branch is closing", stop), None));
+            return Ok((
+                start_failed("the branch is closing", stop, target, on_demand),
+                None,
+            ));
         }
         Err(AdoptRefusal::Timeline { reason, stop }) => {
-            return Ok((start_failed(&reason, stop), None));
+            return Ok((start_failed(&reason, stop, target, on_demand), None));
         }
     };
     let preview = match remote.tail(host_task_id.to_owned()).await {
@@ -3305,20 +3352,70 @@ fn local_missing_output_file_falls_back_to_preview_and_existing_file_keeps_forma
 #[cfg(test)]
 #[test]
 fn start_failure_text_matches_the_stop_report() {
-    let stopped = start_failed("the branch is closing", StopReport::Stopped);
+    let local = MountTarget::Local;
+    let stopped = start_failed("the branch is closing", StopReport::Stopped, &local, false);
     assert_eq!(
         result_text(&stopped),
         "Background task could not be registered: the branch is closing. The command was stopped; retry it."
     );
 
-    let ended = start_failed("the branch is closing", StopReport::Ended);
+    let ended = start_failed("the branch is closing", StopReport::Ended, &local, false);
     assert!(result_text(&ended).contains("The command ended"));
     assert!(result_text(&ended).contains("check its result before deciding to repeat it"));
     assert!(!result_text(&ended).contains("was stopped"));
     assert!(!result_text(&ended).contains("retry"));
 
-    let unconfirmed = start_failed("the branch is closing", StopReport::Unconfirmed);
+    let unconfirmed = start_failed(
+        "the branch is closing",
+        StopReport::Unconfirmed,
+        &local,
+        false,
+    );
     assert!(result_text(&unconfirmed).contains("may still be running"));
     assert!(!result_text(&unconfirmed).contains("was stopped"));
     assert!(!result_text(&unconfirmed).contains("retry"));
+
+    let remote = MountTarget::remote("race").unwrap();
+    let disconnected = start_failed(
+        "the branch is closing",
+        StopReport::Disconnected,
+        &remote,
+        false,
+    );
+    let text = result_text(&disconnected);
+    assert!(text.contains("Environment `race`"));
+    assert!(text.contains("its outcome is unknown"));
+    assert!(text.contains("check the result before deciding to repeat it"));
+    assert!(!text.contains("was stopped"));
+    assert!(!text.contains("retry"));
+    assert_eq!(
+        disconnected.structured_content.as_ref().unwrap()["code"],
+        "env_offline"
+    );
+}
+
+#[cfg(test)]
+fn assert_cleanup_disconnect_names_the_environment(reason: &str) {
+    let remote = MountTarget::remote("race").unwrap();
+    let result = start_failed(reason, StopReport::Disconnected, &remote, false);
+    let text = result_text(&result);
+    assert!(text.contains("Environment `race`"), "{text}");
+    assert!(text.contains("its outcome is unknown"), "{text}");
+    assert!(
+        text.contains("check the result before deciding to repeat it"),
+        "{text}"
+    );
+    assert!(!text.contains("was stopped"), "{text}");
+}
+
+#[cfg(test)]
+#[test]
+fn closing_cleanup_disconnect_keeps_the_environment() {
+    assert_cleanup_disconnect_names_the_environment("the branch is closing");
+}
+
+#[cfg(test)]
+#[test]
+fn timeline_cleanup_disconnect_keeps_the_environment() {
+    assert_cleanup_disconnect_names_the_environment("the timeline write failed");
 }

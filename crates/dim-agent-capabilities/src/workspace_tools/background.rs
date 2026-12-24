@@ -47,11 +47,12 @@ pub enum AdoptError {
     Timeline { reason: String },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StopReport {
     Stopped,
     Ended,
     Unconfirmed,
+    Disconnected,
 }
 
 pub(crate) enum AdoptRefusal {
@@ -139,19 +140,24 @@ impl ExecPlatform {
         }
     }
 
-    async fn kill(&self, host_task_id: &str) -> Result<(), HostPlatformError> {
+    async fn kill_report(&self, host_task_id: &str) -> KillReport {
         match self {
-            Self::Local(platform) => {
-                platform
-                    .kill(TaskRequest {
-                        task_id: host_task_id.to_owned(),
-                    })
-                    .await
-            }
-            Self::Remote(remote) => remote
-                .kill(host_task_id.to_owned())
+            Self::Local(platform) => match platform
+                .kill(TaskRequest {
+                    task_id: host_task_id.to_owned(),
+                })
                 .await
-                .map_err(remote_error_to_platform_error),
+            {
+                Ok(()) => KillReport::Accepted,
+                Err(HostPlatformError::TaskUnknown) => KillReport::TaskUnknown,
+                Err(HostPlatformError::TaskEnded) => KillReport::TaskEnded,
+                Err(_) => KillReport::Failed,
+            },
+            Self::Remote(remote) => match remote.kill(host_task_id.to_owned()).await {
+                Ok(()) => KillReport::Accepted,
+                Err(error) if error.is_disconnected() => KillReport::Disconnected,
+                Err(_) => KillReport::Failed,
+            },
         }
     }
 
@@ -258,19 +264,35 @@ enum OwnerWait {
     Failed,
 }
 
+#[derive(Clone, Copy)]
+enum KillReport {
+    Accepted,
+    TaskUnknown,
+    TaskEnded,
+    Disconnected,
+    Failed,
+}
+
 enum PlatformWaitError {
     Disconnected,
     Platform(HostPlatformError),
 }
 
-fn unloaded_remote_without_stop(
+fn classify_wait(
     platform: &ExecPlatform,
-    reply: &WaitReply,
-    cancel: &CancellationToken,
-) -> bool {
-    matches!(platform, ExecPlatform::Remote(_))
-        && !cancel.is_cancelled()
-        && matches!(reply.failure, Some(TaskFailure::OwnerUnloaded))
+    waited: Result<WaitReply, PlatformWaitError>,
+) -> OwnerWait {
+    match waited {
+        Ok(reply)
+            if matches!(platform, ExecPlatform::Remote(_))
+                && matches!(reply.failure, Some(TaskFailure::OwnerUnloaded)) =>
+        {
+            OwnerWait::Disconnected
+        }
+        Ok(reply) => OwnerWait::Ended(reply),
+        Err(PlatformWaitError::Disconnected) => OwnerWait::Disconnected,
+        Err(PlatformWaitError::Platform(_)) => OwnerWait::Failed,
+    }
 }
 
 async fn wait_owner(
@@ -288,43 +310,56 @@ async fn wait_owner(
             Some(cancel),
         )
         .await;
+    if !matches!(
+        &waited,
+        Err(PlatformWaitError::Platform(HostPlatformError::Cancelled))
+    ) {
+        return classify_wait(platform, waited);
+    }
+    let killed = platform.kill_report(host_task_id).await;
+    if matches!(killed, KillReport::Failed)
+        && let Some(pending) = pending
+    {
+        pending.send_replace(true);
+    }
+    let waited = platform
+        .wait(
+            WaitRequest {
+                task_id: host_task_id.to_owned(),
+                timeout_ms: None,
+            },
+            None,
+        )
+        .await;
+    classify_wait(platform, waited)
+}
+
+fn stop_report(killed: KillReport, waited: OwnerWait) -> StopReport {
     match waited {
-        Ok(reply) if unloaded_remote_without_stop(platform, &reply, cancel) => {
-            OwnerWait::Disconnected
+        OwnerWait::Disconnected => StopReport::Disconnected,
+        OwnerWait::Ended(reply) if matches!(&reply.failure, Some(TaskFailure::OwnerUnloaded)) => {
+            StopReport::Unconfirmed
         }
-        Ok(reply) => OwnerWait::Ended(reply),
-        Err(PlatformWaitError::Disconnected) => OwnerWait::Disconnected,
-        Err(PlatformWaitError::Platform(HostPlatformError::Cancelled)) => {
-            let killed = platform.kill(host_task_id).await;
-            match killed {
-                Ok(()) | Err(HostPlatformError::TaskUnknown | HostPlatformError::TaskEnded) => {}
-                Err(_) => {
-                    if let Some(pending) = pending {
-                        pending.send_replace(true);
-                    }
-                }
-            }
-            match platform
-                .wait(
-                    WaitRequest {
-                        task_id: host_task_id.to_owned(),
-                        timeout_ms: None,
-                    },
-                    None,
-                )
-                .await
-            {
-                Ok(reply) => OwnerWait::Ended(reply),
-                Err(PlatformWaitError::Disconnected) => OwnerWait::Disconnected,
-                Err(PlatformWaitError::Platform(_)) => OwnerWait::Failed,
-            }
+        OwnerWait::Ended(reply) if reply.status == WaitStatus::Running => StopReport::Unconfirmed,
+        OwnerWait::Ended(reply)
+            if matches!(killed, KillReport::Accepted) && reply.status == WaitStatus::Cancelled =>
+        {
+            StopReport::Stopped
         }
-        Err(PlatformWaitError::Platform(_)) => OwnerWait::Failed,
+        OwnerWait::Ended(reply)
+            if reply.status == WaitStatus::Failed
+                && matches!(&reply.failure, Some(TaskFailure::TerminateFailed { .. })) =>
+        {
+            StopReport::Unconfirmed
+        }
+        OwnerWait::Ended(_) => StopReport::Ended,
+        OwnerWait::Failed if matches!(killed, KillReport::TaskEnded) => StopReport::Ended,
+        OwnerWait::Failed => StopReport::Unconfirmed,
     }
 }
 
 async fn stop_owner(platform: &ExecPlatform, host_task_id: &str) -> StopReport {
-    let killed = platform.kill(host_task_id).await;
+    let killed = platform.kill_report(host_task_id).await;
     let waited = platform
         .wait(
             WaitRequest {
@@ -335,22 +370,11 @@ async fn stop_owner(platform: &ExecPlatform, host_task_id: &str) -> StopReport {
         )
         .await;
     let _ = platform.settle(host_task_id).await;
-    match waited {
-        Ok(reply) if matches!(&reply.failure, Some(TaskFailure::OwnerUnloaded)) => {
-            StopReport::Unconfirmed
-        }
-        Ok(reply) if reply.status == WaitStatus::Running => StopReport::Unconfirmed,
-        Ok(reply) if killed.is_ok() && reply.status == WaitStatus::Cancelled => StopReport::Stopped,
-        Ok(reply)
-            if reply.status == WaitStatus::Failed
-                && matches!(&reply.failure, Some(TaskFailure::TerminateFailed { .. })) =>
-        {
-            StopReport::Unconfirmed
-        }
-        Ok(_) => StopReport::Ended,
-        Err(_) if matches!(killed, Err(HostPlatformError::TaskEnded)) => StopReport::Ended,
-        Err(_) => StopReport::Unconfirmed,
-    }
+    stop_report(killed, classify_wait(platform, waited))
+}
+
+pub(crate) async fn stop_remote(remote: &RemotePlatformClient, host_task_id: &str) -> StopReport {
+    stop_owner(&ExecPlatform::Remote(remote.clone()), host_task_id).await
 }
 
 #[cfg(feature = "testing")]
@@ -364,7 +388,34 @@ pub async fn remote_stop_report_for_test(
         StopReport::Stopped => "stopped",
         StopReport::Ended => "ended",
         StopReport::Unconfirmed => "unconfirmed",
+        StopReport::Disconnected => "disconnected",
     }
+}
+
+#[cfg(feature = "testing")]
+pub async fn remote_wait_owner_for_test(
+    target: MountTarget,
+    dispatch: Arc<dyn rutis_bridge::session::HostDispatch>,
+    task_id: &str,
+    cancelled: bool,
+) -> (&'static str, bool) {
+    let platform = ExecPlatform::Remote(RemotePlatformClient::from_dispatch(target, dispatch));
+    let cancel = CancellationToken::new();
+    if cancelled {
+        cancel.cancel();
+    }
+    let (pending, observed) = watch::channel(false);
+    let outcome = wait_owner(&platform, task_id, &cancel, Some(&pending)).await;
+    let kind = match outcome {
+        OwnerWait::Disconnected => "disconnected",
+        OwnerWait::Ended(reply) => match reply.status {
+            WaitStatus::Cancelled => "cancelled",
+            WaitStatus::Failed => "failed",
+            _ => "ended",
+        },
+        OwnerWait::Failed => "no-terminal",
+    };
+    (kind, *observed.borrow())
 }
 
 fn cancelled_fn(token: &CancellationToken) -> crate::host::CancelledFn {
@@ -1682,5 +1733,87 @@ mod tests {
         assert!(matches!(report, StopReport::Unconfirmed));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stop_report_tests {
+    use super::*;
+
+    fn test_reply(status: WaitStatus, failure: Option<TaskFailure>) -> WaitReply {
+        WaitReply {
+            status,
+            text: None,
+            exit_code: None,
+            signal: None,
+            duration_ms: 0,
+            output_path: None,
+            output_bytes: 0,
+            output_truncated: false,
+            preview: String::new(),
+            preview_truncated: false,
+            failure,
+            failure_note: None,
+        }
+    }
+
+    fn stopped_with(
+        killed: KillReport,
+        status: WaitStatus,
+        failure: Option<TaskFailure>,
+    ) -> StopReport {
+        stop_report(killed, OwnerWait::Ended(test_reply(status, failure)))
+    }
+
+    #[test]
+    fn local_stop_combinations_match_previous_results() {
+        for killed in [
+            KillReport::Accepted,
+            KillReport::TaskUnknown,
+            KillReport::TaskEnded,
+            KillReport::Failed,
+            KillReport::Disconnected,
+        ] {
+            let cancelled = if matches!(killed, KillReport::Accepted) {
+                StopReport::Stopped
+            } else {
+                StopReport::Ended
+            };
+            assert_eq!(stopped_with(killed, WaitStatus::Cancelled, None), cancelled);
+            assert_eq!(
+                stopped_with(
+                    killed,
+                    WaitStatus::Cancelled,
+                    Some(TaskFailure::OwnerUnloaded)
+                ),
+                StopReport::Unconfirmed
+            );
+            assert_eq!(
+                stopped_with(killed, WaitStatus::Running, None),
+                StopReport::Unconfirmed
+            );
+            assert_eq!(
+                stopped_with(
+                    killed,
+                    WaitStatus::Failed,
+                    Some(TaskFailure::TerminateFailed {
+                        message: "kill failed".into()
+                    })
+                ),
+                StopReport::Unconfirmed
+            );
+        }
+        assert_eq!(
+            stop_report(KillReport::TaskEnded, OwnerWait::Failed),
+            StopReport::Ended
+        );
+        assert_eq!(
+            stop_report(KillReport::Failed, OwnerWait::Failed),
+            StopReport::Unconfirmed
+        );
+        assert_eq!(
+            stop_report(KillReport::Disconnected, OwnerWait::Failed),
+            StopReport::Unconfirmed
+        );
     }
 }

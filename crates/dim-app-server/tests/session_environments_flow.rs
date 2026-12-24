@@ -6572,9 +6572,10 @@ mod background_disconnect {
     use dim_agent_capabilities::environment::{RemoteHostInfo, RemoteShellStatus};
     use dim_agent_capabilities::host_platform::{
         ExecShellRuntime, Os, OutputEncoding, OutputPathReply, ShellEdition, ShellSource,
-        SpawnReply, SpawnRequest, WaitReply, WaitRequest, WaitStatus,
+        SpawnReply, SpawnRequest, TaskFailure, WaitReply, WaitRequest, WaitStatus,
     };
     use dim_agent_capabilities::workspace_tools::background::testing::hold_start;
+    use dim_agent_capabilities::workspace_tools::background::{BackgroundExec, WAKE_TASK_TAG};
     use rutis::host::CtxHost;
     use rutis_bridge::session::{
         Error as BridgeError, HostDispatch, Reply as BridgeReply, Value as BridgeValue, host_key,
@@ -6617,12 +6618,40 @@ mod background_disconnect {
         }
     }
 
+    fn fake_wait_reply(
+        status: WaitStatus,
+        failure: Option<TaskFailure>,
+        output_path: String,
+    ) -> BridgeValue {
+        BridgeValue::from(
+            serde_json::to_value(WaitReply {
+                status,
+                text: None,
+                exit_code: None,
+                signal: None,
+                duration_ms: 0,
+                output_path: Some(output_path),
+                output_bytes: 0,
+                output_truncated: false,
+                preview: String::new(),
+                preview_truncated: false,
+                failure,
+                failure_note: None,
+            })
+            .unwrap(),
+        )
+    }
+
     struct DisconnectPlatform {
         remote_home: String,
         remote_root: String,
         tasks: Arc<Mutex<HashMap<String, (String, String)>>>,
         disconnected: watch::Sender<bool>,
         retain_started: Arc<Notify>,
+        retain_release: Arc<Notify>,
+        wait_started: Arc<Notify>,
+        wait_release: Arc<Notify>,
+        wait_calls: Arc<Mutex<HashMap<String, usize>>>,
     }
 
     impl HostDispatch for DisconnectPlatform {
@@ -6680,7 +6709,18 @@ mod background_disconnect {
                         .as_str()
                         .unwrap()
                         .to_owned();
-                    let command = self.tasks.lock().unwrap()[&task_id].0.clone();
+                    let (command, output_path) = self.tasks.lock().unwrap()[&task_id].clone();
+                    if command.starts_with("retain-success-cancel") {
+                        let started = self.retain_started.clone();
+                        let release = self.retain_release.clone();
+                        return Ok(BridgeValue::future(async move {
+                            started.notify_one();
+                            release.notified().await;
+                            Ok(BridgeValue::from(
+                                serde_json::to_value(OutputPathReply { output_path }).unwrap(),
+                            ))
+                        }));
+                    }
                     if command.starts_with("retain-dropped") {
                         let started = self.retain_started.clone();
                         let mut disconnected = self.disconnected.subscribe();
@@ -6697,7 +6737,6 @@ mod background_disconnect {
                             "the remote environment went away".into(),
                         ));
                     }
-                    let output_path = self.tasks.lock().unwrap()[&task_id].1.clone();
                     let reply = OutputPathReply { output_path };
                     Ok(BridgeValue::from(serde_json::to_value(reply).unwrap()))
                 }
@@ -6710,6 +6749,53 @@ mod background_disconnect {
                     let req: WaitRequest =
                         serde_json::from_value(arg_list.next().unwrap().json().unwrap()).unwrap();
                     let (command, output_path) = self.tasks.lock().unwrap()[&req.task_id].clone();
+                    if command.starts_with("retain-success-cancel") {
+                        if command.ends_with("-healthy") {
+                            return Ok(fake_wait_reply(WaitStatus::Cancelled, None, output_path));
+                        }
+                        return Err(BridgeError::Transport(
+                            "the remote environment went away".into(),
+                        ));
+                    }
+                    if command.starts_with("stop-unload") {
+                        let calls = {
+                            let mut calls = self.wait_calls.lock().unwrap();
+                            let calls = calls.entry(req.task_id.clone()).or_insert(0);
+                            *calls += 1;
+                            *calls
+                        };
+                        let started = self.wait_started.clone();
+                        let release = self.wait_release.clone();
+                        let command = command.clone();
+                        return Ok(BridgeValue::future(async move {
+                            if calls == 1 {
+                                started.notify_one();
+                                release.notified().await;
+                                if command == "stop-unload-first" {
+                                    return Ok(fake_wait_reply(
+                                        WaitStatus::Cancelled,
+                                        Some(TaskFailure::OwnerUnloaded),
+                                        output_path,
+                                    ));
+                                }
+                                return Err(BridgeError::binding(
+                                    "cancelled",
+                                    "cancelled".into(),
+                                    None,
+                                ));
+                            }
+                            let status = if command == "stop-unload-second-failed" {
+                                WaitStatus::Failed
+                            } else {
+                                WaitStatus::Cancelled
+                            };
+                            Ok(fake_wait_reply(
+                                status,
+                                Some(TaskFailure::OwnerUnloaded),
+                                output_path,
+                            ))
+                        }));
+                    }
                     if req.timeout_ms.is_some() {
                         let reply = WaitReply {
                             status: WaitStatus::Running,
@@ -6735,7 +6821,20 @@ mod background_disconnect {
                         ))
                     }))
                 }
-                "kill" | "settle" => Ok(BridgeValue::from(Value::Null)),
+                "kill" => {
+                    let task_id = arg_list.next().unwrap().json().unwrap()["taskId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let command = self.tasks.lock().unwrap()[&task_id].0.clone();
+                    if command == "retain-success-cancel" {
+                        return Err(BridgeError::Transport(
+                            "the remote environment went away".into(),
+                        ));
+                    }
+                    Ok(BridgeValue::from(Value::Null))
+                }
+                "settle" => Ok(BridgeValue::from(Value::Null)),
                 other => Err(BridgeError::value(format!("unexpected method {other}"))),
             }
         }
@@ -6748,6 +6847,9 @@ mod background_disconnect {
         remote_root: String,
         disconnected: watch::Sender<bool>,
         retain_started: Arc<Notify>,
+        retain_release: Arc<Notify>,
+        wait_started: Arc<Notify>,
+        wait_release: Arc<Notify>,
     }
 
     impl rutis::host::DynPlugin for AbsentRemotePlugin {
@@ -6764,6 +6866,9 @@ mod background_disconnect {
             let remote_root = self.remote_root.clone();
             let disconnected = self.disconnected.clone();
             let retain_started = self.retain_started.clone();
+            let retain_release = self.retain_release.clone();
+            let wait_started = self.wait_started.clone();
+            let wait_release = self.wait_release.clone();
             Box::pin(async move {
                 ctx.provide_at::<dyn HostDispatch>(
                     host_key(&format!("fsHost@{target}")),
@@ -6777,6 +6882,10 @@ mod background_disconnect {
                         tasks: Arc::new(Mutex::new(HashMap::new())),
                         disconnected,
                         retain_started,
+                        retain_release,
+                        wait_started,
+                        wait_release,
+                        wait_calls: Arc::new(Mutex::new(HashMap::new())),
                     }),
                 )?;
                 ctx.provide_at::<dyn HostDispatch>(
@@ -6796,6 +6905,8 @@ mod background_disconnect {
         view: FiberView,
         disconnect: watch::Sender<bool>,
         retain_started: Arc<Notify>,
+        wait_started: Arc<Notify>,
+        wait_release: Arc<Notify>,
         home: String,
     }
 
@@ -6807,6 +6918,9 @@ mod background_disconnect {
         let remote_home = format!("{remote_root}/home");
         let (disconnected, _) = watch::channel(false);
         let retain_started = Arc::new(Notify::new());
+        let retain_release = Arc::new(Notify::new());
+        let wait_started = Arc::new(Notify::new());
+        let wait_release = Arc::new(Notify::new());
         let view = server.root().plugin(AbsentRemotePlugin {
             plugin_name: format!("absent-remote-{target}"),
             target,
@@ -6814,6 +6928,9 @@ mod background_disconnect {
             remote_root: remote_root.to_owned(),
             disconnected: disconnected.clone(),
             retain_started: retain_started.clone(),
+            retain_release: retain_release.clone(),
+            wait_started: wait_started.clone(),
+            wait_release: wait_release.clone(),
         });
         wait_fiber_active(&view).await;
         let envs = server
@@ -6830,6 +6947,8 @@ mod background_disconnect {
             view,
             disconnect: disconnected,
             retain_started,
+            wait_started,
+            wait_release,
             home: remote_home,
         }
     }
@@ -7747,5 +7866,90 @@ mod background_disconnect {
         server.join().await.unwrap();
         assert!(failed);
         assert_disconnect_text(&text, "worker-a", true);
+    }
+
+    async fn stop_unload_case(command: &str) {
+        let home = Home::new();
+        let (model, requests) = CapturingScriptedModel::new(vec![
+            vec![(
+                "exec",
+                json!({"command": command, "runInBackground": true, "env": "worker-a"}),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, false).await;
+        let remote = mount_absent(&server, "worker-a", &home.worker_a().to_string_lossy()).await;
+        let mut client = Client::connect(&server).await;
+        let session_id = create_session(&mut client, &home, &["local", "worker-a"]).await;
+        attach(&mut client, &session_id).await;
+        submit(&mut client, &session_id, "stop while unloading").await;
+        idle(&mut client, &session_id).await;
+        let task_id = started_task(&server, &session_id, command).await;
+        tokio::time::timeout(WAIT_TIMEOUT, remote.wait_started.notified())
+            .await
+            .expect("the first wait was reached");
+        let owner = live_session(&server, &session_id)
+            .line("main")
+            .and_then(|line| line.service::<BackgroundExec>())
+            .unwrap();
+        let stop = owner.stop(task_id.clone());
+        tokio::pin!(stop);
+        tokio::select! {
+            biased;
+            _ = &mut stop => panic!("stop settled before the remote wait was released"),
+            _ = tokio::task::yield_now() => {}
+        }
+        remote.wait_release.notify_one();
+        let stopped = stop.await.expect("stop returned a terminal");
+        assert_eq!(stopped.status, dim_agent_types::ExecStatus::Failed);
+        let text = result_text(&stopped.result);
+        assert_disconnect_text(&text, "worker-a", false);
+        assert!(!text.to_lowercase().contains("cancel"), "{text}");
+        wait_exec_ended(&mut client, &task_id).await;
+        let ended = ended_data(&server, &session_id, &task_id).await;
+        assert_eq!(ended.status, dim_agent_types::ExecStatus::Failed);
+        assert_eq!(result_text(&ended.result), text);
+        wait_turn_start(&mut client).await;
+        idle(&mut client, &session_id).await;
+        let events = chain_events(&live_session(&server, &session_id), "main", ..)
+            .await
+            .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&event.kind, EventKind::ExecEnded(data) if data.task_id == task_id))
+                .count(),
+            1
+        );
+        let tag = format!("{WAKE_TASK_TAG}{task_id}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event
+                    .tags
+                    .iter()
+                    .flatten()
+                    .any(|candidate| candidate == &tag))
+                .count(),
+            1
+        );
+        assert!(wake_contains(&requests, &task_id, "its outcome is unknown"));
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_while_unloading_reports_unknown_outcome_on_the_first_wait() {
+        stop_unload_case("stop-unload-first").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_while_unloading_reports_unknown_outcome_on_the_second_cancelled_wait() {
+        stop_unload_case("stop-unload-second-cancelled").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_while_unloading_reports_unknown_outcome_on_the_second_failed_wait() {
+        stop_unload_case("stop-unload-second-failed").await;
     }
 }
