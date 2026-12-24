@@ -8,7 +8,10 @@ use dim_agent_capabilities::{
     skills::{
         CatalogChanged, MemorySkillSettings, RefreshTarget, Replace, SelectedSkill, SkillIssue,
         SkillPreview, SkillStatus, SkillsBranch, SkillsError, SkillsFaceError, catalog_changes,
-        testing::{ContentStart, arm_content_start, clear_content_start, view_changes},
+        testing::{
+            ContentStart, arm_content_start, clear_content_start, content_attempts, loop_waits,
+            set_retry_delays, update_count, view_changes,
+        },
     },
 };
 use dim_agent_runtime::*;
@@ -762,6 +765,7 @@ async fn an_unreadable_root_keeps_the_view() {
 }
 
 struct SlowFirstResponse {
+    pause_read: std::sync::atomic::AtomicBool,
     inner: std::sync::Arc<dim_agent_capabilities::skills::MemorySkillSettings>,
     first: std::sync::atomic::AtomicBool,
     committed: tokio::sync::Notify,
@@ -802,6 +806,16 @@ impl SkillSettings for SlowFirstResponse {
             dim_agent_capabilities::skill_settings::SkillSettingsError,
         >,
     > {
+        if self
+            .pause_read
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Box::pin(async move {
+                self.committed.notify_one();
+                self.release.notified().await;
+                self.inner.skills(cancel).await
+            });
+        }
         self.inner.skills(cancel)
     }
     fn update_skills(
@@ -843,6 +857,7 @@ async fn a_late_update_response_does_not_overwrite_a_newer_setting() {
     root.provide_as::<HostPlatform>(Arc::new(testing::platform_with(platform(&dirs.home))))
         .unwrap();
     let settings = Arc::new(SlowFirstResponse {
+        pause_read: false.into(),
         inner: Arc::default(),
         first: true.into(),
         committed: Default::default(),
@@ -2567,55 +2582,443 @@ async fn an_explicit_refresh_still_lists_and_loads_a_later_skill() {
     env.agent.close().await.unwrap();
 }
 
+fn listed(
+    session: &Session,
+) -> std::result::Result<Vec<dim_agent_capabilities::skills::SkillSummary>, SkillsFaceError> {
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<SkillsBranch>())
+        .unwrap()
+        .list()
+}
+
+async fn wait_list(
+    session: &Session,
+    mut replaced: tokio::sync::watch::Receiver<u64>,
+    guard: std::time::Duration,
+    message: &str,
+    check: impl Fn(&[dim_agent_capabilities::skills::SkillSummary]) -> bool,
+) -> Vec<dim_agent_capabilities::skills::SkillSummary> {
+    tokio::time::timeout(guard, async {
+        loop {
+            if let Ok(list) = listed(session)
+                && check(&list)
+            {
+                return list;
+            }
+            replaced
+                .changed()
+                .await
+                .expect("the Skills view channel stays open");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{message}"))
+}
+
+async fn wait_attempts(mut attempts: tokio::sync::watch::Receiver<u64>, count: u64) {
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if *attempts.borrow_and_update() >= count {
+                return;
+            }
+            attempts
+                .changed()
+                .await
+                .expect("the attempts channel stays open");
+        }
+    })
+    .await
+    .expect("the Skill content was not retried");
+}
+
+fn active_content_ids(env: &Env) -> std::collections::HashSet<rutis::host::PluginId> {
+    env.agent
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .filter(|plugin| {
+            plugin.name == "SkillContent" && plugin.state == rutis::host::FiberState::Active
+        })
+        .map(|plugin| plugin.id)
+        .collect()
+}
+
+fn start_fault_skill(dirs: &Dirs, layout: &Layout) -> String {
+    let name = format!("start-fault-{}", uuid::Uuid::new_v4());
+    dirs.write(
+        &layout.project.join(&name).join("SKILL.md"),
+        &skill_file(&name, "a Skill that cannot start", "BODY-START-FAULT"),
+    );
+    name
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "reproduces #3155"]
 async fn a_skill_that_cannot_start_keeps_the_others_and_recovers() {
     for start in [ContentStart::Fail, ContentStart::Withhold] {
         let dirs = Dirs::new();
         let layout = layout(&dirs);
-        let name = format!("start-fault-{}", uuid::Uuid::new_v4());
-        dirs.write(
-            &layout.project.join(&name).join("SKILL.md"),
-            &skill_file(&name, "a Skill that cannot start", "BODY-START-FAULT"),
-        );
-        let mut replaced = view_changes();
+        let name = start_fault_skill(&dirs, &layout);
+        let replaced = view_changes();
         arm_content_start(&name, start);
+        let attempts = content_attempts(&name);
 
         let env = env(&dirs, Options::default()).await;
         let session = env.session(&layout.cwd, "").await.unwrap();
-        let list = || {
-            session
-                .line("main")
-                .and_then(|owner| owner.service::<SkillsBranch>())
-                .unwrap()
-                .list()
-        };
-
-        let listed = list().unwrap_or_else(|error| {
+        let list = listed(&session).unwrap_or_else(|error| {
             panic!("{start:?}: one Skill that cannot start took the other Skills away: {error:?}")
         });
         assert!(
-            listed.iter().any(|skill| skill.name == "b"),
-            "{start:?}: the other Skills are gone: {listed:?}"
+            list.iter().any(|skill| skill.name == "b"),
+            "{start:?}: the other Skills are gone: {list:?}"
         );
-        clear_content_start(&name);
-        let recovered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            loop {
-                if list().is_ok_and(|skills| skills.iter().any(|skill| skill.name == name)) {
-                    return;
-                }
-                replaced
-                    .changed()
-                    .await
-                    .expect("the Skills view channel stays open");
-            }
-        })
-        .await;
         assert!(
-            recovered.is_ok(),
-            "{start:?}: the Session did not recover without a catalog change; list: {:?}",
-            list()
+            !list.iter().any(|skill| skill.name == name),
+            "{start:?}: the Skill that cannot start is listed: {list:?}"
         );
+        wait_attempts(attempts, 2).await;
+
+        clear_content_start(&name);
+        wait_list(
+            &session,
+            replaced,
+            std::time::Duration::from_secs(60),
+            &format!("{start:?}: the Session did not recover without a catalog change"),
+            |skills| skills.iter().any(|skill| skill.name == name),
+        )
+        .await;
         env.agent.close().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ready_skill_content_is_not_rebuilt_while_another_skill_retries() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let name = start_fault_skill(&dirs, &layout);
+    arm_content_start(&name, ContentStart::Fail);
+    let attempts = content_attempts(&name);
+
+    let env = env(&dirs, Options::default()).await;
+    let session = env.session(&layout.cwd, "").await.unwrap();
+    assert!(
+        listed(&session)
+            .unwrap()
+            .iter()
+            .any(|skill| skill.name == "b")
+    );
+    let ready = active_content_ids(&env);
+    assert_eq!(ready.len(), 3);
+
+    wait_attempts(attempts, 4).await;
+    assert_eq!(
+        active_content_ids(&env),
+        ready,
+        "a retry rebuilt the content of a Skill that was already up"
+    );
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_session_ends_a_retry_wait_at_once() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let name = start_fault_skill(&dirs, &layout);
+    set_retry_delays(
+        &name,
+        std::time::Duration::from_secs(3600),
+        std::time::Duration::from_secs(3600),
+    );
+    arm_content_start(&name, ContentStart::Fail);
+    let attempts = content_attempts(&name);
+
+    let env = env(&dirs, Options::default()).await;
+    let session = env.session(&layout.cwd, "").await.unwrap();
+    wait_attempts(attempts, 2).await;
+    let mut waits = loop_waits(&layout.cwd);
+    settled("a retry is waiting", async {
+        loop {
+            let wait = *waits.borrow_and_update();
+            if wait.count >= 2 && wait.retry {
+                break;
+            }
+            waits
+                .changed()
+                .await
+                .expect("the Skills loop channel stays open");
+        }
+    })
+    .await;
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(60), session.close()).await;
+    assert!(closed.is_ok(), "closing waited for the retry backoff");
+    closed.unwrap().unwrap();
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catalog_change_retries_at_once_instead_of_waiting_the_backoff() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let name = start_fault_skill(&dirs, &layout);
+    set_retry_delays(
+        &name,
+        std::time::Duration::from_secs(3600),
+        std::time::Duration::from_secs(3600),
+    );
+    arm_content_start(&name, ContentStart::Fail);
+    let attempts = content_attempts(&name);
+    let replaced = view_changes();
+
+    let env = env(&dirs, Options::default()).await;
+    let session = env.session(&layout.cwd, "").await.unwrap();
+    wait_attempts(attempts, 2).await;
+
+    clear_content_start(&name);
+    env.catalog()
+        .refresh(RefreshTarget {
+            user: true,
+            project: Some(layout.cwd.clone()),
+        })
+        .await
+        .unwrap();
+    wait_list(
+        &session,
+        replaced,
+        std::time::Duration::from_secs(60),
+        "the Session waited for the retry backoff instead of the catalog change",
+        |skills| skills.iter().any(|skill| skill.name == name),
+    )
+    .await;
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_skill_that_never_starts_leaves_the_others_and_stops_changing_the_list() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let name = start_fault_skill(&dirs, &layout);
+    arm_content_start(&name, ContentStart::Fail);
+    let attempts = content_attempts(&name);
+
+    let env = env(&dirs, Options::default()).await;
+    let session = env.session(&layout.cwd, "").await.unwrap();
+    wait_attempts(attempts.clone(), 3).await;
+    run(&session, "first").await;
+    let before = lists(&session).await;
+    assert!(
+        before
+            .iter()
+            .flatten()
+            .any(|list| list.contains("- b: project b")),
+        "the other Skills are not listed: {before:?}"
+    );
+    let list = listed(&session).unwrap();
+    assert!(list.iter().any(|skill| skill.name == "b"));
+    assert!(!list.iter().any(|skill| skill.name == name));
+
+    wait_attempts(attempts, 5).await;
+    assert_eq!(
+        lists(&session).await,
+        before,
+        "retries re-announced an unchanged Skill list"
+    );
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_with_every_skill_up_does_not_recompute_after_activation() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let updates = update_count(&layout.cwd);
+    let mut waits = loop_waits(&layout.cwd);
+
+    let env = env(&dirs, Options::default()).await;
+    let _session = env.session(&layout.cwd, "").await.unwrap();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let wait = *waits.borrow_and_update();
+            if wait.count >= 1 {
+                return wait;
+            }
+            waits
+                .changed()
+                .await
+                .expect("the Skills loop channel stays open");
+        }
+    })
+    .await
+    .expect("the Skills loop did not reach its wait");
+    assert!(
+        !first.retry,
+        "the Session armed a retry without a missing Skill"
+    );
+    assert_eq!(
+        *updates.borrow(),
+        1,
+        "the Session recomputed the Skill view without a catalog change"
+    );
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_load_failure_that_succeeds_next_recovers() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let name = start_fault_skill(&dirs, &layout);
+    arm_content_start(&name, ContentStart::FailOnce);
+    let attempts = content_attempts(&name);
+    let replaced = view_changes();
+
+    let env = env(&dirs, Options::default()).await;
+    let session = env.session(&layout.cwd, "").await.unwrap();
+    wait_attempts(attempts, 1).await;
+    wait_list(
+        &session,
+        replaced,
+        std::time::Duration::from_secs(60),
+        "the Skill did not recover on the attempt after the first failure",
+        |skills| skills.iter().any(|skill| skill.name == name),
+    )
+    .await;
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn close_during_a_retry_query_does_not_wait_for_the_catalog() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let name = start_fault_skill(&dirs, &layout);
+    arm_content_start(&name, ContentStart::Fail);
+    set_retry_delays(
+        &name,
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(5),
+    );
+    let attempts = content_attempts(&name);
+    let settings = Arc::new(SlowFirstResponse {
+        pause_read: false.into(),
+        inner: Arc::default(),
+        first: false.into(),
+        committed: Default::default(),
+        release: Default::default(),
+    });
+    let host: Arc<dyn SkillSettings> = settings.clone();
+    let env = env(
+        &dirs,
+        Options {
+            settings: host,
+            ..Options::default()
+        },
+    )
+    .await;
+    let session = env.session(&layout.cwd, "").await.unwrap();
+    wait_attempts(attempts, 2).await;
+    let catalog = env.catalog();
+    settings
+        .pause_read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refresh = catalog.refresh(RefreshTarget::default());
+    tokio::pin!(refresh);
+    tokio::select! {
+        biased;
+        _ = &mut refresh => panic!("refresh did not wait on settings"),
+        _ = settings.committed.notified() => {}
+    }
+    let mut updates = update_count(&layout.cwd);
+    settled("a retry entered query", updates.changed())
+        .await
+        .unwrap();
+    let mut closing = session.close();
+    let result = tokio::time::timeout(FLOW_GUARD, &mut closing).await;
+    let waited = result.is_err();
+    settings.release.notify_one();
+    settled("the held refresh finished", refresh).await.unwrap();
+    match result {
+        Ok(result) => result.unwrap(),
+        Err(_) => settled("close finished after releasing refresh", closing)
+            .await
+            .unwrap(),
+    }
+    env.agent.close().await.unwrap();
+    assert!(
+        !waited,
+        "Session close waited for an unrelated catalog refresh during a retry"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_skill_reaches_the_next_prompt() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let env = env(&dirs, Options::default()).await;
+    let session = env.session(&layout.cwd, "").await.unwrap();
+    run(&session, "before").await;
+    let before = lists(&session).await;
+    let ready = listed_skills(&session);
+    let name = start_fault_skill(&dirs, &layout);
+    arm_content_start(&name, ContentStart::Fail);
+    let attempts = content_attempts(&name);
+    let replaced = view_changes();
+    env.catalog()
+        .refresh(RefreshTarget {
+            user: false,
+            project: Some(layout.cwd.clone()),
+        })
+        .await
+        .unwrap();
+    wait_attempts(attempts, 2).await;
+    assert_eq!(listed_skills(&session), ready);
+    assert_eq!(lists(&session).await, before);
+    clear_content_start(&name);
+    wait_list(
+        &session,
+        replaced,
+        FLOW_GUARD,
+        "the runtime failure did not recover without another refresh",
+        |skills| skills.iter().any(|skill| skill.name == name),
+    )
+    .await;
+    settled("the recovered Skill reached the prompt", async {
+        loop {
+            if lists(&session)
+                .await
+                .iter()
+                .flatten()
+                .any(|list| list.contains(&name))
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    run(&session, "after").await;
+    assert_eq!(lists(&session).await.len(), before.len() + 1);
+    assert!(request_text(requests(&session).await.last().unwrap()).contains(&name));
+    env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_filter_keeps_one_named_line_per_failing_skill() {
+    let dirs = Dirs::new();
+    let layout = layout(&dirs);
+    let name = start_fault_skill(&dirs, &layout);
+    arm_content_start(&name, ContentStart::Fail);
+    let attempts = content_attempts(&name);
+    let env = env(&dirs, Options::default()).await;
+    let _session = env.session(&layout.cwd, "").await.unwrap();
+    wait_attempts(attempts, 4).await;
+    let lines: Vec<_> = logs()
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains(&name) && line.contains("Skill content is unavailable"))
+        .collect();
+    assert_eq!(lines.len(), 1, "the failing Skill was logged {lines:?}");
+    assert!(
+        lines[0].contains("the test made this Skill content fail"),
+        "the log line does not carry the error: {}",
+        lines[0]
+    );
+    env.agent.close().await.unwrap();
 }
