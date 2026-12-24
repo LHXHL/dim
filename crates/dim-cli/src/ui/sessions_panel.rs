@@ -363,8 +363,9 @@ impl SessionsPanel {
 
     fn filter_changed(&mut self) {
         if self.paged != Some(false) {
-            self.refresh();
+            self.drop_page();
             self.due = Some(Instant::now() + Duration::from_millis(150));
+            self.list.loading();
         }
     }
 
@@ -1225,5 +1226,60 @@ mod tests {
         legacy.handle_key(key(KeyCode::Enter));
         let unsupported = shown(&legacy);
         assert!(unsupported.contains(LIVE_UNAVAILABLE), "{unsupported}");
+    }
+
+    #[test]
+    fn filter_typing_does_not_requery_active_sessions_until_refresh() {
+        let mut panel = SessionsPanel::new(false);
+        let initial_catalog_id = match panel.request() {
+            Some(Command::ListSessions { id, .. }) => id,
+            _ => panic!("expected initial ListSessions"),
+        };
+        let initial_active_id = match panel.request() {
+            Some(Command::ListActiveSessions { id }) => id,
+            _ => panic!("expected initial ListActiveSessions"),
+        };
+        assert!(panel.request().is_none());
+
+        panel.page(
+            &initial_catalog_id,
+            true,
+            Ok((vec![item("s1", Some("Fix parser"), None)], None)),
+        );
+        panel.active_sessions(&initial_active_id, Ok(Vec::new()));
+
+        for ch in "parser".chars() {
+            assert_eq!(panel.handle_key(key(KeyCode::Char(ch))), Effect::None);
+            assert!(
+                panel.request().is_none(),
+                "typing '{ch}' must neither emit ListActiveSessions nor bypass catalog debounce"
+            );
+        }
+        panel.paste(" bug");
+        assert!(
+            panel.request().is_none(),
+            "pasting into filter must not emit ListActiveSessions"
+        );
+
+        panel.due = Some(Instant::now());
+        assert!(matches!(
+            panel.request(),
+            Some(Command::ListSessions { ref query, .. }) if query == "parser bug"
+        ));
+        assert!(
+            panel.request().is_none(),
+            "debounced filter flush must not emit ListActiveSessions"
+        );
+
+        assert_eq!(panel.handle_key(ctrl(KeyCode::Char('r'))), Effect::Refresh);
+        panel.refresh();
+        assert!(matches!(
+            panel.request(),
+            Some(Command::ListSessions { .. })
+        ));
+        assert!(matches!(
+            panel.request(),
+            Some(Command::ListActiveSessions { .. })
+        ));
     }
 }

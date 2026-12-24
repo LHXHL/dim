@@ -60,27 +60,99 @@ func (cfg tailnetSettings) validate() error {
 
 var systemTailnetAPI local.Client
 
+var (
+	errTailscaledUnavailable = errors.New("tailscaled-unavailable")
+	errNodeKeyExpired        = errors.New("node-key-expired")
+	errTailnetNotReady       = errors.New("tailnet-not-ready")
+	errTsnetAuthRequired     = errors.New("tsnet-auth-required")
+	errTailnetAllow          = errors.New("choose an allowed tailnet node or tag")
+	errTailnetAddress        = errors.New("enter a Tailscale node")
+	errTailnetIPv6           = errors.New("for an IPv6 Tailscale node, enter its MagicDNS name")
+	errTailnetIncompatible   = errors.New("incompatible tailnet terminal")
+)
+
+type tailnetLinkError struct {
+	reason string
+	detail string
+	cause  error
+}
+
+func (e tailnetLinkError) Error() string { return e.detail }
+func (e tailnetLinkError) Unwrap() error { return e.cause }
+
+func classifyTailnetLinkError(lastError string, cause error) error {
+	switch lastError {
+	case "tailscaled-unavailable":
+		return errTailscaledUnavailable
+	case "node-key-expired":
+		return errNodeKeyExpired
+	case "tailnet-not-ready":
+		return errTailnetNotReady
+	case "tsnet-auth-required":
+		return errTsnetAuthRequired
+	}
+	if lastError != "" {
+		lower := strings.ToLower(lastError)
+		reason := "tailscale-unreachable"
+		if strings.Contains(lower, "no such host") || strings.Contains(lower, "lookup ") || strings.Contains(lower, "no tailnet addresses") {
+			reason = "tailscale-host-not-found"
+		}
+		return tailnetLinkError{reason: reason, detail: "Tailscale link: " + lastError, cause: cause}
+	}
+	joined := errors.Join(cause, net.ErrClosed)
+	return tailnetLinkError{reason: "tailscale-unreachable", detail: "Tailscale link failed to start: " + joined.Error(), cause: joined}
+}
+
+func tunnelErrorReason(err error) string {
+	var refusal admissionRefusal
+	var linkErr tailnetLinkError
+	switch {
+	case errors.Is(err, errTailscaledUnavailable):
+		return "tailscaled-unavailable"
+	case errors.Is(err, errNodeKeyExpired):
+		return "node-key-expired"
+	case errors.Is(err, errTailnetNotReady):
+		return "tailnet-not-ready"
+	case errors.Is(err, errTsnetAuthRequired):
+		return "tsnet-auth-required"
+	case errors.Is(err, errTailnetIPv6):
+		return "tailscale-ipv6-unsupported"
+	case errors.Is(err, errTailnetAddress):
+		return "tailscale-invalid-address"
+	case errors.Is(err, errTailnetAllow):
+		return "needs-config"
+	case errors.Is(err, errPinMismatch):
+		return "pin-mismatch"
+	case errors.Is(err, errTailnetIncompatible):
+		return "tailscale-incompatible"
+	case errors.As(err, &refusal):
+		return string(refusal)
+	case errors.As(err, &linkErr):
+		return linkErr.reason
+	default:
+		return ""
+	}
+}
+
 func systemTailnet(ctx context.Context) (*ipnstate.Status, error) {
 	check, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	st, err := systemTailnetAPI.StatusWithoutPeers(check)
 	if err != nil {
-		return nil, errors.New("tailscaled-unavailable")
+		return nil, errTailscaledUnavailable
 	}
 	return st, tailnetReady(st)
 }
 
 func tailnetReady(st *ipnstate.Status) error {
 	if st.Self != nil && (st.Self.Expired || st.Self.KeyExpiry != nil && !st.Self.KeyExpiry.IsZero() && !time.Now().Before(*st.Self.KeyExpiry)) {
-		return errors.New("node-key-expired")
+		return errNodeKeyExpired
 	}
 	if st.BackendState != "Running" || st.Self == nil || len(st.TailscaleIPs) == 0 {
-		return errors.New("tailnet-not-ready")
+		return errTailnetNotReady
 	}
 	return nil
 }
-
-var errTailnetAllow = errors.New("choose an allowed tailnet node or tag")
 
 func (cfg tailnetSettings) listener(ctx context.Context, dir string) (tailnetLink, string, error) {
 	link := tailnetLink{Listen: ":" + tailnetPort, ConnectionPolicy: "independent", ReadinessService: "tailnetReadiness"}
@@ -139,10 +211,10 @@ func leaseTailnetNode(ctx context.Context, dir, name string) (*embeddedNode, *fl
 
 func tailnetEndpoint(value string) (string, error) {
 	if strings.ContainsAny(value, "/?#") {
-		return "", errors.New("enter a Tailscale node")
+		return "", errTailnetAddress
 	}
 	if ip, err := netip.ParseAddr(endpointHost(value)); err == nil && ip.Unmap().Is6() {
-		return "", errors.New("for an IPv6 Tailscale node, enter its MagicDNS name")
+		return "", errTailnetIPv6
 	}
 	return value, nil
 }
@@ -158,6 +230,12 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 		link.Node, lease, err = leaseTailnetNode(startup, cfg.ClientDir, cfg.clientOptions.Tailnet.Node)
 		if err != nil {
 			return nil, targetInfo{}, err
+		}
+		if os.Getenv("TS_AUTHKEY") == "" && os.Getenv("TS_AUTH_KEY") == "" {
+			if _, statErr := os.Stat(filepath.Join(link.Node.StateDir, "tailscaled.state")); statErr != nil {
+				lease.Unlock()
+				return nil, targetInfo{}, errTsnetAuthRequired
+			}
 		}
 	} else if _, err := systemTailnet(startup); err != nil {
 		return nil, targetInfo{}, err
@@ -190,6 +268,9 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 	info, err := h.waitForTerminal(startup, attempt)
 	if err != nil {
 		h.close()
+		if ctx.Err() == nil && (errors.Is(err, net.ErrClosed) || errors.Is(err, context.DeadlineExceeded)) {
+			return nil, targetInfo{}, tailnetLinkError{reason: "tailscale-unreachable", detail: err.Error(), cause: err}
+		}
 		return nil, targetInfo{}, err
 	}
 	if pair.Input != nil {

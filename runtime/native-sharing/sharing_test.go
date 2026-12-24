@@ -706,3 +706,54 @@ func TestAvailableDevicesKeepsTailscaleWithReasonWhenUnavailable(t *testing.T) {
 		t.Fatalf("tailscale must remain in methods when unavailable: %+v", result.Methods)
 	}
 }
+
+func TestTunnelErrorReasonMapsFixedTokens(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"tailscaled", errTailscaledUnavailable, "tailscaled-unavailable"},
+		{"expired", errNodeKeyExpired, "node-key-expired"},
+		{"not-ready", errTailnetNotReady, "tailnet-not-ready"},
+		{"tsnet-auth", errTsnetAuthRequired, "tsnet-auth-required"},
+		{"ipv6", errTailnetIPv6, "tailscale-ipv6-unsupported"},
+		{"invalid-address", errTailnetAddress, "tailscale-invalid-address"},
+		{"needs-config", errTailnetAllow, "needs-config"},
+		{"pin-mismatch", errPinMismatch, "pin-mismatch"},
+		{"incompatible", fmt.Errorf("%w: pairing protocol is unavailable", errTailnetIncompatible), "tailscale-incompatible"},
+		{"sharing-disabled", admissionRefusal("sharing-disabled"), "sharing-disabled"},
+		{"dns", classifyTailnetLinkError("lookup missing.ts.net: no such host", nil), "tailscale-host-not-found"},
+		{"unreachable", classifyTailnetLinkError("ECONNREFUSED", nil), "tailscale-unreachable"},
+		{"joined", errors.Join(errors.New("other"), errTailscaledUnavailable), "tailscaled-unavailable"},
+		{"unknown", errors.New("unexpected failure"), ""},
+	}
+	for _, tc := range cases {
+		if got := tunnelErrorReason(tc.err); got != tc.want {
+			t.Fatalf("%s: got reason %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestTunnelConnectReturnsStructuredTailscaleReason(t *testing.T) {
+	t.Setenv("TS_AUTHKEY", "")
+	t.Setenv("TS_AUTH_KEY", "")
+	dir := t.TempDir()
+	if _, err := mutate(dir, "tailscale-backend", "picker"); err != nil {
+		t.Fatal(err)
+	}
+	err := connect(t.Context(), dir, "tailscale://office.ts.net", false, true, nil, &tunnelRequest{Code: "2345-6789-ABCD", StructuredError: true})
+	if !errors.Is(err, errTsnetAuthRequired) {
+		t.Fatalf("expected errTsnetAuthRequired, got %v", err)
+	}
+	if got := tunnelErrorReason(err); got != "tsnet-auth-required" {
+		t.Fatalf("got reason %q, want tsnet-auth-required", got)
+	}
+	ipv6Err := connect(t.Context(), dir, "tailscale://[fd7a:115c:a1e0::1]", false, false, nil, &tunnelRequest{StructuredError: true})
+	if !errors.Is(ipv6Err, errTailnetIPv6) {
+		t.Fatalf("expected errTailnetIPv6, got %v", ipv6Err)
+	}
+	if got := tunnelErrorReason(ipv6Err); got != "tailscale-ipv6-unsupported" {
+		t.Fatalf("got reason %q, want tailscale-ipv6-unsupported", got)
+	}
+}

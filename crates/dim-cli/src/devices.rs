@@ -65,95 +65,72 @@ pub(crate) fn tailscale_method_reason(reason: &str) -> String {
     }
 }
 
-pub(crate) fn format_tailscale_connect_error(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("tailscaled-unavailable") {
-        return crate::ui::i18n::t(
+pub(crate) fn format_tailscale_connect_error(reason: Option<&str>, raw: &str) -> String {
+    let token = reason.or_else(|| {
+        let trimmed = raw.trim();
+        matches!(
+            trimmed,
+            "tailscaled-unavailable"
+                | "node-key-expired"
+                | "tailnet-not-ready"
+                | "tsnet-auth-required"
+                | "sharing-disabled"
+                | "needs-config"
+                | "pin-mismatch"
+        )
+        .then_some(trimmed)
+    });
+    match token {
+        Some("tailscaled-unavailable") => crate::ui::i18n::t(
             "This computer: Tailscale is not running. Start Tailscale (tailscaled) or configure an embedded backend with dimcode share tailscale backend <hostname>.",
         )
-        .to_owned();
-    }
-    if lower.contains("node-key-expired") {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("node-key-expired") => crate::ui::i18n::t(
             "This computer: Tailscale node key expired. Run tailscale up to renew it.",
         )
-        .to_owned();
-    }
-    if lower.contains("tailnet-not-ready") {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("tailnet-not-ready") => crate::ui::i18n::t(
             "This computer: Tailscale is not signed in. Run tailscale up, or set TS_AUTHKEY for an embedded node.",
         )
-        .to_owned();
-    }
-    if lower.contains("tsnet-auth-required")
-        || lower.contains("ts_authkey")
-        || lower.contains("ts_auth_key")
-    {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("tsnet-auth-required") => crate::ui::i18n::t(
             "This computer: embedded Tailscale node needs TS_AUTHKEY to sign in.",
         )
-        .to_owned();
-    }
-    if lower.contains("ipv6") && lower.contains("magicdns") {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("tailscale-ipv6-unsupported") => crate::ui::i18n::t(
             "This computer: enter the other computer's MagicDNS name instead of a raw Tailscale IPv6 address.",
         )
-        .to_owned();
-    }
-    if lower.contains("enter a tailscale node") {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("tailscale-invalid-address") => crate::ui::i18n::t(
             "This computer: enter a Tailscale MagicDNS name or IPv4 address (for example, host.tailnet.ts.net or 100.x.y.z).",
         )
-        .to_owned();
-    }
-    if lower.contains("sharing-disabled") {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("sharing-disabled") => crate::ui::i18n::t(
             "Other computer: Tailscale sharing is off. Run dimcode share enable and dimcode share method tailscale on.",
         )
-        .to_owned();
-    }
-    if lower.contains("needs-config") || lower.contains("choose an allowed tailnet node or tag") {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("needs-config") => crate::ui::i18n::t(
             "Other computer: allow this computer with dimcode share tailscale allow <this node or tag>.",
         )
-        .to_owned();
-    }
-    if lower.contains("pin-mismatch") || lower.contains("different identity") {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("pin-mismatch") => crate::ui::i18n::t(
             "Other computer: saved computer identity changed. Press Ctrl+X on the computer to forget its pairing, then pair again.",
         )
-        .to_owned();
-    }
-    if lower.contains("incompatible tailnet terminal")
-        || lower.contains("pairing protocol is unavailable")
-    {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("tailscale-incompatible") => crate::ui::i18n::t(
             "Other computer: incompatible Dim sharing version. Update dimcode on both computers.",
         )
-        .to_owned();
-    }
-    if lower.contains("no such host") || lower.contains("lookup ") {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("tailscale-host-not-found") => crate::ui::i18n::t(
             "Other computer: Tailscale host not found. Check its MagicDNS name or IPv4 address and ensure both computers are on the same tailnet.",
         )
-        .to_owned();
-    }
-    if lower.contains("econnrefused")
-        || lower.contains("connection refused")
-        || lower.contains("deadline exceeded")
-        || lower.contains("timed out")
-        || lower.contains("i/o timeout")
-        || lower.contains("closed network connection")
-        || lower.contains("tailscale link")
-        || lower.contains("eof")
-        || lower.contains("exit status")
-    {
-        return crate::ui::i18n::t(
+        .to_owned(),
+        Some("tailscale-unreachable") => crate::ui::i18n::t(
             "Other computer: could not connect over Tailscale. On the other computer, run dimcode share enable, dimcode share method tailscale on, and dimcode share tailscale allow <this node or tag>.",
         )
-        .to_owned();
+        .to_owned(),
+        _ => crate::sanitize::safe_line(crate::ui::i18n::t(raw)),
     }
-    crate::sanitize::safe_line(crate::ui::i18n::t(raw))
 }
 
 pub(crate) fn link_label(kind: &str) -> &str {
@@ -218,11 +195,31 @@ impl std::fmt::Display for Pairing {
     }
 }
 impl std::error::Error for Pairing {}
+
+#[derive(Debug)]
+pub(crate) struct TunnelError {
+    pub message: String,
+    pub reason: Option<String>,
+}
+impl std::fmt::Display for TunnelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for TunnelError {}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum TunnelReply {
     Ready(Remote),
-    Pair { pairing: String },
+    Pair {
+        pairing: String,
+    },
+    Error {
+        error: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -393,10 +390,12 @@ impl Devices {
         let mut lifetime = None;
         let (name, id, route, workspace, endpoint) = if let Some(address) = address {
             #[derive(Serialize)]
-            struct Pair {
+            #[serde(rename_all = "camelCase")]
+            struct TunnelRequest {
                 identity: Option<String>,
                 code: String,
                 remember: bool,
+                structured_error: bool,
             }
             let mut child = Command::from(sharing::command(&options.home)?)
                 .args(["tunnel", &address])
@@ -405,10 +404,11 @@ impl Devices {
                 .stderr(Stdio::piped())
                 .spawn()?;
             let mut input = child.stdin.take().expect("piped input");
-            let mut bytes = serde_json::to_vec(&Pair {
+            let mut bytes = serde_json::to_vec(&TunnelRequest {
                 code,
                 remember,
                 identity,
+                structured_error: true,
             })?;
             bytes.push(b'\n');
             input.write_all(&bytes).await?;
@@ -433,7 +433,17 @@ impl Devices {
             }
             let remote = match serde_json::from_str(&line)? {
                 TunnelReply::Ready(remote) => remote,
-                TunnelReply::Pair { pairing } => return Err(Box::new(Pairing(pairing))),
+                TunnelReply::Pair { pairing } => {
+                    drop(input);
+                    return Err(Box::new(Pairing(pairing)));
+                }
+                TunnelReply::Error { error, reason } => {
+                    drop(input);
+                    return Err(Box::new(TunnelError {
+                        message: error,
+                        reason,
+                    }));
+                }
             };
             lifetime = Some(input);
             (
@@ -917,31 +927,45 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_connect_errors_are_side_attributed_and_actionable() {
-        let local_down = format_tailscale_connect_error("tailscaled-unavailable");
+    fn tailscale_connect_errors_map_fixed_reason_tokens() {
+        let local_down =
+            format_tailscale_connect_error(Some("tailscaled-unavailable"), "arbitrary message");
         assert!(local_down.starts_with("This computer:"));
         assert!(local_down.contains("tailscaled"));
 
-        let local_not_ready = format_tailscale_connect_error("tailnet-not-ready");
-        assert!(local_not_ready.starts_with("This computer:"));
-        assert!(local_not_ready.contains("tailscale up"));
+        let legacy_bare_token = format_tailscale_connect_error(None, "tailnet-not-ready");
+        assert!(legacy_bare_token.starts_with("This computer:"));
+        assert!(legacy_bare_token.contains("tailscale up"));
 
         let ipv6 =
-            format_tailscale_connect_error("for an IPv6 Tailscale node, enter its MagicDNS name");
+            format_tailscale_connect_error(Some("tailscale-ipv6-unsupported"), "reworded text");
         assert!(ipv6.starts_with("This computer:"));
         assert!(ipv6.contains("MagicDNS"));
 
-        let remote_refused = format_tailscale_connect_error(
-            "Tailscale link: ECONNREFUSED\nuse of closed network connection",
-        );
+        let remote_refused =
+            format_tailscale_connect_error(Some("tailscale-unreachable"), "reworded text");
         assert!(remote_refused.starts_with("Other computer:"));
         assert!(remote_refused.contains("dimcode share enable"));
         assert!(remote_refused.contains("share method tailscale on"));
         assert!(remote_refused.contains("share tailscale allow"));
 
         let remote_needs_config =
-            format_tailscale_connect_error("needs-config: choose an allowed tailnet node or tag");
+            format_tailscale_connect_error(Some("needs-config"), "reworded text");
         assert!(remote_needs_config.starts_with("Other computer:"));
         assert!(remote_needs_config.contains("share tailscale allow"));
+
+        let raw_passthrough = format_tailscale_connect_error(None, "custom helper error");
+        assert_eq!(raw_passthrough, "custom helper error");
+
+        let parsed: TunnelReply =
+            serde_json::from_str(r#"{"error":"dial failed","reason":"tailscale-unreachable"}"#)
+                .unwrap();
+        assert!(matches!(
+            parsed,
+            TunnelReply::Error {
+                error,
+                reason: Some(reason),
+            } if error == "dial failed" && reason == "tailscale-unreachable"
+        ));
     }
 }

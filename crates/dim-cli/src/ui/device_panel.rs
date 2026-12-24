@@ -57,6 +57,7 @@ enum Reply {
 struct Pending {
     answer: oneshot::Receiver<crate::Result<Reply>>,
     task: tokio::task::JoinHandle<()>,
+    fallback_to_computers: bool,
 }
 impl Drop for Pending {
     fn drop(&mut self) {
@@ -129,13 +130,27 @@ impl DevicePanel {
         p.computers();
         p
     }
-    fn request(&mut self, future: impl Future<Output = crate::Result<Reply>> + Send + 'static) {
-        self.error.clear();
+    fn spawn_request(
+        &mut self,
+        clear_error: bool,
+        fallback_to_computers: bool,
+        future: impl Future<Output = crate::Result<Reply>> + Send + 'static,
+    ) {
+        if clear_error {
+            self.error.clear();
+        }
         let (tx, answer) = oneshot::channel();
         let task = self.devices.runtime.spawn(async move {
             let _ = tx.send(future.await);
         });
-        self.pending = Some(Pending { answer, task });
+        self.pending = Some(Pending {
+            answer,
+            task,
+            fallback_to_computers,
+        });
+    }
+    fn request(&mut self, future: impl Future<Output = crate::Result<Reply>> + Send + 'static) {
+        self.spawn_request(true, false, future);
     }
     fn computers(&mut self) {
         self.pending = None;
@@ -144,6 +159,7 @@ impl DevicePanel {
         self.target = None;
         self.pairing = None;
         self.field = None;
+        self.directory = None;
         self.list.set_title(t("Computers"));
         self.list.set_empty_text("No computers");
         self.list.set_notes(Vec::new());
@@ -281,6 +297,7 @@ impl DevicePanel {
             return;
         }
         self.pending = None;
+        self.error.clear();
         self.list.set_notes(Vec::new());
         self.list.set_title(format!(
             "{} · {}",
@@ -378,13 +395,52 @@ impl DevicePanel {
     }
     fn reload_overview(&mut self) {
         let Some(target) = self.target.clone() else {
+            self.computers();
             return;
         };
         self.list.set_hint(t("Connecting…").into());
-        self.request(async move {
+        self.spawn_request(true, true, async move {
             let rows = target.overview().await?;
             Ok(Reply::Overview(target, rows))
         });
+    }
+    fn selected_new_session_cwd(&self) -> Option<String> {
+        match &self.page {
+            Page::Sessions { projects, sessions } => {
+                let id = self.list.selected_id()?;
+                if let Some(index) = id
+                    .strip_prefix("project:")
+                    .and_then(|i| i.parse::<usize>().ok())
+                {
+                    projects.get(index).map(|project| project.cwd.clone())
+                } else if let Some(session_id) = id.strip_prefix("session:") {
+                    sessions
+                        .iter()
+                        .find(|session| session.session_id == session_id)
+                        .filter(|session| !session.cwd.is_empty())
+                        .map(|session| session.cwd.clone())
+                } else {
+                    None
+                }
+            }
+            Page::Project { cwd, .. } => Some(cwd.clone()),
+            _ => None,
+        }
+    }
+    fn sync_sessions_hint(&mut self) {
+        if matches!(self.page, Page::Sessions { .. })
+            && self.pending.is_none()
+            && self.error.is_empty()
+        {
+            self.list.set_hint(
+                if self.selected_new_session_cwd().is_some() {
+                    t(OVERVIEW_PROJECTS_HINT)
+                } else {
+                    t("Enter select · Esc back")
+                }
+                .into(),
+            );
+        }
     }
     fn target_display_name(target: &Target) -> &str {
         if target.address.is_some() {
@@ -473,14 +529,6 @@ impl DevicePanel {
             notes.push(t("No saved sessions yet.").to_owned());
         }
         self.list.set_notes(notes);
-        self.list.set_hint(
-            if projects.is_empty() {
-                t("Enter select · Esc back")
-            } else {
-                t(OVERVIEW_PROJECTS_HINT)
-            }
-            .into(),
-        );
         let first = items
             .iter()
             .find(|item| !item.heading)
@@ -488,6 +536,7 @@ impl DevicePanel {
         self.list.set_items(Ok(items), first.as_deref());
         self.page = Page::Sessions { projects, sessions };
         self.target = Some(target);
+        self.sync_sessions_hint();
     }
     fn show_project(&mut self, project: ProjectOverview) {
         let Some(target) = self.target.as_ref() else {
@@ -662,15 +711,26 @@ impl DevicePanel {
             Err(oneshot::error::TryRecvError::Empty) => return false,
             Err(_) => Err("Connection request ended".into()),
         };
+        let fallback_to_computers = pending.fallback_to_computers;
         self.pending = None;
         self.list.set_hint(t("Enter select · Esc back").into());
         match reply {
             Ok(Reply::Known(rows)) => {
                 self.found(rows, false);
+                if !self.error.is_empty() {
+                    self.list.set_hint(self.error.clone());
+                }
                 let devices = self.devices.clone();
-                self.request(async move { Ok(Reply::Found(devices.list(true).await?)) });
+                self.spawn_request(false, false, async move {
+                    Ok(Reply::Found(devices.list(true).await?))
+                });
             }
-            Ok(Reply::Found(rows)) => self.found(rows, true),
+            Ok(Reply::Found(rows)) => {
+                self.found(rows, true);
+                if !self.error.is_empty() {
+                    self.list.set_hint(self.error.clone());
+                }
+            }
             Ok(Reply::Forgotten) => self.computers(),
             Ok(Reply::Overview(target, overview)) => self.show_overview(target, overview),
             Ok(Reply::Project(project)) => self.show_project(project),
@@ -685,13 +745,19 @@ impl DevicePanel {
                         self.field = Some((Field::Code(address), LineInput::new("")));
                         crate::sanitize::safe_line(t(&raw))
                     } else if address.starts_with("tailscale://") {
-                        format_tailscale_connect_error(&raw)
+                        let reason = err
+                            .downcast_ref::<crate::devices::TunnelError>()
+                            .and_then(|err| err.reason.as_deref());
+                        format_tailscale_connect_error(reason, &raw)
                     } else {
                         crate::sanitize::safe_line(t(&raw))
                     }
                 } else {
                     crate::sanitize::safe_line(t(&raw))
                 };
+                if fallback_to_computers {
+                    self.computers();
+                }
                 self.error = msg;
                 self.list.set_hint(self.error.clone());
             }
@@ -789,39 +855,29 @@ impl DevicePanel {
         if matches!(key.code, KeyCode::Char('n' | 'N'))
             && !key.mods.contains(Modifiers::CTRL)
             && !key.mods.contains(Modifiers::ALT)
+            && let Some(cwd) = self.selected_new_session_cwd()
         {
-            match &self.page {
-                Page::Sessions { projects, .. } => {
-                    if let Some(cwd) = self
-                        .list
-                        .selected_id()
-                        .and_then(|id| {
-                            id.strip_prefix("project:")
-                                .and_then(|i| i.parse::<usize>().ok())
-                        })
-                        .and_then(|index| projects.get(index))
-                        .map(|project| project.cwd.clone())
-                    {
-                        self.open(cwd, None);
-                        return Effect::None;
-                    }
-                }
-                Page::Project { cwd, .. } => {
-                    let cwd = cwd.clone();
-                    self.open(cwd, None);
-                    return Effect::None;
-                }
-                _ => {}
-            }
+            self.open(cwd, None);
+            return Effect::None;
         }
         if key.code == KeyCode::Esc {
+            let reloading_overview = self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.fallback_to_computers);
             self.pending = None;
             match self.page {
                 Page::Computers(_) => return Effect::Close,
                 Page::Forget { .. } | Page::Add | Page::Addresses | Page::Sessions { .. } => {
                     self.computers()
                 }
-                Page::Directories | Page::Project { .. } | Page::Live(_) => self.reload_overview(),
+                Page::Directories | Page::Project { .. } | Page::Live(_) => {
+                    if reloading_overview {
+                        self.computers();
+                    } else {
+                        self.reload_overview();
+                    }
+                }
             }
             return Effect::None;
         }
@@ -836,6 +892,7 @@ impl DevicePanel {
                 "address" => {
                     self.selected_identity = None;
                     self.pending = None;
+                    self.error.clear();
                     self.list.set_notes(Vec::new());
                     let kinds = self
                         .method_states
@@ -917,6 +974,7 @@ impl DevicePanel {
                 }
             }
         }
+        self.sync_sessions_hint();
         Effect::None
     }
     pub fn paste(&mut self, text: &str) {
@@ -1165,16 +1223,57 @@ mod tests {
         assert!(screen.contains("Fix parser"), "{screen}");
         assert!(screen.contains("●"), "{screen}");
         assert!(screen.contains("New session…"), "{screen}");
-        assert!(screen.contains("N new session"), "{screen}");
+        assert!(
+            !screen.contains("N new session"),
+            "Live now selection must not advertise N new session: {screen}"
+        );
+        panel.key(key(KeyCode::Char('n')));
+        assert!(panel.pending.is_none(), "N on Live now row must be a no-op");
 
         panel.key(key(KeyCode::Down));
         assert_eq!(panel.list.selected_id().as_deref(), Some("project:0"));
+        let project_screen = render_plain(&panel, 100, 24);
+        assert!(
+            project_screen.contains("N new session"),
+            "project selection advertises N new session: {project_screen}"
+        );
         panel.key(key(KeyCode::Char('n')));
         assert!(
             panel.pending.is_some(),
             "N on a project starts a new session"
         );
         panel.pending = None;
+        panel.sync_sessions_hint();
+
+        panel.key(key(KeyCode::Down));
+        assert_eq!(panel.list.selected_id().as_deref(), Some("project:1"));
+        panel.key(key(KeyCode::Down));
+        assert_eq!(panel.list.selected_id().as_deref(), Some("session:s1"));
+        let session_screen = render_plain(&panel, 100, 24);
+        assert!(
+            session_screen.contains("N new session"),
+            "session selection advertises N new session: {session_screen}"
+        );
+        panel.key(key(KeyCode::Char('N')));
+        assert!(
+            panel.pending.is_some(),
+            "N on a session starts a new session in that session's project"
+        );
+        panel.pending = None;
+        panel.sync_sessions_hint();
+
+        panel.key(key(KeyCode::Down));
+        assert_eq!(panel.list.selected_id().as_deref(), Some("new"));
+        let new_screen = render_plain(&panel, 100, 24);
+        assert!(
+            !new_screen.contains("N new session"),
+            "New session… row must not advertise N new session: {new_screen}"
+        );
+        panel.key(key(KeyCode::Char('n')));
+        assert!(
+            panel.pending.is_none(),
+            "N on New session… row must be a no-op"
+        );
     }
 
     #[test]
@@ -1381,9 +1480,13 @@ mod tests {
         panel.pending = Some(Pending {
             answer: rx,
             task: rt.handle().spawn(async {}),
+            fallback_to_computers: false,
         });
-        tx.send(Err("Tailscale link: ECONNREFUSED\nexit status 1".into()))
-            .ok();
+        tx.send(Err(Box::new(crate::devices::TunnelError {
+            message: "Tailscale link: ECONNREFUSED".into(),
+            reason: Some("tailscale-unreachable".into()),
+        })))
+        .ok();
         assert!(panel.poll());
         assert!(
             panel.error.starts_with("Other computer:"),
@@ -1394,6 +1497,79 @@ mod tests {
             panel.error.contains("dimcode share tailscale allow"),
             "{}",
             panel.error
+        );
+    }
+
+    #[test]
+    fn esc_from_remote_subpages_falls_back_to_computers_when_overview_fails() {
+        for subpage in ["project", "live", "directories"] {
+            let (_home, rt, mut panel, _target) =
+                panel_and_target(Some("tailscale://office"), None);
+            let _guard = rt.enter();
+            match subpage {
+                "project" => panel.show_project(ProjectOverview {
+                    cwd: "/srv/alpha".into(),
+                    sessions: Vec::new(),
+                    recent_error: None,
+                }),
+                "live" => panel.show_live(Vec::new()),
+                "directories" => panel.show_dirs(Directories {
+                    path: Some("/srv/alpha".into()),
+                    parent: Some("/srv".into()),
+                    directories: Vec::new(),
+                }),
+                _ => unreachable!(),
+            }
+
+            assert_eq!(panel.key(key(KeyCode::Esc)), Effect::None);
+            assert!(
+                panel
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.fallback_to_computers),
+                "{subpage}: Esc should queue overview reload with Computers fallback"
+            );
+
+            let (tx, rx) = oneshot::channel();
+            panel.pending = Some(Pending {
+                answer: rx,
+                task: rt.handle().spawn(async {}),
+                fallback_to_computers: true,
+            });
+            tx.send(Err("remote disconnected".into())).ok();
+            assert!(panel.poll());
+            assert!(
+                matches!(panel.page, Page::Computers(_)),
+                "{subpage}: failed Esc overview reload must fall back to Computers"
+            );
+            assert!(panel.target.is_none());
+            assert_eq!(panel.error, "remote disconnected");
+            let screen = render_plain(&panel, 100, 18);
+            assert!(screen.contains("Computers"), "{subpage}: {screen}");
+            assert!(
+                screen.contains("remote disconnected"),
+                "{subpage}: {screen}"
+            );
+            assert_eq!(
+                panel.key(key(KeyCode::Esc)),
+                Effect::Close,
+                "{subpage}: Esc from Computers closes the panel without trapping"
+            );
+        }
+
+        let (_home, rt, mut panel, _target) = panel_and_target(Some("tailscale://office"), None);
+        let _guard = rt.enter();
+        panel.show_project(ProjectOverview {
+            cwd: "/srv/alpha".into(),
+            sessions: Vec::new(),
+            recent_error: None,
+        });
+        assert_eq!(panel.key(key(KeyCode::Esc)), Effect::None);
+        assert!(panel.pending.is_some());
+        assert_eq!(panel.key(key(KeyCode::Esc)), Effect::None);
+        assert!(
+            matches!(panel.page, Page::Computers(_)),
+            "second Esc while overview reload is pending falls back to Computers immediately"
         );
     }
 }

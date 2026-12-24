@@ -125,6 +125,8 @@ func (h *linkHost) waitForTerminal(ctx context.Context, dir string) (targetInfo,
 	case "":
 	case "pin-mismatch":
 		return targetInfo{}, errPinMismatch
+	case "tailscale-incompatible":
+		return targetInfo{}, errTailnetIncompatible
 	case "sharing-disabled", "revoked", "admission-denied", "pairing-code-invalid":
 		return targetInfo{}, admissionRefusal(decision.Error)
 	default:
@@ -273,12 +275,12 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 		if state.LastError == "pin-mismatch" {
 			return nil, errPinMismatch
 		}
+		if mode == "tailnet" {
+			return nil, classifyTailnetLinkError(state.LastError, h.err)
+		}
 		name := "LAN link"
 		if mode == "rcp" {
 			name = "RCP link"
-		}
-		if mode == "tailnet" {
-			name = "Tailscale link"
 		}
 		if state.LastError != "" {
 			return nil, fmt.Errorf("%s: %s", name, state.LastError)
@@ -287,6 +289,9 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 	case <-deadline.Done():
 		stop()
 		<-h.done
+		if mode == "tailnet" {
+			return nil, tailnetLinkError{reason: "tailscale-unreachable", detail: "Tailscale link: " + deadline.Err().Error(), cause: deadline.Err()}
+		}
 		return nil, deadline.Err()
 	}
 }

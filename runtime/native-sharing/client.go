@@ -49,9 +49,10 @@ const connectTimeout = 22 * time.Second
 var errPairingRequired = errors.New("Enter the pairing code shown on the other computer")
 
 type tunnelRequest struct {
-	Identity string `json:"identity,omitempty"`
-	Code     string `json:"code"`
-	Remember bool   `json:"remember"`
+	Identity        string `json:"identity,omitempty"`
+	Code            string `json:"code"`
+	Remember        bool   `json:"remember"`
+	StructuredError bool   `json:"structuredError,omitempty"`
 }
 type tunnelReady struct {
 	targetInfo
@@ -83,6 +84,12 @@ func tunnel(ctx context.Context, dir, address string) error {
 		return json.NewEncoder(os.Stdout).Encode(struct {
 			Pairing string `json:"pairing"`
 		}{err.Error()})
+	}
+	if err != nil && request.StructuredError {
+		return json.NewEncoder(os.Stdout).Encode(struct {
+			Error  string `json:"error"`
+			Reason string `json:"reason,omitempty"`
+		}{Error: err.Error(), Reason: tunnelErrorReason(err)})
 	}
 	return err
 }
