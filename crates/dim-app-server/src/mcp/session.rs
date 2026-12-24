@@ -174,6 +174,7 @@ fn usable(state: McpServerState) -> bool {
 
 pub struct McpSession {
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
+    image_decode_budget: Arc<dim_agent_capabilities::images::ImageDecodeBudget>,
     session_id: String,
     connections: super::McpOwner,
     elicitation: Arc<super::McpElicitation>,
@@ -485,6 +486,9 @@ impl DynPlugin for McpSessionPlugin {
             let stopped = ctx.cancellation_token();
             let owner = Arc::new(McpSession {
                 files: ctx.get_at(&self.files),
+                image_decode_budget: ctx
+                    .get::<dim_agent_capabilities::images::ImageDecodeBudget>()
+                    .unwrap_or_default(),
                 session_id,
                 connections: super::McpOwner::in_session(
                     ctx.clone(),
@@ -803,8 +807,11 @@ async fn discover(
                                         tool,
                                         connection.clone(),
                                         owner.stopped.clone(),
-                                        owner.files.clone(),
-                                        owner.session_id.clone(),
+                                        McpToolStorage {
+                                            files: owner.files.clone(),
+                                            image_decode_budget: owner.image_decode_budget.clone(),
+                                            session_id: owner.session_id.clone(),
+                                        },
                                         McpToolProvenance {
                                             origin: McpToolOrigin {
                                                 source: tool_source(source),
@@ -1002,13 +1009,18 @@ fn tool_source(source: McpSource) -> McpToolSource {
     }
 }
 
+pub(super) struct McpToolStorage {
+    pub(super) files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
+    pub(super) image_decode_budget: Arc<dim_agent_capabilities::images::ImageDecodeBudget>,
+    pub(super) session_id: String,
+}
+
 pub(super) fn contribution(
     id: &str,
     tool: &McpTool,
     connection: Arc<McpConnection>,
     stopped: CancellationToken,
-    files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
-    session_id: String,
+    storage: McpToolStorage,
     provenance: McpToolProvenance,
 ) -> Arc<ToolContribution> {
     let name = dim_agent_capabilities::mcp_names::mint(&provenance.origin.server, id, &tool.name);
@@ -1027,8 +1039,9 @@ pub(super) fn contribution(
             }),
         },
         handler: Arc::new(McpToolHandler {
-            files,
-            session_id,
+            files: storage.files,
+            image_decode_budget: storage.image_decode_budget,
+            session_id: storage.session_id,
             server: id.to_owned(),
             connection,
             original: tool.name.clone(),
@@ -1041,6 +1054,7 @@ pub(super) fn contribution(
 
 struct McpToolHandler {
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
+    image_decode_budget: Arc<dim_agent_capabilities::images::ImageDecodeBudget>,
     session_id: String,
     server: String,
     connection: Arc<McpConnection>,
@@ -1122,6 +1136,7 @@ impl ToolHandler for McpToolHandler {
                             files,
                             &self.session_id,
                             &mut result,
+                            &self.image_decode_budget,
                             &cancel,
                         )
                         .await?;

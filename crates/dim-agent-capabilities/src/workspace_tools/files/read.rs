@@ -154,9 +154,22 @@ pub(super) async fn op(
             });
         }
     };
-    let (cwd, home, boundary) = (cwd.to_owned(), fs.home().to_owned(), fs.boundary.clone());
+    let (cwd, home, boundary, spelling, decode_budget) = (
+        cwd.to_owned(),
+        fs.home().to_owned(),
+        fs.boundary.clone(),
+        fs.spelling(),
+        fs.image_decode_budget().clone(),
+    );
     let outcome = blocking(move || {
-        let path = match resolve_path(&cwd, &home, boundary.as_ref(), Access::Read, &input.path) {
+        let path = match resolve_path(
+            &cwd,
+            &home,
+            boundary.as_ref(),
+            spelling,
+            Access::Read,
+            &input.path,
+        ) {
             Ok(path) => path,
             Err(PathError::Refused(path)) => {
                 return Ok((refused(&path), path, None));
@@ -185,7 +198,7 @@ pub(super) async fn op(
                 return Ok((stat_failure(&error, &path, &input.path), path, None));
             }
         };
-        read_text(&input, &target, &cancel)
+        read_text(&input, &target, &decode_budget, &cancel)
             .map(|(result, binding)| (result, path.clone(), binding.map(|(_, binding)| binding)))
     })
     .await?
@@ -342,6 +355,7 @@ type Outcome = (ToolResult, Option<(PathBuf, TextFileBinding)>);
 fn read_text(
     input: &Input,
     target: &Target,
+    decode_budget: &images::ImageDecodeBudget,
     cancel: &CancellationToken,
 ) -> Result<Outcome, Cancelled> {
     let done = |result| Ok((result, None));
@@ -380,7 +394,14 @@ fn read_text(
     if let Some(sniffed) = images::sniff(&head) {
         return match sniffed {
             Sniffed::Image(_) => Ok((
-                read_image(&mut file, display, stat.size_bytes, input, cancel)?,
+                read_image(
+                    &mut file,
+                    display,
+                    stat.size_bytes,
+                    input,
+                    decode_budget,
+                    cancel,
+                )?,
                 None,
             )),
             Sniffed::Unsupported(name) => done(unsupported_image(display, name)),
@@ -658,6 +679,7 @@ fn read_image(
     display: &str,
     size: u64,
     input: &Input,
+    decode_budget: &images::ImageDecodeBudget,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, Cancelled> {
     if let Err(error) = file.seek(SeekFrom::Start(0)) {
@@ -665,13 +687,14 @@ fn read_image(
     }
     Cancelled::check(cancel)?;
     let source = std::io::BufReader::new(&mut *file);
-    Ok(match images::scale_image(source) {
-        Ok(image) => image_result(display, size, input, image),
-        Err(ImageRefusal::NotAnImage) => binary(display),
-        Err(ImageRefusal::UnsupportedFormat(name)) => unsupported_image(display, name),
-        Err(ImageRefusal::TooManyPixels(dimensions)) => image_too_large(display, dimensions),
-        Err(ImageRefusal::Invalid { kind, reason }) => invalid_image(display, kind, &reason),
-    })
+    match images::scale_image_with_budget(source, decode_budget, cancel) {
+        Ok(image) => Ok(image_result(display, size, input, image)),
+        Err(ImageRefusal::Cancelled) => Err(Cancelled),
+        Err(ImageRefusal::NotAnImage) => Ok(binary(display)),
+        Err(ImageRefusal::UnsupportedFormat(name)) => Ok(unsupported_image(display, name)),
+        Err(ImageRefusal::TooManyPixels(dimensions)) => Ok(image_too_large(display, dimensions)),
+        Err(ImageRefusal::Invalid { kind, reason }) => Ok(invalid_image(display, kind, &reason)),
+    }
 }
 
 fn image_result(display: &str, size: u64, input: &Input, image: ScaledImage) -> ToolResult {

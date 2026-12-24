@@ -1523,14 +1523,19 @@ fn correct_windows_path(value: &str) -> String {
     value.to_owned()
 }
 
-fn settled_from_reply(reply: &WaitReply) -> (Settled, Option<CommandExit>) {
+fn is_remote_env(env: Option<&str>) -> bool {
+    env.is_some_and(|env| !env.is_empty() && env != crate::environment::LOCAL_TARGET)
+}
+
+fn settled_from_reply(env: Option<&str>, reply: &WaitReply) -> (Settled, Option<CommandExit>) {
+    let remote = is_remote_env(env);
     let settled = Settled {
         output_path: reply
             .text
             .is_none()
             .then(|| reply.output_path.clone())
             .flatten()
-            .filter(|path| std::path::Path::new(path).exists()),
+            .filter(|path| !path.is_empty() && (remote || Path::new(path).exists())),
         output_bytes: reply.output_bytes,
         truncated: reply.output_truncated,
         preview: reply.preview.clone(),
@@ -1550,7 +1555,7 @@ pub(super) fn background_result(
     env: Option<&str>,
     reply: &WaitReply,
 ) -> (ExecStatus, ToolResult) {
-    let (settled, exit) = settled_from_reply(reply);
+    let (settled, exit) = settled_from_reply(env, reply);
     let (status, summary, name) = match reply.status {
         WaitStatus::Cancelled => (
             ExecStatus::Cancelled,
@@ -1694,7 +1699,14 @@ fn settled_content(env: Option<&str>, settled: &Settled, note: Option<&str>) -> 
             &settled.preview,
             note,
         ),
-        None => append_note(&settled.inline, note),
+        None => {
+            let body = if settled.inline.is_empty() {
+                settled.preview.as_str()
+            } else {
+                settled.inline.as_str()
+            };
+            append_note(body, note)
+        }
     }
 }
 
@@ -1977,19 +1989,12 @@ async fn run_process(
     finish_foreground(platform, local_env, request, &host_task_id, reply).await
 }
 
-async fn finish_foreground(
-    platform: &HostPlatform,
+fn foreground_result(
     env: Option<&str>,
     request: &Call<'_>,
-    host_task_id: &str,
-    reply: WaitReply,
-) -> Result<(ToolResult, Option<CommandExit>), HostError> {
-    let (settled, exit) = settled_from_reply(&reply);
-    let _ = platform
-        .settle(TaskRequest {
-            task_id: host_task_id.to_owned(),
-        })
-        .await;
+    reply: &WaitReply,
+) -> (ToolResult, Option<CommandExit>) {
+    let (settled, exit) = settled_from_reply(env, reply);
     let completed = reply.status == WaitStatus::Exited
         && exit.as_ref().is_some_and(CommandExit::success)
         && settled.failure.is_none();
@@ -1997,13 +2002,13 @@ async fn finish_foreground(
         let note = format!("exec output offload failed: {message}");
         let mut result = failed(note.clone(), "exec_output_offload_failed");
         result.content = ToolContent::Text(settled_content(env, &settled, Some(&note)));
-        return Ok((result, None));
+        return (result, None);
     }
     if reply.status == WaitStatus::Cancelled {
-        return Ok((
+        return (
             ToolResult::error(settled_content(env, &settled, Some("Command cancelled."))),
             None,
-        ));
+        );
     }
     if reply.status == WaitStatus::TimedOut {
         let mut fields = json!({
@@ -2021,13 +2026,13 @@ async fn finish_foreground(
         if let Some(env) = env {
             fields["env"] = env.into();
         }
-        return Ok((
+        return (
             ToolResult {
                 structured_content: Some(request.structured(fields)),
                 ..ToolResult::error(settled_content(env, &settled, Some("Command timed out.")))
             },
             None,
-        ));
+        );
     }
     let note = (!completed).then(|| {
         let base = match &exit {
@@ -2057,7 +2062,7 @@ async fn finish_foreground(
         fields.insert("env".into(), env.into());
     }
     insert_exit(&mut fields, exit.as_ref());
-    Ok((
+    (
         ToolResult {
             content: ToolContent::Text(settled_content(env, &settled, note.as_deref())),
             is_error: (!completed).then_some(true),
@@ -2065,7 +2070,23 @@ async fn finish_foreground(
             ..ToolResult::default()
         },
         exit,
-    ))
+    )
+}
+
+async fn finish_foreground(
+    platform: &HostPlatform,
+    env: Option<&str>,
+    request: &Call<'_>,
+    host_task_id: &str,
+    reply: WaitReply,
+) -> Result<(ToolResult, Option<CommandExit>), HostError> {
+    let result = foreground_result(env, request, &reply);
+    let _ = platform
+        .settle(TaskRequest {
+            task_id: host_task_id.to_owned(),
+        })
+        .await;
+    Ok(result)
 }
 
 async fn cancel_foreground(
@@ -2094,7 +2115,7 @@ async fn cancel_foreground(
             "exec_terminate_failed",
         ),
         (_, Some(reply)) => {
-            let (settled, _) = settled_from_reply(&reply);
+            let (settled, _) = settled_from_reply(env, &reply);
             ToolResult::error(settled_content(env, &settled, Some("Command cancelled.")))
         }
         (_, None) => cancelled_result(),
@@ -2445,9 +2466,10 @@ async fn execute_remote(
                 let _ = remote.settle(spawn.task_id).await;
                 let res = match reply {
                     Some(reply) => {
-                        let (settled, _) = settled_from_reply(&reply);
+                        let env = Some(target.as_str());
+                        let (settled, _) = settled_from_reply(env, &reply);
                         ToolResult::error(settled_content(
-                            Some(target.as_str()),
+                            env,
                             &settled,
                             Some("Command cancelled."),
                         ))
@@ -2480,79 +2502,9 @@ async fn finish_remote_foreground(
     host_task_id: &str,
     reply: WaitReply,
 ) -> (ToolResult, Option<CommandExit>) {
-    let env = Some(target.as_str());
-    let (settled, exit) = settled_from_reply(&reply);
+    let result = foreground_result(Some(target.as_str()), request, &reply);
     let _ = remote.settle(host_task_id.to_owned()).await;
-    let completed = reply.status == WaitStatus::Exited
-        && exit.as_ref().is_some_and(CommandExit::success)
-        && settled.failure.is_none();
-    if let Some(TaskFailure::OutputWriteFailed { message }) = &settled.failure {
-        let note = format!("exec output offload failed: {message}");
-        let mut result = failed(note.clone(), "exec_output_offload_failed");
-        result.content = ToolContent::Text(settled_content(env, &settled, Some(&note)));
-        return (result, None);
-    }
-    if reply.status == WaitStatus::Cancelled {
-        return (
-            ToolResult::error(settled_content(env, &settled, Some("Command cancelled."))),
-            None,
-        );
-    }
-    if reply.status == WaitStatus::TimedOut {
-        let mut fields = json!({
-            "type": "finished",
-            "status": "timed_out",
-            "outputBytes": settled.output_bytes,
-            "outputTruncated": settled.truncated,
-            "wallTimeMs": reply.duration_ms,
-            "timeoutMs": request.timeout_ms,
-            "timedOut": true,
-        });
-        if let Some(path) = &settled.output_path {
-            fields["outputPath"] = path.clone().into();
-        }
-        return (
-            ToolResult {
-                structured_content: Some(request.structured(fields)),
-                ..ToolResult::error(settled_content(env, &settled, Some("Command timed out.")))
-            },
-            None,
-        );
-    }
-    let note = (!completed).then(|| {
-        let base = match &exit {
-            Some(exit) => exit_failure_summary(exit),
-            None => settled.failure.as_ref().map_or_else(
-                || "Command failed without an exit code.".to_owned(),
-                ToString::to_string,
-            ),
-        };
-        match &reply.failure_note {
-            Some(hint) => format!("{base}\n\n{hint}"),
-            None => base,
-        }
-    });
-    let mut fields = object(json!({
-        "type": "finished",
-        "status": if completed { "completed" } else { "failed" },
-        "outputBytes": settled.output_bytes,
-        "outputTruncated": settled.truncated,
-        "wallTimeMs": reply.duration_ms,
-        "timeoutMs": request.timeout_ms,
-    }));
-    if let Some(path) = &settled.output_path {
-        fields.insert("outputPath".into(), path.clone().into());
-    }
-    insert_exit(&mut fields, exit.as_ref());
-    (
-        ToolResult {
-            content: ToolContent::Text(settled_content(env, &settled, note.as_deref())),
-            is_error: (!completed).then_some(true),
-            structured_content: Some(request.structured(Value::Object(fields))),
-            ..ToolResult::default()
-        },
-        exit,
-    )
+    result
 }
 
 #[expect(
@@ -2948,4 +2900,321 @@ fn the_refusal_names_the_marker_that_decided() {
         assert_eq!(marker.token, token, "{script:?}");
         assert_eq!(marker.position(script), (line, column), "{script:?}");
     }
+}
+
+#[cfg(test)]
+fn sample_call() -> Call<'static> {
+    Call {
+        task_id: "exec-test-1".into(),
+        command: "run-big-command",
+        title: Some("Run big command"),
+        cwd: "/srv/worker-a".into(),
+        timeout_ms: 300_000,
+    }
+}
+
+#[cfg(test)]
+fn offloaded_reply(
+    status: WaitStatus,
+    exit_code: Option<i32>,
+    output_path: Option<String>,
+) -> WaitReply {
+    WaitReply {
+        status,
+        text: None,
+        exit_code,
+        signal: None,
+        duration_ms: 42,
+        output_path,
+        output_bytes: 42_000,
+        output_truncated: false,
+        preview: "preview-head\npreview-tail".into(),
+        preview_truncated: true,
+        failure: None,
+        failure_note: None,
+    }
+}
+
+#[cfg(test)]
+fn result_text(result: &ToolResult) -> &str {
+    match &result.content {
+        ToolContent::Text(text) => text.as_str(),
+        ToolContent::Blocks(_) => panic!("expected text tool result"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn remote_offloaded_reply_keeps_absent_output_path_and_preview() {
+    let absent_path = format!(
+        "/nonexistent-remote-host-{}/home/.dim/exec/session-1/exec-test-1.log",
+        uuid::Uuid::new_v4()
+    );
+    assert!(!Path::new(&absent_path).exists());
+    let call = sample_call();
+    let env = Some("worker-a");
+
+    let (ok_result, ok_exit) = foreground_result(
+        env,
+        &call,
+        &offloaded_reply(WaitStatus::Exited, Some(0), Some(absent_path.clone())),
+    );
+    assert!(ok_result.is_error.is_none());
+    assert_eq!(ok_exit.and_then(|exit| exit.code), Some(0));
+    assert_eq!(
+        result_text(&ok_result),
+        format!(
+            "Env: worker-a\nOutput saved to: {absent_path}\nOutput bytes: 42000\n\nPreview:\npreview-head\npreview-tail"
+        )
+    );
+    let ok_fields = ok_result.structured_content.as_ref().unwrap();
+    assert_eq!(ok_fields["outputPath"], absent_path);
+    assert_eq!(ok_fields["env"], "worker-a");
+
+    let (fail_result, fail_exit) = foreground_result(
+        env,
+        &call,
+        &offloaded_reply(WaitStatus::Exited, Some(1), Some(absent_path.clone())),
+    );
+    assert_eq!(fail_result.is_error, Some(true));
+    assert_eq!(fail_exit.and_then(|exit| exit.code), Some(1));
+    assert_eq!(
+        result_text(&fail_result),
+        format!(
+            "Env: worker-a\nOutput saved to: {absent_path}\nOutput bytes: 42000\nCommand exited with code 1.\n\nPreview:\npreview-head\npreview-tail"
+        )
+    );
+    assert_eq!(
+        fail_result.structured_content.as_ref().unwrap()["outputPath"],
+        absent_path
+    );
+
+    let mut truncated_timeout =
+        offloaded_reply(WaitStatus::TimedOut, None, Some(absent_path.clone()));
+    truncated_timeout.output_truncated = true;
+    let (timeout_result, _) = foreground_result(env, &call, &truncated_timeout);
+    assert_eq!(timeout_result.is_error, Some(true));
+    assert_eq!(
+        result_text(&timeout_result),
+        format!(
+            "Env: worker-a\nOutput saved to: {absent_path}\nOutput bytes: 42000\nOutput file truncated at {OUTPUT_FILE_BYTE_LIMIT} bytes.\nCommand timed out.\n\nPreview:\npreview-head\npreview-tail"
+        )
+    );
+    assert_eq!(
+        timeout_result.structured_content.as_ref().unwrap()["outputPath"],
+        absent_path
+    );
+
+    let (cancel_result, _) = foreground_result(
+        env,
+        &call,
+        &offloaded_reply(WaitStatus::Cancelled, None, Some(absent_path.clone())),
+    );
+    assert_eq!(cancel_result.is_error, Some(true));
+    assert_eq!(
+        result_text(&cancel_result),
+        format!(
+            "Env: worker-a\nOutput saved to: {absent_path}\nOutput bytes: 42000\nCommand cancelled.\n\nPreview:\npreview-head\npreview-tail"
+        )
+    );
+
+    for (status, exit_code, expected_status, expected_note) in [
+        (
+            WaitStatus::Exited,
+            Some(0),
+            ExecStatus::Completed,
+            "Command completed.",
+        ),
+        (
+            WaitStatus::Exited,
+            Some(1),
+            ExecStatus::Failed,
+            "Command exited with code 1.",
+        ),
+        (
+            WaitStatus::TimedOut,
+            None,
+            ExecStatus::Failed,
+            "Command timed out.",
+        ),
+        (
+            WaitStatus::Cancelled,
+            None,
+            ExecStatus::Cancelled,
+            "Command cancelled by user.",
+        ),
+    ] {
+        let (exec_status, bg_result) = background_result(
+            "exec-bg-1",
+            env,
+            &offloaded_reply(status, exit_code, Some(absent_path.clone())),
+        );
+        assert_eq!(exec_status, expected_status);
+        assert_eq!(
+            result_text(&bg_result),
+            format!(
+                "Env: worker-a\nOutput saved to: {absent_path}\nOutput bytes: 42000\n{expected_note}\n\nPreview:\npreview-head\npreview-tail"
+            )
+        );
+        let fields = bg_result.structured_content.as_ref().unwrap();
+        assert_eq!(fields["outputPath"], absent_path);
+        assert_eq!(fields["env"], "worker-a");
+    }
+
+    let (empty_path_result, _) = foreground_result(
+        env,
+        &call,
+        &offloaded_reply(WaitStatus::Exited, Some(0), Some(String::new())),
+    );
+    assert_eq!(
+        result_text(&empty_path_result),
+        "preview-head\npreview-tail"
+    );
+    assert!(
+        !empty_path_result
+            .structured_content
+            .as_ref()
+            .unwrap()
+            .contains_key("outputPath")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn local_missing_output_file_falls_back_to_preview_and_existing_file_keeps_format() {
+    let missing_path = std::env::temp_dir()
+        .join(format!("dim-missing-exec-{}.log", uuid::Uuid::new_v4()))
+        .to_string_lossy()
+        .into_owned();
+    assert!(!Path::new(&missing_path).exists());
+    let call = sample_call();
+
+    for env in [None, Some(crate::environment::LOCAL_TARGET)] {
+        let (ok_result, _) = foreground_result(
+            env,
+            &call,
+            &offloaded_reply(WaitStatus::Exited, Some(0), Some(missing_path.clone())),
+        );
+        assert!(ok_result.is_error.is_none());
+        assert_eq!(result_text(&ok_result), "preview-head\npreview-tail");
+        assert!(
+            !ok_result
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .contains_key("outputPath")
+        );
+
+        let (fail_result, _) = foreground_result(
+            env,
+            &call,
+            &offloaded_reply(WaitStatus::Exited, Some(2), Some(missing_path.clone())),
+        );
+        assert_eq!(fail_result.is_error, Some(true));
+        assert_eq!(
+            result_text(&fail_result),
+            "preview-head\npreview-tail\n\nCommand exited with code 2."
+        );
+        assert!(
+            !fail_result
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .contains_key("outputPath")
+        );
+
+        let (bg_status, bg_result) = background_result(
+            "exec-bg-local",
+            env,
+            &offloaded_reply(WaitStatus::Exited, Some(0), Some(missing_path.clone())),
+        );
+        assert_eq!(bg_status, ExecStatus::Completed);
+        assert_eq!(
+            result_text(&bg_result),
+            "preview-head\npreview-tail\n\nCommand completed."
+        );
+        assert!(
+            !bg_result
+                .structured_content
+                .as_ref()
+                .unwrap()
+                .contains_key("outputPath")
+        );
+    }
+
+    let existing_file =
+        std::env::temp_dir().join(format!("dim-existing-exec-{}.log", uuid::Uuid::new_v4()));
+    std::fs::write(&existing_file, "full output\n").unwrap();
+    let existing_path = existing_file.to_string_lossy().into_owned();
+
+    let (legacy_local, _) = foreground_result(
+        None,
+        &call,
+        &offloaded_reply(WaitStatus::Exited, Some(0), Some(existing_path.clone())),
+    );
+    assert_eq!(
+        result_text(&legacy_local),
+        format!(
+            "Output saved to: {existing_path}\nOutput bytes: 42000\n\nPreview:\npreview-head\npreview-tail"
+        )
+    );
+    assert_eq!(
+        legacy_local.structured_content.as_ref().unwrap()["outputPath"],
+        existing_path
+    );
+
+    let (attributed_local, _) = foreground_result(
+        Some(crate::environment::LOCAL_TARGET),
+        &call,
+        &offloaded_reply(WaitStatus::Exited, Some(0), Some(existing_path.clone())),
+    );
+    assert_eq!(
+        result_text(&attributed_local),
+        format!(
+            "Env: local\nOutput saved to: {existing_path}\nOutput bytes: 42000\n\nPreview:\npreview-head\npreview-tail"
+        )
+    );
+    assert_eq!(
+        attributed_local.structured_content.as_ref().unwrap()["outputPath"],
+        existing_path
+    );
+
+    let _ = std::fs::remove_file(&existing_file);
+
+    let inline_reply = WaitReply {
+        status: WaitStatus::Exited,
+        text: Some("inline-output\n".into()),
+        exit_code: Some(0),
+        signal: None,
+        duration_ms: 10,
+        output_path: Some(existing_path),
+        output_bytes: 14,
+        output_truncated: false,
+        preview: "inline-output\n".into(),
+        preview_truncated: false,
+        failure: None,
+        failure_note: None,
+    };
+    let (inline_local, _) = foreground_result(None, &call, &inline_reply);
+    assert_eq!(result_text(&inline_local), "inline-output\n");
+    assert!(
+        !inline_local
+            .structured_content
+            .as_ref()
+            .unwrap()
+            .contains_key("outputPath")
+    );
+
+    let empty_inline_reply = WaitReply {
+        text: Some(String::new()),
+        exit_code: Some(1),
+        output_bytes: 0,
+        preview: String::new(),
+        ..inline_reply
+    };
+    let (empty_inline_fail, _) = foreground_result(None, &call, &empty_inline_reply);
+    assert_eq!(
+        result_text(&empty_inline_fail),
+        "Command exited with code 1."
+    );
 }

@@ -5,7 +5,9 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::SessionConfig;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{TimelineStore, testing::chain_events};
-use dim_app_server::storage::{SessionStore, SessionStorePlugin, SqliteStoragePlugin};
+use dim_app_server::storage::{
+    ReadGapGuard, SessionStore, SessionStorePlugin, SqliteStoragePlugin,
+};
 use rusqlite::Connection;
 use rutis::host::{CtxHost, FiberState};
 use rutis::{Ctx, Plugin};
@@ -777,6 +779,12 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
              CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
              INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
              DROP TABLE session_grants_v66;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
              DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 49));
@@ -910,6 +918,166 @@ async fn model_file_budget_rejects_combined_user_and_tool_images() {
 }
 
 #[tokio::test]
+async fn materialize_leaves_a_lost_historical_image_as_placeholder_text() {
+    use dim_agent_types::*;
+    let home = Home::new();
+    let store = Store::mount(&home, true).await;
+    store.session("owner").await;
+    let stored = store
+        .files
+        .0
+        .put(
+            "owner".into(),
+            "image.png".into(),
+            b"stored bytes".to_vec(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let source = ImageSource {
+        source_type: ImageSourceType::File,
+        media_type: "image/png".into(),
+        file_id: Some(stored.file_id.clone()),
+        data: None,
+        url: None,
+    };
+    let mut request = ModelRequest::new(
+        "provider",
+        "model",
+        vec![
+            Message {
+                role: Role::User,
+                content: MessageContent::Parts(vec![
+                    MessagePart::Image {
+                        source: source.clone(),
+                    },
+                    MessagePart::ToolResult {
+                        tool_use_id: "tool".into(),
+                        content: ToolContent::Blocks(vec![
+                            ToolContentBlock::Text {
+                                text: "caption".into(),
+                            },
+                            ToolContentBlock::Image { source },
+                        ]),
+                        structured_content: None,
+                        is_error: None,
+                    },
+                ]),
+                response_output: None,
+            },
+            Message {
+                role: Role::User,
+                content: MessageContent::Parts(vec![MessagePart::Text {
+                    provider_metadata: None,
+                    text: "operator text".into(),
+                    start_time: None,
+                    end_time: None,
+                }]),
+                response_output: None,
+            },
+        ],
+    );
+    request.metadata = Some(RequestMetadata {
+        session_id: Some("owner".into()),
+        turn_input: Some(TurnInput::Operator(1)),
+        ..Default::default()
+    });
+    let request = Arc::new(request);
+    std::fs::remove_dir_all(stored.path.parent().unwrap()).unwrap();
+    let rendered = dim_agent_capabilities::session_files::materialize(
+        &request,
+        Some(&store.files),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let MessageContent::Parts(parts) = &rendered.messages[0].content else {
+        panic!("the historical message keeps parts")
+    };
+    match &parts[0] {
+        MessagePart::Text { text, .. } => {
+            assert_eq!(text, dim_agent_capabilities::images::MISSING_STORED_FILE)
+        }
+        part => panic!("the lost image became {part:?}"),
+    }
+    let MessagePart::ToolResult {
+        content: ToolContent::Blocks(blocks),
+        ..
+    } = &parts[1]
+    else {
+        panic!("the tool result keeps blocks")
+    };
+    match &blocks[0] {
+        ToolContentBlock::Text { text } => assert_eq!(text, "caption"),
+        block => panic!("{block:?}"),
+    }
+    match &blocks[1] {
+        ToolContentBlock::Text { text } => {
+            assert_eq!(text, dim_agent_capabilities::images::MISSING_STORED_FILE)
+        }
+        block => panic!("the lost tool image became {block:?}"),
+    }
+    store.consumer.shutdown().await.unwrap();
+    store.root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn materialize_fails_a_lost_current_input_image_naming_the_attachment() {
+    use dim_agent_types::*;
+    let home = Home::new();
+    let store = Store::mount(&home, true).await;
+    store.session("owner").await;
+    let stored = store
+        .files
+        .0
+        .put(
+            "owner".into(),
+            "image.png".into(),
+            b"stored bytes".to_vec(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut request = ModelRequest::new(
+        "provider",
+        "model",
+        vec![Message {
+            role: Role::User,
+            content: MessageContent::Parts(vec![MessagePart::Image {
+                source: ImageSource {
+                    source_type: ImageSourceType::File,
+                    media_type: "image/png".into(),
+                    file_id: Some(stored.file_id.clone()),
+                    data: None,
+                    url: None,
+                },
+            }]),
+            response_output: None,
+        }],
+    );
+    request.metadata = Some(RequestMetadata {
+        session_id: Some("owner".into()),
+        turn_input: Some(TurnInput::Operator(0)),
+        ..Default::default()
+    });
+    let request = Arc::new(request);
+    std::fs::remove_dir_all(stored.path.parent().unwrap()).unwrap();
+    let failure = dim_agent_capabilities::session_files::materialize(
+        &request,
+        Some(&store.files),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        failure.to_string().contains(&stored.file_id),
+        "the failure names the attachment: {failure}"
+    );
+    store.consumer.shutdown().await.unwrap();
+    store.root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn restore_upgrades_pre_upgrade_v65_backup_with_history_and_owned_files() {
     use dim_agent_runtime::{StoredEvent, TimelineKey, testing::store_events};
     use dim_agent_types::{AgentEvent, ApprovalDecision, ApprovalRespondData, EventKind};
@@ -950,8 +1118,23 @@ async fn restore_upgrades_pre_upgrade_v65_backup_with_history_and_owned_files() 
         } else {
             ""
         };
+        let archive_downgrade = if (62..69).contains(&db_version) {
+            "PRAGMA foreign_keys=OFF;
+             PRAGMA legacy_alter_table=ON;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
+             PRAGMA legacy_alter_table=OFF;
+             PRAGMA foreign_keys=ON;"
+        } else {
+            ""
+        };
         conn.execute_batch(&format!(
             "{grant_downgrade}
+             {archive_downgrade}
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {db_version}));
              INSERT INTO agent_store_format VALUES ({db_version});"
@@ -1257,16 +1440,24 @@ async fn restore_upgrades_main_v66_backup_keeping_grants_denial_reason_and_indep
         let db_path = archive.join("database.sqlite");
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "PRAGMA legacy_alter_table=ON;
+            "PRAGMA foreign_keys=OFF;
+             PRAGMA legacy_alter_table=ON;
              DROP TABLE workspace_grants;
              ALTER TABLE session_grants RENAME TO session_grants_v67;
              CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
              INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v67;
              DROP TABLE session_grants_v67;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66));
-             INSERT INTO agent_store_format VALUES (66);",
+             INSERT INTO agent_store_format VALUES (66);
+             PRAGMA foreign_keys=ON;",
         )
         .unwrap();
         drop(conn);
@@ -1477,9 +1668,19 @@ async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
         let db_path = archive.join("database.sqlite");
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "DROP TABLE agent_store_format;
+            "PRAGMA foreign_keys=OFF;
+             PRAGMA legacy_alter_table=ON;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
+             PRAGMA legacy_alter_table=OFF;
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 67));
-             INSERT INTO agent_store_format VALUES (67);",
+             INSERT INTO agent_store_format VALUES (67);
+             PRAGMA foreign_keys=ON;",
         )
         .unwrap();
         drop(conn);
@@ -1603,4 +1804,163 @@ async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
     assert_eq!(rows[2].kind, EventKind::Extension(review_event));
     reopened_store.close().await.unwrap();
     reopened_db.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn materialize_turns_a_historical_image_lost_after_ownership_into_placeholder_text() {
+    use dim_agent_types::*;
+    let home = Home::new();
+    let store = Store::mount(&home, true).await;
+    store.session("owner").await;
+    let stored = store
+        .files
+        .0
+        .put(
+            "owner".into(),
+            "image.png".into(),
+            b"stored bytes".to_vec(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let source = ImageSource {
+        source_type: ImageSourceType::File,
+        media_type: "image/png".into(),
+        file_id: Some(stored.file_id.clone()),
+        data: None,
+        url: None,
+    };
+    let mut request = ModelRequest::new(
+        "provider",
+        "model",
+        vec![
+            Message {
+                role: Role::User,
+                content: MessageContent::Parts(vec![
+                    MessagePart::Image {
+                        source: source.clone(),
+                    },
+                    MessagePart::ToolResult {
+                        tool_use_id: "tool".into(),
+                        content: ToolContent::Blocks(vec![
+                            ToolContentBlock::Text {
+                                text: "caption".into(),
+                            },
+                            ToolContentBlock::Image { source },
+                        ]),
+                        structured_content: None,
+                        is_error: None,
+                    },
+                ]),
+                response_output: None,
+            },
+            Message {
+                role: Role::User,
+                content: MessageContent::Parts(vec![MessagePart::Text {
+                    provider_metadata: None,
+                    text: "operator text".into(),
+                    start_time: None,
+                    end_time: None,
+                }]),
+                response_output: None,
+            },
+        ],
+    );
+    request.metadata = Some(RequestMetadata {
+        session_id: Some("owner".into()),
+        turn_input: Some(TurnInput::Operator(1)),
+        ..Default::default()
+    });
+    let request = Arc::new(request);
+    let _gap = ReadGapGuard::unlink(
+        stored.file_id.clone(),
+        stored.path.parent().unwrap().to_path_buf(),
+    );
+    let rendered = dim_agent_capabilities::session_files::materialize(
+        &request,
+        Some(&store.files),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let MessageContent::Parts(parts) = &rendered.messages[0].content else {
+        panic!("the historical message keeps parts")
+    };
+    assert!(
+        parts.iter().any(|part| matches!(
+            part,
+            MessagePart::Text { text, .. }
+                if text == "[Image omitted: the stored file is missing.]"
+        )),
+        "the image lost during the read becomes the placeholder: {parts:?}"
+    );
+    assert!(
+        parts.iter().all(|part| !matches!(
+            part,
+            MessagePart::Image { source }
+                if source.file_id.as_deref() == Some(&stored.file_id)
+        )),
+        "no lost file reference survives in the request: {parts:?}"
+    );
+    store.consumer.shutdown().await.unwrap();
+    store.root.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn materialize_fails_a_current_image_lost_after_ownership_naming_it() {
+    use dim_agent_types::*;
+    let home = Home::new();
+    let store = Store::mount(&home, true).await;
+    store.session("owner").await;
+    let stored = store
+        .files
+        .0
+        .put(
+            "owner".into(),
+            "image.png".into(),
+            b"stored bytes".to_vec(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut request = ModelRequest::new(
+        "provider",
+        "model",
+        vec![Message {
+            role: Role::User,
+            content: MessageContent::Parts(vec![MessagePart::Image {
+                source: ImageSource {
+                    source_type: ImageSourceType::File,
+                    media_type: "image/png".into(),
+                    file_id: Some(stored.file_id.clone()),
+                    data: None,
+                    url: None,
+                },
+            }]),
+            response_output: None,
+        }],
+    );
+    request.metadata = Some(RequestMetadata {
+        session_id: Some("owner".into()),
+        turn_input: Some(TurnInput::Operator(0)),
+        ..Default::default()
+    });
+    let request = Arc::new(request);
+    let _gap = ReadGapGuard::unlink(
+        stored.file_id.clone(),
+        stored.path.parent().unwrap().to_path_buf(),
+    );
+    let failure = dim_agent_capabilities::session_files::materialize(
+        &request,
+        Some(&store.files),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        failure.to_string().contains(&stored.file_id),
+        "the current-image failure names the attachment: {failure}"
+    );
+    store.consumer.shutdown().await.unwrap();
+    store.root.shutdown().await.unwrap();
 }

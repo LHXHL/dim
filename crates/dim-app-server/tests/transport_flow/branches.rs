@@ -2701,3 +2701,58 @@ async fn branch_rename_reloads_an_unloaded_session_and_persists() {
     server.shutdown();
     server.join().await.unwrap();
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_instruction_checks_only_read_enabled_sources() {
+    use dim_agent_capabilities::{
+        prompt::testing::instruction_reads, prompt_state::PromptSnapshot,
+    };
+    use dim_agent_runtime::{InstructionMode, InstructionSources, SessionConfig};
+    let store = Store::new();
+    let today = Arc::new(std::sync::Mutex::new("2026-12-19".to_owned()));
+    let (server, agent, home) = launch_prompt_sources(&store, today).await;
+    let project = store.0.join("AGENTS.md");
+    let user = home.join("AGENTS.md");
+    std::fs::write(&project, "DISABLED_PROJECT").unwrap();
+    std::fs::write(&user, "INITIAL_USER").unwrap();
+    let session = agent
+        .create_session(
+            SessionConfig {
+                cwd: store.0.to_string_lossy().into_owned(),
+                instructions: InstructionSources {
+                    project_instructions: InstructionMode::Off,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let line = session.line("main").unwrap();
+    let mut watch = session.dispatch_watch("main").unwrap();
+    std::fs::write(&user, "UPDATED_USER").unwrap();
+    settled("the periodic check adopted the new user rule", async {
+        loop {
+            let prompts = line.get::<PromptSnapshot>().unwrap();
+            assert!(
+                !prompts
+                    .entries
+                    .values()
+                    .any(|entry| entry.body.contains("DISABLED_PROJECT"))
+            );
+            if prompts
+                .entries
+                .values()
+                .any(|entry| entry.body.contains("UPDATED_USER"))
+            {
+                break;
+            }
+            watch.changed().await.unwrap();
+        }
+    })
+    .await;
+    assert_eq!(instruction_reads(&project), 0);
+    assert!(instruction_reads(&user) >= 2);
+    server.shutdown();
+    server.join().await.unwrap();
+}

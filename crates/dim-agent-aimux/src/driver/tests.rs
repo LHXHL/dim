@@ -1,12 +1,16 @@
 use std::{
     collections::VecDeque,
     future::Future,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     task::{Wake, Waker},
 };
 
 use axum::body::Bytes;
-use dim_agent_types::{Message, MessagePart, ModelFailureKind, Role};
+use dim_agent_types::{
+    ContentMetadata, ImageSource, ImageSourceType, JsonSchema, Message, MessageContent,
+    MessagePart, ModelFailureKind, ProviderResponseOutput, Role, SystemPrompt, ToolDefinition,
+    ToolSource,
+};
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
@@ -46,11 +50,15 @@ impl Fetch for ScriptedFetch {
 #[derive(Clone, Debug, Default)]
 struct ScriptedBody {
     chunks: Arc<Mutex<VecDeque<Bytes>>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl ScriptedBody {
     fn push(&self, chunk: impl Into<Bytes>) {
         self.chunks.lock().unwrap().push_back(chunk.into());
+    }
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
     }
     fn stream(self) -> BoxStream<'static, Result<Bytes, FetchError>> {
         Box::pin(ScriptedBodyStream(self))
@@ -63,8 +71,11 @@ impl Stream for ScriptedBodyStream {
     type Item = Result<Bytes, FetchError>;
 
     fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.get_mut().0.chunks.lock().unwrap().pop_front() {
+        let this = self.get_mut();
+        let mut chunks = this.0.chunks.lock().unwrap();
+        match chunks.pop_front() {
             Some(chunk) => Poll::Ready(Some(Ok(chunk))),
+            None if this.0.closed.load(Ordering::SeqCst) => Poll::Ready(None),
             None => Poll::Pending,
         }
     }
@@ -92,7 +103,7 @@ fn driver(fetch: Arc<ScriptedFetch>) -> AimuxDriver {
         generation: CancellationToken::new(),
         tasks: TaskTracker::new(),
         streams: Mutex::new(Vec::new()),
-        requests: tokio::sync::Semaphore::new(4),
+        requests: RequestBudget::production(),
     }
 }
 
@@ -105,7 +116,20 @@ fn driver_with(fetch: FetchFunction) -> AimuxDriver {
         generation: CancellationToken::new(),
         tasks: TaskTracker::new(),
         streams: Mutex::new(Vec::new()),
-        requests: tokio::sync::Semaphore::new(4),
+        requests: RequestBudget::production(),
+    }
+}
+
+fn budgeted_driver(fetch: FetchFunction, requests: RequestBudget) -> AimuxDriver {
+    AimuxDriver {
+        files: None,
+        identity: ModelIdentity::default(),
+        transport: ReqwestFetch::default(),
+        fetch,
+        generation: CancellationToken::new(),
+        tasks: TaskTracker::new(),
+        streams: Mutex::new(Vec::new()),
+        requests,
     }
 }
 
@@ -159,16 +183,20 @@ fn request() -> ModelRequest {
     ModelRequest::new("local", "test-model", vec![Message::text(Role::User, "hi")])
 }
 
-fn connection(protocol: ModelProtocol) -> ModelConnection {
+fn connection_at(protocol: ModelProtocol, base_url: &str) -> ModelConnection {
     ModelConnection::Http(HttpModelConnection {
         protocol,
-        base_url: "http://aimux.test/v1".into(),
+        base_url: base_url.into(),
         network: Default::default(),
         headers: Default::default(),
         bearer: None,
         api_key: None,
         preset: None,
     })
+}
+
+fn connection(protocol: ModelProtocol) -> ModelConnection {
+    connection_at(protocol, "http://aimux.test/v1")
 }
 
 fn headers(content_type: &'static str) -> http::HeaderMap {
@@ -1705,4 +1733,931 @@ async fn a_request_started_while_polling_the_stream_is_recorded_once() {
     );
     assert_eq!(lines[0]["exchanges"][0]["response"]["status"], 200);
     assert!(lines[0]["complete"].as_bool().unwrap());
+}
+
+struct GatedFetch {
+    arrived: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl Fetch for GatedFetch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        self.arrived.fetch_add(1, Ordering::SeqCst);
+        let _ = self.gate.acquire().await;
+        let body = ScriptedBody::default();
+        body.push(ok_event());
+        Ok(FetchResponse {
+            status: http::StatusCode::OK,
+            headers: headers("text/event-stream"),
+            url: request.url,
+            body: body.stream(),
+        })
+    }
+}
+
+struct RoutedFetch {
+    slow: Arc<AtomicUsize>,
+    fast: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl Fetch for RoutedFetch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        if request.url.as_str().contains("slow") {
+            self.slow.fetch_add(1, Ordering::SeqCst);
+            let _ = self.gate.acquire().await;
+        } else {
+            self.fast.fetch_add(1, Ordering::SeqCst);
+        }
+        let body = ScriptedBody::default();
+        body.push(ok_event());
+        Ok(FetchResponse {
+            status: http::StatusCode::OK,
+            headers: headers("text/event-stream"),
+            url: request.url,
+            body: body.stream(),
+        })
+    }
+}
+
+fn ok_reply() -> ScriptedReply {
+    let body = ScriptedBody::default();
+    body.push(ok_event());
+    ScriptedReply {
+        status: http::StatusCode::OK,
+        headers: headers("text/event-stream"),
+        body,
+    }
+}
+
+struct QueueFetch {
+    replies: Mutex<VecDeque<tokio::sync::oneshot::Receiver<ScriptedReply>>>,
+}
+
+#[async_trait::async_trait]
+impl Fetch for QueueFetch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("one scripted reply per exchange");
+        let reply = reply.await.expect("the scripted reply is released");
+        Ok(FetchResponse {
+            status: reply.status,
+            headers: reply.headers,
+            url: request.url,
+            body: reply.body.stream(),
+        })
+    }
+}
+
+fn install_test_logger() {
+    static INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INSTALL.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .finish(),
+        );
+    });
+}
+
+fn capture_logger() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<u8>>>) {
+    install_test_logger();
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let sink = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || Capture(sink.clone()))
+        .finish();
+    (tracing::subscriber::set_default(subscriber), logs)
+}
+
+fn ok_event() -> Bytes {
+    format!(
+        "data: {}\n\n",
+        json!({"id": "remote-id", "choices": [{"index": 0, "delta": {"content": "hello"}, "finish_reason": Value::Null}]})
+    )
+    .into()
+}
+
+#[tokio::test]
+async fn twenty_text_requests_reach_the_provider_without_waiting_for_capacity() {
+    let (_guard, logs) = capture_logger();
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fetch = Arc::new(GatedFetch {
+        arrived: arrived.clone(),
+        gate: gate.clone(),
+    });
+    let driver = driver_with(fetch);
+    let mut invokes: Vec<Option<HostFuture<'_, ModelStream>>> = (0..20)
+        .map(|_| {
+            Some(driver.invoke(
+                Arc::new(request()),
+                connection(ModelProtocol::OpenaiChat),
+                CancellationToken::new(),
+            ))
+        })
+        .collect();
+    poll_to_the_provider(&mut invokes);
+    assert_eq!(
+        arrived.load(Ordering::SeqCst),
+        20,
+        "twenty text-only requests must reach the provider without waiting for each other"
+    );
+    gate.add_permits(20);
+    for future in &mut invokes {
+        let Some(mut future) = future.take() else {
+            continue;
+        };
+        let mut stream = poll_until_idle(future.as_mut())
+            .expect("a released request must complete")
+            .expect("every text-only request must reach the provider");
+        let chunk = stream.next().await.expect("the stream must start");
+        assert!(chunk.is_ok(), "{chunk:?}");
+    }
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(
+        !captured.contains("waited for response capacity"),
+        "requests that never wait must not log: {captured}"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_provider_does_not_delay_another_providers_requests() {
+    install_test_logger();
+    let slow = Arc::new(AtomicUsize::new(0));
+    let fast = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fetch = Arc::new(RoutedFetch {
+        slow: slow.clone(),
+        fast: fast.clone(),
+        gate: gate.clone(),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(0, 128 * 1024, 512 * 1024));
+    let mut slow_invokes: Vec<Option<HostFuture<'_, ModelStream>>> = (0..8)
+        .map(|_| {
+            Some(driver.invoke(
+                Arc::new(request()),
+                connection_at(ModelProtocol::OpenaiChat, "http://slow.test/v1"),
+                CancellationToken::new(),
+            ))
+        })
+        .collect();
+    poll_to_the_provider(&mut slow_invokes);
+    assert_eq!(
+        slow.load(Ordering::SeqCst),
+        2,
+        "the per-provider budget admits two requests at a time"
+    );
+    let mut fast_invoke = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://fast.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(fast_invoke.as_mut()).is_some(),
+        "a request to another provider must not wait for the slow provider's budget"
+    );
+    assert_eq!(
+        fast.load(Ordering::SeqCst),
+        1,
+        "the fast provider answers while the slow provider is still blocked"
+    );
+    assert_eq!(
+        slow.load(Ordering::SeqCst),
+        2,
+        "the slow provider stays within its own budget"
+    );
+    gate.add_permits(8);
+    for future in &mut slow_invokes {
+        let Some(mut future) = future.take() else {
+            continue;
+        };
+        let mut stream = poll_until_idle(future.as_mut())
+            .expect("a released request must complete")
+            .expect("every slow request eventually reaches the provider");
+        let chunk = stream.next().await.expect("the stream must start");
+        assert!(chunk.is_ok(), "{chunk:?}");
+    }
+    assert_eq!(
+        slow.load(Ordering::SeqCst),
+        8,
+        "all slow requests eventually reach the provider"
+    );
+}
+
+fn poll_to_the_provider(futures: &mut [Option<HostFuture<'_, ModelStream>>]) {
+    for future in futures.iter_mut() {
+        let Some(inner) = future.as_mut() else {
+            continue;
+        };
+        if poll_until_idle(inner.as_mut()).is_some() {
+            panic!("a request must not complete while the provider is gated");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_capacity_wait_returns_cancelled_and_logs() {
+    let (_guard, logs) = capture_logger();
+    let (fetch, reply) = scripted();
+    let driver = budgeted_driver(fetch, RequestBudget::new(0, 64 * 1024, 256 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the first request holds the provider budget"
+    );
+    let cancel = CancellationToken::new();
+    let mut waiting = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        cancel.clone(),
+    );
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_none(),
+        "the second request waits for the provider budget"
+    );
+    cancel.cancel();
+    let error =
+        match poll_until_idle(waiting.as_mut()).expect("the cancelled request must end its wait") {
+            Err(error) => error,
+            Ok(_) => panic!("the cancelled request must fail"),
+        };
+    assert!(matches!(error, HostError::Cancelled(_)), "{error:?}");
+    reply.send(ok_reply()).unwrap();
+    assert!(
+        poll_until_idle(holding.as_mut()).is_some(),
+        "the first request completes when the provider answers"
+    );
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(captured.contains("scope=\"provider\""), "{captured}");
+    assert!(captured.contains("outcome=\"cancelled\""), "{captured}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capacity_wait_is_logged_with_its_wait_duration() {
+    let (_guard, logs) = capture_logger();
+    let (a_send, a_reply) = tokio::sync::oneshot::channel();
+    let (b_send, b_reply) = tokio::sync::oneshot::channel();
+    let fetch = Arc::new(QueueFetch {
+        replies: Mutex::new(VecDeque::from(vec![a_reply, b_reply])),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(0, 256 * 1024, 64 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the first request holds the process budget"
+    );
+    let mut waiting = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://other.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_none(),
+        "the second request waits for the process budget"
+    );
+    tokio::time::advance(Duration::from_millis(25)).await;
+    a_send.send(ok_reply()).unwrap();
+    assert!(
+        poll_until_idle(holding.as_mut()).is_some(),
+        "the first request completes and releases the process budget"
+    );
+    b_send.send(ok_reply()).unwrap();
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_some(),
+        "the second request acquires the process budget and completes"
+    );
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(captured.contains("scope=\"process\""), "{captured}");
+    assert!(captured.contains("outcome=\"acquired\""), "{captured}");
+    assert!(captured.contains("waited_ms=25"), "{captured}");
+    assert!(captured.contains("requested_bytes="), "{captured}");
+    assert!(captured.contains("provider_id="), "{captured}");
+}
+
+#[tokio::test]
+async fn cancelling_a_process_wait_releases_the_provider_permit() {
+    let (_guard, logs) = capture_logger();
+    let (a_send, a_reply) = tokio::sync::oneshot::channel();
+    let (b_send, b_reply) = tokio::sync::oneshot::channel();
+    let fetch = Arc::new(QueueFetch {
+        replies: Mutex::new(VecDeque::from(vec![a_reply, b_reply])),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(0, 64 * 1024, 64 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://one.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the first request takes the only process slot"
+    );
+    let cancel = CancellationToken::new();
+    let mut waiting = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://two.test/v1"),
+        cancel.clone(),
+    );
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_none(),
+        "the second request takes its provider permit and waits for the process slot"
+    );
+    cancel.cancel();
+    let error =
+        match poll_until_idle(waiting.as_mut()).expect("the cancelled request must end its wait") {
+            Err(error) => error,
+            Ok(_) => panic!("the cancelled request must fail"),
+        };
+    assert!(matches!(error, HostError::Cancelled(_)), "{error:?}");
+    a_send.send(ok_reply()).unwrap();
+    assert!(
+        poll_until_idle(holding.as_mut()).is_some(),
+        "the first request completes and releases the process slot"
+    );
+    b_send.send(ok_reply()).unwrap();
+    let mut again = driver.invoke(
+        Arc::new(request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://two.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(again.as_mut()).is_some(),
+        "the cancelled request's provider permit must be released"
+    );
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(captured.contains("scope=\"process\""), "{captured}");
+    assert!(captured.contains("outcome=\"cancelled\""), "{captured}");
+}
+
+fn text_request(bytes: usize) -> ModelRequest {
+    ModelRequest::new(
+        "local",
+        "test-model",
+        vec![Message::text(Role::User, "x".repeat(bytes))],
+    )
+}
+
+fn image_request(data: usize) -> ModelRequest {
+    ModelRequest::new(
+        "local",
+        "test-model",
+        vec![Message {
+            role: Role::User,
+            content: MessageContent::Parts(vec![MessagePart::Image {
+                source: ImageSource {
+                    file_id: None,
+                    source_type: ImageSourceType::Base64,
+                    media_type: "image/png".into(),
+                    data: Some("x".repeat(data)),
+                    url: None,
+                },
+            }]),
+            response_output: None,
+        }],
+    )
+}
+
+fn file_image_request() -> ModelRequest {
+    ModelRequest::new(
+        "local",
+        "test-model",
+        vec![Message {
+            role: Role::User,
+            content: MessageContent::Parts(vec![MessagePart::Image {
+                source: ImageSource {
+                    file_id: Some("file-1".into()),
+                    source_type: ImageSourceType::File,
+                    media_type: "image/png".into(),
+                    data: None,
+                    url: None,
+                },
+            }]),
+            response_output: None,
+        }],
+    )
+}
+
+fn tool_request() -> ModelRequest {
+    let mut request = text_request(2);
+    request.tools = Some(Arc::new(vec![ToolDefinition {
+        name: "schema_tool".into(),
+        description: "d".repeat(5_000),
+        input_schema: JsonSchema {
+            schema_type: None,
+            properties: None,
+            items: None,
+            required: None,
+            enum_values: None,
+            description: None,
+            extensions: serde_json::Map::new(),
+        },
+        source: ToolSource::Static,
+        risk: None,
+        metadata: None,
+        file_changes: None,
+    }]));
+    request
+}
+
+fn replay_request() -> ModelRequest {
+    ModelRequest::new(
+        "local",
+        "test-model",
+        vec![Message {
+            role: Role::Assistant,
+            content: MessageContent::Text("hi".into()),
+            response_output: Some(ProviderResponseOutput {
+                model_id: "test-model".into(),
+                endpoint: "replay".into(),
+                items: vec![
+                    json!({"data": "x".repeat(5_000)})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ],
+            }),
+        }],
+    )
+}
+
+fn metadata_request() -> ModelRequest {
+    ModelRequest::new(
+        "local",
+        "test-model",
+        vec![Message {
+            role: Role::Assistant,
+            content: MessageContent::Parts(vec![MessagePart::Text {
+                provider_metadata: Some(ContentMetadata::OpenaiResponses {
+                    item_id: "item-1".into(),
+                    encrypted_content: Some("x".repeat(5_000)),
+                    summary_index: None,
+                    phase: None,
+                }),
+                text: "hi".into(),
+                start_time: None,
+                end_time: None,
+            }]),
+            response_output: None,
+        }],
+    )
+}
+
+fn system_request() -> ModelRequest {
+    let mut request = text_request(2);
+    request.system = Some(Arc::new(SystemPrompt::Text("s".repeat(5_000))));
+    request
+}
+
+fn decision_request() -> ModelDecisionRequest {
+    ModelDecisionRequest {
+        provider_id: "local".into(),
+        model_id: "test-model".into(),
+        state: "s".repeat(65_537),
+        questions: vec![DecisionQuestionSpec {
+            id: "decision".into(),
+            instructions: "Pick one.".into(),
+            options: vec![
+                DecisionOption {
+                    id: "allow".into(),
+                    description: "Allow.".into(),
+                },
+                DecisionOption {
+                    id: "deny".into(),
+                    description: "Deny.".into(),
+                },
+            ],
+        }],
+        images: vec![],
+    }
+}
+
+fn decision_reply() -> ScriptedReply {
+    let body = ScriptedBody::default();
+    body.push(Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "test-model",
+            "answers": [{
+                "name": "decision",
+                "type": "choice",
+                "choice": "allow",
+                "confidence": 0.95,
+                "probabilities": [
+                    {"value": "allow", "probability": 0.9},
+                    {"value": "deny", "probability": 0.1}
+                ]
+            }],
+            "usage": {"input_tokens": 5, "output_tokens": 2}
+        }))
+        .unwrap(),
+    ));
+    body.close();
+    ScriptedReply {
+        status: http::StatusCode::OK,
+        headers: headers("application/json"),
+        body,
+    }
+}
+
+#[tokio::test]
+async fn a_sized_request_holds_capacity_until_released() {
+    install_test_logger();
+    let slow = Arc::new(AtomicUsize::new(0));
+    let direct = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fetch = Arc::new(RoutedFetch {
+        slow: slow.clone(),
+        fast: direct.clone(),
+        gate: gate.clone(),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(64 * 1024, 128 * 1024, 512 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(text_request(65_537)),
+        connection_at(ModelProtocol::OpenaiChat, "http://slow.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the two-unit request holds the provider pool"
+    );
+    let mut waiting = driver.invoke(
+        Arc::new(text_request(65_536)),
+        connection_at(ModelProtocol::OpenaiChat, "http://slow.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_none(),
+        "the one-unit request must wait for the full provider pool"
+    );
+    let mut direct_call = driver.invoke(
+        Arc::new(text_request(65_535)),
+        connection_at(ModelProtocol::OpenaiChat, "http://fast.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(direct_call.as_mut()).is_some(),
+        "a request under the fast path must not wait for capacity"
+    );
+    assert_eq!(
+        slow.load(Ordering::SeqCst),
+        1,
+        "only the sized request may reach the provider before the release"
+    );
+    gate.add_permits(2);
+    assert!(
+        poll_until_idle(holding.as_mut()).is_some(),
+        "the sized request completes when the provider answers"
+    );
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_some(),
+        "the waiting request proceeds after the capacity is released"
+    );
+    assert_eq!(slow.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_sized_request_holds_process_capacity_across_providers() {
+    install_test_logger();
+    let slow = Arc::new(AtomicUsize::new(0));
+    let direct = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fetch = Arc::new(RoutedFetch {
+        slow: slow.clone(),
+        fast: direct.clone(),
+        gate: gate.clone(),
+    });
+    let driver = budgeted_driver(
+        fetch,
+        RequestBudget::new(64 * 1024, 1024 * 1024, 128 * 1024),
+    );
+    let mut holding = driver.invoke(
+        Arc::new(text_request(65_537)),
+        connection_at(ModelProtocol::OpenaiChat, "http://slow.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the sized request holds the process pool"
+    );
+    let mut waiting = driver.invoke(
+        Arc::new(text_request(65_537)),
+        connection_at(ModelProtocol::OpenaiChat, "http://other.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_none(),
+        "the other provider's sized request must wait for the process pool"
+    );
+    let mut direct_call = driver.invoke(
+        Arc::new(text_request(65_535)),
+        connection_at(ModelProtocol::OpenaiChat, "http://fast.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(direct_call.as_mut()).is_some(),
+        "a request under the fast path must not wait for capacity"
+    );
+    assert_eq!(slow.load(Ordering::SeqCst), 1);
+    gate.add_permits(1);
+    assert!(
+        poll_until_idle(holding.as_mut()).is_some(),
+        "the sized request completes when the provider answers"
+    );
+    assert!(
+        poll_until_idle(waiting.as_mut()).is_some(),
+        "the waiting request proceeds after the process pool is released"
+    );
+    assert_eq!(slow.load(Ordering::SeqCst), 1);
+    assert_eq!(direct.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn short_prompts_with_large_attachments_are_charged() {
+    install_test_logger();
+    let slow = Arc::new(AtomicUsize::new(0));
+    let direct = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let fetch = Arc::new(RoutedFetch {
+        slow: slow.clone(),
+        fast: direct.clone(),
+        gate: gate.clone(),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(4 * 1024, 64 * 1024, 256 * 1024));
+    let mut holder = driver.invoke(
+        Arc::new(text_request(5_000)),
+        connection_at(ModelProtocol::OpenaiChat, "http://slow.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holder.as_mut()).is_none(),
+        "the holder takes the only provider unit"
+    );
+    let requests = [
+        tool_request(),
+        replay_request(),
+        metadata_request(),
+        system_request(),
+        image_request(5_000),
+    ];
+    let mut pending = Vec::new();
+    for request in requests {
+        pending.push(driver.invoke(
+            Arc::new(request),
+            connection_at(ModelProtocol::OpenaiChat, "http://slow.test/v1"),
+            CancellationToken::new(),
+        ));
+    }
+    for future in &mut pending {
+        assert!(
+            poll_until_idle(future.as_mut()).is_none(),
+            "a short prompt with a large schema, record, system prompt or image must be charged"
+        );
+    }
+    let mut small = driver.invoke(
+        Arc::new(text_request(10)),
+        connection_at(ModelProtocol::OpenaiChat, "http://fast.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(small.as_mut()).is_some(),
+        "a genuinely small prompt must still reach the provider directly"
+    );
+    assert_eq!(
+        slow.load(Ordering::SeqCst),
+        1,
+        "only the holder may reach the provider before the release: charged requests must stay admitted"
+    );
+    gate.add_permits(6);
+    assert!(poll_until_idle(holder.as_mut()).is_some());
+    for future in &mut pending {
+        assert!(poll_until_idle(future.as_mut()).is_some());
+    }
+    assert_eq!(slow.load(Ordering::SeqCst), 6);
+}
+
+#[tokio::test]
+async fn a_file_image_reference_charges_capacity_until_materialization() {
+    install_test_logger();
+    let (fetch, reply) = scripted();
+    let driver = budgeted_driver(
+        fetch,
+        RequestBudget::new(0, 77 * 64 * 1024, 256 * 64 * 1024),
+    );
+    let mut holding = driver.invoke(
+        Arc::new(text_request(1)),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the one-unit request holds one provider unit"
+    );
+    let mut unreferenced = driver.invoke(
+        Arc::new(file_image_request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(unreferenced.as_mut()).is_none(),
+        "a file image reference must hold the reference charge while the pool lacks it"
+    );
+    reply.send(ok_reply()).unwrap();
+    assert!(poll_until_idle(holding.as_mut()).is_some());
+    let outcome = poll_until_idle(unreferenced.as_mut())
+        .expect("the released reference charge must let the request proceed");
+    assert!(
+        outcome.is_err(),
+        "the request must proceed to materialization and fail there"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_capacity_wait_logs_and_releases_its_permits() {
+    let (_guard, logs) = capture_logger();
+    let (a_send, a_reply) = tokio::sync::oneshot::channel();
+    let (c_send, c_reply) = tokio::sync::oneshot::channel();
+    let fetch = Arc::new(QueueFetch {
+        replies: Mutex::new(VecDeque::from(vec![a_reply, c_reply])),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(0, 64 * 1024, 64 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(text_request(1)),
+        connection_at(ModelProtocol::OpenaiChat, "http://one.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the first request takes the only process slot"
+    );
+    let mut dropped = driver.invoke(
+        Arc::new(text_request(1)),
+        connection_at(ModelProtocol::OpenaiChat, "http://two.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(dropped.as_mut()).is_none(),
+        "the second request takes its provider permit and waits for the process slot"
+    );
+    drop(dropped);
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(captured.contains("outcome=\"dropped\""), "{captured}");
+    assert!(captured.contains("scope=\"process\""), "{captured}");
+    a_send.send(ok_reply()).unwrap();
+    assert!(
+        poll_until_idle(holding.as_mut()).is_some(),
+        "the first request completes and releases the process slot"
+    );
+    c_send.send(ok_reply()).unwrap();
+    let mut again = driver.invoke(
+        Arc::new(text_request(1)),
+        connection_at(ModelProtocol::OpenaiChat, "http://two.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(again.as_mut()).is_some(),
+        "the dropped request's provider permit must be released"
+    );
+}
+
+#[tokio::test]
+async fn a_decision_request_waits_for_capacity() {
+    install_test_logger();
+    let (a_send, a_reply) = tokio::sync::oneshot::channel();
+    let (d_send, d_reply) = tokio::sync::oneshot::channel();
+    let fetch = Arc::new(QueueFetch {
+        replies: Mutex::new(VecDeque::from(vec![a_reply, d_reply])),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(64 * 1024, 128 * 1024, 512 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(text_request(65_537)),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(holding.as_mut()).is_none(),
+        "the invoke holds the shared provider pool"
+    );
+    let mut decision = driver.decide(
+        Arc::new(decision_request()),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(
+        poll_until_idle(decision.as_mut()).is_none(),
+        "the decision request must wait for the shared provider pool"
+    );
+    a_send.send(ok_reply()).unwrap();
+    assert!(poll_until_idle(holding.as_mut()).is_some());
+    d_send.send(decision_reply()).unwrap();
+    let reply = match poll_until_idle(decision.as_mut())
+        .expect("the decision request proceeds once the capacity is released")
+    {
+        Ok(reply) => reply,
+        Err(error) => panic!("the decision call must complete with an answer: {error:?}"),
+    };
+    let answer = reply
+        .answers
+        .get("decision")
+        .expect("the decision answers its question");
+    assert_eq!(answer.choice, "allow");
+    assert_eq!(
+        answer
+            .probabilities
+            .as_ref()
+            .and_then(|probabilities| probabilities.get("allow"))
+            .copied(),
+        Some(0.9)
+    );
+}
+
+#[tokio::test]
+async fn an_unguarded_callsite_registration_does_not_silence_captured_waits() {
+    install_test_logger();
+    let (_guard, logs) = capture_logger();
+    let thread = std::thread::spawn(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (a_send, a_reply) = tokio::sync::oneshot::channel();
+            let (b_send, b_reply) = tokio::sync::oneshot::channel();
+            let fetch = Arc::new(QueueFetch {
+                replies: Mutex::new(VecDeque::from(vec![a_reply, b_reply])),
+            });
+            let driver = budgeted_driver(fetch, RequestBudget::new(0, 64 * 1024, 256 * 1024));
+            let mut holding = driver.invoke(
+                Arc::new(text_request(1)),
+                connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+                CancellationToken::new(),
+            );
+            poll_until_idle(holding.as_mut());
+            let mut waiting = driver.invoke(
+                Arc::new(text_request(1)),
+                connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+                CancellationToken::new(),
+            );
+            poll_until_idle(waiting.as_mut());
+            a_send.send(ok_reply()).unwrap();
+            b_send.send(ok_reply()).unwrap();
+            poll_until_idle(holding.as_mut());
+            poll_until_idle(waiting.as_mut());
+        });
+    });
+    thread.join().unwrap();
+    let (a_send, a_reply) = tokio::sync::oneshot::channel();
+    let (b_send, b_reply) = tokio::sync::oneshot::channel();
+    let fetch = Arc::new(QueueFetch {
+        replies: Mutex::new(VecDeque::from(vec![a_reply, b_reply])),
+    });
+    let driver = budgeted_driver(fetch, RequestBudget::new(0, 64 * 1024, 256 * 1024));
+    let mut holding = driver.invoke(
+        Arc::new(text_request(1)),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(poll_until_idle(holding.as_mut()).is_none());
+    let mut waiting = driver.invoke(
+        Arc::new(text_request(1)),
+        connection_at(ModelProtocol::OpenaiChat, "http://aimux.test/v1"),
+        CancellationToken::new(),
+    );
+    assert!(poll_until_idle(waiting.as_mut()).is_none());
+    a_send.send(ok_reply()).unwrap();
+    b_send.send(ok_reply()).unwrap();
+    assert!(poll_until_idle(holding.as_mut()).is_some());
+    assert!(poll_until_idle(waiting.as_mut()).is_some());
+    let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(
+        captured.contains("outcome=\"acquired\""),
+        "a wait settled on this thread must be captured after an unguarded thread touched the same callsite: {captured}"
+    );
 }

@@ -516,3 +516,116 @@ async fn property_query_wire_preserves_expressions_and_rejects_ambiguous_combina
         QueryOutput::Exists { exists: true }
     ));
 }
+
+#[tokio::test]
+async fn direct_memory_store_and_evaluator_reject_invalid_queries() {
+    let (store, timeline) = setup().await;
+    timeline
+        .append(fact("item", json!({"key": 1, "text": "hello"})))
+        .unwrap();
+    let query_scope = scope(1);
+    let some_page = page(10);
+    let stored = [StoredEvent {
+        event: Arc::new(AgentEvent {
+            id: "ev-1".into(),
+            sequence: 1,
+            create_at: 1,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::Extension(
+                ExtensionEvent::new("property", "item", json!({"key": 1, "text": "hello"}))
+                    .unwrap(),
+            ),
+        }),
+        trace: None,
+        batch_end: 1,
+    }];
+    let stored_segments: [&[StoredEvent]; 1] = [&stored];
+
+    let invalid_cases = [
+        (
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            None,
+            "row queries require a page; scalar queries do not accept one",
+        ),
+        (
+            fields(&["data.key"]),
+            None,
+            "row queries require a page; scalar queries do not accept one",
+        ),
+        (
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Count,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(some_page.clone()),
+            "row queries require a page; scalar queries do not accept one",
+        ),
+        (
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Count,
+                group_by: vec![],
+                pick: Some(QueryPick::First),
+                order_by: vec![],
+            },
+            None,
+            "count and exists do not accept pick",
+        ),
+        (
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Fields {
+                    fields: vec!["data.key".into()],
+                },
+                group_by: vec!["data.key".into()],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(some_page.clone()),
+            "groups require count or an event pick",
+        ),
+        (
+            fields(&["unknown"]),
+            Some(some_page.clone()),
+            "a property must name an event field or position",
+        ),
+    ];
+
+    for (query, page, expected_message) in &invalid_cases {
+        let store_error = store
+            .query(&query_scope, query, page.as_ref())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&store_error, AgentError::InvalidInput(message) if message == expected_message),
+            "MemoryTimelineStore::query expected InvalidInput({expected_message:?}), got {store_error:?}"
+        );
+        let eval_error = dim_agent_runtime::evaluate_timeline_query(
+            &stored_segments,
+            &query_scope,
+            query,
+            page.as_ref(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&eval_error, AgentError::InvalidInput(message) if message == expected_message),
+            "evaluate_timeline_query expected InvalidInput({expected_message:?}), got {eval_error:?}"
+        );
+    }
+
+    let valid = store
+        .query(&query_scope, &fields(&["data.key"]), Some(&some_page))
+        .await
+        .unwrap();
+    assert_eq!(rows(valid.result)[0].values, vec![value(json!(1))]);
+}

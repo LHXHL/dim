@@ -46,6 +46,12 @@ pub async fn image(
                 SessionFileErrorCode::NodeUnavailable => {
                     HostError::classified(HostErrorKind::Transport, e.message)
                 }
+                SessionFileErrorCode::Missing | SessionFileErrorCode::Disappeared => {
+                    HostError::classified(
+                        HostErrorKind::FileMissing,
+                        format!("Session image file is missing: {id}"),
+                    )
+                }
                 _ => HostError::failed(e.message),
             })?;
         if chunk.is_empty() {
@@ -100,6 +106,7 @@ pub async fn materialize(
         })
         .sum::<usize>();
     check_image_budget(image_bytes)?;
+    let operator = request.operator_message();
     for (index, message) in request.messages.iter().enumerate() {
         let MessageContent::Parts(parts) = &message.content else {
             continue;
@@ -111,13 +118,30 @@ pub async fn materialize(
         }) {
             continue;
         }
+        let required = Some(index) == operator;
         let mut copy = parts.clone();
         for part in &mut copy {
             match part {
                 MessagePart::Image { source } if source.source_type == ImageSourceType::File => {
-                    *source = resolve(request, files, source, cancel).await?;
-                    image_bytes += source.data.as_ref().map_or(0, String::len);
-                    check_image_budget(image_bytes)?;
+                    match resolve(request, files, source, cancel).await {
+                        Ok(resolved) => {
+                            *source = resolved;
+                            image_bytes += source.data.as_ref().map_or(0, String::len);
+                            check_image_budget(image_bytes)?;
+                        }
+                        Err(HostError::Failed {
+                            kind: HostErrorKind::FileMissing,
+                            ..
+                        }) if !required => {
+                            *part = MessagePart::Text {
+                                provider_metadata: None,
+                                text: crate::images::MISSING_STORED_FILE.into(),
+                                start_time: None,
+                                end_time: None,
+                            };
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 MessagePart::ToolResult {
                     content: ToolContent::Blocks(blocks),
@@ -127,9 +151,22 @@ pub async fn materialize(
                         if let ToolContentBlock::Image { source } = block
                             && source.source_type == ImageSourceType::File
                         {
-                            *source = resolve(request, files, source, cancel).await?;
-                            image_bytes += source.data.as_ref().map_or(0, String::len);
-                            check_image_budget(image_bytes)?;
+                            match resolve(request, files, source, cancel).await {
+                                Ok(resolved) => {
+                                    *source = resolved;
+                                    image_bytes += source.data.as_ref().map_or(0, String::len);
+                                    check_image_budget(image_bytes)?;
+                                }
+                                Err(HostError::Failed {
+                                    kind: HostErrorKind::FileMissing,
+                                    ..
+                                }) if !required => {
+                                    *block = ToolContentBlock::Text {
+                                        text: crate::images::MISSING_STORED_FILE.into(),
+                                    };
+                                }
+                                Err(error) => return Err(error),
+                            }
                         }
                     }
                 }
@@ -190,6 +227,7 @@ pub async fn store_result(
     files: &SessionFiles,
     session: &str,
     result: &mut dim_agent_types::ToolResult,
+    decode_budget: &Arc<crate::images::ImageDecodeBudget>,
     cancel: &CancellationToken,
 ) -> Result<(), HostError> {
     let ToolContent::Blocks(blocks) = &mut result.content else {
@@ -217,16 +255,24 @@ pub async fn store_result(
             let bytes = STANDARD
                 .decode(data)
                 .map_err(|e| HostError::classified(HostErrorKind::InvalidRequest, e.to_string()))?;
+            let budget = decode_budget.clone();
+            let token = cancel.clone();
             let accepted = tokio::task::spawn_blocking(move || {
-                crate::images::scale_image(std::io::Cursor::new(bytes))
+                crate::images::scale_image_with_budget(std::io::Cursor::new(bytes), &budget, &token)
             })
             .await
             .map_err(|e| HostError::failed(e.to_string()))?;
-            let Ok(accepted) = accepted else {
-                *block = ToolContentBlock::Text {
-                    text: "[Image omitted: the image cannot be sent to this model.]".into(),
-                };
-                continue;
+            let accepted = match accepted {
+                Ok(accepted) => accepted,
+                Err(crate::images::ImageRefusal::Cancelled) => {
+                    return Err(HostError::Cancelled("Image processing cancelled".into()));
+                }
+                Err(_) => {
+                    *block = ToolContentBlock::Text {
+                        text: "[Image omitted: the image cannot be sent to this model.]".into(),
+                    };
+                    continue;
+                }
             };
             let stored = files
                 .0

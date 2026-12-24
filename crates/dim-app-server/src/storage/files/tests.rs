@@ -595,3 +595,69 @@ async fn a_delete_removes_the_sessions_grants() {
     drop(store);
     fixture.close().await;
 }
+
+async fn stored_size(files: &Files, session: &str, file_id: &str) -> Result<u64, SessionFileError> {
+    files
+        .size(session.into(), file_id.into(), CancellationToken::new())
+        .await
+}
+
+#[tokio::test]
+async fn a_lost_session_file_is_reported_missing_with_its_directory_present_or_gone() {
+    let fixture = Fixture::new().await;
+    fixture.session("owner").await;
+    let stored = fixture
+        .put("owner", CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_size(&fixture.files, "owner", &stored.file_id)
+            .await
+            .unwrap(),
+        6
+    );
+    std::fs::remove_file(&stored.path).unwrap();
+    assert_eq!(
+        stored_size(&fixture.files, "owner", &stored.file_id)
+            .await
+            .unwrap_err()
+            .code,
+        SessionFileErrorCode::Missing
+    );
+    std::fs::remove_dir_all(stored.path.parent().unwrap()).unwrap();
+    assert_eq!(
+        stored_size(&fixture.files, "owner", &stored.file_id)
+            .await
+            .unwrap_err()
+            .code,
+        SessionFileErrorCode::Missing
+    );
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn an_unowned_file_stays_not_found_and_a_non_file_entry_stays_a_storage_error() {
+    let fixture = Fixture::new().await;
+    fixture.session("owner").await;
+    let stored = fixture
+        .put("owner", CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_size(&fixture.files, "other", &stored.file_id)
+            .await
+            .unwrap_err()
+            .code,
+        SessionFileErrorCode::NotFound
+    );
+    std::fs::remove_file(&stored.path).unwrap();
+    std::fs::create_dir(&stored.path).unwrap();
+    assert_eq!(
+        stored_size(&fixture.files, "owner", &stored.file_id)
+            .await
+            .unwrap_err()
+            .code,
+        SessionFileErrorCode::Storage
+    );
+    fixture.close().await;
+}

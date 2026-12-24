@@ -4,11 +4,11 @@
   "version": "0.6.0-beta.0",
   "type": "module",
   "dependencies": {
-    "@arcships/rutis-runtime": "0.25.0"
+    "@arcships/rutis-runtime": "0.26.0"
   },
   "devDependencies": {
-    "@arcships/rutis": "0.25.0",
-    "@arcships/rutis-host": "0.25.0",
+    "@arcships/rutis": "0.26.0",
+    "@arcships/rutis-host": "0.26.0",
     "@modelcontextprotocol/sdk": "1.31.0",
     "zod": "4.6.7"
   }

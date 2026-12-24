@@ -17,7 +17,6 @@ pub(crate) const SERVER_BINARY_ENV: &str = "DIMCODE_SERVER_BINARY";
 
 #[derive(Clone, Debug)]
 pub(crate) struct NewerStore {
-    pub(crate) format: u32,
     pub(crate) diagnostic: String,
 }
 
@@ -1626,8 +1625,8 @@ pub(crate) async fn connect_local_with_features(
                 Some((cause, failure)) => {
                     let diagnostic = format!("{cause}\n  Details: {}", log_path.display());
                     match failure {
-                        StartupFailure::Newer(format) if server.embedded => {
-                            Box::new(NewerStore { format, diagnostic })
+                        StartupFailure::Newer if server.embedded => {
+                            Box::new(NewerStore { diagnostic })
                         }
                         _ => diagnostic.into(),
                     }
@@ -1722,7 +1721,7 @@ fn startup_failure_note_for(startup_note: &Path, pid: u32) -> std::path::PathBuf
 }
 
 enum StartupFailure {
-    Newer(u32),
+    Newer,
     MigrationRequired(u32),
     Other,
 }
@@ -1748,15 +1747,14 @@ fn parse_startup_failure(path: &Path, pid: u32) -> Option<(String, StartupFailur
     if let Some((diagnostic, metadata)) = body.rsplit_once('\n') {
         if let Some(formats) = metadata.strip_prefix("store-newer found=") {
             body = diagnostic;
-            if let Some(found) = formats
+            if formats
                 .split_once(" supported=")
                 .and_then(|(found, supported)| {
-                    let found = found.parse::<u32>().ok()?;
-                    let supported = supported.parse::<u32>().ok()?;
-                    (found > supported).then_some(found)
+                    Some(found.parse::<u32>().ok()? > supported.parse::<u32>().ok()?)
                 })
+                .unwrap_or(false)
             {
-                failure = StartupFailure::Newer(found);
+                failure = StartupFailure::Newer;
             }
         } else if let Some(from) = metadata.strip_prefix("store-migration-required from=")
             && let Ok(from) = from.parse()

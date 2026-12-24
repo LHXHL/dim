@@ -1,7 +1,8 @@
 use crate::session_tree::{default_line, ended_head};
 use crate::{
     ProcessActivity, ServerConfig,
-    protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
+    agent_records::AgentDeleteOutcome,
+    protocol::{AgentDetail, AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::Settings,
     storage::{LaunchKeyInput, LaunchKeyLookup, LaunchKeyRecord, PreparedWorktree, SessionStore},
     worktrees::{
@@ -228,11 +229,46 @@ pub struct AgentHost {
     pub agent: Agent,
     pub agent_id: String,
     pub default: bool,
-    pub profile: AgentProfile,
+    profile: Arc<std::sync::RwLock<AgentProfile>>,
     pub owner: Option<String>,
     pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
     pub driver_generation: Option<u64>,
     pub(crate) ctx: Ctx,
+}
+
+impl AgentHost {
+    pub fn profile(&self) -> AgentProfile {
+        self.profile.read().expect("agent profile").clone()
+    }
+
+    pub(crate) fn set_profile(&self, profile: AgentProfile) {
+        *self.profile.write().expect("agent profile") = profile;
+    }
+
+    pub(crate) fn info(&self) -> AgentInfo {
+        let profile = self.profile();
+        AgentInfo {
+            agent_id: self.agent_id.clone(),
+            default: self.default,
+            name: profile.name,
+            description: profile.description,
+            sessions: self.agent.sessions().len(),
+            driver: self.driver.clone(),
+        }
+    }
+
+    pub(crate) fn detail(&self) -> AgentDetail {
+        let profile = self.profile();
+        AgentDetail {
+            agent_id: self.agent_id.clone(),
+            default: self.default,
+            name: profile.name.clone(),
+            description: profile.description.clone(),
+            sessions: self.agent.sessions().len(),
+            driver: self.driver.clone(),
+            profile,
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -268,6 +304,14 @@ impl Event for SessionDeleted {
 pub enum AgentOpError {
     #[error("unknown agent: {0}")]
     Unknown(String),
+    #[error("the default agent cannot be modified or deleted")]
+    Default,
+    #[error("external driver agents are managed by their plugin")]
+    DriverManaged,
+    #[error("agent is still referenced by one or more sessions: {0}")]
+    InUse(String),
+    #[error("invalid agent profile: {0}")]
+    InvalidProfile(String),
     #[error("agent initialization failed: {0}")]
     Build(#[from] AgentError),
     #[error("agent settlement failed: {0}")]
@@ -375,6 +419,19 @@ pub(crate) enum DeleteOutcome {
     InUse(String),
 }
 
+pub(crate) enum ArchiveOutcome {
+    Archived { archived_at: u64, changed: bool },
+    InUse(String),
+    NotFound,
+    MemberRefused,
+}
+
+pub(crate) enum UnarchiveOutcome {
+    Unarchived { changed: bool },
+    NotFound,
+    MemberRefused,
+}
+
 struct Removed {
     deleted: bool,
     notices: Vec<DeletedNotice>,
@@ -408,6 +465,7 @@ struct Inner {
     pending: HashMap<(String, Option<u64>), Arc<AgentHost>>,
     closing: HashMap<(String, Option<u64>), Arc<AgentHost>>,
     versions: HashMap<String, (String, u32)>,
+    archived: HashMap<String, u64>,
     owners: HashMap<String, Owner>,
     loads: u64,
     instances: HashMap<(String, Option<u64>), FiberView>,
@@ -733,6 +791,7 @@ pub struct AgentIndex {
     records: Option<Arc<SessionStore>>,
     session_store: Option<Arc<SessionStore>>,
     settings: Option<Arc<Settings>>,
+    agent_ops: tokio::sync::Mutex<()>,
     stopping: CancellationToken,
     #[cfg(feature = "testing")]
     close_hold: Arc<Mutex<Option<Arc<crate::CloseHold>>>>,
@@ -1108,6 +1167,18 @@ impl AgentIndex {
             .get(session_id)
             .map(|(_, version)| *version)
     }
+    pub(crate) async fn resolved_version_of(
+        &self,
+        session_id: &str,
+    ) -> dim_agent_runtime::Result<Option<u32>> {
+        if let Some(version) = self.version_of(session_id) {
+            return Ok(Some(version));
+        }
+        match &self.session_store {
+            Some(store) => crate::storage::session_protocol_version(store, session_id).await,
+            None => Ok(None),
+        }
+    }
     pub fn insert_version(&self, session_id: &str, agent_id: &str, version: u32) {
         self.directory
             .inner
@@ -1249,15 +1320,219 @@ impl AgentIndex {
         self.hosts()
             .into_iter()
             .filter(|host| host.owner.is_none())
-            .map(|host| AgentInfo {
-                agent_id: host.agent_id.clone(),
-                default: host.default,
-                name: host.profile.name.clone(),
-                description: host.profile.description.clone(),
-                sessions: host.agent.sessions().len(),
-                driver: host.driver.clone(),
-            })
+            .map(|host| host.info())
             .collect()
+    }
+
+    pub async fn get(&self, agent_id: &str) -> dim_agent_runtime::Result<Option<AgentDetail>> {
+        if let Some(host) = self.host(Some(agent_id)) {
+            return Ok(host.owner.is_none().then(|| host.detail()));
+        }
+        let Some(records) = &self.records else {
+            return Ok(None);
+        };
+        let Some(record) =
+            crate::storage::postgres::agents::agent_record(records, agent_id).await?
+        else {
+            return Ok(None);
+        };
+        if record.owner.is_some() || crate::external_agents::is_external_agent_id(&record.id) {
+            return Ok(None);
+        }
+        let profile = record.profile.map_err(AgentError::Storage)?;
+        Ok(Some(AgentDetail {
+            agent_id: record.id,
+            default: record.default,
+            name: profile.name.clone(),
+            description: profile.description.clone(),
+            sessions: 0,
+            driver: None,
+            profile,
+        }))
+    }
+
+    pub async fn update_profile(
+        &self,
+        agent_id: &str,
+        profile: AgentProfile,
+    ) -> Result<AgentDetail, AgentOpError> {
+        self.check_profile(&profile)
+            .map_err(AgentOpError::InvalidProfile)?;
+        let _guard = self.agent_ops.lock().await;
+        let live_host = {
+            let inner = self.directory.inner.lock().expect("agent index");
+            match inner.agents.get(agent_id) {
+                Some(entry) => {
+                    if entry.host.owner.is_some() {
+                        return Err(AgentOpError::Unknown(agent_id.to_owned()));
+                    }
+                    if entry.host.default {
+                        return Err(AgentOpError::Default);
+                    }
+                    if entry.host.driver.is_some() {
+                        return Err(AgentOpError::DriverManaged);
+                    }
+                    Some(entry.host.clone())
+                }
+                None => None,
+            }
+        };
+        if let Some(host) = live_host {
+            if let Some(records) = &self.records
+                && !crate::storage::postgres::agents::update_agent_profile(
+                    records, agent_id, &profile,
+                )
+                .await?
+            {
+                return Err(AgentOpError::Unknown(agent_id.to_owned()));
+            }
+            host.set_profile(profile);
+            return Ok(host.detail());
+        }
+        let Some(records) = &self.records else {
+            return Err(AgentOpError::Unknown(agent_id.to_owned()));
+        };
+        let Some(record) =
+            crate::storage::postgres::agents::agent_record(records, agent_id).await?
+        else {
+            return Err(AgentOpError::Unknown(agent_id.to_owned()));
+        };
+        if record.owner.is_some() {
+            return Err(AgentOpError::Unknown(agent_id.to_owned()));
+        }
+        if record.default {
+            return Err(AgentOpError::Default);
+        }
+        if crate::external_agents::is_external_agent_id(&record.id) {
+            return Err(AgentOpError::DriverManaged);
+        }
+        if !crate::storage::postgres::agents::update_agent_profile(records, agent_id, &profile)
+            .await?
+        {
+            return Err(AgentOpError::Unknown(agent_id.to_owned()));
+        }
+        Ok(AgentDetail {
+            agent_id: record.id,
+            default: false,
+            name: profile.name.clone(),
+            description: profile.description.clone(),
+            sessions: 0,
+            driver: None,
+            profile,
+        })
+    }
+
+    pub async fn delete_agent(&self, agent_id: &str) -> Result<(), AgentOpError> {
+        let _guard = self.agent_ops.lock().await;
+        let has_live = {
+            let inner = self.directory.inner.lock().expect("agent index");
+            match inner.agents.get(agent_id) {
+                Some(entry) => {
+                    if entry.host.owner.is_some() {
+                        return Err(AgentOpError::Unknown(agent_id.to_owned()));
+                    }
+                    if entry.host.default {
+                        return Err(AgentOpError::Default);
+                    }
+                    if entry.host.driver.is_some() {
+                        return Err(AgentOpError::DriverManaged);
+                    }
+                    if !entry.host.agent.sessions().is_empty()
+                        || inner.versions.values().any(|(owner, _)| owner == agent_id)
+                    {
+                        return Err(AgentOpError::InUse(agent_id.to_owned()));
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if !has_live {
+            let Some(records) = &self.records else {
+                return Err(AgentOpError::Unknown(agent_id.to_owned()));
+            };
+            let Some(record) =
+                crate::storage::postgres::agents::agent_record(records, agent_id).await?
+            else {
+                return Err(AgentOpError::Unknown(agent_id.to_owned()));
+            };
+            if record.owner.is_some() {
+                return Err(AgentOpError::Unknown(agent_id.to_owned()));
+            }
+            if record.default {
+                return Err(AgentOpError::Default);
+            }
+            if crate::external_agents::is_external_agent_id(&record.id) {
+                return Err(AgentOpError::DriverManaged);
+            }
+            if self
+                .directory
+                .inner
+                .lock()
+                .expect("agent index")
+                .versions
+                .values()
+                .any(|(owner, _)| owner == agent_id)
+                || !records.member_sessions(agent_id).await?.is_empty()
+            {
+                return Err(AgentOpError::InUse(agent_id.to_owned()));
+            }
+            return match crate::storage::postgres::agents::delete_agent_if_unused(records, agent_id)
+                .await?
+            {
+                AgentDeleteOutcome::Deleted => Ok(()),
+                AgentDeleteOutcome::InUse => Err(AgentOpError::InUse(agent_id.to_owned())),
+                AgentDeleteOutcome::Missing => Err(AgentOpError::Unknown(agent_id.to_owned())),
+            };
+        }
+        if let Some(records) = &self.records
+            && !records.member_sessions(agent_id).await?.is_empty()
+        {
+            return Err(AgentOpError::InUse(agent_id.to_owned()));
+        }
+        let entry = {
+            let mut inner = self.directory.inner.lock().expect("agent index");
+            let Some(entry) = inner.agents.get(agent_id) else {
+                return Err(AgentOpError::Unknown(agent_id.to_owned()));
+            };
+            if !entry.host.agent.sessions().is_empty()
+                || inner.versions.values().any(|(owner, _)| owner == agent_id)
+            {
+                return Err(AgentOpError::InUse(agent_id.to_owned()));
+            }
+            let entry = inner.agents.remove(agent_id).expect("checked present");
+            let key = (agent_id.to_owned(), entry.host.driver_generation);
+            inner.closing.insert(key, entry.host.clone());
+            entry
+        };
+        if let Some(records) = &self.records {
+            match crate::storage::postgres::agents::delete_agent_if_unused(records, agent_id).await
+            {
+                Ok(AgentDeleteOutcome::Deleted) => {}
+                Ok(AgentDeleteOutcome::InUse) => {
+                    let mut inner = self.directory.inner.lock().expect("agent index");
+                    let key = (agent_id.to_owned(), entry.host.driver_generation);
+                    inner.closing.remove(&key);
+                    inner.agents.insert(agent_id.to_owned(), entry);
+                    return Err(AgentOpError::InUse(agent_id.to_owned()));
+                }
+                Ok(AgentDeleteOutcome::Missing) => {
+                    let mut inner = self.directory.inner.lock().expect("agent index");
+                    let key = (agent_id.to_owned(), entry.host.driver_generation);
+                    inner.closing.remove(&key);
+                    inner.agents.insert(agent_id.to_owned(), entry);
+                    return Err(AgentOpError::Unknown(agent_id.to_owned()));
+                }
+                Err(error) => {
+                    let mut inner = self.directory.inner.lock().expect("agent index");
+                    let key = (agent_id.to_owned(), entry.host.driver_generation);
+                    inner.closing.remove(&key);
+                    inner.agents.insert(agent_id.to_owned(), entry);
+                    return Err(error.into());
+                }
+            }
+        }
+        self.close_entry(entry).await
     }
 
     async fn install_default(self: &Arc<Self>) -> Result<(), AgentOpError> {
@@ -1796,6 +2071,14 @@ impl AgentIndex {
             },
             _ => (None, None),
         };
+        let archived_at = match (&self.session_store, version >= 3) {
+            (Some(store), true) => crate::storage::session_archived_at(store, session.id())
+                .await
+                .ok()
+                .flatten(),
+            (None, true) => self.archived_at_in_memory(session.id()),
+            _ => None,
+        };
         let default = default_line(session)?;
         let line = self.line(session.id(), &default)?;
         let state = line.context().state().ok();
@@ -1814,6 +2097,7 @@ impl AgentIndex {
                 agent_id: (version >= 3).then(|| host.agent_id.clone()),
                 origin,
                 parent_session_id,
+                archived_at,
                 title,
             },
             default_branch: crate::protocol::BranchCursor {
@@ -2514,6 +2798,129 @@ impl AgentIndex {
         .map_err(|_| AgentError::Reloading("process admission".into()))?
     }
 
+    pub(crate) fn archived_at_in_memory(&self, id: &str) -> Option<u64> {
+        self.directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .archived
+            .get(id)
+            .copied()
+    }
+
+    pub(crate) async fn archive_session(
+        &self,
+        id: &str,
+        require_inactive: bool,
+    ) -> dim_agent_runtime::Result<ArchiveOutcome> {
+        ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            dim_agent_runtime::check_session_id(id)?;
+            let slot = self.slot(id);
+            let gate = slot.gate.lock().await;
+            let outcome = if require_inactive && let Some(reason) = self.in_use_reason(id).await? {
+                ArchiveOutcome::InUse(reason)
+            } else {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                if let Some(store) = &self.session_store {
+                    match crate::storage::archive_session(store, id, now_ms).await? {
+                        crate::storage::ArchiveStoreOutcome::Archived {
+                            archived_at,
+                            changed,
+                        } => ArchiveOutcome::Archived {
+                            archived_at,
+                            changed,
+                        },
+                        crate::storage::ArchiveStoreOutcome::NotFound => ArchiveOutcome::NotFound,
+                        crate::storage::ArchiveStoreOutcome::MemberRefused => {
+                            ArchiveOutcome::MemberRefused
+                        }
+                    }
+                } else {
+                    match self.session(id) {
+                        Some((_, session))
+                            if session.config().collaboration_role == CollaborationRole::Member =>
+                        {
+                            ArchiveOutcome::MemberRefused
+                        }
+                        Some(_) => {
+                            let mut inner = self.directory.inner.lock().expect("agent index");
+                            if let Some(&existing) = inner.archived.get(id) {
+                                ArchiveOutcome::Archived {
+                                    archived_at: existing,
+                                    changed: false,
+                                }
+                            } else {
+                                inner.archived.insert(id.to_owned(), now_ms);
+                                ArchiveOutcome::Archived {
+                                    archived_at: now_ms,
+                                    changed: true,
+                                }
+                            }
+                        }
+                        None => ArchiveOutcome::NotFound,
+                    }
+                }
+            };
+            drop(gate);
+            drop(slot);
+            self.directory.inner.lock().expect("agent index").sweep();
+            Ok(outcome)
+        })
+        .await
+        .map_err(|_| AgentError::Reloading("process admission".into()))?
+    }
+
+    pub(crate) async fn unarchive_session(
+        &self,
+        id: &str,
+    ) -> dim_agent_runtime::Result<UnarchiveOutcome> {
+        ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
+            dim_agent_runtime::check_session_id(id)?;
+            let slot = self.slot(id);
+            let gate = slot.gate.lock().await;
+            let outcome = if let Some(store) = &self.session_store {
+                match crate::storage::unarchive_session(store, id).await? {
+                    crate::storage::UnarchiveStoreOutcome::Unarchived { changed } => {
+                        UnarchiveOutcome::Unarchived { changed }
+                    }
+                    crate::storage::UnarchiveStoreOutcome::NotFound => UnarchiveOutcome::NotFound,
+                    crate::storage::UnarchiveStoreOutcome::MemberRefused => {
+                        UnarchiveOutcome::MemberRefused
+                    }
+                }
+            } else {
+                match self.session(id) {
+                    Some((_, session))
+                        if session.config().collaboration_role == CollaborationRole::Member =>
+                    {
+                        UnarchiveOutcome::MemberRefused
+                    }
+                    Some(_) => {
+                        let changed = self
+                            .directory
+                            .inner
+                            .lock()
+                            .expect("agent index")
+                            .archived
+                            .remove(id)
+                            .is_some();
+                        UnarchiveOutcome::Unarchived { changed }
+                    }
+                    None => UnarchiveOutcome::NotFound,
+                }
+            };
+            drop(gate);
+            drop(slot);
+            self.directory.inner.lock().expect("agent index").sweep();
+            Ok(outcome)
+        })
+        .await
+        .map_err(|_| AgentError::Reloading("process admission".into()))?
+    }
+
     pub(crate) async fn delete_if_inactive(
         &self,
         id: &str,
@@ -2563,6 +2970,7 @@ impl AgentIndex {
             let owner = {
                 let mut inner = self.directory.inner.lock().expect("agent index");
                 let owner = inner.versions.remove(id);
+                inner.archived.remove(id);
                 inner.unavailable_sessions.remove(id);
                 slot.deleted.store(true, Ordering::Release);
                 owner
@@ -2984,6 +3392,7 @@ impl AgentIndex {
         closed.map_err(AgentOpError::Settle)
     }
     pub async fn close(&self, agent_id: &str) -> Result<(), AgentOpError> {
+        let _guard = self.agent_ops.lock().await;
         let entry = {
             let mut inner = self.directory.inner.lock().expect("agent index");
             let Some(entry) = inner.agents.remove(agent_id) else {
@@ -3149,7 +3558,7 @@ impl AgentIndex {
             builder,
             agent_id: agent_id.clone(),
             default,
-            profile,
+            profile: Arc::new(std::sync::RwLock::new(profile)),
             owner,
             driver,
             driver_generation,
@@ -3268,7 +3677,7 @@ impl AgentIndex {
         }
         if let Some(records) = &self.records
             && let Err(error) = records
-                .save(&agent_id, &host.profile, default, host.owner.as_deref())
+                .save(&agent_id, &host.profile(), default, host.owner.as_deref())
                 .await
         {
             self.directory.forget_key(&agent_id, driver_generation);
@@ -3514,6 +3923,7 @@ impl DynPlugin for AgentsPlugin {
                 records,
                 session_store,
                 settings,
+                agent_ops: tokio::sync::Mutex::new(()),
                 selects_models: self.config.protected_profile(),
                 stopping: CancellationToken::new(),
                 #[cfg(feature = "testing")]
@@ -3617,7 +4027,7 @@ struct AgentSpec {
     builder: AgentBuilder,
     agent_id: String,
     default: bool,
-    profile: AgentProfile,
+    profile: Arc<std::sync::RwLock<AgentProfile>>,
     owner: Option<String>,
     driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
     driver_generation: Option<u64>,

@@ -362,7 +362,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        5
+        crate::storage::postgres::FORMAT
     );
     let titled = store_records(round_trip.as_ref(), &main, 1..=132)
         .await
@@ -708,6 +708,12 @@ fn downgrade_v62_to_legacy(connection: &rusqlite::Connection) {
              CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
              INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
              DROP TABLE session_grants_v66;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
              DROP INDEX IF EXISTS timeline_history_anchors;
              DROP INDEX IF EXISTS timeline_events_by_kind;
@@ -894,7 +900,7 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        5
+        crate::storage::postgres::FORMAT
     );
     let timeline = PostgresTimelineStore::new(upgraded.clone());
     let history = store_records(timeline.as_ref(), &main, 1..=old_history.len() as u64)

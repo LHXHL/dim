@@ -185,10 +185,11 @@ async fn resolve_workspace_root_relaxed(raw: String) -> Result<PathBuf, RpcError
 
 async fn resolve_workspace_grant_target(
     workspace_root: &std::path::Path,
+    spelling: dim_agent_capabilities::workspace_tools::files::PathSpelling,
     path: String,
 ) -> Result<PathBuf, RpcError> {
     let root = workspace_root.to_path_buf();
-    tokio::task::spawn_blocking(move || resolve_grant_path(&root, &path))
+    tokio::task::spawn_blocking(move || resolve_grant_path(&root, spelling, &path))
         .await
         .map_err(|error| {
             RpcError::app(
@@ -301,6 +302,7 @@ impl DynPlugin for PermissionRulesPlugin {
             if let (Some(store_key), Some(platform_key)) = (&self.store, &self.platform) {
                 let store = ctx.require_at(store_key)?;
                 let platform = ctx.require_at(platform_key)?;
+                let spelling_ctx = ctx.clone();
                 ManagementMethods::register_handler(
                     &methods,
                     ctx,
@@ -321,7 +323,12 @@ impl DynPlugin for PermissionRulesPlugin {
                         } = call;
                         let store = store.clone();
                         let platform = platform.clone();
+                        let spelling_ctx = spelling_ctx.clone();
                         Box::pin(async move {
+                            let spelling =
+                                dim_agent_capabilities::workspace_tools::files::local_path_spelling(
+                                    &spelling_ctx,
+                                );
                             match method.as_str() {
                                 "workspace.grants.list" => {
                                     let p: ListWorkspaceGrants = params(value)?;
@@ -340,9 +347,12 @@ impl DynPlugin for PermissionRulesPlugin {
                                 "workspace.grants.add" => {
                                     let p: AddWorkspaceGrant = params(value)?;
                                     let workspace_root = canonical_cwd(&p.workspace_root).await?;
-                                    let path =
-                                        resolve_workspace_grant_target(&workspace_root, p.path)
-                                            .await?;
+                                    let path = resolve_workspace_grant_target(
+                                        &workspace_root,
+                                        spelling,
+                                        p.path,
+                                    )
+                                    .await?;
                                     if p.mode == GrantMode::Write {
                                         let info = platform.info().await.map_err(|error| {
                                             RpcError::app(
@@ -368,9 +378,12 @@ impl DynPlugin for PermissionRulesPlugin {
                                     let p: RemoveWorkspaceGrant = params(value)?;
                                     let workspace_root =
                                         resolve_workspace_root_relaxed(p.workspace_root).await?;
-                                    let path =
-                                        resolve_workspace_grant_target(&workspace_root, p.path)
-                                            .await?;
+                                    let path = resolve_workspace_grant_target(
+                                        &workspace_root,
+                                        spelling,
+                                        p.path,
+                                    )
+                                    .await?;
                                     store
                                         .remove_workspace_grant(workspace_root, path)
                                         .await

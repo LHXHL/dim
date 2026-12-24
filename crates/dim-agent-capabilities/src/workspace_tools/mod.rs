@@ -49,6 +49,8 @@ const FILES_NAMESPACE: &str = "session.files";
 const SEARCH_METHOD: &str = "session.files.search";
 const CHANGES_METHOD: &str = "session.files.changes";
 
+pub(crate) struct ConfiguredToolBoundary(pub(crate) bool);
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceToolsConfig {
     pub output_root: PathBuf,
@@ -90,6 +92,12 @@ impl DynPlugin for WorkspaceToolsOwner {
             let parts = ctx.require_at(&self.parts)?;
             ctx.provide_as::<mentions::MentionIndex>(Arc::new(mentions::MentionIndex::default()))?;
             ctx.provide_as::<FileWriteCoordinator>(Arc::new(FileWriteCoordinator::default()))?;
+            if ctx.get::<crate::images::ImageDecodeBudget>().is_none() {
+                ctx.provide_as::<crate::images::ImageDecodeBudget>(Arc::default())?;
+            }
+            ctx.provide_as::<ConfiguredToolBoundary>(Arc::new(ConfiguredToolBoundary(
+                self.config.boundary.is_some(),
+            )))?;
             let config = self.config.clone();
             parts.register(ctx, PartScope::Session, "WorkspaceTools", move |mount| {
                 Ok(Some(
@@ -121,6 +129,7 @@ pub(crate) struct WorkspaceTools {
     cwd: PathBuf,
     output_dir: PathBuf,
     owner: Option<Arc<SessionFiles>>,
+    image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
     session_id: String,
     member: bool,
     interactive: bool,
@@ -283,8 +292,14 @@ impl WorkspaceTools {
             result => result?,
         };
         if let Some(owner) = &self.owner {
-            crate::session_files::store_result(owner, &self.session_id, &mut result, &combined)
-                .await?;
+            crate::session_files::store_result(
+                owner,
+                &self.session_id,
+                &mut result,
+                &self.image_decode_budget,
+                &combined,
+            )
+            .await?;
         }
         self.register_output(&result).await?;
         Ok(result)
@@ -503,6 +518,9 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 |boundary| boundary.home.clone(),
             );
             let fallback_environments = Arc::new(SessionEnvironments::from_config(&config));
+            let image_decode_budget = ctx
+                .get::<crate::images::ImageDecodeBudget>()
+                .unwrap_or_default();
             let tools = Arc::new(WorkspaceTools {
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
@@ -514,6 +532,8 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     coordinator,
                     self.config.boundary.clone(),
                 )
+                .with_image_decode_budget(image_decode_budget.clone())
+                .with_spelling(files::local_path_spelling(ctx))
                 .with_fs_host_resolver({
                     let ctx = ctx.clone();
                     Arc::new(move |cancel: CancellationToken| {
@@ -535,6 +555,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 }),
                 output_dir,
                 owner: ctx.get::<SessionFiles>(),
+                image_decode_budget,
                 session_id: identity.session_id().clone(),
                 member: config.collaboration_role == CollaborationRole::Member,
                 interactive: config.interactive,

@@ -1,6 +1,6 @@
 use crate::{
     document::{DisabledReason, JobView, MAX_PROMPT_BYTES, Origin, Schedule, Target},
-    loops::{self, Loops, StartRequest, wire_loop},
+    loops::{self, LoopView, Loops, StartRequest, wire_loop},
     methods::{
         Caller, JobHistoryReply, JobHistoryRequest, JobListItem, JobListRequest, JobRequest,
         JobWriteRequest, ScheduleJobs, SetEnabledRequest, Shared,
@@ -260,7 +260,7 @@ fn loop_listing(records: &[loops::Loop]) -> String {
 }
 
 fn loop_preview(record: &loops::Loop, caller: &str) -> Value {
-    let mut value = wire_loop(record);
+    let mut value = serde_json::to_value(wire_loop(record)).expect("loop view serializes");
     if record.branch_id != caller {
         value
             .as_object_mut()
@@ -272,6 +272,25 @@ fn loop_preview(record: &loops::Loop, caller: &str) -> Value {
     value["prompt_truncated"] = json!(prompt.len() < record.prompt.len());
     value["prompt"] = json!(prompt);
     value
+}
+
+#[derive(Serialize)]
+struct LoopReply {
+    #[serde(rename = "loop")]
+    record: LoopView,
+}
+
+#[derive(Serialize)]
+struct LoopListReply {
+    loops: Vec<LoopView>,
+}
+
+#[derive(Serialize)]
+struct LoopStopReply {
+    #[serde(rename = "loop")]
+    record: LoopView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    settled: Option<bool>,
 }
 
 fn loop_handler(loops: Arc<Loops>) -> dim_agent_capabilities::methods::Handler {
@@ -288,25 +307,26 @@ fn loop_handler(loops: Arc<Loops>) -> dim_agent_capabilities::methods::Handler {
                     let p: LoopStartParams = params(value)?;
                     let request = loop_start_request(&loops.shared, p).await?;
                     let created = loops.start(request).await?;
-                    reply(json!({ "loop": wire_loop(&created) }))
+                    reply(LoopReply {
+                        record: wire_loop(&created),
+                    })
                 }
                 "session.loop.list" => {
                     let p: LoopListParams = params(value)?;
                     let (session_id, branch) = loop_list_scope(&loops.shared, p).await?;
                     let own = loops.list(&session_id, &branch).await?;
-                    reply(json!({
-                        "loops": own.iter().map(wire_loop).collect::<Vec<_>>()
-                    }))
+                    reply(LoopListReply {
+                        loops: own.iter().map(wire_loop).collect(),
+                    })
                 }
                 "session.loop.stop" => {
                     let p: LoopStopParams = params(value)?;
                     let (session_id, loop_id) = loop_stop_target(p)?;
                     let (record, settled) = loops.stop(&session_id, &loop_id).await?;
-                    let mut answer = json!({ "loop": wire_loop(&record) });
-                    if !settled {
-                        answer["settled"] = json!(false);
-                    }
-                    reply(answer)
+                    reply(LoopStopReply {
+                        record: wire_loop(&record),
+                        settled: (!settled).then_some(false),
+                    })
                 }
                 _ => Err(RpcError::unknown_method()),
             }

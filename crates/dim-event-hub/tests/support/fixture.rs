@@ -603,6 +603,9 @@ impl Fixture {
         dim_agent_runtime::names::register::<EventHub>(&mut catalog, None);
         let build = rutis_loader::resolve::Build::default();
         let names = Names::copy(&catalog, &build);
+        (&root.plugin(dim_app_server::methods::ManagementMethodsPlugin::new(&names).unwrap()))
+            .await
+            .unwrap();
         (&root.plugin(PluginFilesPlugin::new(&names, 0).unwrap()))
             .await
             .unwrap();
@@ -819,6 +822,13 @@ impl LoaderFixture {
         std::fs::create_dir_all(path.join("eventhub")).unwrap();
         let mut builder = AgentBuilder::new(AgentConfig::default());
         *builder.catalog_mut() = dim_app_server::catalog();
+        builder.plugin(|names| {
+            Ok(
+                Box::new(dim_app_server::methods::ManagementMethodsPlugin::new(
+                    names,
+                )?) as Box<dyn DynPlugin>,
+            )
+        });
         builder
             .plugin(|names| Ok(Box::new(PluginFilesPlugin::new(names, 0)?) as Box<dyn DynPlugin>));
         dim_event_hub::install(&mut builder);

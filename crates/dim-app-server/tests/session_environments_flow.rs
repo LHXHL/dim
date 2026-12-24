@@ -3835,3 +3835,552 @@ async fn local_only_session_preserves_legacy_output_and_attachment_format() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_exec_large_output_preserves_absent_host_path_and_preview() {
+    use dim_agent_capabilities::environment::{RemoteHostInfo, RemoteShellStatus};
+    use dim_agent_capabilities::host_platform::{
+        ExecShellRuntime, Os, OutputEncoding, OutputPathReply, ShellEdition, ShellSource,
+        SpawnReply, SpawnRequest, WaitReply, WaitRequest, WaitStatus,
+    };
+    use rutis::host::CtxHost;
+    use rutis_bridge::session::{
+        Error as BridgeError, HostDispatch, Reply as BridgeReply, Value as BridgeValue, host_key,
+    };
+    use std::collections::HashMap;
+
+    struct UnusedFsHost;
+    impl HostDispatch for UnusedFsHost {
+        fn methods(&self) -> Option<Value> {
+            Some(json!({}))
+        }
+        fn invoke(&self, _method: &str, _args: BridgeValue) -> BridgeReply {
+            Err(BridgeError::value("unused"))
+        }
+    }
+
+    struct AbsentPathDescribe {
+        target: &'static str,
+        remote_home: String,
+        remote_root: String,
+    }
+    impl HostDispatch for AbsentPathDescribe {
+        fn methods(&self) -> Option<Value> {
+            Some(json!({"describe": "async"}))
+        }
+        fn invoke(&self, _method: &str, _args: BridgeValue) -> BridgeReply {
+            Ok(BridgeValue::from(json!({
+                "target": self.target,
+                "os": "linux",
+                "arch": "x86_64",
+                "home": self.remote_home,
+                "roots": [self.remote_root],
+                "services": ["fsHost", "hostPlatform"]
+            })))
+        }
+    }
+
+    struct AbsentPathPlatform {
+        remote_home: String,
+        remote_root: String,
+        tasks: Arc<Mutex<HashMap<String, (String, String)>>>,
+    }
+    impl HostDispatch for AbsentPathPlatform {
+        fn methods(&self) -> Option<Value> {
+            Some(json!({
+                "info": "async",
+                "spawn": "async",
+                "wait": "async",
+                "kill": "async",
+                "settle": "async",
+                "tail": "async",
+                "retainOutput": "async"
+            }))
+        }
+        fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
+            let mut arg_list = match args {
+                BridgeValue::List(items) => items.into_iter(),
+                other => vec![other].into_iter(),
+            };
+            match method {
+                "info" => {
+                    let info = RemoteHostInfo {
+                        os: Os::Linux,
+                        arch: "x86_64".into(),
+                        home: self.remote_home.clone(),
+                        timezone: None,
+                        exec_root: self.remote_root.clone(),
+                        platform_roots: vec![self.remote_root.clone()],
+                        exec_shell: RemoteShellStatus::Available(ExecShellRuntime {
+                            executable_path: "/bin/sh".into(),
+                            edition: ShellEdition::Sh,
+                            source: ShellSource::Fallback,
+                            output_encoding: OutputEncoding::Utf8,
+                        }),
+                    };
+                    Ok(BridgeValue::from(serde_json::to_value(info).unwrap()))
+                }
+                "spawn" => {
+                    let req: SpawnRequest =
+                        serde_json::from_value(arg_list.next().unwrap().json().unwrap()).unwrap();
+                    let output_path = format!("{}/{}.log", req.output_dir, req.task_id);
+                    self.tasks
+                        .lock()
+                        .unwrap()
+                        .insert(req.task_id.clone(), (req.command, output_path.clone()));
+                    let reply = SpawnReply {
+                        task_id: req.task_id,
+                        output_path: Some(output_path),
+                    };
+                    Ok(BridgeValue::from(serde_json::to_value(reply).unwrap()))
+                }
+                "retainOutput" => {
+                    let task_id = arg_list.next().unwrap().json().unwrap()["taskId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let output_path = self.tasks.lock().unwrap()[&task_id].1.clone();
+                    let reply = OutputPathReply { output_path };
+                    Ok(BridgeValue::from(serde_json::to_value(reply).unwrap()))
+                }
+                "tail" => Ok(BridgeValue::from(json!({
+                    "text": "remote-bg-running-tail",
+                    "totalBytes": 42_000,
+                    "truncated": false
+                }))),
+                "wait" => {
+                    let req: WaitRequest =
+                        serde_json::from_value(arg_list.next().unwrap().json().unwrap()).unwrap();
+                    let (command, output_path) = self.tasks.lock().unwrap()[&req.task_id].clone();
+                    let (status, exit_code, preview) = match command.as_str() {
+                        "fg-ok" => (WaitStatus::Exited, Some(0), "remote-fg-ok-preview"),
+                        "fg-fail" => (WaitStatus::Exited, Some(1), "remote-fg-fail-preview"),
+                        "fg-timeout" => (WaitStatus::TimedOut, None, "remote-fg-timeout-preview"),
+                        "fg-cancel" => (WaitStatus::Cancelled, None, "remote-fg-cancel-preview"),
+                        "bg-ok" => (WaitStatus::Exited, Some(0), "remote-bg-ok-preview"),
+                        other => panic!("unexpected command {other}"),
+                    };
+                    let reply = WaitReply {
+                        status,
+                        text: None,
+                        exit_code,
+                        signal: None,
+                        duration_ms: 25,
+                        output_path: Some(output_path),
+                        output_bytes: 42_000,
+                        output_truncated: false,
+                        preview: preview.into(),
+                        preview_truncated: true,
+                        failure: None,
+                        failure_note: None,
+                    };
+                    Ok(BridgeValue::from(serde_json::to_value(reply).unwrap()))
+                }
+                "kill" | "settle" => Ok(BridgeValue::from(Value::Null)),
+                other => Err(BridgeError::value(format!("unexpected method {other}"))),
+            }
+        }
+    }
+
+    struct AbsentRemotePlugin {
+        target: &'static str,
+        remote_home: String,
+        remote_root: String,
+    }
+    impl rutis::host::DynPlugin for AbsentRemotePlugin {
+        fn name(&self) -> &str {
+            "absent-remote-env"
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+            let target = self.target;
+            let remote_home = self.remote_home.clone();
+            let remote_root = self.remote_root.clone();
+            Box::pin(async move {
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("fsHost@{target}")),
+                    Arc::new(UnusedFsHost),
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("hostPlatform@{target}")),
+                    Arc::new(AbsentPathPlatform {
+                        remote_home: remote_home.clone(),
+                        remote_root: remote_root.clone(),
+                        tasks: Arc::new(Mutex::new(HashMap::new())),
+                    }),
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("env@{target}")),
+                    Arc::new(AbsentPathDescribe {
+                        target,
+                        remote_home,
+                        remote_root,
+                    }),
+                )?;
+                Ok(rutis::host::Effect::Done)
+            })
+        }
+    }
+
+    let absent_root = format!("/nonexistent-remote-host-{}", uuid::Uuid::new_v4());
+    let remote_home = format!("{absent_root}/home");
+    let remote_work = format!("{absent_root}/work");
+    assert!(!Path::new(&absent_root).exists());
+
+    let home = Home::new();
+    let (model, requests) = CapturingScriptedModel::new(vec![
+        vec![
+            (
+                "exec",
+                json!({"command": "fg-ok", "title": "Foreground ok", "env": "remote-absent"}),
+            ),
+            (
+                "exec",
+                json!({"command": "fg-fail", "title": "Foreground fail", "env": "remote-absent"}),
+            ),
+            (
+                "exec",
+                json!({"command": "fg-timeout", "title": "Foreground timeout", "env": "remote-absent"}),
+            ),
+            (
+                "exec",
+                json!({"command": "fg-cancel", "title": "Foreground cancel", "env": "remote-absent"}),
+            ),
+        ],
+        vec![],
+    ]);
+    let server = launch_server(&home, model.clone(), false).await;
+    let view = server.root().plugin(AbsentRemotePlugin {
+        target: "remote-absent",
+        remote_home: remote_home.clone(),
+        remote_root: remote_work,
+    });
+    wait_fiber_active(&view).await;
+    let envs = server
+        .service::<ExecutionEnvironments>()
+        .expect("ExecutionEnvironments");
+    let target = MountTarget::remote("remote-absent").unwrap();
+    envs.wait_target(
+        &target,
+        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        WAIT_TIMEOUT,
+    )
+    .await
+    .expect("remote-absent mounted");
+
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": ["local", "remote-absent"],
+                "permissionPolicy": {
+                    "preset": "workspace-write",
+                    "allowedTools": ["exec"]
+                }
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+
+    run_turn(&mut client, &session_id, "run remote foreground execs").await;
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 4, "{results:?}");
+
+    let expected_prefix = format!("{remote_home}/.dim/exec/{session_id}/");
+    for (index, (expect_error, expected_note, expected_preview, expect_structured_path)) in [
+        (false, None, "remote-fg-ok-preview", true),
+        (
+            true,
+            Some("Command exited with code 1."),
+            "remote-fg-fail-preview",
+            true,
+        ),
+        (
+            true,
+            Some("Command timed out."),
+            "remote-fg-timeout-preview",
+            true,
+        ),
+        (
+            true,
+            Some("Command cancelled."),
+            "remote-fg-cancel-preview",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (_, is_error, content, structured) = &results[index];
+        assert_eq!(
+            *is_error, expect_error,
+            "case {index}: {:?}",
+            results[index]
+        );
+        assert!(
+            content.contains("Env: remote-absent")
+                && content.contains(&format!("Output saved to: {expected_prefix}"))
+                && content.contains("Output bytes: 42000")
+                && content.contains("Preview:\n")
+                && content.contains(expected_preview),
+            "case {index} missing expected fields: {content}"
+        );
+        if let Some(note) = expected_note {
+            assert!(
+                content.contains(note),
+                "case {index} missing note: {content}"
+            );
+        }
+        if expect_structured_path {
+            let fields = structured.as_ref().expect("structuredContent");
+            assert_eq!(fields["env"], "remote-absent", "{fields}");
+            let output_path = fields["outputPath"].as_str().expect("outputPath");
+            assert!(output_path.starts_with(&expected_prefix), "{output_path}");
+            assert!(!Path::new(output_path).exists(), "{output_path}");
+        }
+    }
+
+    model.push_turn(vec![
+        vec![(
+            "exec",
+            json!({
+                "command": "bg-ok",
+                "title": "Background ok",
+                "env": "remote-absent",
+                "runInBackground": true
+            }),
+        )],
+        vec![],
+    ]);
+    run_turn(&mut client, &session_id, "run remote background exec").await;
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    let bg_task_id = results
+        .last()
+        .and_then(|entry| entry.3.as_ref())
+        .and_then(|fields| fields["taskId"].as_str())
+        .expect("background taskId")
+        .to_owned();
+
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    let bg_ended = loop {
+        let current_events = chain_events(&live_session(&server, &session_id), "main", ..)
+            .await
+            .unwrap();
+        let ended = current_events.iter().find_map(|event| match &event.kind {
+            EventKind::ExecEnded(data) if data.task_id == bg_task_id => Some(data.clone()),
+            _ => None,
+        });
+        let wake_seen = {
+            let captured = requests.lock().unwrap();
+            captured.iter().any(|req| {
+                let serialized = serde_json::to_string(&**req).unwrap();
+                serialized.contains("<dim-notification") && serialized.contains(&bg_task_id)
+            })
+        };
+        if let Some(ended) = ended
+            && wake_seen
+        {
+            break ended;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for remote background exec completion"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+
+    let ToolContent::Text(bg_text) = &bg_ended.result.content else {
+        panic!("expected text background result");
+    };
+    assert!(
+        bg_text.contains("Env: remote-absent")
+            && bg_text.contains(&format!("Output saved to: {expected_prefix}"))
+            && bg_text.contains("Output bytes: 42000")
+            && bg_text.contains("Command completed.")
+            && bg_text.contains("Preview:\n")
+            && bg_text.contains("remote-bg-ok-preview"),
+        "background completion missing expected fields: {bg_text}"
+    );
+    let bg_fields = bg_ended
+        .result
+        .structured_content
+        .as_ref()
+        .expect("background structuredContent");
+    assert_eq!(bg_fields["env"], "remote-absent", "{bg_fields:?}");
+    let bg_output_path = bg_fields["outputPath"]
+        .as_str()
+        .expect("background outputPath");
+    assert!(
+        bg_output_path.starts_with(&expected_prefix),
+        "{bg_output_path}"
+    );
+    assert!(!Path::new(bg_output_path).exists(), "{bg_output_path}");
+
+    let wake_request_json = {
+        let captured = requests.lock().unwrap();
+        captured
+            .iter()
+            .rev()
+            .map(|req| serde_json::to_string(&**req).unwrap())
+            .find(|text| text.contains("<dim-notification") && text.contains(&bg_task_id))
+            .expect("captured wake request")
+    };
+    assert!(
+        wake_request_json.contains("remote-bg-ok-preview")
+            && wake_request_json.contains(bg_output_path),
+        "wake notification must carry remote preview and output path: {wake_request_json}"
+    );
+    assert!(!Path::new(&absent_root).exists());
+
+    drop(client);
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn instruction_settings_follow_the_default_environment_without_fallback() {
+    use dim_agent_capabilities::prompt::testing::instruction_reads;
+    async fn request(
+        client: &mut Client,
+        model: &CapturingScriptedModel,
+        id: &str,
+        text: &str,
+    ) -> Arc<ModelRequest> {
+        let before = model.requests.lock().unwrap().len();
+        model.push_turn(vec![vec![]]);
+        run_turn(client, id, text).await;
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            before + 1,
+            "missing or extra request for {id} {text}"
+        );
+        let request = &requests[before];
+        assert_eq!(
+            request.metadata.as_ref().unwrap().session_id.as_deref(),
+            Some(id)
+        );
+        request.clone()
+    }
+
+    let home = Home::new();
+    let project = home.worker_a().join("AGENTS.md");
+    let user = home.worker_b().join("AGENTS.md");
+    let local = home.local_dir().join("AGENTS.md");
+    std::fs::write(&project, "REMOTE_PROJECT_RULE").unwrap();
+    std::fs::write(&user, "REMOTE_USER_RULE").unwrap();
+    std::fs::write(&local, [0xff]).unwrap();
+    let local_user = home.0.join("user/AGENTS.md");
+    std::fs::create_dir_all(local_user.parent().unwrap()).unwrap();
+    std::fs::write(&local_user, "LOCAL_USER_RULE").unwrap();
+    let (model, _) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model.clone(), false).await;
+    let (view, task) = mount_remote_with_home(
+        &server,
+        "remote",
+        vec![home.worker_a(), home.worker_b()],
+        home.worker_b(),
+    )
+    .await;
+    let mut client = Client::connect(&server).await;
+    let mut create = json!({"cwd":home.local_dir(),
+        "envs":["local",{"target":"remote","cwd":home.worker_a()}],
+        "defaultEnv":"remote","projectInstructions":"off"});
+    let session = client.rpc("session.create", create.clone()).await;
+    let id = session["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{session}"));
+    let mut previous = request(&mut client, &model, id, "remote user").await;
+    let first = serde_json::to_string(&previous.messages).unwrap();
+    assert!(first.contains("REMOTE_USER_RULE") && !first.contains("REMOTE_PROJECT_RULE"));
+    assert_eq!(
+        (instruction_reads(&project), instruction_reads(&user)),
+        (0, 1)
+    );
+    for (target, expected, absent) in [
+        ("local", "LOCAL_USER_RULE", "REMOTE_USER_RULE"),
+        ("remote", "REMOTE_USER_RULE", "LOCAL_USER_RULE"),
+    ] {
+        let switched = client
+            .rpc(
+                "session.env.set_default",
+                json!({"sessionId":id,"target":target}),
+            )
+            .await;
+        assert_eq!(switched["result"]["defaultEnv"], target, "{switched}");
+        let current = request(&mut client, &model, id, &format!("switched to {target}")).await;
+        let delta = serde_json::to_string(&current.messages[previous.messages.len()..]).unwrap();
+        assert!(
+            delta.contains(expected) && !delta.contains(absent),
+            "{delta}"
+        );
+        assert!(!delta.contains("REMOTE_PROJECT_RULE"));
+        previous = current;
+    }
+    assert_eq!(
+        (instruction_reads(&local), instruction_reads(&project)),
+        (0, 0)
+    );
+    let before = instruction_reads(&user);
+    create["projectInstructions"] = json!("auto");
+    create["userInstructions"] = json!("off");
+    let second = client.rpc("session.create", create).await;
+    let second_id = second["result"]["sessionId"].as_str().unwrap();
+    let project_request = request(&mut client, &model, second_id, "remote project").await;
+    let body = serde_json::to_string(&project_request.messages).unwrap();
+    assert!(body.contains("REMOTE_PROJECT_RULE") && !body.contains("REMOTE_USER_RULE"));
+    assert_eq!(
+        (instruction_reads(&project), instruction_reads(&user)),
+        (1, before)
+    );
+    for field in ["projectInstructions", "userInstructions"] {
+        let before = instruction_reads(&user);
+        let alias = client
+            .rpc(
+                "session.create",
+                json!({
+                    "envs":[{"target":"remote","cwd":home.worker_b()}],
+                    "defaultEnv":"remote",field:"off"
+                }),
+            )
+            .await;
+        assert!(alias.get("error").is_none(), "{alias}");
+        let alias_id = alias["result"]["sessionId"].as_str().unwrap();
+        let shared = request(&mut client, &model, alias_id, "shared path").await;
+        assert!(
+            serde_json::to_string(&shared.messages)
+                .unwrap()
+                .contains("REMOTE_USER_RULE"),
+            "{field} off left the enabled source unread"
+        );
+        assert_eq!(instruction_reads(&user), before + 1, "{field}");
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+}

@@ -290,6 +290,8 @@ export type ScheduleJobHistoryReply = import('./branch-services.js').JobHistoryR
 /** The host's creation-time snapshot (`sessionConfig.get()`, `ToolCall.config`);
  * provider-owned nested objects remain JSON. */
 export interface SessionConfig {
+  readonly projectInstructions?: 'auto' | 'off';
+  readonly userInstructions?: 'auto' | 'off';
   readonly permissionPolicy: PermissionPolicy;
   readonly cwd: string;
   readonly model: Readonly<ModelId & {
@@ -463,6 +465,7 @@ export type StoreCatalogRequest = {
   withAcpHistory?: boolean;
   withAutomationSessions?: boolean;
   includeClosed?: boolean;
+  archived?: 'exclude' | 'include' | 'only';
 };
 /** A stored Session row's fields (`protocol::SessionInfo`). The title fields are
  * one flattened group, all present or all absent. */
@@ -477,6 +480,7 @@ export type StoreSessionInfo = {
   agentId?: string;
   origin?: import('./branch-services.js').SessionOrigin;
   parentSessionId?: string;
+  archivedAt?: number | bigint;
 } & Partial<{
   title: string | null;
   titleSource: 'auto' | 'manual' | null;

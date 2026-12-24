@@ -461,6 +461,9 @@ impl DynPlugin for BindingPlugin {
             );
             let owner = self.owner.clone();
             let files = self.files.clone();
+            let image_decode_budget = ctx
+                .get::<dim_agent_capabilities::images::ImageDecodeBudget>()
+                .unwrap_or_default();
             let session_id = self.session_id.clone();
             tasks.spawn(async move {
                 let operation = async {
@@ -502,8 +505,12 @@ impl DynPlugin for BindingPlugin {
                                                     tool,
                                                     connection.clone(),
                                                     stop.clone(),
-                                                    files.clone(),
-                                                    session_id.clone(),
+                                                    super::session::McpToolStorage {
+                                                        files: files.clone(),
+                                                        image_decode_budget: image_decode_budget
+                                                            .clone(),
+                                                        session_id: session_id.clone(),
+                                                    },
                                                     McpToolProvenance {
                                                         origin: McpToolOrigin {
                                                             source: McpToolSource::Temporary,

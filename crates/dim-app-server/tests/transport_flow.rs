@@ -291,6 +291,8 @@ mod shell_input;
 #[path = "transport_flow/workspace_files.rs"]
 mod workspace_files;
 
+#[path = "transport_flow/archive.rs"]
+mod archive;
 #[path = "transport_flow/deletion.rs"]
 mod deletion;
 
