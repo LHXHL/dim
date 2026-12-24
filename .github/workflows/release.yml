@@ -126,7 +126,7 @@ jobs:
           [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$source_sha" ]]
           if [[ "$channel" == stable ]]; then
             release_branch="origin/release/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-            git branch -r --contains "$source_sha" | grep -q " ${release_branch}$" \
+            git merge-base --is-ancestor "$source_sha" "$release_branch" \
               || { echo "Stable tag $RELEASE_TAG must point at a commit on ${release_branch}." >&2; exit 1; }
           elif git merge-base --is-ancestor "$source_sha" origin/main; then
             :
