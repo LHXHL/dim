@@ -396,9 +396,51 @@ impl ProviderService {
         validate_static_record(&input.provider_id, &mut record)
             .map_err(|error| ProviderError::InvalidConfig(error.to_string()))?;
         let provider_id = input.provider_id;
+        let check_id = provider_id.clone();
+        let db = self.db.clone();
+        let exists = self
+            .owned(cancel, move |_| {
+                Box::pin(async move {
+                    db.run_read(move |connection| {
+                        Ok(connection
+                            .query_row(
+                                "SELECT 1 FROM providers WHERE provider_id=?1",
+                                [&check_id],
+                                |_| Ok(()),
+                            )
+                            .optional()
+                            .map_err(storage)?
+                            .is_some())
+                    })
+                    .await
+                    .map_err(ProviderError::from)
+                })
+            })
+            .await?;
+        if exists {
+            return Err(ProviderError::Conflict("Provider ID already exists".into()));
+        }
+        let mut created_secret_ref = None;
+        if let (Some(store), Some(StaticCredential::Inline(secret))) =
+            (&self.secret_store, &record.credential)
+        {
+            let reference = format!("provider:{provider_id}");
+            let existed = store
+                .contains(reference.clone(), cancel)
+                .await
+                .map_err(|_| ProviderError::Failed)?;
+            store
+                .put(reference.clone(), secret.clone(), cancel)
+                .await
+                .map_err(|_| ProviderError::Failed)?;
+            if !existed {
+                created_secret_ref = Some(reference.clone());
+            }
+            record.credential = Some(StaticCredential::Reference { reference });
+        }
         let id = provider_id.clone();
         let db = self.db.clone();
-        let record = self
+        let write_result = self
             .owned(cancel, move |_| {
                 Box::pin(async move {
                     db.run(move |connection| {
@@ -430,7 +472,16 @@ impl ProviderService {
                     .await?
                 })
             })
-            .await?;
+            .await;
+        let record = match write_result {
+            Ok(record) => record,
+            Err(error) => {
+                if let (Some(store), Some(reference)) = (&self.secret_store, created_secret_ref) {
+                    let _ = store.delete(reference, &CancellationToken::new()).await;
+                }
+                return Err(error);
+            }
+        };
         self.static_management(provider_id, record, cancel).await
     }
 
@@ -517,6 +568,48 @@ impl ProviderService {
         let bundled_models = inherited_count.is_some() && !load_empty_bundle;
         let refresh = changes_endpoint
             || (!header.enabled && listable && (load_empty_bundle || empty_endpoint_listing));
+        let uses_connection_update =
+            refresh && !(patch.glued_prefix.is_none() && (bundled_models || !listable));
+        let mut patch = patch;
+        if !uses_connection_update
+            && let Some(store) = &self.secret_store
+            && let Some(inline_secret) = match &patch.credential {
+                Some(CredentialUpdate::Set { value }) => {
+                    if value.is_empty() {
+                        return Err(ProviderError::InvalidConfig(
+                            "Credential must not be empty".into(),
+                        ));
+                    }
+                    Some(ProviderSecret::Token(value.clone()))
+                }
+                Some(CredentialUpdate::SetAws { value }) => {
+                    Some(ProviderSecret::Aws(value.clone()))
+                }
+                _ => None,
+            }
+        {
+            if header.credential_authority != CredentialAuthority::Static {
+                return Err(ProviderError::Unsupported(
+                    "Account connection belongs to its credential owner".into(),
+                ));
+            }
+            inline_secret
+                .validate(&header.auth)
+                .map_err(|error| ProviderError::InvalidConfig(error.to_string()))?;
+            let mut preview = header.clone();
+            patch.clone().apply(&mut preview)?;
+            validate_static_record(&provider_id, &mut preview)
+                .map_err(|error| ProviderError::InvalidConfig(error.to_string()))?;
+            let reference = match &header.credential {
+                Some(StaticCredential::Reference { reference }) => reference.clone(),
+                _ => format!("provider:{provider_id}"),
+            };
+            store
+                .put(reference.clone(), inline_secret, cancel)
+                .await
+                .map_err(|_| ProviderError::Failed)?;
+            patch.credential = Some(CredentialUpdate::SetRef { reference });
+        }
         let (record, models_listed) = if patch.glued_prefix.is_none()
             && (!refresh || bundled_models || !listable)
         {
@@ -646,6 +739,10 @@ impl ProviderService {
                     ));
                 }
                 let expected = serde_json::to_value(&record).map_err(ProviderError::from)?;
+                let existing_ref = match &record.credential {
+                    Some(StaticCredential::Reference { reference }) => Some(reference.clone()),
+                    _ => None,
+                };
                 let mut admitted = record.clone();
                 patch.apply(&mut admitted)?;
                 if admitted.enabled
@@ -681,6 +778,17 @@ impl ProviderService {
                         &record,
                         &admitted,
                     );
+                }
+                if let (Some(store), Some(StaticCredential::Inline(secret))) =
+                    (&owner.secret_store, &admitted.credential)
+                {
+                    let reference =
+                        existing_ref.unwrap_or_else(|| format!("provider:{provider_id}"));
+                    store
+                        .put(reference.clone(), secret.clone(), &cancel)
+                        .await
+                        .map_err(|_| ProviderError::Failed)?;
+                    admitted.credential = Some(StaticCredential::Reference { reference });
                 }
                 admitted.version = admitted
                     .version

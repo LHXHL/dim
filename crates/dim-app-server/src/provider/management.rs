@@ -116,11 +116,56 @@ pub struct SelectionResult {
     pub selection: Option<crate::provider::ProviderSelection>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PutSecret {
+    reference: String,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    aws: Option<dim_agent_capabilities::host::AwsCredentials>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteSecret {
+    reference: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SecretList {
+    secrets: Vec<super::SecretSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteSecretReply {
+    deleted: bool,
+}
+
+fn secret_error(error: super::SecretStoreError) -> RpcError {
+    use super::SecretStoreError;
+    let code = match &error {
+        SecretStoreError::InvalidReference(_) | SecretStoreError::InvalidPath(_) => {
+            return RpcError::invalid(error.to_string());
+        }
+        SecretStoreError::NotFound => "secret_not_found",
+        SecretStoreError::InsecurePermissions(_) => "secret_store_insecure",
+        SecretStoreError::CorruptKey(_) | SecretStoreError::CorruptStore(_) => {
+            "secret_store_corrupt"
+        }
+        SecretStoreError::Crypto | SecretStoreError::Io(_) => "secret_store_failed",
+    };
+    RpcError::app(-32000, code, error.to_string())
+}
+
 pub(super) fn provide(
     ctx: &Ctx,
     methods: &ManagementMethods,
     provider: Arc<ProviderService>,
 ) -> Result<(), Error> {
+    let secret_store = provider.secret_store.clone();
     ManagementMethods::register_handler(
         methods,
         ctx,
@@ -440,6 +485,80 @@ pub(super) fn provide(
             })
         }),
     )?;
+    if let Some(store) = secret_store {
+        ManagementMethods::register_handler(
+            methods,
+            ctx,
+            "secrets",
+            [
+                MethodDecl::new("secrets.put", true, Interruption::Drain),
+                MethodDecl::new("secrets.list", false, Interruption::Drain),
+                MethodDecl::new("secrets.delete", true, Interruption::Drain),
+            ]
+            .into_iter()
+            .collect(),
+            Arc::new(move |call, stopping, _| {
+                let MethodCall {
+                    method,
+                    params: value,
+                    ..
+                } = call;
+                let store = store.clone();
+                Box::pin(async move {
+                    let cancel = &stopping;
+                    match method.as_str() {
+                        "secrets.put" => {
+                            let p: PutSecret = params(value)?;
+                            let secret = match (p.value, p.aws) {
+                                (Some(token), None) => {
+                                    if token.is_empty() {
+                                        return Err(RpcError::invalid(
+                                            "Secret value must not be empty",
+                                        ));
+                                    }
+                                    super::ProviderSecret::Token(token)
+                                }
+                                (None, Some(aws)) => {
+                                    let secret = super::ProviderSecret::Aws(aws);
+                                    secret
+                                        .validate(&super::StaticAuth::AwsBedrock)
+                                        .map_err(|error| RpcError::invalid(error.to_string()))?;
+                                    secret
+                                }
+                                _ => {
+                                    return Err(RpcError::invalid(
+                                        "secrets.put requires exactly one of value or aws",
+                                    ));
+                                }
+                            };
+                            reply(
+                                store
+                                    .put(p.reference, secret, cancel)
+                                    .await
+                                    .map_err(secret_error)?,
+                            )
+                        }
+                        "secrets.list" => {
+                            let _: Empty = params(value)?;
+                            reply(SecretList {
+                                secrets: store.list(cancel).await.map_err(secret_error)?,
+                            })
+                        }
+                        "secrets.delete" => {
+                            let p: DeleteSecret = params(value)?;
+                            reply(DeleteSecretReply {
+                                deleted: store
+                                    .delete(p.reference, cancel)
+                                    .await
+                                    .map_err(secret_error)?,
+                            })
+                        }
+                        _ => unreachable!("registered secrets method"),
+                    }
+                })
+            }),
+        )?;
+    }
     Ok(())
 }
 

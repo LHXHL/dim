@@ -15,6 +15,7 @@ pub mod read_work;
 mod remote;
 pub use query::{ModelPage, ModelQuery};
 pub(crate) mod scoped_routes;
+mod secret_store;
 mod secrets;
 mod startup;
 mod view;
@@ -33,6 +34,9 @@ pub use legacy::{
     legacy_omitted_fields, read_legacy_source,
 };
 pub use models::{ModelUpdateReply, PreferencesPatch, PreferencesUpdateReply, VersionReply};
+pub use secret_store::{
+    EncryptedSecretStore, ProviderSecretHostPlugin, SecretKind, SecretStoreError, SecretSummary,
+};
 use secrets::StaticCredential;
 pub use secrets::{ProviderSecret, ProviderSecretHost, ResolveProviderSecret};
 pub use startup::StartupSelection;
@@ -1575,6 +1579,7 @@ pub struct ProviderService {
     codex: Arc<OpenAICodexOAuthService>,
     grok: Arc<GrokOAuthService>,
     secret_host: Option<Arc<ProviderSecretHost>>,
+    secret_store: Option<Arc<EncryptedSecretStore>>,
     host: Arc<ModelHost>,
     bundled: Arc<BundledCatalog>,
     client: OnceCell<Client>,
@@ -4207,6 +4212,7 @@ pub struct ProviderPlugin {
     codex: Key<OpenAICodexOAuthService>,
     grok: Key<GrokOAuthService>,
     secret_host: Option<Key<ProviderSecretHost>>,
+    secret_store: Option<Arc<EncryptedSecretStore>>,
     host: Key<ModelHost>,
     methods: Key<crate::methods::ManagementMethods>,
     routes: ProviderRouteCell,
@@ -4223,10 +4229,12 @@ impl ProviderPlugin {
         names: &Names<'_>,
         routes: ProviderRouteCell,
         adoption: CatalogAdoption,
+        secret_store: Option<Arc<EncryptedSecretStore>>,
     ) -> rutis::Result<Self> {
-        let mut plugin = Self::keyed(names, false, true)?;
+        let mut plugin = Self::keyed(names, secret_store.is_some(), true)?;
         plugin.routes = routes;
         plugin.adoption = adoption;
+        plugin.secret_store = secret_store;
         Ok(plugin)
     }
     fn keyed(names: &Names<'_>, secret_host: bool, lifecycle: bool) -> rutis::Result<Self> {
@@ -4238,6 +4246,7 @@ impl ProviderPlugin {
             codex: names.key()?,
             grok: names.key()?,
             secret_host: secret_host.then(|| names.key()).transpose()?,
+            secret_store: None,
             host: names.key()?,
             methods: names.key()?,
             routes: ProviderRouteCell::default(),
@@ -4294,6 +4303,7 @@ impl DynPlugin for ProviderPlugin {
                     codex,
                     grok,
                     secret_host,
+                    secret_store: self.secret_store.clone(),
                     host: host.clone(),
                     bundled: Arc::new(BundledCatalog::load().map_err(|error| {
                         rutis::Error::from(ErrorKind::PluginFailed(error.into()))

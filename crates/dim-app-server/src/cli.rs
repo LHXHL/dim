@@ -474,9 +474,25 @@ pub fn run_with(
                 config.links_file =
                     Some(PathBuf::from(args.next().ok_or("--links requires a path")?));
             }
+            "--secrets-store" => {
+                let value = args.next().ok_or("--secrets-store requires a file path")?;
+                if value.is_empty() {
+                    return Err("--secrets-store requires a file path".into());
+                }
+                config.secrets_store = Some(PathBuf::from(value));
+            }
+            "--secrets-key-file" => {
+                let value = args
+                    .next()
+                    .ok_or("--secrets-key-file requires a file path")?;
+                if value.is_empty() {
+                    return Err("--secrets-key-file requires a file path".into());
+                }
+                config.secrets_key_file = Some(PathBuf::from(value));
+            }
             "--help" => {
                 println!(
-                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--peer-id ID] [--expose-env NAME] [--go-plugins DIR] [--links FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
+                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--go-plugins DIR] [--links FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
                      dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
@@ -564,6 +580,12 @@ pub fn run_with(
     }
     if !mock_model && model_config.is_none() && config.product_home.is_none() {
         return Err("Product home is required; use --product-home PATH, --model-config PATH or --mock-model".into());
+    }
+    if config.secrets_key_file.is_some() && config.secrets_store.is_none() {
+        return Err("--secrets-key-file requires --secrets-store".into());
+    }
+    if config.secrets_store.is_some() && config.product_home.is_none() {
+        return Err("--secrets-store requires --product-home".into());
     }
     if config.product_home.is_none() && config.plugin_files.is_none() {
         config.plugin_files = config.target_home.clone();

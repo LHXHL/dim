@@ -13527,3 +13527,160 @@ async fn deleting_a_builtin_keeps_a_selection_on_a_preserved_admitted_model() {
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn encrypted_secret_store_round_trip_tamper_permissions_and_cross_handle_reload() {
+    use dim_app_server::provider::{
+        EncryptedSecretStore, ProviderSecret, SecretKind, SecretStoreError,
+    };
+
+    let home = temp_home("encrypted-secret-store");
+    let store_path = home.join("vault/secrets.enc");
+    let store_a = EncryptedSecretStore::open(store_path.clone(), None).unwrap();
+    let store_b = EncryptedSecretStore::open(store_path.clone(), None).unwrap();
+
+    assert!(store_a.list_sync().unwrap().is_empty());
+
+    for invalid in ["", " leading", "trailing ", "bad\nref", &"a".repeat(257)] {
+        assert!(matches!(
+            store_a.put_sync(invalid, &ProviderSecret::Token("secret".into())),
+            Err(SecretStoreError::InvalidReference(_))
+        ));
+    }
+
+    let token_a = "sk-live-alpha-12345";
+    let token_b = "sk-live-beta-67890";
+    let aws = AwsCredentials {
+        access_key_id: "AKIAEXAMPLESTORE1234".into(),
+        secret_access_key: "aws-secret-key-material-xyz".into(),
+        session_token: Some("aws-session-token-999".into()),
+    };
+    let summary_a = store_a
+        .put_sync("tok-a", &ProviderSecret::Token(token_a.into()))
+        .unwrap();
+    assert_eq!(summary_a.reference, "tok-a");
+    assert_eq!(summary_a.kind, SecretKind::Token);
+    store_a
+        .put_sync("tok-b", &ProviderSecret::Token(token_b.into()))
+        .unwrap();
+    let summary_aws = store_a
+        .put_sync("aws-prod", &ProviderSecret::Aws(aws.clone()))
+        .unwrap();
+    assert_eq!(summary_aws.kind, SecretKind::Aws);
+
+    let on_disk = std::fs::read_to_string(store_a.store_path()).unwrap();
+    for raw in [
+        token_a,
+        token_b,
+        aws.access_key_id.as_str(),
+        aws.secret_access_key.as_str(),
+        aws.session_token.as_deref().unwrap(),
+    ] {
+        assert!(
+            !on_disk.contains(raw),
+            "plaintext secret leaked into vault file"
+        );
+    }
+
+    match store_b.resolve_sync("tok-a").unwrap() {
+        ProviderSecret::Token(value) => assert_eq!(value, token_a),
+        ProviderSecret::Aws(_) => panic!("expected token secret"),
+    }
+    match store_b.resolve_sync("aws-prod").unwrap() {
+        ProviderSecret::Aws(resolved) => {
+            assert_eq!(resolved.access_key_id, aws.access_key_id);
+            assert_eq!(resolved.secret_access_key, aws.secret_access_key);
+            assert_eq!(resolved.session_token, aws.session_token);
+        }
+        ProviderSecret::Token(_) => panic!("expected aws secret"),
+    }
+
+    let listed = store_b.list_sync().unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|entry| (entry.reference.as_str(), entry.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            ("aws-prod", SecretKind::Aws),
+            ("tok-a", SecretKind::Token),
+            ("tok-b", SecretKind::Token),
+        ]
+    );
+
+    let rotated = "sk-live-alpha-rotated";
+    store_a
+        .put_sync("tok-a", &ProviderSecret::Token(rotated.into()))
+        .unwrap();
+    match store_b.resolve_sync("tok-a").unwrap() {
+        ProviderSecret::Token(value) => assert_eq!(value, rotated),
+        ProviderSecret::Aws(_) => panic!("expected token secret"),
+    }
+
+    assert!(store_a.delete_sync("tok-b").unwrap());
+    assert!(!store_a.delete_sync("tok-b").unwrap());
+    assert!(matches!(
+        store_b.resolve_sync("tok-b"),
+        Err(SecretStoreError::NotFound)
+    ));
+
+    let valid_backup = std::fs::read(store_a.store_path()).unwrap();
+    let mut tampered: Value = serde_json::from_slice(&valid_backup).unwrap();
+    let stolen = tampered["entries"]["tok-a"].clone();
+    tampered["entries"]["tok-tampered"] = stolen;
+    std::fs::write(
+        store_a.store_path(),
+        serde_json::to_vec_pretty(&tampered).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        store_b.resolve_sync("tok-tampered"),
+        Err(SecretStoreError::Crypto)
+    ));
+    std::fs::write(store_a.store_path(), &valid_backup).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let key_path = store_a.key_path().to_path_buf();
+        let resolved_store_path = store_a.store_path().to_path_buf();
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let readonly_handle = EncryptedSecretStore::open(store_path.clone(), None).unwrap();
+        assert!(readonly_handle.resolve_sync("tok-a").is_ok());
+
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            EncryptedSecretStore::open(store_path.clone(), None),
+            Err(SecretStoreError::InsecurePermissions(_))
+        ));
+        assert!(matches!(
+            store_b.resolve_sync("tok-a"),
+            Err(SecretStoreError::InsecurePermissions(_))
+        ));
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        std::fs::set_permissions(&resolved_store_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(matches!(
+            EncryptedSecretStore::open(store_path.clone(), None),
+            Err(SecretStoreError::InsecurePermissions(_))
+        ));
+        assert!(matches!(
+            store_b.resolve_sync("tok-a"),
+            Err(SecretStoreError::InsecurePermissions(_))
+        ));
+        std::fs::set_permissions(&resolved_store_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+
+        let symlink_path = home.join("vault/symlink.enc");
+        std::os::unix::fs::symlink(&resolved_store_path, &symlink_path).unwrap();
+        assert!(matches!(
+            EncryptedSecretStore::open(symlink_path, None),
+            Err(SecretStoreError::InvalidPath(_))
+        ));
+    }
+
+    std::fs::remove_dir_all(home).unwrap();
+}
