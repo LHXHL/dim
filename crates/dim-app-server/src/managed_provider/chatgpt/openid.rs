@@ -7,6 +7,88 @@ use url::Url;
 
 const OIDC_DOCUMENT: &str = "/.well-known/openid-configuration";
 
+#[derive(Debug)]
+pub(super) enum Failure {
+    Account(ManagedError),
+    Timeout(&'static str),
+    Connect(&'static str),
+    Interrupted(&'static str),
+    InvalidResponse(&'static str),
+    Http {
+        step: &'static str,
+        status: reqwest::StatusCode,
+        request_id: Option<String>,
+    },
+}
+
+impl From<ManagedError> for Failure {
+    fn from(error: ManagedError) -> Self {
+        Self::Account(error)
+    }
+}
+
+impl Failure {
+    pub(super) fn kind(&self) -> ManagedError {
+        match self {
+            Self::Account(error) => *error,
+            Self::InvalidResponse(_) => ManagedError::InvalidResponse,
+            _ => ManagedError::Transient,
+        }
+    }
+
+    pub(super) fn message(&self) -> String {
+        match self {
+            Self::Account(ManagedError::StorageError) => {
+                "Cannot read or save the ChatGPT account. Check file permissions and disk space."
+                    .into()
+            }
+            Self::Account(ManagedError::RefreshRejected) => {
+                "ChatGPT rejected the authorization code. Start a new browser sign-in.".into()
+            }
+            Self::Account(ManagedError::IdentityRejected) => {
+                "ChatGPT identity verification failed. Start a new browser sign-in.".into()
+            }
+            Self::Account(ManagedError::Transient) => {
+                "Could not initialize ChatGPT sign-in. Try again later.".into()
+            }
+            Self::Account(ManagedError::InvalidResponse) => {
+                "ChatGPT returned invalid token details. Start a new browser sign-in.".into()
+            }
+            Self::Account(error) => super::super::ManagedProviderError::from(*error)
+                .message
+                .into(),
+            Self::Timeout(step) => {
+                format!("ChatGPT {step} timed out. Check your network and sign in again.")
+            }
+            Self::Connect(step) => format!(
+                "ChatGPT {step} failed to connect. Check your network, proxy or TLS settings."
+            ),
+            Self::Interrupted(step) => {
+                format!("ChatGPT {step} was interrupted. Check your network and sign in again.")
+            }
+            Self::InvalidResponse(step) => {
+                format!("ChatGPT {step} returned an invalid response. Try signing in again later.")
+            }
+            Self::Http {
+                step,
+                status,
+                request_id,
+            } => {
+                let action = match status.as_u16() {
+                    429 => "Wait before signing in again.",
+                    500..=599 => "Try signing in again later.",
+                    _ => "Start a new browser sign-in.",
+                };
+                let mut message = format!("ChatGPT {step} failed (HTTP {status}). {action}");
+                if let Some(id) = request_id {
+                    message.push_str(&format!(" Request ID {id}"));
+                }
+                message
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct Discovery {
     issuer: Url,
@@ -83,12 +165,12 @@ impl ChatGpt {
             .await
     }
 
-    pub(super) async fn discovery(&self) -> Result<&Discovery> {
+    pub(super) async fn discovery(&self) -> Result<&Discovery, Failure> {
         self.discovery
             .get_or_try_init(|| async {
                 let url = self.issuer.join(OIDC_DOCUMENT).unwrap();
                 let discovery: Discovery =
-                    receive(self.client().await?.get(url), 64 * 1024).await?;
+                    receive("OpenID discovery", self.client().await?.get(url), 64 * 1024).await?;
                 if discovery.issuer.origin() != self.issuer.origin()
                     || [&discovery.jwks_uri, &discovery.revocation_endpoint]
                         .iter()
@@ -99,7 +181,7 @@ impl ChatGpt {
                                 || url.fragment().is_some()
                         })
                 {
-                    return Err(ManagedError::InvalidResponse);
+                    return Err(Failure::InvalidResponse("OpenID discovery"));
                 }
                 Ok(discovery)
             })
@@ -111,7 +193,7 @@ impl ChatGpt {
         id_token: &str,
         client_id: &str,
         nonce: &str,
-    ) -> Result<Identity> {
+    ) -> Result<Identity, Failure> {
         let (signed, signature) = id_token
             .rsplit_once('.')
             .ok_or(ManagedError::IdentityRejected)?;
@@ -120,9 +202,10 @@ impl ChatGpt {
             .ok_or(ManagedError::IdentityRejected)?;
         let header: JwtHeader = jwt_part(header)?;
         if header.alg != "RS256" || header.kid.is_empty() {
-            return Err(ManagedError::IdentityRejected);
+            return Err(ManagedError::IdentityRejected.into());
         }
         let keys: Keys = receive(
+            "signing key retrieval (JWKS)",
             self.client()
                 .await?
                 .get(self.discovery().await?.jwks_uri.clone()),
@@ -161,7 +244,7 @@ impl ChatGpt {
             || identity.nonce != nonce
             || identity.sub.trim().is_empty()
         {
-            return Err(ManagedError::IdentityRejected);
+            return Err(ManagedError::IdentityRejected.into());
         }
         Ok(identity)
     }
@@ -221,19 +304,25 @@ pub(super) fn has_plan(scopes: &[String]) -> bool {
 }
 
 pub(super) async fn receive<T: DeserializeOwned>(
+    step: &'static str,
     request: RequestBuilder,
     max_bytes: usize,
-) -> Result<T> {
-    let mut response = request.send().await.map_err(|_| ManagedError::Transient)?;
+) -> Result<T, Failure> {
+    let network = |error: reqwest::Error| {
+        if error.is_timeout() {
+            Failure::Timeout(step)
+        } else if error.is_connect() {
+            Failure::Connect(step)
+        } else {
+            Failure::Interrupted(step)
+        }
+    };
+    let mut response = request.send().await.map_err(network)?;
     let status = response.status();
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| ManagedError::Transient)?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(network)? {
         if bytes.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(ManagedError::InvalidResponse);
+            return Err(Failure::InvalidResponse(step));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -253,11 +342,24 @@ pub(super) async fn receive<T: DeserializeOwned>(
                     | "refresh_token_reused"
             )
         {
-            return Err(ManagedError::RefreshRejected);
+            return Err(ManagedError::RefreshRejected.into());
         }
-        return Err(ManagedError::Transient);
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .filter(|id| {
+                let value = id.strip_prefix("req_").unwrap_or(id);
+                matches!(value.len(), 32 | 36) && uuid::Uuid::try_parse(value).is_ok()
+            })
+            .map(str::to_owned);
+        return Err(Failure::Http {
+            step,
+            status,
+            request_id,
+        });
     }
-    serde_json::from_slice(&bytes).map_err(|_| ManagedError::InvalidResponse)
+    serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse(step))
 }
 
 fn jwt_bytes(part: &str) -> Result<Vec<u8>> {

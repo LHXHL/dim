@@ -528,6 +528,10 @@ async fn every_summary_request_fits_the_window_for_cjk_history() {
     let requests = recorder.requests.lock().unwrap().clone();
     assert!(!requests.is_empty());
     for request in &requests {
+        assert_eq!(
+            request.metadata.as_ref().unwrap().session_id.as_deref(),
+            Some(session.id())
+        );
         let model = ProductContextModel
             .resolve(request.clone(), CancellationToken::new())
             .await
@@ -1612,9 +1616,9 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
                 !metadata.extensions.contains_key("requestId"),
                 "each summary call must receive its own recording identity"
             );
+            assert_eq!(metadata.session_id.as_deref(), Some(session.id()));
             assert!(
-                metadata.session_id.is_none()
-                    && metadata.run_id.is_none()
+                metadata.run_id.is_none()
                     && metadata.trace_id.is_none()
                     && metadata.turn_id.is_none()
             );
