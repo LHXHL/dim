@@ -831,6 +831,28 @@ impl Composer {
         if key.code == KeyCode::Enter && trigger == "/" && self.exact_hidden(filter) {
             return Some(self.submit());
         }
+        if key.code == KeyCode::Enter
+            && trigger == "/"
+            && let Some(command) = Self::exact_unavailable(filter, self.context)
+        {
+            let row = crate::ui::rows::Row {
+                kind: crate::ui::rows::Kind::Command(command),
+                label: String::new(),
+                detail: String::new(),
+                key: None,
+                active: false,
+            };
+            if Self::row_command(&row, filter).is_some() {
+                let name = command.name.to_owned();
+                self.clear();
+                self.palette_return = Some((filter.to_owned(), 0));
+                return Some(Outcome::Command {
+                    name,
+                    args: String::new(),
+                });
+            }
+            return Some(self.complete_row(&row));
+        }
         self.palette.set_query(&query);
         let rows = self.palette_rows();
         let ctrl_only = key.mods.contains(Modifiers::CTRL) && key.mods.0 == Modifiers::CTRL.0;
@@ -898,6 +920,18 @@ impl Composer {
             command.slash
                 && !command.listed(self.context)
                 && (command.name == query || command.aliases.contains(&query))
+        })
+    }
+
+    fn exact_unavailable(
+        filter: &str,
+        context: crate::ui::commands::Context,
+    ) -> Option<&'static crate::ui::commands::Command> {
+        crate::ui::commands::COMMANDS.iter().find(|command| {
+            command.slash
+                && command.listed(context)
+                && !command.available(context)
+                && (command.name == filter || command.aliases.contains(&filter))
         })
     }
 
@@ -1112,6 +1146,18 @@ impl Composer {
             let (trigger, filter) = query.split_at(1);
             if trigger == "/" && self.exact_hidden(filter) {
                 return true;
+            }
+            if trigger == "/"
+                && let Some(command) = Self::exact_unavailable(filter, self.context)
+            {
+                let row = crate::ui::rows::Row {
+                    kind: crate::ui::rows::Kind::Command(command),
+                    label: String::new(),
+                    detail: String::new(),
+                    key: None,
+                    active: false,
+                };
+                return Self::row_command(&row, filter).is_some();
             }
             self.palette.set_query(&query);
             let rows = self.palette_rows();
@@ -2721,6 +2767,28 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn enter_dispatches_an_exactly_typed_unavailable_command() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/compact");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "compact".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_fills_an_exactly_typed_unavailable_argument_command() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/rename");
+        assert_eq!(c.handle_key(key(KeyCode::Enter)), Outcome::Handled);
+        assert_eq!(c.text(), "/rename ");
+        assert!(!c.palette_open());
     }
 
     #[test]
