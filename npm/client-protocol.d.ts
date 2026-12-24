@@ -250,7 +250,7 @@ export type EventContent =
   | { kind: "permission-changed"; policy: PermissionPolicy }
   | { kind: "branch-start" }
   | { kind: "session-forked" }
-  | { kind: "branch-create"; branchId: string; at: number | undefined; prompt: string; title?: string; source: BranchSource }
+  | { kind: "branch-create"; branchId: string; at: number | undefined; prompt: string; title?: string; source: BranchSource; replace?: boolean }
   | { kind: "branch-default"; branchId: string }
   | { kind: "branch-create-failed"; branchId: string; status: "failed" | "cancelled"; error: string }
   | { kind: "branch-end"; source: BranchSource; ancestor?: string }
@@ -315,6 +315,18 @@ export type BranchCreateResult = {
   createEvent?: number
   /** The line's short name; absent on the root and on older servers. */
   title?: string
+}
+
+/**
+ * `session.branch_replace`: the line that now carries the edited message, the
+ * default branch, the opening input, and any submit warnings.
+ */
+export type SessionBranchReplaceResult = {
+  branch: BranchCreateResult
+  defaultBranchId: string
+  event: AgentEvent
+  /** Work a submit check did not do; absent when it raised none. */
+  warnings?: SubmitWarning[]
 }
 
 
