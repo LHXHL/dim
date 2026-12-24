@@ -861,6 +861,7 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_protection() {
+    use dim_agent_capabilities::workspace_tools::FileToolBoundary;
     use std::process::Stdio;
 
     let temp = private_temp_dir("dim-platform-home-");
@@ -915,17 +916,23 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
 
     let flag_probe_cwd = temp.path().join("flag-probe");
     std::fs::create_dir_all(&flag_probe_cwd).unwrap();
-    let option_as_value = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
-        .args([
-            "--mock-model",
-            "--ws",
-            "127.0.0.1:0",
-            "--platform-home",
-            "--no-ws",
-        ])
-        .current_dir(&flag_probe_cwd)
-        .output()
-        .unwrap();
+    let option_as_value = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+            .args([
+                "--mock-model",
+                "--ws",
+                "127.0.0.1:0",
+                "--platform-home",
+                "--no-ws",
+            ])
+            .current_dir(&flag_probe_cwd)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("--platform-home --no-ws must exit instead of starting the server")
+    .unwrap();
     assert!(!option_as_value.status.success());
     let option_stderr = String::from_utf8_lossy(&option_as_value.stderr);
     assert!(
@@ -1133,34 +1140,258 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
     let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
 
     let inproc_home = temp.path().join("inproc-state");
-    let (mut cfg, socket_dir) = config(&inproc_home);
-    cfg.platform_home = Some(isolated_home.clone());
-    let mut builder = AgentBuilder::new(AgentConfig::default());
-    defaults::install_local_execution(
-        &mut builder,
-        ModelProviderPlugin::new,
-        WorkspaceToolsConfig {
-            boundary: None,
-            output_root: inproc_home.join("outputs"),
-        },
-        BranchToolConfig::default(),
-    );
-    dim_app_server::permission_rules::install(&mut builder);
-    dim_app_server::session_grants::install(&mut builder);
-    dim_agent_capabilities::file_access::install(&mut builder);
-    defaults::mock_model_hosts(&mut builder);
-    let server = serve(builder, cfg).await.unwrap();
-    hold_temp_dir(socket_dir);
+    let launch_inproc_server =
+        |home_dir: PathBuf,
+         platform_home_opt: Option<PathBuf>,
+         boundary_opt: Option<FileToolBoundary>| async move {
+            let (mut cfg, socket_dir) = config(&home_dir);
+            cfg.platform_home = platform_home_opt;
+            cfg.workspace_boundary = boundary_opt.clone();
+            let mut builder = AgentBuilder::new(AgentConfig::default());
+            defaults::install_local_execution(
+                &mut builder,
+                ModelProviderPlugin::new,
+                WorkspaceToolsConfig {
+                    boundary: boundary_opt,
+                    output_root: home_dir.join("outputs"),
+                },
+                BranchToolConfig::default(),
+            );
+            dim_app_server::permission_rules::install(&mut builder);
+            dim_app_server::session_grants::install(&mut builder);
+            dim_agent_capabilities::file_access::install(&mut builder);
+            defaults::mock_model_hosts(&mut builder);
+            let server = serve(builder, cfg).await.unwrap();
+            hold_temp_dir(socket_dir);
+            server
+        };
 
-    let mut local_client = Client::new_version(&server, false, 3).await;
-    let session_reply = local_client
+    let pre_override_server = launch_inproc_server(inproc_home.clone(), None, None).await;
+    let mut pre_client = Client::new_version(&pre_override_server, false, 3).await;
+    let pre_session = pre_client
         .rpc("session.create", json!({"cwd": canonical_grant_ws}))
         .await;
-    assert_ok(&session_reply);
-    let session_id = session_reply["result"]["sessionId"]
+    assert_ok(&pre_session);
+    let session_id = pre_session["result"]["sessionId"]
         .as_str()
         .unwrap()
         .to_owned();
+    for legacy_name in ["~/legacy-upgrade-note.txt", "~/ambiguous-note.txt"] {
+        assert_ok(
+            &pre_client
+                .rpc(
+                    "workspace.grants.add",
+                    json!({
+                        "workspaceRoot": canonical_grant_ws,
+                        "path": legacy_name,
+                        "kind": "file",
+                        "mode": "read"
+                    }),
+                )
+                .await,
+        );
+        assert_ok(
+            &pre_client
+                .rpc(
+                    "session.grants.add",
+                    json!({
+                        "sessionId": session_id,
+                        "path": legacy_name,
+                        "kind": "file",
+                        "mode": "read"
+                    }),
+                )
+                .await,
+        );
+    }
+    drop(pre_client);
+    pre_override_server.shutdown();
+    pre_override_server.join().await.unwrap();
+
+    let server = launch_inproc_server(inproc_home.clone(), Some(isolated_home.clone()), None).await;
+    let session_grant_paths = |db_home: &std::path::Path, sid: &str| -> Vec<String> {
+        let db = rusqlite::Connection::open(db_home.join("dimcode.sqlite")).unwrap();
+        let mut stmt = db
+            .prepare("SELECT path FROM session_grants WHERE session_id = ?1 ORDER BY path")
+            .unwrap();
+        stmt.query_map([sid], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    };
+    let process_home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+    let canonical_process_home =
+        std::fs::canonicalize(&process_home).unwrap_or_else(|_| process_home.clone());
+    let legacy_upgrade_path = canonical_process_home
+        .join("legacy-upgrade-note.txt")
+        .to_string_lossy()
+        .into_owned();
+    let legacy_ambiguous_path = canonical_process_home
+        .join("ambiguous-note.txt")
+        .to_string_lossy()
+        .into_owned();
+    let isolated_ambiguous_path = canonical_isolated
+        .join("ambiguous-note.txt")
+        .to_string_lossy()
+        .into_owned();
+
+    let mut local_client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &local_client
+            .rpc(
+                "workspace.grants.remove",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": "~/legacy-upgrade-note.txt"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &local_client
+            .rpc(
+                "session.grants.remove",
+                json!({
+                    "sessionId": session_id,
+                    "path": "~/legacy-upgrade-note.txt"
+                }),
+            )
+            .await,
+    );
+    let ws_after_legacy = local_client
+        .rpc(
+            "workspace.grants.list",
+            json!({"workspaceRoot": canonical_grant_ws}),
+        )
+        .await;
+    assert_ok(&ws_after_legacy);
+    assert!(
+        !ws_after_legacy.to_string().contains(&legacy_upgrade_path),
+        "workspace.grants.remove ~/ must revoke legacy process-home grant when unambiguous: {ws_after_legacy}"
+    );
+    assert!(
+        !session_grant_paths(&inproc_home, &session_id).contains(&legacy_upgrade_path),
+        "session.grants.remove ~/ must revoke legacy process-home grant when unambiguous"
+    );
+
+    assert_ok(
+        &local_client
+            .rpc(
+                "workspace.grants.add",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": "~/ambiguous-note.txt",
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &local_client
+            .rpc(
+                "session.grants.add",
+                json!({
+                    "sessionId": session_id,
+                    "path": "~/ambiguous-note.txt",
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    let ambiguous_ws = local_client
+        .rpc(
+            "workspace.grants.remove",
+            json!({
+                "workspaceRoot": canonical_grant_ws,
+                "path": "~/ambiguous-note.txt"
+            }),
+        )
+        .await;
+    assert_eq!(
+        ambiguous_ws["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "ambiguous workspace tilde removal must require an exact path: {ambiguous_ws}"
+    );
+    let ambiguous_session = local_client
+        .rpc(
+            "session.grants.remove",
+            json!({
+                "sessionId": session_id,
+                "path": "~/ambiguous-note.txt"
+            }),
+        )
+        .await;
+    assert_eq!(
+        ambiguous_session["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "ambiguous session tilde removal must require an exact path: {ambiguous_session}"
+    );
+    assert_ok(
+        &local_client
+            .rpc(
+                "workspace.grants.remove",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": legacy_ambiguous_path
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &local_client
+            .rpc(
+                "session.grants.remove",
+                json!({
+                    "sessionId": session_id,
+                    "path": legacy_ambiguous_path
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &local_client
+            .rpc(
+                "workspace.grants.remove",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": "~/ambiguous-note.txt"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &local_client
+            .rpc(
+                "session.grants.remove",
+                json!({
+                    "sessionId": session_id,
+                    "path": "~/ambiguous-note.txt"
+                }),
+            )
+            .await,
+    );
+    let ws_cleared = local_client
+        .rpc(
+            "workspace.grants.list",
+            json!({"workspaceRoot": canonical_grant_ws}),
+        )
+        .await;
+    assert_ok(&ws_cleared);
+    assert!(
+        ws_cleared["result"]["grants"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "both ambiguous workspace grants must be removable: {ws_cleared}"
+    );
+    assert!(
+        !session_grant_paths(&inproc_home, &session_id).contains(&isolated_ambiguous_path)
+            && !session_grant_paths(&inproc_home, &session_id).contains(&legacy_ambiguous_path),
+        "both ambiguous session grants must be removable"
+    );
+
     assert_ok(
         &local_client
             .rpc(
@@ -1174,16 +1405,9 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
             )
             .await,
     );
-    let stored_grant_path: String = rusqlite::Connection::open(inproc_home.join("dimcode.sqlite"))
-        .unwrap()
-        .query_row(
-            "SELECT path FROM session_grants WHERE session_id = ?1",
-            [&session_id],
-            |row| row.get(0),
-        )
-        .unwrap();
     assert_eq!(
-        stored_grant_path, expected_grant_target,
+        session_grant_paths(&inproc_home, &session_id),
+        vec![expected_grant_target],
         "session.grants.add ~/ must resolve against effective platform_home"
     );
     drop(local_client);
@@ -1196,7 +1420,6 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         canonical_isolated,
         "HostPlatform info.home must match canonicalized platform_home"
     );
-    let process_home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
     let expected_host_dimcode = process_home.join(".dimcode");
     let canonical_host_dimcode = std::fs::canonicalize(&expected_host_dimcode)
         .unwrap_or_else(|_| expected_host_dimcode.clone());
@@ -1260,4 +1483,98 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
     );
     server.shutdown();
     server.join().await.unwrap();
+
+    let boundary_upgrade_home = temp.path().join("boundary-upgrade-state");
+    let boundary_home_dir = temp.path().join("boundary-home");
+    std::fs::create_dir_all(&boundary_home_dir).unwrap();
+    let boundary = FileToolBoundary {
+        workspace: canonical_grant_ws.clone(),
+        home: boundary_home_dir.canonicalize().unwrap(),
+        write_roots: Vec::new(),
+        read_only_roots: Vec::new(),
+    };
+    let boundary_server =
+        launch_inproc_server(boundary_upgrade_home.clone(), None, Some(boundary)).await;
+    let mut boundary_client = Client::new_version(&boundary_server, false, 3).await;
+    let boundary_session = boundary_client
+        .rpc("session.create", json!({"cwd": canonical_grant_ws}))
+        .await;
+    assert_ok(&boundary_session);
+    let boundary_sid = boundary_session["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let legacy_boundary_note = canonical_process_home
+        .join("boundary-upgrade-note.txt")
+        .to_string_lossy()
+        .into_owned();
+    assert_ok(
+        &boundary_client
+            .rpc(
+                "workspace.grants.add",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": legacy_boundary_note,
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &boundary_client
+            .rpc(
+                "session.grants.add",
+                json!({
+                    "sessionId": boundary_sid,
+                    "path": legacy_boundary_note,
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &boundary_client
+            .rpc(
+                "workspace.grants.remove",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": "~/boundary-upgrade-note.txt"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &boundary_client
+            .rpc(
+                "session.grants.remove",
+                json!({
+                    "sessionId": boundary_sid,
+                    "path": "~/boundary-upgrade-note.txt"
+                }),
+            )
+            .await,
+    );
+    let boundary_ws_grants = boundary_client
+        .rpc(
+            "workspace.grants.list",
+            json!({"workspaceRoot": canonical_grant_ws}),
+        )
+        .await;
+    assert_ok(&boundary_ws_grants);
+    assert!(
+        boundary_ws_grants["result"]["grants"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "boundary server without --platform-home must still revoke pre-upgrade process-home workspace grants via ~/: {boundary_ws_grants}"
+    );
+    assert!(
+        session_grant_paths(&boundary_upgrade_home, &boundary_sid).is_empty(),
+        "boundary server without --platform-home must still revoke pre-upgrade process-home session grants via ~/"
+    );
+    drop(boundary_client);
+    boundary_server.shutdown();
+    boundary_server.join().await.unwrap();
 }

@@ -10,7 +10,10 @@ use dim_agent_capabilities::{
     host_platform::{HostPlatform, is_protected_product_home_grant_write},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     permission::{PermissionRules, ReadCommandRules},
-    session_grants::resolve_grant_path_with_home,
+    session_grants::{
+        GrantRemovalTargets, resolve_grant_path_with_home, resolve_grant_removal_targets,
+        select_grant_removal_target,
+    },
 };
 use dim_agent_runtime::{AgentBuilder, Names};
 use dim_agent_types::{
@@ -210,6 +213,32 @@ async fn resolve_workspace_grant_target(
     .map_err(RpcError::invalid)
 }
 
+async fn resolve_workspace_grant_removal_targets(
+    workspace_root: &std::path::Path,
+    files: Option<&FileStorage>,
+    path: String,
+) -> Result<GrantRemovalTargets, RpcError> {
+    let root = workspace_root.to_path_buf();
+    let effective_home = match files {
+        Some(storage) => {
+            Some(dim_agent_capabilities::file_storage::effective_resolution_home(storage).await)
+        }
+        None => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        resolve_grant_removal_targets(&root, effective_home.as_deref(), &path)
+    })
+    .await
+    .map_err(|error| {
+        RpcError::app(
+            -32000,
+            "workspace_grants_failed",
+            format!("grant path task failed: {error}"),
+        )
+    })?
+    .map_err(RpcError::invalid)
+}
+
 pub struct PermissionRulesPlugin {
     settings: Key<Settings>,
     methods: Key<ManagementMethods>,
@@ -383,12 +412,25 @@ impl DynPlugin for PermissionRulesPlugin {
                                     let p: RemoveWorkspaceGrant = params(value)?;
                                     let workspace_root =
                                         resolve_workspace_root_relaxed(p.workspace_root).await?;
-                                    let path = resolve_workspace_grant_target(
+                                    let targets = resolve_workspace_grant_removal_targets(
                                         &workspace_root,
                                         files.as_deref(),
                                         p.path,
                                     )
                                     .await?;
+                                    let path = if targets.legacy_process.is_some() {
+                                        let existing = store
+                                            .workspace_grants(Some(workspace_root.clone()))
+                                            .await
+                                            .map_err(workspace_grant_error)?;
+                                        select_grant_removal_target(
+                                            targets,
+                                            existing.iter().map(|grant| grant.path.as_path()),
+                                        )
+                                        .map_err(RpcError::invalid)?
+                                    } else {
+                                        targets.primary
+                                    };
                                     store
                                         .remove_workspace_grant(workspace_root, path)
                                         .await

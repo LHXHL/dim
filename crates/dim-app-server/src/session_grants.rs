@@ -5,7 +5,8 @@ use dim_agent_capabilities::{
     host_platform::{HostPlatform, is_protected_product_home_grant_write},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     session_grants::{
-        BoundGrantTarget, ReadSessionGrants, SessionGrantsHost, resolve_grant_path_with_home,
+        BoundGrantTarget, GrantRemovalTargets, ReadSessionGrants, SessionGrantsHost,
+        resolve_grant_path_with_home, resolve_grant_removal_targets, select_grant_removal_target,
     },
 };
 use dim_agent_runtime::{AgentBuilder, Names, SessionScope};
@@ -205,7 +206,19 @@ impl DynPlugin for SessionGrantsPlugin {
                             }
                             "session.grants.remove" => {
                                 let p: RemoveGrant = params(value)?;
-                                let path = resolve(&cwd, files.as_deref(), p.path).await?;
+                                let targets =
+                                    resolve_removal_targets(&cwd, files.as_deref(), p.path).await?;
+                                let path = if targets.legacy_process.is_some() {
+                                    let existing =
+                                        store.grants(&session_id).await.map_err(failed)?;
+                                    select_grant_removal_target(
+                                        targets,
+                                        existing.iter().map(|grant| grant.path.as_path()),
+                                    )
+                                    .map_err(RpcError::invalid)?
+                                } else {
+                                    targets.primary
+                                };
                                 store
                                     .remove_grant(&session_id, path)
                                     .await
@@ -268,6 +281,32 @@ async fn resolve(
     };
     tokio::task::spawn_blocking(move || {
         resolve_grant_path_with_home(&cwd, effective_home.as_deref(), &path)
+    })
+    .await
+    .map_err(|error| {
+        RpcError::app(
+            -32000,
+            "session_grants_failed",
+            format!("grant path task failed: {error}"),
+        )
+    })?
+    .map_err(RpcError::invalid)
+}
+
+async fn resolve_removal_targets(
+    cwd: &std::path::Path,
+    files: Option<&FileStorage>,
+    path: String,
+) -> Result<GrantRemovalTargets, RpcError> {
+    let cwd = cwd.to_path_buf();
+    let effective_home = match files {
+        Some(storage) => {
+            Some(dim_agent_capabilities::file_storage::effective_resolution_home(storage).await)
+        }
+        None => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        resolve_grant_removal_targets(&cwd, effective_home.as_deref(), &path)
     })
     .await
     .map_err(|error| {

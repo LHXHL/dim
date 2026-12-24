@@ -77,6 +77,58 @@ pub fn resolve_grant_path_with_home(
     .map_err(String::from)
 }
 
-pub fn resolve_grant_path(cwd: &Path, path: &str) -> Result<PathBuf, String> {
-    resolve_grant_path_with_home(cwd, None, path)
+pub struct GrantRemovalTargets {
+    pub primary: PathBuf,
+    pub legacy_process: Option<PathBuf>,
+}
+
+pub fn resolve_grant_removal_targets(
+    cwd: &Path,
+    home: Option<&Path>,
+    path: &str,
+) -> Result<GrantRemovalTargets, String> {
+    let primary = resolve_grant_path_with_home(cwd, home, path)?;
+    let legacy_process = if path.starts_with('~') {
+        resolve_grant_path_with_home(cwd, None, path)
+            .ok()
+            .filter(|legacy| legacy != &primary)
+    } else {
+        None
+    };
+    Ok(GrantRemovalTargets {
+        primary,
+        legacy_process,
+    })
+}
+
+pub fn select_grant_removal_target<'a, I>(
+    targets: GrantRemovalTargets,
+    existing_paths: I,
+) -> Result<PathBuf, String>
+where
+    I: Iterator<Item = &'a Path>,
+{
+    let Some(legacy) = targets.legacy_process else {
+        return Ok(targets.primary);
+    };
+    let mut has_primary = false;
+    let mut has_legacy = false;
+    for path in existing_paths {
+        if path == targets.primary {
+            has_primary = true;
+        } else if path == legacy {
+            has_legacy = true;
+        }
+        if has_primary && has_legacy {
+            return Err(
+                "Tilde grant path matches both the configured home and process home; pass an exact absolute path to remove"
+                    .into(),
+            );
+        }
+    }
+    if !has_primary && has_legacy {
+        Ok(legacy)
+    } else {
+        Ok(targets.primary)
+    }
 }

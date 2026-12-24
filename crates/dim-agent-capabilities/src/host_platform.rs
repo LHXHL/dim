@@ -3039,14 +3039,20 @@ impl DynPlugin for HostPlatformPlugin {
                 platform.home = canonical;
             }
             if self.config.home.is_some() {
-                let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                let keys: &[&str] = if cfg!(windows) {
+                    &["USERPROFILE", "HOME"]
+                } else {
+                    &["HOME"]
+                };
                 platform
                     .env
-                    .retain(|(name, _)| !name.eq_ignore_ascii_case(key));
-                platform.env.push((
-                    OsString::from(key),
-                    platform.home.as_os_str().to_os_string(),
-                ));
+                    .retain(|(name, _)| !keys.iter().any(|key| name.eq_ignore_ascii_case(key)));
+                for key in keys {
+                    platform.env.push((
+                        OsString::from(key),
+                        platform.home.as_os_str().to_os_string(),
+                    ));
+                }
             }
             platform.product_home = self.product_home.clone();
             platform.strict_boundary = self.strict_boundary;
