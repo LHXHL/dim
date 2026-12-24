@@ -947,6 +947,8 @@ impl Connection {
                                                     "session.history.detail",
                                                     dim_agent_types::MCP_IDENTITY_FEATURE,
                                                     dim_agent_types::APPROVAL_TOOL_FEATURE,
+                                                    dim_agent_types::MCP_ELICITATION_FORM_FEATURE,
+                                                    dim_agent_types::MCP_ELICITATION_URL_FEATURE,
                                                 ]);
                                             }
                                             if trusted {
@@ -1378,7 +1380,10 @@ impl Connection {
         if self.hub.is_draining()
             && !matches!(
                 method.as_str(),
-                "session.question.respond" | "shell.stop" | "session.input.withdraw"
+                "session.question.respond"
+                    | "session.mcp_elicitation.respond"
+                    | "shell.stop"
+                    | "session.input.withdraw"
             )
             && crate::methods::session_is_mutating(&usage.session, &method)
         {
@@ -4305,6 +4310,30 @@ impl ConnectionHub {
             })
             .collect()
     }
+    pub(crate) fn has_elicitation_responder(
+        &self,
+        session: &str,
+        mode: crate::mcp::ElicitationMode,
+    ) -> bool {
+        let protected = self.config().protected_profile();
+        let feature = mode.feature();
+        let connections: Vec<_> = self
+            .connections
+            .lock()
+            .expect("connection index")
+            .values()
+            .filter_map(Weak::upgrade)
+            .filter(|conn| conn.is_attached(session))
+            .collect();
+        let presence = self.ui_presence.lock().expect("ui presence");
+        connections.into_iter().any(|conn| {
+            !presence.disposing.contains(&conn.id)
+                && conn.version.get().is_some_and(|&version| version >= 3)
+                && conn.submission_authorization.get().is_none()
+                && !(conn.entry == Entry::Bare && protected)
+                && conn.offers(feature)
+        })
+    }
     pub(crate) async fn close(&self) {
         self.closing.cancel();
         self.tasks.close();
@@ -4333,6 +4362,11 @@ impl ConnectionPlugin {
 fn hub_clients(hub: Arc<ConnectionHub>) -> dim_agent_capabilities::environment_clients::Connection {
     use dim_agent_capabilities::environment_clients::Connection;
     Connection::new(Arc::new(move |session_id| hub.client_presences(session_id)))
+}
+fn hub_elicitation_responders(hub: Arc<ConnectionHub>) -> crate::mcp::ElicitationResponders {
+    crate::mcp::ElicitationResponders::new(Arc::new(move |session_id, mode| {
+        hub.has_elicitation_responder(session_id, mode)
+    }))
 }
 impl DynPlugin for ConnectionPlugin {
     fn name(&self) -> &str {
@@ -4370,6 +4404,9 @@ impl DynPlugin for ConnectionPlugin {
                 });
             }
             ctx.provide_as::<ConnectionHub>(hub.clone())?;
+            ctx.provide_as::<crate::mcp::ElicitationResponders>(Arc::new(
+                hub_elicitation_responders(hub.clone()),
+            ))?;
             dim_agent_capabilities::environment_clients::register_parts(ctx, &parts)?;
             ctx.provide_at(self.clients.clone(), Arc::new(hub_clients(hub)))?;
             Ok(Effect::Done)

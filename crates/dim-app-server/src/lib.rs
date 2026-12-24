@@ -2055,6 +2055,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<Sessions>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
     register::<ConnectionHub>(catalog, None);
+    register::<mcp::ElicitationResponders>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<ListenAddresses>());
     register::<ui_host::UiHost>(catalog, None);
     register::<ui_extensions::UiExtensions>(catalog, None);
@@ -2114,6 +2115,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
         ("e2bEnvironments", "owner-api"),
+        ("elicitationResponders", "control"),
         ("executionEnvironments", "owner-api"),
         ("externalTurnRegistry", "owner-api"),
         ("fileReads", "hot-path"),

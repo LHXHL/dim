@@ -1922,11 +1922,17 @@ pub struct AttachResult {
     )]
     pub auto_compact_window_explicit: bool,
 }
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionAttention {
     pub pending_approval_count: usize,
     pub pending_question_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pending_elicitation_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_attention_at: Option<u64>,
 }

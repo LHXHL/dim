@@ -838,6 +838,103 @@ pub struct EventHubUnsubscribeRequest {
     pub subscription_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpElicitationAction {
+    Accept,
+    Decline,
+    Cancel,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum McpElicitationPrompt {
+    Form {
+        message: String,
+        #[serde(rename = "requestedSchema")]
+        requested_schema: serde_json::Value,
+    },
+    Url {
+        message: String,
+        url: String,
+        #[serde(
+            rename = "elicitationId",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        elicitation_id: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpElicitationPendingItem {
+    pub request_id: String,
+    pub server_id: String,
+    pub branch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    pub started_at: u64,
+    #[serde(flatten)]
+    pub prompt: McpElicitationPrompt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpElicitationPendingParams {
+    pub session_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub branch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpElicitationPendingReply {
+    pub session_id: String,
+    pub requests: Vec<McpElicitationPendingItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpElicitationRespondParams {
+    pub session_id: String,
+    pub request_id: String,
+    pub action: McpElicitationAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpElicitationRespondReply {
+    pub request_id: String,
+    pub action: McpElicitationAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpElicitationRequestedNotice {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub request: McpElicitationPendingItem,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpElicitationResolvedNotice {
+    pub session_id: String,
+    pub request_id: String,
+    pub server_id: String,
+    pub branch_id: String,
+    pub action: McpElicitationAction,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,5 +1330,69 @@ mod tests {
         let parsed_unsub: EventHubUnsubscribeRequest =
             serde_json::from_value(unsub_req.clone()).unwrap();
         assert_eq!(serde_json::to_value(&parsed_unsub).unwrap(), unsub_req);
+    }
+
+    #[test]
+    fn mcp_elicitation_wire_types_round_trip() {
+        let respond = serde_json::json!({
+            "sessionId": "s1",
+            "requestId": "req-1",
+            "action": "accept",
+            "content": {"confirm": true},
+        });
+        let parsed: McpElicitationRespondParams = serde_json::from_value(respond.clone()).unwrap();
+        assert_eq!(parsed.action, McpElicitationAction::Accept);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), respond);
+
+        let requested: McpElicitationRequestedNotice = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "requestId": "req-1",
+            "serverId": "docs",
+            "branchId": "main",
+            "callId": "call-1",
+            "toolName": "deploy",
+            "startedAt": 42,
+            "mode": "form",
+            "message": "Confirm deployment target",
+            "requestedSchema": {"type": "object", "properties": {"confirm": {"type": "boolean"}}},
+        }))
+        .unwrap();
+        assert_eq!(requested.request.server_id, "docs");
+        assert!(matches!(
+            requested.request.prompt,
+            McpElicitationPrompt::Form { .. }
+        ));
+
+        let url_requested: McpElicitationRequestedNotice =
+            serde_json::from_value(serde_json::json!({
+                "sessionId": "s1",
+                "requestId": "req-2",
+                "serverId": "docs",
+                "branchId": "main",
+                "startedAt": 43,
+                "mode": "url",
+                "message": "Complete setup in browser",
+                "url": "https://example.test/setup",
+                "elicitationId": "elicit-1",
+            }))
+            .unwrap();
+        assert!(matches!(
+            url_requested.request.prompt,
+            McpElicitationPrompt::Url {
+                ref url,
+                elicitation_id: Some(ref id),
+                ..
+            } if url == "https://example.test/setup" && id == "elicit-1"
+        ));
+
+        let resolved: McpElicitationResolvedNotice = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "requestId": "req-1",
+            "serverId": "docs",
+            "branchId": "main",
+            "action": "cancel",
+        }))
+        .unwrap();
+        assert_eq!(resolved.action, McpElicitationAction::Cancel);
     }
 }
