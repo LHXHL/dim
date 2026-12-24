@@ -952,4 +952,322 @@ async fn an_empty_selection_ignores_catalog_failures_at_start_and_after_refresh(
     assert!(!prompts.contains("dim/skills/list"), "{prompts}");
     assert!(!prompts.contains("Skills unavailable"), "{prompts}");
     assert!(!prompts.contains("<skills_instructions>"), "{prompts}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn set_system_prompt_entry(
+    session: &Session,
+    branch: &str,
+    source: &str,
+    body: &str,
+    order: i32,
+) {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure, PromptSourceAdoption};
+    use dim_agent_runtime::{ConfigureOutcome, PromptSourceTarget};
+    use dim_agent_types::{PromptDelivery, PromptEntry, PromptScope, ROOT_BRANCH_ID};
+
+    let scope = PromptScope::Branch {
+        timeline: ROOT_BRANCH_ID.into(),
+    };
+    let outcome = session
+        .line(branch)
+        .unwrap()
+        .service::<Prompt>()
+        .unwrap()
+        .configure(PromptConfigure {
+            model: None,
+            sources: vec![PromptSourceAdoption {
+                target: PromptSourceTarget {
+                    source: source.into(),
+                    scope: scope.clone(),
+                },
+                entry: Some(PromptEntry {
+                    source: source.into(),
+                    version: format!("fixture-{order}"),
+                    body: body.into(),
+                    scope,
+                    delivery: PromptDelivery::System,
+                    order,
+                }),
+                version: None,
+            }],
+            reload: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConfigureOutcome::Adopted);
+}
+
+async fn branch_turn(client: &mut Client, session: &str, branch: &str, text: &str) {
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session,"branchId":branch,"text":text}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":session,"branchId":branch}),
+            )
+            .await,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_empty_selection_drops_pre_upgrade_skills_instructions() {
+    const LEGACY_INSTRUCTIONS: &str =
+        "<skills_instructions>\nLegacy pre-upgrade skills instructions.\n</skills_instructions>";
+    const LEGACY_CHILD_INSTRUCTIONS: &str = "<skills_instructions>\nLegacy pre-upgrade child skills instructions.\n</skills_instructions>";
+
+    let home = private_temp_dir("dh-skills-restore-empty-");
+    write_project_skills(home.path());
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = negotiated_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":[],"tools":["skill","branch"]}),
+    )
+    .await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    set_system_prompt_entry(
+        &session,
+        "main",
+        "dim/skills/instructions",
+        LEGACY_INSTRUCTIONS,
+        30,
+    )
+    .await;
+    deletion::turn(&mut client, &id, "before upgrade on main").await;
+    let (system, _) = model_texts(&model);
+    assert!(system.contains("<skills_instructions>"), "{system}");
+
+    let pre_upgrade_cut = client
+        .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+        .await["result"]["sequence"]
+        .clone();
+    let created_child = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId":id,"parentBranchId":"main","at":pre_upgrade_cut,"prompt":"pre-upgrade child"
+            }),
+        )
+        .await;
+    assert_ok(&created_child);
+    let existing_child = created_child["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":id,"branchId":existing_child}),
+            )
+            .await,
+    );
+    set_system_prompt_entry(
+        &session,
+        &existing_child,
+        "dim/skills/instructions",
+        LEGACY_CHILD_INSTRUCTIONS,
+        31,
+    )
+    .await;
+    branch_turn(&mut client, &id, &existing_child, "before upgrade on child").await;
+    let (system, _) = model_texts(&model);
+    assert!(system.contains("<skills_instructions>"), "{system}");
+
+    drop(client);
+    drop(plain);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, _, model) = product(home.path(), None).await;
+    let mut client = negotiated_client(&server).await;
+    assert!(skill_names(&mut client, &id, "main").await.is_empty());
+    let restored = server.agent().unwrap().get_session(&id).unwrap();
+    let snapshot = restored
+        .line("main")
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap();
+    assert!(
+        !snapshot
+            .entries
+            .keys()
+            .any(|(source, _)| source == "dim/skills/instructions"),
+        "{:?}",
+        snapshot.entries.keys().collect::<Vec<_>>()
+    );
+    deletion::turn(&mut client, &id, "after upgrade on main").await;
+    let (system, messages) = model_texts(&model);
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+    assert!(system.contains("DimAgent"), "{system}");
+    assert!(!messages.contains("dim/skills/list"), "{messages}");
+
+    branch_turn(&mut client, &id, &existing_child, "after upgrade on child").await;
+    let (system, _) = model_texts(&model);
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+    assert!(system.contains("DimAgent"), "{system}");
+
+    let post_upgrade_child = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId":id,"parentBranchId":"main","at":pre_upgrade_cut,"prompt":"child cut before revoke"
+            }),
+        )
+        .await;
+    assert_ok(&post_upgrade_child);
+    let post_child_id = post_upgrade_child["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":id,"branchId":post_child_id}),
+            )
+            .await,
+    );
+    let (system, _) = model_texts(&model);
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+    assert!(system.contains("DimAgent"), "{system}");
+
+    let revokes_after_first_restore = chain_events(&restored, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| match &event.kind {
+            EventKind::PromptChanged(data) => data.changes.iter().any(|change| {
+                matches!(
+                    change,
+                    dim_agent_types::PromptChange::Revoke { source, .. }
+                        if source == "dim/skills/instructions"
+                )
+            }),
+            _ => false,
+        })
+        .count();
+    assert_eq!(revokes_after_first_restore, 1);
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, _, model) = product(home.path(), None).await;
+    let mut client = negotiated_client(&server).await;
+    deletion::turn(&mut client, &id, "after second restore").await;
+    let (system, _) = model_texts(&model);
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+    let restored = server.agent().unwrap().get_session(&id).unwrap();
+    let revokes_after_second_restore = chain_events(&restored, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| match &event.kind {
+            EventKind::PromptChanged(data) => data.changes.iter().any(|change| {
+                matches!(
+                    change,
+                    dim_agent_types::PromptChange::Revoke { source, .. }
+                        if source == "dim/skills/instructions"
+                )
+            }),
+            _ => false,
+        })
+        .count();
+    assert_eq!(revokes_after_second_restore, 1);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_preserves_stored_system_prompts_for_non_empty_and_agent_sessions() {
+    const STORED_BASE: &str = "STORED_BASE_BEFORE_UPGRADE";
+    const STORED_SKILLS: &str =
+        "<skills_instructions>\nStored skills instructions before upgrade.\n</skills_instructions>";
+
+    let home = private_temp_dir("dh-skills-restore-keep-");
+    write_project_skills(home.path());
+    let (server, mut plain, _) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = negotiated_client(&server).await;
+
+    let selected = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    let selected_session = server.agent().unwrap().get_session(&selected).unwrap();
+    set_system_prompt_entry(&selected_session, "main", "dim/base", STORED_BASE, 0).await;
+    set_system_prompt_entry(
+        &selected_session,
+        "main",
+        "dim/skills/instructions",
+        STORED_SKILLS,
+        30,
+    )
+    .await;
+
+    let unrestricted = create(&mut client, home.path(), json!({})).await;
+
+    let adopted = create(&mut client, home.path(), json!({"systemPrompt":""})).await;
+    let profile = client
+        .rpc(
+            "agent.create",
+            json!({
+                "profile":{"name":"custom","description":"","systemPrompt":"ADOPTED_AGENT_PROMPT"}
+            }),
+        )
+        .await;
+    assert_ok(&profile);
+    assert_ok(
+        &client
+            .rpc(
+                "session.agent.update",
+                json!({
+                    "sessionId":adopted,"branchId":"main","agentId":profile["result"]["agentId"]
+                }),
+            )
+            .await,
+    );
+
+    drop(client);
+    drop(plain);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, _, model) = product(home.path(), None).await;
+    let mut client = negotiated_client(&server).await;
+
+    deletion::turn(&mut client, &selected, "after restore selected").await;
+    let (system, _) = model_texts(&model);
+    assert!(system.contains(STORED_BASE), "{system}");
+    assert!(
+        system.contains("Stored skills instructions before upgrade."),
+        "{system}"
+    );
+
+    deletion::turn(&mut client, &unrestricted, "after restore unrestricted").await;
+    let (system, _) = model_texts(&model);
+    assert!(system.contains("<skills_instructions>"), "{system}");
+
+    deletion::turn(&mut client, &adopted, "after restore adopted").await;
+    let (system, _) = model_texts(&model);
+    assert!(system.contains("ADOPTED_AGENT_PROMPT"), "{system}");
+
+    server.shutdown();
+    server.join().await.unwrap();
 }
