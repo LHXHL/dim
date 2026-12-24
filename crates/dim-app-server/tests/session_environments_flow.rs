@@ -171,6 +171,7 @@ struct TeamScriptedModel {
     leader: Mutex<Option<String>>,
     leader_rounds: Mutex<std::collections::VecDeque<Vec<(String, Value)>>>,
     member_rounds: Mutex<std::collections::VecDeque<Vec<(String, Value)>>>,
+    answered_approvals: Mutex<std::collections::HashSet<String>>,
     approval_release: tokio::sync::Notify,
     approval_open: std::sync::atomic::AtomicBool,
     approval_waiting: std::sync::atomic::AtomicBool,
@@ -195,6 +196,7 @@ impl TeamScriptedModel {
             leader: Mutex::new(None),
             leader_rounds: Mutex::new(queue(leader_rounds)),
             member_rounds: Mutex::new(queue(member_rounds)),
+            answered_approvals: Mutex::new(std::collections::HashSet::new()),
             approval_release: tokio::sync::Notify::new(),
             approval_open: std::sync::atomic::AtomicBool::new(false),
             approval_waiting: std::sync::atomic::AtomicBool::new(false),
@@ -248,33 +250,48 @@ impl TeamScriptedModel {
     }
 }
 
-fn collect_member_approval_ids(value: &Value, ids: &mut Vec<String>) {
+fn collect_member_approval_ids(
+    value: &Value,
+    open: &mut Vec<String>,
+    ended: &mut std::collections::HashSet<String>,
+) {
     match value {
         Value::String(text) => {
-            if let Some(body) = text
-                .split("<dim-agent-approval>")
-                .nth(1)
-                .and_then(|rest| rest.split("</dim-agent-approval>").next())
-            {
-                let decoded = html_escape::decode_html_entities(body.trim());
-                if let Ok(parsed) = serde_json::from_str::<Value>(&decoded)
-                    && let Some(id) = parsed
-                        .get("approvalId")
-                        .or_else(|| parsed.get("approval_id"))
-                        .and_then(Value::as_str)
+            for (tag, is_end) in [
+                ("dim-agent-approval", false),
+                ("dim-agent-approval-ended", true),
+            ] {
+                let start = format!("<{tag}>");
+                let stop = format!("</{tag}>");
+                if let Some(body) = text
+                    .split(&start)
+                    .nth(1)
+                    .and_then(|rest| rest.split(&stop).next())
                 {
-                    ids.push(id.to_owned());
+                    let decoded = html_escape::decode_html_entities(body.trim());
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&decoded)
+                        && let Some(id) = parsed
+                            .get("approvalId")
+                            .or_else(|| parsed.get("approval_id"))
+                            .and_then(Value::as_str)
+                    {
+                        if is_end {
+                            ended.insert(id.to_owned());
+                        } else {
+                            open.push(id.to_owned());
+                        }
+                    }
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_member_approval_ids(item, ids);
+                collect_member_approval_ids(item, open, ended);
             }
         }
         Value::Object(entries) => {
             for entry in entries.values() {
-                collect_member_approval_ids(entry, ids);
+                collect_member_approval_ids(entry, open, ended);
             }
         }
         _ => {}
@@ -282,9 +299,10 @@ fn collect_member_approval_ids(value: &Value, ids: &mut Vec<String>) {
 }
 
 fn member_approval_id(value: &Value) -> Option<String> {
-    let mut ids = Vec::new();
-    collect_member_approval_ids(value, &mut ids);
-    ids.pop()
+    let mut open = Vec::new();
+    let mut ended = std::collections::HashSet::new();
+    collect_member_approval_ids(value, &mut open, &mut ended);
+    open.into_iter().rev().find(|id| !ended.contains(id))
 }
 
 impl ModelDriver for TeamScriptedModel {
@@ -311,7 +329,8 @@ impl ModelDriver for TeamScriptedModel {
         let approval = (!member)
             .then(|| serde_json::to_value(&*request).ok())
             .flatten()
-            .and_then(|value| member_approval_id(&value));
+            .and_then(|value| member_approval_id(&value))
+            .filter(|id| self.answered_approvals.lock().unwrap().insert(id.clone()));
         let next = if approval.is_none() {
             if member {
                 self.member_rounds.lock().unwrap().pop_front()
@@ -9346,6 +9365,10 @@ async fn member_approval_after_target_detach_is_rejected_and_the_turn_continues_
                 && notice["params"]["call"]["name"] == "member_approval_allow"
         })
         .await;
+    assert_eq!(
+        approval["params"]["env"], "worker-a",
+        "leader approval must still display the member's locked worker-a target after detach: {approval}"
+    );
     let request_id = approval["params"]["requestId"]
         .as_str()
         .unwrap_or_else(|| panic!("{approval}"))
@@ -11980,10 +12003,13 @@ async fn cancelling_parent_switch_returns_promptly_while_member_refresh_is_slow(
 }
 
 struct MockExternalApprovalState {
+    turn_started: tokio::sync::Notify,
+    send_first: tokio::sync::Notify,
     recorded_envs: Mutex<Vec<String>>,
     approvals: Mutex<Vec<dim_agent_capabilities::external_agent::RequestApprovalReply>>,
     first_env: Option<String>,
     send_second_after_first: bool,
+    hold_before_first: bool,
 }
 
 async fn mount_mock_external_approval_driver(
@@ -11991,6 +12017,7 @@ async fn mount_mock_external_approval_driver(
     client: &mut Client,
     first_env: Option<String>,
     send_second_after_first: bool,
+    hold_before_first: bool,
 ) -> (FiberView, Arc<MockExternalApprovalState>) {
     use dim_agent_capabilities::external_agent::{
         CommitBatchReply, CommitBatchRequest, DescribeReply, ExternalAgentError,
@@ -12005,10 +12032,13 @@ async fn mount_mock_external_approval_driver(
     };
 
     let state = Arc::new(MockExternalApprovalState {
+        turn_started: tokio::sync::Notify::new(),
+        send_first: tokio::sync::Notify::new(),
         recorded_envs: Mutex::new(Vec::new()),
         approvals: Mutex::new(Vec::new()),
         first_env,
         send_second_after_first,
+        hold_before_first,
     });
 
     struct MockDriverService {
@@ -12056,6 +12086,10 @@ async fn mount_mock_external_approval_driver(
                         .unwrap()
                         .push(req.execution.env.clone());
                     Ok(BridgeValue::future(async move {
+                        if state.hold_before_first {
+                            state.turn_started.notify_one();
+                            state.send_first.notified().await;
+                        }
                         let first: RequestApprovalReply = call_service(
                             &ctx,
                             SERVICE_EXTERNAL_TURN_SINK,
@@ -12210,7 +12244,7 @@ async fn external_member_local_approval_is_denied_after_parent_detaches_local() 
         mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
     let mut client = Client::connect(&server).await;
     let (plugin_view, state) =
-        mount_mock_external_approval_driver(&server, &mut client, None, true).await;
+        mount_mock_external_approval_driver(&server, &mut client, None, true, false).await;
 
     let created = client
         .rpc(
@@ -12269,6 +12303,10 @@ async fn external_member_local_approval_is_denied_after_parent_detaches_local() 
                 && notice["params"]["call"]["name"] == "member_approval_allow"
         })
         .await;
+    assert_eq!(
+        approval["params"]["env"], "local",
+        "leader approval must display the pinned local target even after detach: {approval}"
+    );
     let answer = client
         .rpc(
             "approval.respond",
@@ -12368,7 +12406,7 @@ async fn external_member_local_approval_is_allowed_after_parent_only_changes_def
         mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
     let mut client = Client::connect(&server).await;
     let (plugin_view, state) =
-        mount_mock_external_approval_driver(&server, &mut client, None, false).await;
+        mount_mock_external_approval_driver(&server, &mut client, None, false, true).await;
 
     let created = client
         .rpc(
@@ -12396,6 +12434,17 @@ async fn external_member_local_approval_is_allowed_after_parent_only_changes_def
         )
         .await;
     assert!(submitted.get("error").is_none(), "{submitted}");
+    tokio::time::timeout(WAIT_TIMEOUT, state.turn_started.notified())
+        .await
+        .expect("external member turn started on local");
+    let switched = client
+        .rpc(
+            "session.env.set_default",
+            json!({"sessionId": lead, "target": "worker-a"}),
+        )
+        .await;
+    assert_environments(&switched, &["local", "worker-a"], "worker-a");
+    state.send_first.notify_one();
     tokio::time::timeout(WAIT_TIMEOUT, async {
         while !model.member_approval_waiting() {
             tokio::task::yield_now().await;
@@ -12408,13 +12457,6 @@ async fn external_member_local_approval_is_allowed_after_parent_only_changes_def
     assert_eq!(agent, "external:mock");
     assert_eq!(state.recorded_envs.lock().unwrap().as_slice(), ["local"]);
 
-    let switched = client
-        .rpc(
-            "session.env.set_default",
-            json!({"sessionId": lead, "target": "worker-a"}),
-        )
-        .await;
-    assert_environments(&switched, &["local", "worker-a"], "worker-a");
     let current = client
         .rpc("session.env.get", json!({"sessionId": member}))
         .await;
@@ -12441,6 +12483,41 @@ async fn external_member_local_approval_is_allowed_after_parent_only_changes_def
                 && notice["params"]["call"]["name"] == "member_approval_allow"
         })
         .await;
+    assert_eq!(
+        approval["params"]["env"], "local",
+        "leader approval request must carry the member's pinned local target even after parent switched default to worker-a: {approval}"
+    );
+    let mut late_parent = Client::connect(&server).await;
+    let reattached = late_parent
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(reattached.get("error").is_none(), "{reattached}");
+    let replayed = late_parent
+        .next_notice(|notice| {
+            notice["method"] == "approval.request"
+                && notice["params"]["call"]["name"] == "member_approval_allow"
+        })
+        .await;
+    assert_eq!(
+        replayed["params"]["env"], "local",
+        "replayed leader approval request must carry the pinned local target: {replayed}"
+    );
+    drop(late_parent);
+    let detail = client
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({
+                "sessionId": lead,
+                "branchId": "main",
+                "requestId": approval["params"]["requestId"]
+            }),
+        )
+        .await;
+    assert_eq!(detail["result"]["state"], "pending", "{detail}");
+    assert_eq!(
+        detail["result"]["descriptor"]["call"]["name"], "shell",
+        "{detail}"
+    );
     let answer = client
         .rpc(
             "approval.respond",
@@ -12605,9 +12682,14 @@ async fn external_member_approval_rejects_conflicting_target_without_prompting()
     let (view, task) =
         mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
     let mut client = Client::connect(&server).await;
-    let (plugin_view, state) =
-        mount_mock_external_approval_driver(&server, &mut client, Some("worker-a".into()), false)
-            .await;
+    let (plugin_view, state) = mount_mock_external_approval_driver(
+        &server,
+        &mut client,
+        Some("worker-a".into()),
+        false,
+        false,
+    )
+    .await;
 
     let created = client
         .rpc(
@@ -12923,6 +13005,214 @@ async fn member_attach_expected_cwd_matches_parent_default_across_residency_and_
         "hot and cold attach errors must match for invalid parent"
     );
     drop(probe);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_approval_reports_locked_target_across_builtin_and_restarted_reuse() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+    std::fs::write(home.worker_b().join("marker.txt"), "B_MARKER").unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![
+            vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "profile": {
+                        "name": "scout",
+                        "description": "builtin approval target fixture",
+                        "systemPrompt": "builtin approval target fixture",
+                        "tools": ["exec"]
+                    },
+                    "prompt": "check worker-a"
+                }),
+            )],
+            vec![],
+        ],
+        vec![vec![("exec", json!({"command": "cat marker.txt"}))]],
+    );
+
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let (view_a, task_a) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent", "member_approval_allow", "member_approval_reject"],
+                "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+            }),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let attached_a = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached_a, &["local", "worker-a"], "worker-a");
+
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": lead, "branchId": "main", "text": "delegate on worker-a"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !model.member_approval_waiting() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first member approval reached parent");
+    model.release_member_approval();
+    let first_approval = client
+        .next_notice(|notice| {
+            notice["method"] == "approval.request"
+                && notice["params"]["call"]["name"] == "member_approval_allow"
+        })
+        .await;
+    assert_eq!(
+        first_approval["params"]["env"], "worker-a",
+        "leader approval for built-in member exec must carry worker-a: {first_approval}"
+    );
+    let answer = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": lead,
+                "branchId": "main",
+                "requestId": first_approval["params"]["requestId"],
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let results = tool_results(&session_events(&server, &lead).await);
+    let delivered = results
+        .iter()
+        .find(|result| result.2.contains("\"status\":\"running\""))
+        .expect("delivered member");
+    let (member_agent, member) = delivered_member(delivered);
+    let first_member_results = member_tool_results(&server, &member).await;
+    assert!(
+        first_member_results
+            .last()
+            .is_some_and(|result| !result.1 && result.2.contains("A_MARKER")),
+        "first member exec must run on worker-a: {first_member_results:?}"
+    );
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    drop(client);
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let model = TeamScriptedModel::new(
+        vec![
+            vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "agentId": member_agent,
+                    "sessionId": member,
+                    "prompt": "check worker-b"
+                }),
+            )],
+            vec![],
+        ],
+        vec![vec![("exec", json!({"command": "cat marker.txt"}))]],
+    );
+    model.bind_leader(&lead);
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let (view_a, task_a) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let (view_b, task_b) =
+        mount_remote_with_home(&server, "worker-b", vec![home.worker_b()], home.worker_b()).await;
+    let mut client = Client::connect(&server).await;
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let attached_b = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-b", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached_b, &["local", "worker-a", "worker-b"], "worker-b");
+
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": lead, "branchId": "main", "text": "reuse member on worker-b"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !model.member_approval_waiting() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reused member approval reached parent after restart");
+    model.release_member_approval();
+    let second_approval = client
+        .next_notice(|notice| {
+            notice["method"] == "approval.request"
+                && notice["params"]["call"]["name"] == "member_approval_allow"
+        })
+        .await;
+    assert_eq!(
+        second_approval["params"]["env"], "worker-b",
+        "leader approval after restart and parent switch must carry worker-b: {second_approval}"
+    );
+    let answer = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": lead,
+                "branchId": "main",
+                "requestId": second_approval["params"]["requestId"],
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    wait_for_delegation_reports(&live_session(&server, &lead), 2).await;
+    let second_member_results = member_tool_results(&server, &member).await;
+    assert!(
+        second_member_results
+            .last()
+            .is_some_and(|result| !result.1 && result.2.contains("B_MARKER")),
+        "reused member exec after restart must run on worker-b: {second_member_results:?}"
+    );
+    drop(client);
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_b.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_b).await;
     server.shutdown();
     server.join().await.unwrap();
 }
