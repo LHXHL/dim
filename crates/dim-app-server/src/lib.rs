@@ -242,7 +242,17 @@ impl ServerConfig {
         let Some(boundary) = &self.workspace_boundary else {
             return Ok(());
         };
-        if boundary.write_space().any(|root| cwd.starts_with(root)) {
+        let canonical = std::fs::canonicalize(cwd).map_err(|_| {
+            dim_agent_capabilities::methods::RpcError::invalid(
+                "cwd is outside the configured workspace roots",
+            )
+        })?;
+        let within = boundary.write_space().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|root| canonical.starts_with(root))
+                .unwrap_or_else(|_| canonical.starts_with(root))
+        });
+        if within {
             Ok(())
         } else {
             Err(dim_agent_capabilities::methods::RpcError::invalid(

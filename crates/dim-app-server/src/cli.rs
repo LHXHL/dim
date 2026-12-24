@@ -494,10 +494,10 @@ pub fn run_with(
                 config.secrets_key_file = Some(PathBuf::from(value));
             }
             "--root" => {
-                let value = args.next().ok_or("--root requires a directory")?;
-                if value.is_empty() {
-                    return Err("--root requires a directory".into());
-                }
+                let value = args
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                    .ok_or("--root requires a directory")?;
                 roots.push(PathBuf::from(value));
             }
             "--help" => {

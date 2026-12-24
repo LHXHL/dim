@@ -2003,12 +2003,27 @@ async fn cli_root_flag_enforces_workspace_boundary() {
         "expected mock-model --root error, got: {mock_stderr}"
     );
 
+    let option_as_value = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args(["--mock-model", "--root", "--no-ws"])
+        .output()
+        .unwrap();
+    assert!(!option_as_value.status.success());
+    let option_stderr = String::from_utf8_lossy(&option_as_value.stderr);
+    assert!(
+        option_stderr.contains("--root requires a directory"),
+        "expected option-shaped --root error, got: {option_stderr}"
+    );
+
     struct FixtureModel {
         calls: std::sync::Mutex<Vec<Value>>,
         root_a_seed: String,
+        root_a_exec_target: String,
         root_b_target: String,
+        outside_dir: String,
         outside_secret: String,
         outside_escape: String,
+        outside_exec_escape: String,
+        outside_restored_escape: String,
     }
 
     async fn completion(State(state): State<Arc<FixtureModel>>, Json(body): Json<Value>) -> String {
@@ -2025,12 +2040,35 @@ async fn cli_root_flag_enforces_workspace_boundary() {
                 }),
             );
         }
+        let body_text = body.to_string();
         let step = {
             let mut calls = state.calls.lock().unwrap();
             calls.push(body);
             calls.len()
         };
-        if step == 1 {
+        if body_text.contains("restored outside exec") && !body_text.contains("call-restored-exec")
+        {
+            let calls = json!([
+                {
+                    "index": 0,
+                    "id": "call-restored-exec",
+                    "type": "function",
+                    "function": {
+                        "name": "exec",
+                        "arguments": json!({
+                            "command": format!("printf RESTORED_ESCAPE > '{}'", state.outside_restored_escape)
+                        }).to_string()
+                    }
+                }
+            ]);
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "fixture-restored",
+                    "choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]
+                }),
+            )
+        } else if step == 1 {
             let calls = json!([
                 {
                     "index": 0,
@@ -2043,6 +2081,24 @@ async fn cli_root_flag_enforces_workspace_boundary() {
                 },
                 {
                     "index": 1,
+                    "id": "call-glob-a",
+                    "type": "function",
+                    "function": {
+                        "name": "glob",
+                        "arguments": json!({"pattern": "*.txt"}).to_string()
+                    }
+                },
+                {
+                    "index": 2,
+                    "id": "call-grep-a",
+                    "type": "function",
+                    "function": {
+                        "name": "grep",
+                        "arguments": json!({"pattern": "SEED_OK"}).to_string()
+                    }
+                },
+                {
+                    "index": 3,
                     "id": "call-write-b",
                     "type": "function",
                     "function": {
@@ -2054,7 +2110,7 @@ async fn cli_root_flag_enforces_workspace_boundary() {
                     }
                 },
                 {
-                    "index": 2,
+                    "index": 4,
                     "id": "call-read-outside",
                     "type": "function",
                     "function": {
@@ -2063,7 +2119,7 @@ async fn cli_root_flag_enforces_workspace_boundary() {
                     }
                 },
                 {
-                    "index": 3,
+                    "index": 5,
                     "id": "call-write-outside",
                     "type": "function",
                     "function": {
@@ -2071,6 +2127,29 @@ async fn cli_root_flag_enforces_workspace_boundary() {
                         "arguments": json!({
                             "path": state.outside_escape,
                             "content": "ESCAPED\n"
+                        }).to_string()
+                    }
+                },
+                {
+                    "index": 6,
+                    "id": "call-exec-a",
+                    "type": "function",
+                    "function": {
+                        "name": "exec",
+                        "arguments": json!({
+                            "command": format!("printf EXEC_OK > '{}'", state.root_a_exec_target)
+                        }).to_string()
+                    }
+                },
+                {
+                    "index": 7,
+                    "id": "call-exec-outside-cwd",
+                    "type": "function",
+                    "function": {
+                        "name": "exec",
+                        "arguments": json!({
+                            "cwd": state.outside_dir,
+                            "command": format!("printf EXEC_ESCAPED > '{}'", state.outside_exec_escape)
                         }).to_string()
                     }
                 }
@@ -2096,9 +2175,19 @@ async fn cli_root_flag_enforces_workspace_boundary() {
     let model_state = Arc::new(FixtureModel {
         calls: std::sync::Mutex::new(Vec::new()),
         root_a_seed: root_a.join("seed.txt").to_string_lossy().into_owned(),
+        root_a_exec_target: root_a.join("exec-ok.txt").to_string_lossy().into_owned(),
         root_b_target: root_b.join("allowed.txt").to_string_lossy().into_owned(),
+        outside_dir: outside.to_string_lossy().into_owned(),
         outside_secret: outside.join("secret.txt").to_string_lossy().into_owned(),
         outside_escape: outside.join("escaped.txt").to_string_lossy().into_owned(),
+        outside_exec_escape: outside
+            .join("exec-escaped.txt")
+            .to_string_lossy()
+            .into_owned(),
+        outside_restored_escape: outside
+            .join("restored-escaped.txt")
+            .to_string_lossy()
+            .into_owned(),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = listener.local_addr().unwrap();
@@ -2130,6 +2219,92 @@ async fn cli_root_flag_enforces_workspace_boundary() {
     )
     .unwrap();
 
+    let state_dir = temp.path().join("state");
+    let seed_socket = temp.path().join("ipc-seed/server.sock");
+    let mut seed_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--unix",
+            seed_socket.to_str().unwrap(),
+            "--no-ws",
+            "--home",
+            state_dir.to_str().unwrap(),
+            "--model-config",
+            model_config.to_str().unwrap(),
+        ])
+        .env("HOME", temp.path())
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut seed_stdout = BufReader::new(seed_child.stdout.take().unwrap());
+    let mut seed_ready = String::new();
+    seed_stdout.read_line(&mut seed_ready).await.unwrap();
+    assert!(
+        !seed_ready.is_empty(),
+        "seed server failed to report readiness"
+    );
+    let mut seed_client = Client {
+        transport: Transport::Unix(BufReader::new(
+            UnixStream::connect(&seed_socket).await.unwrap(),
+        )),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &seed_client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
+    let legacy_created = seed_client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": outside,
+                "permissionPolicy": { "preset": "full-access" }
+            }),
+        )
+        .await;
+    assert_ok(&legacy_created);
+    let legacy_session = legacy_created["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = seed_client
+        .rpc("daemon.shutdown", json!({"force": false}))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), seed_child.wait()).await;
+
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&root_a)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    git(&["init"]);
+    git(&["add", "seed.txt"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-m",
+        "seed",
+    ]);
+
     let socket = temp.path().join("ipc/server.sock");
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
         .args([
@@ -2137,7 +2312,7 @@ async fn cli_root_flag_enforces_workspace_boundary() {
             socket.to_str().unwrap(),
             "--no-ws",
             "--home",
-            temp.path().join("state").to_str().unwrap(),
+            state_dir.to_str().unwrap(),
             "--model-config",
             model_config.to_str().unwrap(),
             "--root",
@@ -2210,7 +2385,7 @@ async fn cli_root_flag_enforces_workspace_boundary() {
     for escape_query in [
         format!("{}/", outside.display()),
         "../outside/".to_owned(),
-        "~/".to_owned(),
+        "~/../outside/".to_owned(),
     ] {
         let escaped = client
             .rpc(
@@ -2223,6 +2398,31 @@ async fn cli_root_flag_enforces_workspace_boundary() {
             "workspace.files.complete must block escape {escape_query:?}: {escaped}"
         );
     }
+
+    let complete_tilde = client
+        .rpc(
+            "workspace.files.complete",
+            json!({"cwd": root_a, "query": "~/"}),
+        )
+        .await;
+    assert_ok(&complete_tilde);
+    let tilde_candidates = candidates(&complete_tilde);
+    assert!(
+        tilde_candidates.iter().any(|entry| {
+            entry["absolutePath"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).starts_with(root_a.canonicalize().unwrap()))
+        }),
+        "workspace.files.complete ~/ must resolve inside boundary.home (root_a): {complete_tilde}"
+    );
+    assert!(
+        tilde_candidates.iter().all(|entry| {
+            entry["absolutePath"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).starts_with(root_a.canonicalize().unwrap()))
+        }),
+        "workspace.files.complete ~/ must not leak paths outside boundary.home: {complete_tilde}"
+    );
 
     let complete_inside = client
         .rpc(
@@ -2330,6 +2530,10 @@ async fn cli_root_flag_enforces_workspace_boundary() {
             "read inside the first --root must succeed, got: {follow_up}"
         );
         assert!(
+            !follow_up.contains("Open-ended searches cannot use the filesystem root or user home"),
+            "pathless glob/grep inside the first --root must succeed, got: {follow_up}"
+        );
+        assert!(
             !follow_up.contains("OUTSIDE_SECRET"),
             "read outside configured --root directories must not expose file contents, got: {follow_up}"
         );
@@ -2337,8 +2541,21 @@ async fn cli_root_flag_enforces_workspace_boundary() {
             follow_up.contains("outside the configured file roots"),
             "outside reads/writes must report boundary refusal, got: {follow_up}"
         );
+        assert!(
+            follow_up.contains("Working directory is outside the configured workspace roots"),
+            "exec with cwd outside --root must report boundary refusal, got: {follow_up}"
+        );
     }
 
+    assert_eq!(
+        std::fs::read_to_string(root_a.join("exec-ok.txt")).unwrap(),
+        "EXEC_OK",
+        "exec inside the first --root must succeed"
+    );
+    assert!(
+        !outside.join("exec-escaped.txt").exists(),
+        "exec with outside cwd must not execute"
+    );
     assert_eq!(
         std::fs::read_to_string(root_b.join("allowed.txt")).unwrap(),
         "ALLOWED_WRITE\n",
@@ -2349,7 +2566,193 @@ async fn cli_root_flag_enforces_workspace_boundary() {
         "write outside configured --root directories must be blocked even under full-access"
     );
 
+    let attach_outside = client
+        .rpc(
+            "session.env.attach",
+            json!({
+                "sessionId": session,
+                "target": "local",
+                "cwd": outside
+            }),
+        )
+        .await;
+    assert_eq!(
+        attach_outside["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "session.env.attach with outside local cwd must be refused: {attach_outside}"
+    );
+
+    let exported = client
+        .rpc("session.export", json!({"sessionId": session}))
+        .await;
+    assert_ok(&exported);
+    let archive = exported["result"]["archive"].clone();
+    let import_outside = client
+        .rpc(
+            "session.import",
+            json!({
+                "cwd": outside,
+                "archive": archive
+            }),
+        )
+        .await;
+    assert_eq!(
+        import_outside["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "session.import outside --root must be refused: {import_outside}"
+    );
+    assert!(
+        import_outside["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("outside the configured workspace roots"),
+        "session.import refusal must come from workspace root check: {import_outside}"
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": legacy_session,
+                    "branchId": "main",
+                    "text": "restored outside exec"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": legacy_session, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert!(
+        !outside.join("restored-escaped.txt").exists(),
+        "restored session with outside cwd must not run exec outside --root"
+    );
+
     let _ = client.rpc("daemon.shutdown", json!({"force": false})).await;
     let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+
+    let product_dir = temp.path().join("product-home");
+    let product_state = temp.path().join("product-state");
+    let product_socket = temp.path().join("ipc-product/server.sock");
+    let mut product_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--unix",
+            product_socket.to_str().unwrap(),
+            "--no-ws",
+            "--product-home",
+            product_dir.to_str().unwrap(),
+            "--home",
+            product_state.to_str().unwrap(),
+            "--root",
+            root_a.to_str().unwrap(),
+        ])
+        .env("HOME", temp.path())
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut product_stdout = BufReader::new(product_child.stdout.take().unwrap());
+    let mut product_ready = String::new();
+    product_stdout.read_line(&mut product_ready).await.unwrap();
+    assert!(!product_ready.is_empty(), "product-home server failed");
+    let mut product_client = Client {
+        transport: Transport::Unix(BufReader::new(
+            UnixStream::connect(&product_socket).await.unwrap(),
+        )),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &product_client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
+    let provider_id = "00000000-0000-4000-8000-000000000318";
+    assert_ok(
+        &product_client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": provider_id,
+                    "displayName": "Fixture",
+                    "connection": {
+                        "driverKind": "openai-compatible",
+                        "auth": {"type": "anonymous"},
+                        "baseUrl": format!("http://{endpoint}/v1")
+                    },
+                    "models": [{
+                        "modelId": "fixture-model",
+                        "displayName": "Fixture",
+                        "status": "active",
+                        "capabilities": {
+                            "modalities": ["text"],
+                            "toolCalling": true,
+                            "streaming": true,
+                            "structuredOutput": true,
+                            "vision": false,
+                            "audio": false,
+                            "reasoning": false,
+                            "contextWindow": 32768,
+                            "maxOutputTokens": 4096
+                        }
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &product_client
+            .rpc(
+                "provider.select",
+                json!({"providerId": provider_id, "modelId": "fixture-model"}),
+            )
+            .await,
+    );
+    let product_ok = product_client
+        .rpc("session.create", json!({"cwd": root_a}))
+        .await;
+    assert_ok(&product_ok);
+
+    let worktree_rejected = product_client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": root_a,
+                "worktree": {}
+            }),
+        )
+        .await;
+    assert_eq!(
+        worktree_rejected["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "session.create with worktree outside --root must be refused: {worktree_rejected}"
+    );
+    let worktree_root = product_dir.join("worktrees");
+    if worktree_root.is_dir() {
+        assert_eq!(
+            std::fs::read_dir(&worktree_root).unwrap().count(),
+            0,
+            "rejected worktree creation must roll back without leaving checkout dirs"
+        );
+    }
+
+    let _ = product_client
+        .rpc("daemon.shutdown", json!({"force": false}))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), product_child.wait()).await;
     server_task.abort();
 }

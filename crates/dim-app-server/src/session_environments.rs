@@ -549,6 +549,17 @@ impl EnvHandler {
                         }
                     }
                 };
+                if target.is_local()
+                    && let Some(storage) = self
+                        .ctx
+                        .get::<dim_agent_capabilities::file_storage::FileStorage>()
+                {
+                    dim_agent_capabilities::file_storage::check_workspace_boundary(
+                        &storage,
+                        std::path::Path::new(&resolved_cwd),
+                    )
+                    .map_err(|error| RpcError::invalid(error.to_string()))?;
+                }
                 (target, resolved_cwd, None)
             }
         };
