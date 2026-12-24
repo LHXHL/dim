@@ -528,6 +528,10 @@ impl Collaboration {
             })?),
             _ => None,
         };
+        let member_environments =
+            crate::session_environments::resolve_member_environments(&self.index, leader_id)
+                .await
+                .map_err(member_create_failed)?;
         let (host, owned) = match target {
             NewMember::Agent(id) if !self.visible(&id, leader_id) => {
                 return Err(Refusal::AgentNotFound.into());
@@ -556,7 +560,9 @@ impl Collaboration {
         let host_profile = host.profile();
         let mut config =
             crate::agents::session_config(&host_profile, self.index.session_defaults());
-        config.cwd = leader.config().cwd.clone();
+        config.cwd = member_environments.inherited.cwd().to_owned();
+        config.environments = member_environments.inherited.stored();
+        config.on_demand_envs = member_environments.inherited.on_demand_envs();
         config.tool_mode = leader
             .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
             .map(|registry| registry.mode())
@@ -574,7 +580,7 @@ impl Collaboration {
                 Some(selection) => selection
                     .resolve(ResolveRequest {
                         explicit,
-                        cwd: Some(config.cwd.clone()),
+                        cwd: crate::agents::local_project_cwd(&config),
                         reasoning_effort: None,
                     })
                     .await
@@ -627,7 +633,10 @@ impl Collaboration {
                 &host,
                 config,
                 version,
-                Some(leader_id),
+                Some(crate::agents::MemberEnvironment {
+                    leader: leader_id.to_owned(),
+                    state: member_environments.state.clone(),
+                }),
                 SessionOrigin::Internal,
                 None,
             )

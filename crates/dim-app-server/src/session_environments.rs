@@ -1,8 +1,9 @@
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
-    EnvironmentManifest, MountTarget, SessionEnvError, SessionEnvironments,
+    EnvironmentManifest, MountTarget, SessionEnvError, SessionEnvState, SessionEnvironments,
     SessionEnvironmentsState,
 };
 use dim_agent_capabilities::methods::{
@@ -11,7 +12,10 @@ use dim_agent_capabilities::methods::{
 use dim_agent_capabilities::prompt_sources;
 use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 use dim_agent_capabilities::timeline_tree::TimelineTree;
-use dim_agent_runtime::{LineCall, Names, SessionLifecycle, SessionPhase, SessionScope};
+use dim_agent_runtime::{
+    BranchDirectoryState, ConfigureOutcome, LineCall, Names, RouteError, RoutedSession,
+    SessionConfig, SessionEnvironmentsConfig, SessionLifecycle, SessionPhase, SessionScope,
+};
 use dim_agent_types::ROOT_BRANCH_ID;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -31,6 +35,7 @@ pub(crate) const NAMESPACE: &str = "session.env";
 const UNAVAILABLE: &str = "environments_unavailable";
 const FAILED: &str = "environments_failed";
 const REFRESH_UNHEALTHY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_MEMBER_ADOPT_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -82,6 +87,7 @@ struct EnvHandler {
     key: Key<SessionEnvironments>,
     gate: tokio::sync::Mutex<()>,
     store: Option<Arc<SessionStore>>,
+    member: bool,
 }
 
 impl EnvHandler {
@@ -149,8 +155,29 @@ impl EnvHandler {
         }
     }
 
+    fn writable(&self) -> Result<(), RpcError> {
+        if self.member {
+            return Err(RpcError::app(
+                -32000,
+                "env_managed_by_parent",
+                "A member session follows its parent session's environments",
+            ));
+        }
+        Ok(())
+    }
+
     async fn get(&self) -> Result<Value, RpcError> {
         let cell = self.cell()?;
+        if self.member {
+            let snapshot = cell.get();
+            if let Some(message) = &snapshot.invalid {
+                return Err(RpcError::app(
+                    -32000,
+                    UNAVAILABLE,
+                    format!("the parent session's execution environments are invalid: {message}"),
+                ));
+            }
+        }
         if let Some(registry) = self.registry() {
             let snapshot = cell.get();
             let unhealthy: Vec<MountTarget> = snapshot
@@ -170,30 +197,67 @@ impl EnvHandler {
         serialize_reply(&reply)
     }
 
-    async fn adopt_all(&self, cancel: &CancellationToken) -> Result<&'static str, RpcError> {
-        let adoption = adopt_environments(&self.scope, ROOT_BRANCH_ID);
-        let outcome = tokio::select! {
-            result = adoption => crate::connection::configuration_outcome(result?)?,
+    async fn adopt_all(
+        &self,
+        version: u64,
+        cancel: &CancellationToken,
+    ) -> Result<&'static str, RpcError> {
+        let root = tokio::select! {
+            result = adopt_environments(&self.scope, ROOT_BRANCH_ID) => {
+                result.map_err(RpcError::from).and_then(crate::connection::configuration_outcome)
+            }
             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
         };
-        for info in self.tree.directory().lines {
-            if info.info.id == ROOT_BRANCH_ID {
-                continue;
-            }
-            let adoption = adopt_environments(&self.scope, &info.info.id);
-            let result = tokio::select! {
-                result = adoption => result,
-                _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-            };
-            if let Err(error) = result {
-                tracing::warn!(
-                    error = ?error,
-                    branch = %info.info.id,
-                    "session environments were not adopted on a loaded branch"
-                );
+        if root.is_ok() {
+            for info in self.tree.directory().lines {
+                if info.info.id == ROOT_BRANCH_ID {
+                    continue;
+                }
+                let result = tokio::select! {
+                    result = adopt_environments(&self.scope, &info.info.id) => result,
+                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                };
+                if let Err(error) = result {
+                    tracing::warn!(
+                        error = ?error,
+                        branch = %info.info.id,
+                        "session environments were not adopted on a loaded branch"
+                    );
+                }
             }
         }
-        Ok(outcome)
+        tokio::select! {
+            () = self.adopt_members(version, cancel) => {}
+            _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+        }
+        root
+    }
+
+    async fn adopt_members(&self, version: u64, cancel: &CancellationToken) {
+        let (Some(directory), Ok(cell)) = (
+            self.ctx.root_ctx().get::<crate::agents::AgentDirectory>(),
+            self.cell(),
+        ) else {
+            return;
+        };
+        let mut tasks = Vec::new();
+        for member in directory.loaded_members_of(&self.scope.session_id()) {
+            let Ok(tree) = member.session().session_service::<TimelineTree>() else {
+                continue;
+            };
+            for info in tree.directory().lines {
+                if info.state == BranchDirectoryState::Open {
+                    tasks.push(adopt_member_branch(
+                        member.clone(),
+                        info.info.id,
+                        &cell,
+                        version,
+                        cancel,
+                    ));
+                }
+            }
+        }
+        futures_util::future::join_all(tasks).await;
     }
 
     fn broadcast(&self, session_id: &str, reply: &SessionEnvironmentsReply) {
@@ -209,6 +273,7 @@ impl EnvHandler {
     }
 
     async fn attach(&self, value: Value, cancel: CancellationToken) -> Result<Value, RpcError> {
+        self.writable()?;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -445,7 +510,7 @@ impl EnvHandler {
         } else if owner && let Some(e2b) = self.e2b() {
             e2b.bind_owner_session(&target, session_id.clone());
         }
-        let outcome = self.adopt_all(&cancel).await?;
+        let outcome = self.adopt_all(updated.version, &cancel).await?;
         let reply = self.render_snapshot(updated, Some(outcome), None);
         self.broadcast(&session_id, &reply);
         serialize_reply(&reply)
@@ -456,6 +521,7 @@ impl EnvHandler {
         value: Value,
         cancel: CancellationToken,
     ) -> Result<Value, RpcError> {
+        self.writable()?;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -494,13 +560,14 @@ impl EnvHandler {
             current.on_demand_envs,
         )
         .map_err(map_env_error)?;
-        let outcome = self.adopt_all(&cancel).await?;
+        let outcome = self.adopt_all(updated.version, &cancel).await?;
         let reply = self.render_snapshot(updated, Some(outcome), None);
         self.broadcast(&session_id, &reply);
         serialize_reply(&reply)
     }
 
     async fn detach(&self, value: Value, cancel: CancellationToken) -> Result<Value, RpcError> {
+        self.writable()?;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Params {
@@ -554,7 +621,7 @@ impl EnvHandler {
         if let Some(e2b) = self.e2b() {
             let _ = e2b.disconnect_if_owned_by(&target, &session_id).await;
         }
-        let outcome = self.adopt_all(&cancel).await?;
+        let outcome = self.adopt_all(updated.version, &cancel).await?;
         let reply = self.render_snapshot(updated, Some(outcome), None);
         self.broadcast(&session_id, &reply);
         serialize_reply(&reply)
@@ -591,6 +658,13 @@ impl DynPlugin for SessionEnvironmentsPlugin {
             };
 
             let session_id = scope.session_id().clone();
+            let member = scope
+                .describe()
+                .map(|description| {
+                    description.config.collaboration_role
+                        == dim_agent_runtime::CollaborationRole::Member
+                })
+                .unwrap_or(false);
             let cleanup_root = ctx.root_ctx();
             let tasks = TaskTracker::new();
             let handler = Arc::new(EnvHandler {
@@ -600,6 +674,7 @@ impl DynPlugin for SessionEnvironmentsPlugin {
                 key: self.environments.clone(),
                 gate: tokio::sync::Mutex::new(()),
                 store,
+                member,
             });
             let availability_handler = handler.clone();
             let availability_session_id = session_id.clone();
@@ -694,10 +769,182 @@ impl DynPlugin for SessionEnvironmentsPlugin {
     }
 }
 
+pub(crate) struct MemberEnvironments {
+    pub state: Arc<Mutex<SessionEnvState>>,
+    pub inherited: InheritedEnvironments,
+}
+
+pub(crate) enum InheritedEnvironments {
+    Implicit { cwd: String },
+    Explicit(SessionEnvironmentsConfig, BTreeSet<String>),
+}
+
+impl InheritedEnvironments {
+    pub(crate) fn stored(&self) -> Option<SessionEnvironmentsConfig> {
+        match self {
+            Self::Implicit { .. } => None,
+            Self::Explicit(config, _) => Some(config.clone()),
+        }
+    }
+
+    pub(crate) fn on_demand_envs(&self) -> BTreeSet<String> {
+        match self {
+            Self::Implicit { .. } => BTreeSet::new(),
+            Self::Explicit(_, marks) => marks.clone(),
+        }
+    }
+
+    pub(crate) fn cwd(&self) -> &str {
+        match self {
+            Self::Implicit { cwd } => cwd,
+            Self::Explicit(config, _) => config
+                .envs
+                .get(&config.default_env)
+                .map(|entry| entry.cwd.as_str())
+                .expect("the default environment is in the set"),
+        }
+    }
+
+    pub(crate) fn local_cwd(&self) -> Option<&str> {
+        match self {
+            Self::Implicit { cwd } => Some(cwd),
+            Self::Explicit(config, _) => config.envs.get("local").map(|entry| entry.cwd.as_str()),
+        }
+    }
+}
+
+pub(crate) fn inherited_from_state(
+    config: &SessionConfig,
+    state: &Arc<Mutex<SessionEnvState>>,
+) -> Result<InheritedEnvironments, String> {
+    let rendered = SessionEnvironments::from_shared(state.clone(), None).get();
+    if let Some(message) = &rendered.invalid {
+        return Err(format!(
+            "the parent session's execution environments are invalid: {message}"
+        ));
+    }
+    let mut envs = BTreeMap::new();
+    for (raw, entry) in &rendered.envs {
+        let target = MountTarget::parse(raw).map_err(|error| {
+            format!("the parent environment `{raw}` is not a valid target: {error}")
+        })?;
+        envs.insert(target.as_str().to_owned(), entry.clone());
+    }
+    let default_env = MountTarget::parse(&rendered.default_env).map_err(|error| {
+        format!(
+            "the parent default environment `{}` is not a valid target: {error}",
+            rendered.default_env
+        )
+    })?;
+    if !envs.contains_key(default_env.as_str()) {
+        return Err(format!(
+            "the parent default environment `{default_env}` is not in its environment set"
+        ));
+    }
+    if config.environments.is_none()
+        && envs.len() == 1
+        && envs
+            .get("local")
+            .is_some_and(|entry| entry.cwd == config.cwd)
+    {
+        return Ok(InheritedEnvironments::Implicit {
+            cwd: config.cwd.clone(),
+        });
+    }
+    Ok(InheritedEnvironments::Explicit(
+        SessionEnvironmentsConfig {
+            envs,
+            default_env: default_env.as_str().to_owned(),
+        },
+        rendered.on_demand_envs,
+    ))
+}
+
+pub(crate) async fn resolve_member_environments(
+    index: &crate::agents::AgentIndex,
+    leader: &str,
+) -> Result<MemberEnvironments, String> {
+    let state = index
+        .family_state(leader)
+        .await
+        .map_err(|error| error.to_string())?;
+    let config = match index.session(leader) {
+        Some((_, session)) => session.config().clone(),
+        None => stored_config(index, leader).await?,
+    };
+    let inherited = inherited_from_state(&config, &state)?;
+    Ok(MemberEnvironments { state, inherited })
+}
+
+async fn stored_config(
+    index: &crate::agents::AgentIndex,
+    leader: &str,
+) -> Result<SessionConfig, String> {
+    let store = index
+        .session_store()
+        .ok_or_else(|| format!("the parent session {leader} is not readable"))?;
+    store
+        .session_config(leader)
+        .await
+        .map_err(|error| format!("the parent session's configuration is unavailable: {error}"))?
+        .ok_or_else(|| format!("the parent session {leader} is not readable"))
+}
+
+#[derive(Debug)]
+enum AdoptError {
+    Route(RouteError),
+    Decode(serde_json::Error),
+}
+
+impl From<AdoptError> for RpcError {
+    fn from(error: AdoptError) -> Self {
+        match error {
+            AdoptError::Route(error) => error.into(),
+            AdoptError::Decode(error) => RpcError::app(-32603, "configure", error.to_string()),
+        }
+    }
+}
+
+async fn adopt_member_branch(
+    member: RoutedSession,
+    branch: String,
+    cell: &SessionEnvironments,
+    version: u64,
+    cancel: &CancellationToken,
+) {
+    let id = member.session().id();
+    for attempt in 0..MAX_MEMBER_ADOPT_ATTEMPTS {
+        if cancel.is_cancelled()
+            || member.session().is_closing()
+            || member.session().is_unloading()
+            || (attempt > 0 && cell.get().version != version)
+        {
+            return;
+        }
+        match adopt_environments(member.scope(), &branch).await {
+            Ok(ConfigureOutcome::Superseded) if attempt + 1 < MAX_MEMBER_ADOPT_ATTEMPTS => {}
+            Ok(ConfigureOutcome::Superseded) => {
+                tracing::debug!(session = %id, %branch, "member environment adoption superseded");
+                return;
+            }
+            Ok(_)
+            | Err(AdoptError::Route(
+                RouteError::NoService { .. }
+                | RouteError::NotDataFace { .. }
+                | RouteError::WrongScope { .. },
+            )) => return,
+            Err(error) => {
+                tracing::warn!(?error, session = %id, %branch, "member environments not adopted");
+                return;
+            }
+        }
+    }
+}
+
 async fn adopt_environments(
     scope: &SessionScope,
     line: &str,
-) -> Result<dim_agent_runtime::ConfigureOutcome, RpcError> {
+) -> Result<ConfigureOutcome, AdoptError> {
     let request = prompt_sources::environments_update();
     let reply = scope
         .line_call(LineCall::new(
@@ -706,9 +953,9 @@ async fn adopt_environments(
             "configure",
             vec![serde_json::to_value(&request).expect("a configure request is data")],
         ))
-        .await?;
-    serde_json::from_value(reply.unwrap_or_default())
-        .map_err(|error| RpcError::app(-32603, "configure", error.to_string()))
+        .await
+        .map_err(AdoptError::Route)?;
+    serde_json::from_value(reply.unwrap_or_default()).map_err(AdoptError::Decode)
 }
 
 fn map_env_error(error: SessionEnvError) -> RpcError {

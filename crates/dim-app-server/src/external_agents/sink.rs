@@ -5,6 +5,7 @@ use std::sync::{
 };
 
 use dim_agent_capabilities::approval::{AdmitError, Approval, PromptRequest};
+use dim_agent_capabilities::environment::{SessionEnvironments, managed_parent};
 use dim_agent_capabilities::external_agent::{
     CommitBatchReply, CommitBatchRequest, EmitProgressReply, EmitProgressRequest,
     ExternalAgentError, ExternalApprovalDecision, ExternalStepFact, ProgressKind,
@@ -96,6 +97,8 @@ pub(crate) struct ActiveTurn {
     pub branch_id: String,
     pub timeline: Arc<Timeline>,
     pub approval: Arc<Approval>,
+    pub environments: Option<Arc<SessionEnvironments>>,
+    pub execution_env: String,
     pub questions: Option<Arc<Questions>>,
     pub progress: Arc<StateCell<ModelProgress>>,
     pub cancel: CancellationToken,
@@ -120,6 +123,8 @@ impl ActiveTurn {
         branch_id: String,
         timeline: Arc<Timeline>,
         approval: Arc<Approval>,
+        environments: Option<Arc<SessionEnvironments>>,
+        execution_env: String,
         questions: Option<Arc<Questions>>,
         progress: Arc<StateCell<ModelProgress>>,
         cancel: CancellationToken,
@@ -132,6 +137,8 @@ impl ActiveTurn {
             branch_id,
             timeline,
             approval,
+            environments,
+            execution_env,
             questions,
             progress,
             cancel,
@@ -147,6 +154,21 @@ impl ActiveTurn {
 
     pub(crate) fn close_admission(&self) {
         self.admission_closed.store(true, Ordering::Release);
+    }
+
+    fn denied_environment(&self, requested_env: Option<&str>) -> Option<String> {
+        let environments = self.environments.as_deref()?;
+        managed_parent(environments)?;
+        let target = requested_env
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(self.execution_env.as_str());
+        let Err(error) = environments.get().resolve(Some(target)) else {
+            return None;
+        };
+        Some(format!(
+            "environment `{target}` is no longer available in the parent session: {error}"
+        ))
     }
 
     pub(crate) async fn wait_callbacks_drained(&self) {
@@ -487,6 +509,13 @@ impl ExternalTurnSink {
                 message: "approval reason must not be empty".into(),
             });
         }
+        if let Some(reason) = turn.denied_environment(request.env.as_deref()) {
+            return Ok(RequestApprovalReply {
+                decision: ExternalApprovalDecision::Deny,
+                reason: Some(reason),
+            });
+        }
+        let requested_env = request.env.clone();
         let cancel = turn.cancel.child_token();
         let prompt = PromptRequest {
             call: request.call,
@@ -500,10 +529,18 @@ impl ExternalTurnSink {
             env: request.env,
         };
         match turn.approval.prompt(prompt, cancelled_on(&cancel)).await {
-            Ok(()) => Ok(RequestApprovalReply {
-                decision: ExternalApprovalDecision::Allow,
-                reason: None,
-            }),
+            Ok(()) => {
+                if let Some(reason) = turn.denied_environment(requested_env.as_deref()) {
+                    return Ok(RequestApprovalReply {
+                        decision: ExternalApprovalDecision::Deny,
+                        reason: Some(reason),
+                    });
+                }
+                Ok(RequestApprovalReply {
+                    decision: ExternalApprovalDecision::Allow,
+                    reason: None,
+                })
+            }
             Err(AdmitError::Denied { reason }) => Ok(RequestApprovalReply {
                 decision: ExternalApprovalDecision::Deny,
                 reason: Some(reason),

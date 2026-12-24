@@ -674,6 +674,8 @@ async fn agent_creation_timeout_shuts_down_late_instance_under_original_admissio
 async fn settlements_end_only_the_ownership_they_name() {
     let directory = Arc::new(AgentDirectory {
         attention_changes: tokio::sync::broadcast::channel(1).0,
+        family_environments: dim_agent_capabilities::environment::SessionEnvironmentResolver::new(),
+        lineage: Mutex::new(std::collections::HashMap::new()),
         inner: Mutex::new(Inner::default()),
         paused: Mutex::new(Vec::new()),
         settings: Mutex::new(std::sync::Weak::new()),
@@ -721,6 +723,8 @@ async fn settlements_end_only_the_ownership_they_name() {
 async fn a_guard_dropped_after_a_later_load_keeps_that_loads_ownership() {
     let directory = Arc::new(AgentDirectory {
         attention_changes: tokio::sync::broadcast::channel(1).0,
+        family_environments: dim_agent_capabilities::environment::SessionEnvironmentResolver::new(),
+        lineage: Mutex::new(std::collections::HashMap::new()),
         inner: Mutex::new(Inner::default()),
         paused: Mutex::new(Vec::new()),
         settings: Mutex::new(std::sync::Weak::new()),

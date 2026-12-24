@@ -190,17 +190,22 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
     ));
 
     let host = index.host(None).unwrap();
+    let member_config = SessionConfig {
+        cwd: directory.to_string_lossy().into_owned(),
+        system_prompt: "test\0prompt".into(),
+        collaboration_role: dim_agent_runtime::CollaborationRole::Member,
+        ..Default::default()
+    };
+    let member_state = index.family_state(&first.session_id).await.unwrap();
     let member = index
         .create_session(
             &host,
-            SessionConfig {
-                cwd: directory.to_string_lossy().into_owned(),
-                system_prompt: "test\0prompt".into(),
-                collaboration_role: dim_agent_runtime::CollaborationRole::Member,
-                ..Default::default()
-            },
+            member_config,
             PROTOCOL_VERSION,
-            Some(&first.session_id),
+            Some(crate::agents::MemberEnvironment {
+                leader: first.session_id.clone(),
+                state: member_state,
+            }),
             SessionOrigin::Internal,
             None,
         )

@@ -661,13 +661,23 @@ impl RunnerState {
     fn current_execution_context(&self) -> Result<ExecutionContext, ExternalAgentError> {
         let (env, raw_cwd) = if let Some(environments) = &self.environments {
             let state = environments.get();
-            let default_env = state.default_env;
-            let cwd = state
-                .envs
-                .get(&default_env)
-                .map(|entry| entry.cwd.clone())
-                .unwrap_or_else(|| self.session_config.cwd.clone());
-            (default_env, cwd)
+            if dim_agent_capabilities::environment::managed_parent(environments).is_some() {
+                let resolved =
+                    state
+                        .resolve(None)
+                        .map_err(|error| ExternalAgentError::Unavailable {
+                            message: error.to_string(),
+                        })?;
+                (resolved.target.as_str().to_owned(), resolved.cwd)
+            } else {
+                let default_env = state.default_env;
+                let cwd = state
+                    .envs
+                    .get(&default_env)
+                    .map(|entry| entry.cwd.clone())
+                    .unwrap_or_else(|| self.session_config.cwd.clone());
+                (default_env, cwd)
+            }
         } else if let Some(config) = &self.session_config.environments {
             let default_env = config.default_env.clone();
             let cwd = config
@@ -766,6 +776,8 @@ impl RunnerState {
             self.branch_id.clone(),
             self.timeline.clone(),
             self.approval.clone(),
+            self.environments.clone(),
+            execution.env.clone(),
             self.questions.clone(),
             self.progress_cell.clone(),
             cancel.clone(),
