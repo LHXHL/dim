@@ -84,6 +84,16 @@ pub struct SetDefaultResult {
     pub default_branch_id: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceResult {
+    pub branch: BranchInfo,
+    pub default_branch_id: String,
+    pub event: ProductEvent,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<dim_agent_types::SubmitWarning>,
+}
+
 #[derive(Debug)]
 pub struct ProductEvent {
     event: Arc<AgentEvent>,
@@ -93,6 +103,7 @@ pub struct ProductEvent {
     mcp_identity: bool,
     web_search: bool,
     thread_ref: bool,
+    replace: bool,
 }
 const PRODUCT_EVENT_KINDS: &[&str] = &[
     "input/message",
@@ -160,11 +171,17 @@ impl ProductEvent {
             mcp_identity: false,
             web_search,
             thread_ref,
+            replace: false,
         }
     }
 
     pub fn with_thread_ref(mut self, thread_ref: bool) -> Self {
         self.thread_ref = thread_ref;
+        self
+    }
+
+    pub fn with_replace_offered(mut self, offered: bool) -> Self {
+        self.replace = self.replace && offered;
         self
     }
 
@@ -188,14 +205,15 @@ impl ProductEvent {
             return None;
         }
         let mut event = event;
-        let title = match &event.kind {
-            EventKind::BranchCreate(data) => data.title.clone(),
-            _ => None,
+        let (title, replace) = match &event.kind {
+            EventKind::BranchCreate(data) => (data.title.clone(), data.replace),
+            _ => (None, false),
         };
-        if title.is_some() {
+        if title.is_some() || replace {
             let projected = Arc::make_mut(&mut event);
             if let EventKind::BranchCreate(data) = &mut projected.kind {
                 data.title = None;
+                data.replace = false;
             }
         }
         let title = if version >= 3 { title } else { None };
@@ -207,6 +225,7 @@ impl ProductEvent {
             mcp_identity,
             web_search,
             thread_ref: false,
+            replace,
         })
     }
 
@@ -347,6 +366,15 @@ impl Serialize for ProductEvent {
                     steer.remove("references");
                 }
                 value.serialize(serializer)
+            }
+            EventKind::BranchCreate(_) if self.replace => {
+                let mut view =
+                    serde_json::to_value(&*self.event).map_err(serde::ser::Error::custom)?;
+                if let Some(title) = &self.title {
+                    view["title"] = title.clone().into();
+                }
+                view["data"]["replace"] = true.into();
+                view.serialize(serializer)
             }
             _ => match &self.title {
                 Some(title) => {
@@ -716,6 +744,7 @@ mod tests {
             tags: None,
             parent_call_id: None,
             kind: EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
@@ -746,6 +775,7 @@ mod tests {
             tags: None,
             parent_call_id: None,
             kind: EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {

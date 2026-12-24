@@ -47,6 +47,9 @@ mod attention;
 mod configuration;
 pub(crate) use configuration::check_configuration;
 mod fork;
+pub(crate) use fork::{
+    in_field, interrupted_at, read_one, running_background_filter, unconsumed_input_filter,
+};
 mod launch;
 pub(crate) use launch::{LaunchClaim, LaunchStart, validate_launch_id};
 pub(crate) const SESSION_NAMESPACE: &str = "session.agent";

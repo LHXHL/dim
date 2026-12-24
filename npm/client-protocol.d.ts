@@ -315,8 +315,6 @@ export type BranchCreateResult = {
   createEvent?: number
   /** The line's short name; absent on the root and on older servers. */
   title?: string
-  /** Work a submit check did not do; absent when it raised none. */
-  warnings?: SubmitWarning[]
 }
 
 
