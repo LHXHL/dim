@@ -1022,6 +1022,7 @@ async fn branch_turn(client: &mut Client, session: &str, branch: &str, text: &st
 async fn a_restored_empty_selection_drops_pre_upgrade_skills_instructions() {
     const LEGACY_INSTRUCTIONS: &str =
         "<skills_instructions>\nLegacy pre-upgrade skills instructions.\n</skills_instructions>";
+    const LEGACY_CHILD_INSTRUCTIONS: &str = "<skills_instructions>\nLegacy pre-upgrade child skills instructions.\n</skills_instructions>";
 
     let home = private_temp_dir("dh-skills-restore-empty-");
     write_project_skills(home.path());
@@ -1077,8 +1078,8 @@ async fn a_restored_empty_selection_drops_pre_upgrade_skills_instructions() {
         &session,
         &existing_child,
         "dim/skills/instructions",
-        LEGACY_INSTRUCTIONS,
-        30,
+        LEGACY_CHILD_INSTRUCTIONS,
+        31,
     )
     .await;
     branch_turn(&mut client, &id, &existing_child, "before upgrade on child").await;
