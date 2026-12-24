@@ -1,9 +1,12 @@
 use crate::storage::SessionStore;
 use dim_agent_capabilities::{
     environment::{LOCAL_TARGET, SessionEnvironments},
+    file_storage::FileStorage,
     host_platform::{HostPlatform, is_protected_product_home_grant_write},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    session_grants::{BoundGrantTarget, ReadSessionGrants, SessionGrantsHost, resolve_grant_path},
+    session_grants::{
+        BoundGrantTarget, ReadSessionGrants, SessionGrantsHost, resolve_grant_path_with_home,
+    },
 };
 use dim_agent_runtime::{AgentBuilder, Names, SessionScope};
 use dim_agent_types::grant::{GrantKind, GrantMode, GrantScope, SessionGrant};
@@ -135,6 +138,7 @@ impl DynPlugin for SessionGrantsPlugin {
             );
             let methods = ctx.require_at(&self.methods)?;
             let platform = ctx.get::<HostPlatform>();
+            let files = ctx.get::<FileStorage>();
             let session_id = identity.session_id().clone();
             let cwd = PathBuf::from(&config.cwd);
             ctx.provide_at(
@@ -164,13 +168,14 @@ impl DynPlugin for SessionGrantsPlugin {
                     } = call;
                     let store = owner.clone();
                     let platform = platform.clone();
+                    let files = files.clone();
                     let session_id = session_id.clone();
                     let cwd = cwd.clone();
                     Box::pin(async move {
                         match method.as_str() {
                             "session.grants.add" => {
                                 let p: AddGrant = params(value)?;
-                                let path = resolve(&cwd, p.path).await?;
+                                let path = resolve(&cwd, files.as_deref(), p.path).await?;
                                 if p.mode == GrantMode::Write
                                     && let Some(platform) = &platform
                                 {
@@ -200,7 +205,7 @@ impl DynPlugin for SessionGrantsPlugin {
                             }
                             "session.grants.remove" => {
                                 let p: RemoveGrant = params(value)?;
-                                let path = resolve(&cwd, p.path).await?;
+                                let path = resolve(&cwd, files.as_deref(), p.path).await?;
                                 store
                                     .remove_grant(&session_id, path)
                                     .await
@@ -249,18 +254,30 @@ fn is_modality_task_dir(protected_homes: &[String], path: &std::path::Path) -> b
         })
 }
 
-async fn resolve(cwd: &std::path::Path, path: String) -> Result<PathBuf, RpcError> {
+async fn resolve(
+    cwd: &std::path::Path,
+    files: Option<&FileStorage>,
+    path: String,
+) -> Result<PathBuf, RpcError> {
     let cwd = cwd.to_path_buf();
-    tokio::task::spawn_blocking(move || resolve_grant_path(&cwd, &path))
-        .await
-        .map_err(|error| {
-            RpcError::app(
-                -32000,
-                "session_grants_failed",
-                format!("grant path task failed: {error}"),
-            )
-        })?
-        .map_err(RpcError::invalid)
+    let effective_home = match files {
+        Some(storage) => {
+            Some(dim_agent_capabilities::file_storage::effective_resolution_home(storage).await)
+        }
+        None => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        resolve_grant_path_with_home(&cwd, effective_home.as_deref(), &path)
+    })
+    .await
+    .map_err(|error| {
+        RpcError::app(
+            -32000,
+            "session_grants_failed",
+            format!("grant path task failed: {error}"),
+        )
+    })?
+    .map_err(RpcError::invalid)
 }
 
 #[derive(Deserialize)]

@@ -1041,8 +1041,26 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         })
         .unwrap_or_else(|| config.file_roots[0].clone());
     if let Some(home) = &config.platform_home {
-        create_private_directory(home)?;
-        config.platform_home = Some(std::fs::canonicalize(home)?);
+        if home.exists() && !home.is_dir() {
+            return Err(ServerError::Configuration(format!(
+                "--platform-home {} is not a directory",
+                home.display()
+            )));
+        }
+        create_private_directory(home).map_err(|error| {
+            ServerError::Configuration(format!(
+                "Cannot create --platform-home {}: {error}",
+                home.display()
+            ))
+        })?;
+        let canonical = std::fs::canonicalize(home)?;
+        if !canonical.is_dir() {
+            return Err(ServerError::Configuration(format!(
+                "--platform-home {} is not a directory",
+                home.display()
+            )));
+        }
+        config.platform_home = Some(canonical);
     }
     let config = Arc::new(config);
     let assembly_progress = config.database_path.as_deref().map(|database| {

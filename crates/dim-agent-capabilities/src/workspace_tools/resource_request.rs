@@ -1,6 +1,6 @@
 use super::WorkspaceTools;
 use crate::{
-    host::HostError, session_grants::resolve_grant_path,
+    host::HostError, session_grants::resolve_grant_path_with_home,
     tool_registry::definition as tool_definition,
 };
 use dim_agent_types::{
@@ -103,9 +103,15 @@ pub(super) async fn execute(
         .map(|entry| PathBuf::from(&entry.cwd))
         .unwrap_or_else(|| tools.cwd.clone());
     let raw_path = request.path.clone();
-    let resolved = tokio::task::spawn_blocking(move || resolve_grant_path(&local_cwd, &raw_path))
-        .await
-        .map_err(|error| HostError::failed(format!("grant path task failed: {error}")))?;
+    let effective_home = match tools.ctx.get::<crate::file_storage::FileStorage>() {
+        Some(storage) => Some(crate::file_storage::effective_resolution_home(&storage).await),
+        None => None,
+    };
+    let resolved = tokio::task::spawn_blocking(move || {
+        resolve_grant_path_with_home(&local_cwd, effective_home.as_deref(), &raw_path)
+    })
+    .await
+    .map_err(|error| HostError::failed(format!("grant path task failed: {error}")))?;
     let resolved = match resolved {
         Ok(path) => path,
         Err(reason) => return Ok(ToolResult::error(reason)),

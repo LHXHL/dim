@@ -27,7 +27,7 @@ pub use workspace::{
     MentionsRequest, StageSessionFileReply, StageSessionFileRequest, WorkspaceBoundary,
     WorkspaceEditRequest, WorkspaceResolveReply, WorkspaceResolveRequest,
     WorkspaceResolveRootInput, WorkspaceResolveRootReply, WorkspaceToolRequest,
-    WorkspaceWriteRequest, WorktreeCandidate,
+    WorkspaceWriteRequest, WorktreeCandidate, effective_resolution_home,
 };
 
 pub fn process_owns_marker(pid: u32, created_at: u64) -> io::Result<bool> {

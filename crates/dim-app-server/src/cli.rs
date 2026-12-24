@@ -413,10 +413,10 @@ pub fn run_with(
                 ));
             }
             "--platform-home" => {
-                let value = args.next().ok_or("--platform-home requires a directory")?;
-                if value.is_empty() {
-                    return Err("--platform-home requires a directory".into());
-                }
+                let value = args
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                    .ok_or("--platform-home requires a directory")?;
                 config.platform_home = Some(PathBuf::from(value));
             }
             "--web-assets" => {

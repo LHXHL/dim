@@ -786,6 +786,27 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
     );
     assert!(!app_home.join("created.txt").exists());
 
+    let boundary_complete = client
+        .rpc(
+            "workspace.files.complete",
+            json!({"cwd": boundary_home, "query": "~/"}),
+        )
+        .await;
+    assert_ok(&boundary_complete);
+    let boundary_complete_text = boundary_complete.to_string();
+    assert!(
+        boundary_complete_text.contains(
+            boundary_home
+                .canonicalize()
+                .unwrap()
+                .join("created.txt")
+                .to_string_lossy()
+                .as_ref()
+        ) && !boundary_complete_text
+            .contains(app_home.canonicalize().unwrap().to_string_lossy().as_ref()),
+        "workspace.files.complete ~/ must follow FileStorage boundary.home precedence: {boundary_complete}"
+    );
+
     server.shutdown();
     server.join().await.unwrap();
 
@@ -892,6 +913,85 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         "expected empty --platform-home error, got: {empty_stderr}"
     );
 
+    let flag_probe_cwd = temp.path().join("flag-probe");
+    std::fs::create_dir_all(&flag_probe_cwd).unwrap();
+    let option_as_value = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--mock-model",
+            "--ws",
+            "127.0.0.1:0",
+            "--platform-home",
+            "--no-ws",
+        ])
+        .current_dir(&flag_probe_cwd)
+        .output()
+        .unwrap();
+    assert!(!option_as_value.status.success());
+    let option_stderr = String::from_utf8_lossy(&option_as_value.stderr);
+    assert!(
+        option_stderr.contains("--platform-home requires a directory"),
+        "expected option-shaped --platform-home error, got: {option_stderr}"
+    );
+    assert!(
+        !flag_probe_cwd.join("--no-ws").exists(),
+        "--platform-home must not create a directory from a following flag"
+    );
+
+    let not_a_dir = temp.path().join("not-a-dir");
+    std::fs::write(&not_a_dir, "file").unwrap();
+    let file_output = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--mock-model",
+            "--no-ws",
+            "--unix",
+            temp.path().join("file-probe.sock").to_str().unwrap(),
+            "--platform-home",
+            not_a_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!file_output.status.success());
+    let file_stderr = String::from_utf8_lossy(&file_output.stderr);
+    assert!(
+        file_stderr.contains("--platform-home") && file_stderr.contains("is not a directory"),
+        "expected flag-named non-directory error, got: {file_stderr}"
+    );
+
+    let fresh_home = temp.path().join("fresh/nested-platform-home");
+    let fresh_socket = temp.path().join("fresh-ipc/server.sock");
+    let mut fresh_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--unix",
+            fresh_socket.to_str().unwrap(),
+            "--no-ws",
+            "--mock-model",
+            "--home",
+            temp.path().join("fresh-state").to_str().unwrap(),
+            "--platform-home",
+            fresh_home.to_str().unwrap(),
+        ])
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut fresh_stdout = BufReader::new(fresh_child.stdout.take().unwrap());
+    let mut fresh_ready = String::new();
+    fresh_stdout.read_line(&mut fresh_ready).await.unwrap();
+    assert!(!fresh_ready.is_empty(), "fresh platform home server failed");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(fresh_home.is_dir());
+        assert_eq!(
+            std::fs::metadata(&fresh_home).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "newly created --platform-home must have 0700 permissions"
+        );
+    }
+    let _ = fresh_child.kill().await;
+    let _ = fresh_child.wait().await;
+
     let socket = temp.path().join("ipc/server.sock");
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
         .args([
@@ -995,10 +1095,45 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         "workspace.files.complete ~/ must resolve platform_home, not host HOME: {tilde_complete}"
     );
 
+    let grant_workspace = temp.path().join("grant-workspace");
+    std::fs::create_dir_all(&grant_workspace).unwrap();
+    let canonical_grant_ws = grant_workspace.canonicalize().unwrap();
+    let expected_grant_target = canonical_isolated
+        .join("isolated-only-marker.txt")
+        .to_string_lossy()
+        .into_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "workspace.grants.add",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": "~/isolated-only-marker.txt",
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    let listed_grants = client
+        .rpc(
+            "workspace.grants.list",
+            json!({"workspaceRoot": canonical_grant_ws}),
+        )
+        .await;
+    assert_ok(&listed_grants);
+    let grants_text = listed_grants.to_string();
+    assert!(
+        grants_text.contains(&expected_grant_target)
+            && !grants_text.contains(host_home.to_string_lossy().as_ref()),
+        "workspace.grants.add ~/ must resolve against effective platform_home: {listed_grants}"
+    );
+
     let _ = client.rpc("daemon.shutdown", json!({"force": false})).await;
     let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
 
-    let (mut cfg, socket_dir) = config(temp.path());
+    let inproc_home = temp.path().join("inproc-state");
+    let (mut cfg, socket_dir) = config(&inproc_home);
     cfg.platform_home = Some(isolated_home.clone());
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_local_execution(
@@ -1006,13 +1141,52 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         ModelProviderPlugin::new,
         WorkspaceToolsConfig {
             boundary: None,
-            output_root: temp.path().join("outputs"),
+            output_root: inproc_home.join("outputs"),
         },
         BranchToolConfig::default(),
     );
+    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::session_grants::install(&mut builder);
+    dim_agent_capabilities::file_access::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     let server = serve(builder, cfg).await.unwrap();
     hold_temp_dir(socket_dir);
+
+    let mut local_client = Client::new_version(&server, false, 3).await;
+    let session_reply = local_client
+        .rpc("session.create", json!({"cwd": canonical_grant_ws}))
+        .await;
+    assert_ok(&session_reply);
+    let session_id = session_reply["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &local_client
+            .rpc(
+                "session.grants.add",
+                json!({
+                    "sessionId": session_id,
+                    "path": "~/isolated-only-marker.txt",
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    let stored_grant_path: String = rusqlite::Connection::open(inproc_home.join("dimcode.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT path FROM session_grants WHERE session_id = ?1",
+            [&session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stored_grant_path, expected_grant_target,
+        "session.grants.add ~/ must resolve against effective platform_home"
+    );
+    drop(local_client);
     let platform = server
         .service::<dim_agent_capabilities::host_platform::HostPlatform>()
         .unwrap();

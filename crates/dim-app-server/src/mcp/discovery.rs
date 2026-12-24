@@ -198,12 +198,12 @@ impl Environment {
 
     pub(crate) fn for_home(platform_home: Option<&Path>) -> Self {
         match platform_home {
-            Some(home) if home.is_absolute() => Self {
-                home: Some(home.to_path_buf()),
+            Some(home) => Self {
+                home: home.is_absolute().then(|| home.to_path_buf()),
                 claude_config_dir: None,
                 codex_home: None,
             },
-            _ => Self::from_process(),
+            None => Self::from_process(),
         }
     }
 
