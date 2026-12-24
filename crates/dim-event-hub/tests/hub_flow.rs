@@ -422,6 +422,10 @@ async fn the_face_answers_sources_and_lists_subscriptions() {
         .await
         .unwrap();
     let text = methods.to_string();
+    assert!(
+        text.contains("session.events.list"),
+        "session.events.list is offered as a Session method: {methods}"
+    );
     for name in [
         "eventhub.sources",
         "eventhub.subscriptions",
@@ -430,17 +434,21 @@ async fn the_face_answers_sources_and_lists_subscriptions() {
     ] {
         assert!(
             !text.contains(name),
-            "{name} is not a Session method: {methods}"
+            "{name} is a management method, not a Session method: {methods}"
         );
         assert!(
-            !dim_app_server::protocol::WEB_MANAGEMENT_METHODS.contains(&name),
-            "{name} is not offered to the web entry"
+            dim_app_server::protocol::WEB_MANAGEMENT_METHODS.contains(&name),
+            "{name} is offered to the web entry"
         );
-        let error = client.rpc(name, json!({})).await.unwrap_err();
-        assert_eq!(
-            dim_client::app_error(&error),
-            Some("unknown_method"),
-            "{name}: {error}"
+    }
+    for local_only in ["eventhub.declare", "eventhub.publish"] {
+        assert!(
+            !text.contains(local_only),
+            "{local_only} is a management method, not a Session method: {methods}"
+        );
+        assert!(
+            !dim_app_server::protocol::WEB_MANAGEMENT_METHODS.contains(&local_only),
+            "{local_only} stays local-only and is not offered to the web entry"
         );
     }
 

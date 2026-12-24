@@ -2,7 +2,7 @@ use dim_agent_types::ModelSelection;
 pub use dim_agent_types::{ModelId, ToolMode};
 use rutis::service;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -103,9 +103,12 @@ pub struct SessionConfig {
     pub tool_mode: ToolMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_title: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub on_demand_envs: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environments: Option<SessionEnvironmentsConfig>,
 }
+
 fn default_interactive() -> bool {
     true
 }
@@ -219,6 +222,7 @@ impl Default for SessionConfig {
             interactive: default_interactive(),
             language: None,
             initial_title: None,
+            on_demand_envs: BTreeSet::new(),
             environments: None,
             instructions: InstructionSources::default(),
         }
@@ -618,5 +622,94 @@ pub(crate) struct SessionHold(Arc<AtomicUsize>);
 impl Drop for SessionHold {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stored_config_with_marked_env() -> String {
+        let mut envs = BTreeMap::new();
+        envs.insert(
+            "box".into(),
+            SessionEnvEntry {
+                cwd: "/home/box".into(),
+            },
+        );
+        let config = SessionConfig {
+            cwd: "/home/box".into(),
+            on_demand_envs: ["box".into()].into(),
+            environments: Some(SessionEnvironmentsConfig {
+                envs,
+                default_env: "box".into(),
+            }),
+            ..Default::default()
+        };
+        serde_json::to_string(&config).expect("config serializes")
+    }
+
+    #[test]
+    fn stored_on_demand_envs_live_at_the_top_level_only() {
+        let stored: serde_json::Value =
+            serde_json::from_str(&stored_config_with_marked_env()).expect("stored config is JSON");
+        assert_eq!(stored["onDemandEnvs"], serde_json::json!(["box"]));
+        assert!(
+            stored["environments"]
+                .as_object()
+                .is_some_and(|environments| !environments.contains_key("onDemandEnvs")),
+            "environments must stay readable by the legacy parser"
+        );
+    }
+
+    #[test]
+    fn stored_on_demand_envs_round_trip_through_config() {
+        let parsed: SessionConfig =
+            serde_json::from_str(&stored_config_with_marked_env()).expect("config parses");
+        assert!(parsed.on_demand_envs.contains("box"));
+        assert_eq!(
+            parsed.environments.expect("environments stored").envs["box"].cwd,
+            "/home/box"
+        );
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LegacySessionConfig {
+        cwd: String,
+        #[serde(default)]
+        environments: Option<LegacySessionEnvironmentsConfig>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct LegacySessionEnvironmentsConfig {
+        envs: BTreeMap<String, LegacySessionEnvEntry>,
+        default_env: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct LegacySessionEnvEntry {
+        cwd: String,
+    }
+
+    #[test]
+    fn legacy_parser_opens_a_session_stored_with_on_demand_envs() {
+        let legacy: LegacySessionConfig =
+            serde_json::from_str(&stored_config_with_marked_env()).expect("legacy parser opens it");
+        assert_eq!(legacy.cwd, "/home/box");
+        let environments = legacy.environments.expect("environments stored");
+        assert_eq!(environments.default_env, "box");
+        assert_eq!(environments.envs["box"].cwd, "/home/box");
+    }
+
+    #[test]
+    fn default_config_omits_on_demand_envs() {
+        let stored = serde_json::to_value(SessionConfig::default()).expect("config serializes");
+        assert!(
+            !stored
+                .as_object()
+                .is_some_and(|config| config.contains_key("onDemandEnvs")),
+            "default config must serialize exactly as before"
+        );
     }
 }

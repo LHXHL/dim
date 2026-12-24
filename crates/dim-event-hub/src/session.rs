@@ -7,6 +7,7 @@ use crate::{
 };
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
+    methods::SessionMethods,
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
@@ -123,6 +124,7 @@ impl EventsArgs {
 pub struct EventHubSession {
     guide: Key<GuideEntries>,
     tools: Key<ToolRegistry>,
+    methods: Key<SessionMethods>,
     identity: Key<SessionScope>,
     hub: Key<EventHub>,
     texts: Arc<EventHubTexts>,
@@ -133,6 +135,7 @@ impl EventHubSession {
         Ok(Self {
             guide: names.key()?,
             tools: names.key()?,
+            methods: names.key()?,
             identity: names.key()?,
             hub: names.key()?,
             texts,
@@ -148,6 +151,7 @@ impl DynPlugin for EventHubSession {
         vec![
             self.guide.erase(),
             self.tools.erase(),
+            self.methods.erase(),
             self.identity.erase(),
             self.hub.erase(),
         ]
@@ -155,6 +159,8 @@ impl DynPlugin for EventHubSession {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
+            let hub = ctx.require_at(&self.hub)?;
+            let methods = ctx.require_at(&self.methods)?;
             ctx.require_at(&self.guide)?.register(
                 ctx,
                 GuideScope::Session,
@@ -171,12 +177,13 @@ impl DynPlugin for EventHubSession {
                 ToolContribution {
                     definition: declaration(&self.texts.tool),
                     handler: Arc::new(EventsTool {
-                        hub: ctx.require_at(&self.hub)?,
+                        hub: hub.clone(),
                         session_id: identity.session_id().clone(),
                         closing: ctx.cancellation_token(),
                     }),
                 },
             )?;
+            crate::methods::register_session(&methods, ctx, hub, identity.session_id())?;
             Ok(Effect::Done)
         })
     }

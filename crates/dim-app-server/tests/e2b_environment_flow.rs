@@ -2869,6 +2869,78 @@ async fn owned_e2b_sandboxes_disconnect_on_session_detach_and_close() {
     assert_eq!(atomic_entry["cwd"], remote_dir.to_string_lossy().as_ref());
     assert!(e2b.is_owned_by(&MountTarget::remote("e2b-atomic-1").unwrap(), &sid_atomic));
 
+    let refused_mark = rpc(
+        &mut stream,
+        &mut id,
+        "session.env.attach",
+        json!({
+            "sessionId":sid_atomic,"target":"e2b-atomic-1","cwd":remote_dir,"onDemand":true
+        }),
+    )
+    .await;
+    assert_eq!(
+        refused_mark["error"]["code"], -32602,
+        "a target E2B holds must refuse an explicit mark: {refused_mark}"
+    );
+
+    let lazy_marked = rpc(
+        &mut stream,
+        &mut id,
+        "session.env.attach",
+        json!({
+            "sessionId":sid_atomic,"target":"lazy","cwd":remote_dir,"onDemand":true
+        }),
+    )
+    .await;
+    assert!(lazy_marked.get("error").is_none(), "{lazy_marked}");
+    let lazy_connected = rpc(
+        &mut stream,
+        &mut id,
+        "environments.e2b.connect",
+        json!({"name":"lazy","ownerSession":sid_atomic}),
+    )
+    .await;
+    assert!(lazy_connected.get("error").is_none(), "{lazy_connected}");
+    let lazy_attached = rpc(
+        &mut stream,
+        &mut id,
+        "session.env.attach",
+        json!({"sessionId":sid_atomic,"target":"lazy","owner":true,"makeDefault":true}),
+    )
+    .await;
+    assert!(lazy_attached.get("error").is_none(), "{lazy_attached}");
+    let lazy_entry = |reply: &Value| {
+        reply["result"]["envs"]
+            .as_array()
+            .and_then(|entries| entries.iter().find(|entry| entry["target"] == "lazy"))
+            .cloned()
+            .expect("the lazy environment in session.env.get")
+    };
+    let owned = lazy_entry(&lazy_attached);
+    assert_eq!(owned["online"], true, "{owned}");
+    assert_eq!(owned["onDemand"], true, "{owned}");
+    let lazy_disconnected = rpc(
+        &mut stream,
+        &mut id,
+        "environments.e2b.disconnect",
+        json!({"name":"lazy"}),
+    )
+    .await;
+    assert!(
+        lazy_disconnected.get("error").is_none(),
+        "{lazy_disconnected}"
+    );
+    let idle = rpc(
+        &mut stream,
+        &mut id,
+        "session.env.get",
+        json!({"sessionId":sid_atomic}),
+    )
+    .await;
+    let reclaimed = lazy_entry(&idle);
+    assert_eq!(reclaimed["online"], false, "{reclaimed}");
+    assert_eq!(reclaimed["onDemand"], true, "{reclaimed}");
+
     let atomic_attached = rpc(
         &mut stream,
         &mut id,
@@ -3052,4 +3124,59 @@ async fn owned_e2b_sandboxes_disconnect_on_session_detach_and_close() {
     server.shutdown();
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&home);
+}
+
+pub(super) async fn prepare_mock_e2b(server: &dim_app_server::RunningServer, remote_dir: PathBuf) {
+    let fake_binary = remote_dir.join("fake-dim-endpoint");
+    std::fs::write(&fake_binary, b"fake-endpoint-binary").unwrap();
+    let (api_url, sandbox_url, _) = start_mock_e2b(remote_dir.clone()).await;
+    let settings = server.service::<Settings>().expect("Settings");
+    let cancel = CancellationToken::new();
+    let initial = settings
+        .read_user(
+            ReadUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("read initial sandbox settings");
+    settings
+        .replace_user(
+            ReplaceUser {
+                source: SANDBOX_SOURCE.into(),
+                scope: SettingsScope::User,
+                expected_revision: initial.revision,
+                document: json!({
+                    "e2b": {
+                        "apiUrl": api_url,
+                        "sandboxUrl": sandbox_url,
+                        "apiKey": TEST_API_KEY,
+                        "template": "base",
+                        "timeoutSeconds": 60,
+                        "renewIntervalSeconds": 0,
+                        "renewTimeoutSeconds": 600,
+                        "endpointBinary": fake_binary.to_string_lossy(),
+                        "remoteBinaryPath": "/tmp/dimcode",
+                        "remoteRoot": remote_dir.to_string_lossy(),
+                    }
+                }),
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .expect("save sandbox settings");
+
+    let sandbox_settings = server
+        .service::<SandboxSettings>()
+        .expect("SandboxSettings");
+    let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+    while sandbox_settings.resolve_e2b().is_err() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for sandbox settings refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
