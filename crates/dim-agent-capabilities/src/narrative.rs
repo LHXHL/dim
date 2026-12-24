@@ -88,6 +88,7 @@ impl Person {
 pub struct NarrativeBranch {
     pub head: u64,
     pub chain: Vec<String>,
+    pub replace: bool,
 }
 
 pub trait NarrativeSource: Send + Sync {
@@ -113,7 +114,11 @@ impl NarrativeSource for TimelineTree {
             parent = line.info.parent;
         }
         chain.reverse();
-        Ok(NarrativeBranch { head, chain })
+        Ok(NarrativeBranch {
+            head,
+            chain,
+            replace: first.info.replace,
+        })
     }
 
     fn read<'a>(
@@ -203,7 +208,11 @@ impl NarrativeSource for StoredNarrativeSource {
             parent = ancestor.info.parent.as_deref();
         }
         chain.reverse();
-        Ok(NarrativeBranch { head, chain })
+        Ok(NarrativeBranch {
+            head,
+            chain,
+            replace: first.info.replace,
+        })
     }
 
     fn read<'a>(
@@ -554,10 +563,16 @@ fn tell<'a>(told: &mut Told<'a>, id: &'a str) {
 impl<'a> Narrative<'a> {
     #[cfg(feature = "testing")]
     fn new(events: &'a [Arc<AgentEvent>]) -> Self {
-        Self::fold(events, 0, events.len(), Person::Second)
+        Self::fold(events, 0, events.len(), Person::Second, false)
     }
 
-    fn fold(events: &'a [Arc<AgentEvent>], floor: usize, own_start: usize, person: Person) -> Self {
+    fn fold(
+        events: &'a [Arc<AgentEvent>],
+        floor: usize,
+        own_start: usize,
+        person: Person,
+        replace: bool,
+    ) -> Self {
         let own_start = events
             .iter()
             .rposition(|event| matches!(event.kind, EventKind::BranchStart(_)))
@@ -872,6 +887,7 @@ impl<'a> Narrative<'a> {
                     open_turn = None;
                     turn_interrupted = false;
                     if index == own_start
+                        && !replace
                         && let Some(parent) = &data.parent
                     {
                         things.push(Thing {
@@ -2071,6 +2087,7 @@ mod stored_tests {
                     "bc-1",
                     8,
                     EventKind::BranchCreate(BranchCreateData {
+                        replace: false,
                         creation_key: None,
                         branch: "child".into(),
                         at: BranchCreateAt::Sequence { sequence: 7 },

@@ -254,6 +254,7 @@ fn a_branch_title_is_optional_and_never_null() {
         tags: None,
         parent_call_id: None,
         kind: EventKind::BranchCreate(BranchCreateData {
+            replace: false,
             creation_key: None,
             at: BranchCreateAt::Create {},
             source: BranchSource::Tool {
@@ -283,6 +284,7 @@ fn a_branch_title_is_optional_and_never_null() {
     };
     let untitled = AgentEvent {
         kind: EventKind::BranchCreate(BranchCreateData {
+            replace: false,
             creation_key: None,
             title: None,
             ..creation

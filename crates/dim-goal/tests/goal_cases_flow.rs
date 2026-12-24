@@ -836,6 +836,7 @@ async fn pursuit_5_an_operation_id_that_is_not_a_sequence_names_no_evaluator() {
     env.emit(
         "main",
         EventKind::BranchCreate(BranchCreateData {
+            replace: false,
             creation_key: None,
             at: BranchCreateAt::Sequence { sequence: 1 },
             source: BranchSource::Host {

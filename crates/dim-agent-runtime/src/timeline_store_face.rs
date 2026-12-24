@@ -847,6 +847,7 @@ mod tests {
                     tags: None,
                     parent_call_id: None,
                     kind: EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                        replace: false,
                         at: dim_agent_types::BranchCreateAt::Create {},
                         source: dim_agent_types::BranchSource::User {
                             operation_id: "op-1".into(),

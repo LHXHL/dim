@@ -2842,6 +2842,7 @@ async fn an_ancestor_fold_continues_without_duplicate_events_at_a_fixed_cutoff()
     parent
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
@@ -6238,6 +6239,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
     parent
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
