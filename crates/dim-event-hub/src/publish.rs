@@ -67,20 +67,6 @@ impl FailedCode {
             Self::Failed => "failed",
         }
     }
-
-    fn from_error(error: &EventHubError) -> Self {
-        match error {
-            EventHubError::SessionClosed { .. } => Self::SessionClosed,
-            EventHubError::BranchMissing { .. } => Self::BranchMissing,
-            EventHubError::BranchEnded { .. } => Self::BranchEnded,
-            EventHubError::Reloading { .. } => Self::Reloading,
-            EventHubError::Rejected { .. } => Self::Rejected,
-            EventHubError::Ambiguous { .. } => Self::Ambiguous,
-            EventHubError::PublicationUnknown { .. } => Self::PublicationUnknown,
-            EventHubError::Transport { .. } => Self::Transport,
-            _ => Self::Failed,
-        }
-    }
 }
 
 fn delivery_code(error: &SessionsError) -> Result<GoneCode, FailedCode> {
@@ -124,8 +110,7 @@ pub enum Delivery {
     #[serde(rename_all = "camelCase")]
     Failed {
         session_id: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        branch_id: Option<String>,
+        branch_id: String,
         subscription_ids: Vec<String>,
         code: FailedCode,
         message: String,
@@ -136,8 +121,6 @@ struct PlannedTarget {
     session_id: String,
     branch_id: String,
     subscription_ids: Vec<String>,
-    explicit_mode: Option<InputMode>,
-    effective_modes: Vec<InputMode>,
     mode: InputMode,
 }
 
@@ -193,9 +176,7 @@ pub(crate) async fn publish(
                         request.source, request.r#type
                     ))
                 })?;
-            let (to, unresolved) = resolved_to(&shared, request.to).await;
-            let request = PublishRequest { to, ..request };
-            publish_to_completion(shared, request, unresolved, declaration, declared_mode).await
+            publish_to_completion(shared, request, declaration, declared_mode).await
         })
         .await
         .map_err(crate::hub::admission_error)?
@@ -204,62 +185,9 @@ pub(crate) async fn publish(
     .map_err(|error| EventHubError::transport(format!("the publish task ended: {error}")))?
 }
 
-#[derive(Clone)]
-struct UnresolvedTarget {
-    session_id: String,
-    code: FailedCode,
-    message: String,
-}
-
-async fn resolved_to(
-    shared: &Shared,
-    to: Vec<crate::model::ToTarget>,
-) -> (Vec<crate::model::ToTarget>, Vec<UnresolvedTarget>) {
-    let mut defaults: HashMap<String, Result<String, UnresolvedTarget>> = HashMap::new();
-    let mut resolved = Vec::with_capacity(to.len());
-    let mut unresolved = Vec::new();
-    for mut target in to {
-        if target.branch_id.is_none() {
-            let answer = match defaults.get(&target.session_id) {
-                Some(answer) => answer.clone(),
-                None => {
-                    let permit = shared.state.delivery_permit().await;
-                    let answer = shared.default_branch(&target.session_id).await;
-                    drop(permit);
-                    let answer = match answer {
-                        Ok(branch_id) => Ok(branch_id),
-                        Err(error) => Err(UnresolvedTarget {
-                            session_id: target.session_id.clone(),
-                            code: FailedCode::from_error(&error),
-                            message: error.message().to_owned(),
-                        }),
-                    };
-                    defaults.insert(target.session_id.clone(), answer.clone());
-                    answer
-                }
-            };
-            match answer {
-                Ok(branch_id) => target.branch_id = Some(branch_id),
-                Err(failure) => {
-                    if !unresolved
-                        .iter()
-                        .any(|seen: &UnresolvedTarget| seen.session_id == failure.session_id)
-                    {
-                        unresolved.push(failure);
-                    }
-                    continue;
-                }
-            }
-        }
-        resolved.push(target);
-    }
-    (resolved, unresolved)
-}
-
 async fn publish_to_completion(
     shared: Arc<Shared>,
     request: PublishRequest,
-    unresolved: Vec<UnresolvedTarget>,
     declaration: Declaration,
     declared_mode: InputMode,
 ) -> Result<Receipt, EventHubError> {
@@ -348,15 +276,8 @@ async fn publish_to_completion(
         .buffered(width)
         .collect()
         .await;
-    let (mut deliveries, refreshes): (Vec<Delivery>, Vec<Option<GuideRecord>>) =
+    let (deliveries, refreshes): (Vec<Delivery>, Vec<Option<GuideRecord>>) =
         outcomes.into_iter().unzip();
-    deliveries.extend(unresolved.into_iter().map(|target| Delivery::Failed {
-        session_id: target.session_id,
-        branch_id: None,
-        subscription_ids: Vec::new(),
-        code: target.code,
-        message: target.message,
-    }));
     let refreshes: Vec<GuideRecord> = refreshes.into_iter().flatten().collect();
     reconcile_closed(&shared, &deliveries).await;
     if let Err(error) = apply_changes(&shared, &deliveries, &refreshes).await {
@@ -374,65 +295,43 @@ fn plan_targets(
     declared_mode: InputMode,
 ) -> Vec<PlannedTarget> {
     let mut plans: Vec<PlannedTarget> = Vec::new();
-    let find = |plans: &mut Vec<PlannedTarget>, session_id: &str, branch_id: &str| {
-        if let Some(index) = plans
-            .iter()
-            .position(|plan| plan.session_id == session_id && plan.branch_id == branch_id)
-        {
-            return index;
-        }
-        plans.push(PlannedTarget {
-            session_id: session_id.to_owned(),
-            branch_id: branch_id.to_owned(),
-            subscription_ids: Vec::new(),
-            explicit_mode: None,
-            effective_modes: Vec::new(),
-            mode: InputMode::Queue,
-        });
-        plans.len() - 1
-    };
-    for target in &request.to {
-        let index = find(
-            &mut plans,
-            &target.session_id,
-            target
-                .branch_id
-                .as_deref()
-                .expect("publish targets resolve their branch before planning"),
-        );
-        if plans[index].explicit_mode.is_none() {
-            plans[index].explicit_mode = target.mode;
-        }
-    }
     for subscription in subscriptions {
         if !subscription.selects(&request.source, &request.r#type, &request.attributes) {
             continue;
         }
-        let index = find(
-            &mut plans,
-            &subscription.target.session_id,
-            &subscription.target.branch_id,
-        );
-        plans[index].subscription_ids.push(subscription.id.clone());
-        plans[index]
-            .effective_modes
-            .push(subscription.effective_mode(declared_mode));
-    }
-    for plan in &mut plans {
-        plan.mode = plan
-            .explicit_mode
-            .or_else(|| strongest(&plan.effective_modes))
-            .unwrap_or(declared_mode);
+        let mode = subscription.effective_mode(declared_mode);
+        if let Some(plan) = plans.iter_mut().find(|plan| {
+            plan.session_id == subscription.target.session_id
+                && plan.branch_id == subscription.target.branch_id
+        }) {
+            plan.subscription_ids.push(subscription.id.clone());
+            plan.mode = stronger(plan.mode, mode);
+        } else {
+            plans.push(PlannedTarget {
+                session_id: subscription.target.session_id.clone(),
+                branch_id: subscription.target.branch_id.clone(),
+                subscription_ids: vec![subscription.id.clone()],
+                mode,
+            });
+        }
     }
     plans
 }
 
-fn strongest(modes: &[InputMode]) -> Option<InputMode> {
-    modes.iter().copied().max_by_key(|mode| match mode {
+fn stronger(left: InputMode, right: InputMode) -> InputMode {
+    if mode_rank(right) > mode_rank(left) {
+        right
+    } else {
+        left
+    }
+}
+
+fn mode_rank(mode: InputMode) -> u8 {
+    match mode {
         InputMode::Steer => 3,
         InputMode::Queue => 2,
         InputMode::Append => 1,
-    })
+    }
 }
 
 enum Lookup {
@@ -567,9 +466,7 @@ fn guide_refresh(
     source: &str,
     digest: &str,
 ) -> Option<GuideRefresh> {
-    if plan.subscription_ids.is_empty() {
-        return None;
-    }
+    debug_assert!(!plan.subscription_ids.is_empty());
     match document.guide(&plan.target(), source) {
         Some(record) if record.digest == digest => None,
         _ => Some(GuideRefresh {
@@ -633,7 +530,7 @@ async fn deliver(
             },
             Err(code) => Delivery::Failed {
                 session_id: session_id.clone(),
-                branch_id: Some(branch_id.clone()),
+                branch_id: branch_id.clone(),
                 subscription_ids: subscription_ids.clone(),
                 code,
                 message: error.to_string(),

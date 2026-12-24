@@ -2,27 +2,13 @@ use crate::support;
 
 use dim_agent_types::ToolCall;
 use dim_event_hub::{
-    EventHub, ListSubscriptionsRequest, Origin, PublishRequest, SubscribeRequest, SubscribeTarget,
-    ToTarget, UnsubscribeRequest,
+    EventHub, ListSubscriptionsRequest, Origin, SubscribeRequest, SubscribeTarget,
+    UnsubscribeRequest,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use support::*;
-
-fn event_to(id: &str, session: &str, mode: Option<&str>) -> PublishRequest {
-    let mut event = im_event(id);
-    event.to = vec![ToTarget {
-        session_id: session.to_owned(),
-        branch_id: None,
-        mode: mode.map(|mode| match mode {
-            "steer" => dim_agent_types::InputMode::Steer,
-            "append" => dim_agent_types::InputMode::Append,
-            _ => dim_agent_types::InputMode::Queue,
-        }),
-    }];
-    event
-}
 
 fn delivery_for<'a>(receipt: &'a Value, session: &str) -> &'a Value {
     receipt["deliveries"]
@@ -89,6 +75,10 @@ async fn a_republished_event_is_delivered_once() {
     let first = producer.publish(im_event("same")).await.unwrap();
     let second = producer.publish(im_event("same")).await.unwrap();
     assert_eq!(first["deliveries"][0]["status"], json!("delivered"));
+    assert_eq!(
+        first["deliveries"][0]["subscriptionIds"],
+        json!([subscription])
+    );
     assert_eq!(second["deliveries"][0]["status"], json!("delivered"));
     assert_eq!(
         second["deliveries"][0]["inputId"],
@@ -106,31 +96,13 @@ async fn a_republished_event_is_delivered_once() {
     let events = history(&mut client, &session).await;
     assert_eq!(inputs(&events, "<dim-event ").len(), 1, "{events:?}");
 
-    let merged = producer
-        .publish(event_to("merged", &session, None))
-        .await
-        .unwrap();
-    assert_eq!(
-        merged["deliveries"].as_array().unwrap().len(),
-        1,
-        "{merged}"
-    );
-    assert_eq!(merged["deliveries"][0]["status"], json!("delivered"));
-    assert_eq!(
-        merged["deliveries"][0]["subscriptionIds"],
-        json!([subscription])
-    );
-    let events = history(&mut client, &session).await;
-    let merged_inputs = inputs(&events, "id=\"merged\"");
-    assert_eq!(merged_inputs.len(), 1, "{events:?}");
-
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn to_targets_and_subscriptions_choose_the_strongest_mode() {
+async fn subscriptions_choose_the_strongest_mode() {
     let home = home();
     let model = Arc::new(Script::default());
     let (server, producer) = start(home.path(), model.clone()).await;
@@ -141,16 +113,21 @@ async fn to_targets_and_subscriptions_choose_the_strongest_mode() {
     assert_eq!(empty["deliveries"], json!([]), "{empty}");
 
     let quiet = create_session(&mut client, home.path()).await;
-    let receipt = producer
-        .publish(event_to("quiet", &quiet, Some("append")))
-        .await
-        .unwrap();
+    let quiet_sub = subscribe(&server, &quiet, vec!["im.*"], Some("append")).await;
+    let receipt = producer.publish(im_event("quiet")).await.unwrap();
     assert_eq!(receipt["deliveries"][0]["status"], json!("delivered"));
     let events = history(&mut client, &quiet).await;
     let messages = inputs(&events, "id=\"quiet\"");
     assert_eq!(messages.len(), 1, "{events:?}");
     assert_eq!(messages[0]["data"]["mode"], json!("append"));
     assert_eq!(model.count(), 0, "an append input starts no turn");
+    hub(&server)
+        .unsubscribe(UnsubscribeRequest {
+            session_id: quiet.clone(),
+            subscription_id: quiet_sub,
+        })
+        .await
+        .unwrap();
 
     let session = create_session(&mut client, home.path()).await;
     let append = subscribe(&server, &session, vec!["im.*"], Some("append")).await;
@@ -172,16 +149,6 @@ async fn to_targets_and_subscriptions_choose_the_strongest_mode() {
     let messages = inputs(&events, "id=\"strongest\"");
     assert_eq!(messages.len(), 1, "{events:?}");
     assert_eq!(messages[0]["data"]["mode"], json!("steer"));
-
-    let receipt = producer
-        .publish(event_to("explicit", &session, Some("append")))
-        .await
-        .unwrap();
-    assert_eq!(receipt["deliveries"][0]["status"], json!("delivered"));
-    let events = history(&mut client, &session).await;
-    let messages = inputs(&events, "id=\"explicit\"");
-    assert_eq!(messages.len(), 1, "{events:?}");
-    assert_eq!(messages[0]["data"]["mode"], json!("append"));
 
     drop(client);
     server.shutdown();
@@ -1262,7 +1229,7 @@ async fn node_a_typescript_row_declares_and_publishes_through_the_service() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_publish_without_a_branch_reaches_the_default_branch() {
+async fn a_subscribe_without_a_branch_reaches_the_default_branch() {
     let home = home();
     let model = Arc::new(Script::default());
     let (server, producer) = start(home.path(), model.clone()).await;
@@ -1281,20 +1248,6 @@ async fn a_publish_without_a_branch_reaches_the_default_branch() {
         .declare(im_declaration("The IM guide."))
         .await
         .unwrap();
-
-    let receipt = producer
-        .publish(event_to("to-default", &session, None))
-        .await
-        .unwrap();
-    let delivery = delivery_for(&receipt, &session);
-    assert_eq!(delivery["status"], json!("delivered"), "{receipt}");
-    assert_eq!(delivery["branchId"], json!(branch), "{receipt}");
-    let events = history_on(&mut client, &session, &branch).await;
-    assert_eq!(inputs(&events, "id=\"to-default\"").len(), 1, "{events:?}");
-    assert!(
-        inputs(&history(&mut client, &session).await, "id=\"to-default\"").is_empty(),
-        "the root takes nothing"
-    );
 
     let reply = face
         .subscribe(SubscribeRequest {
@@ -1331,6 +1284,14 @@ async fn a_publish_without_a_branch_reaches_the_default_branch() {
         inputs(&events, "id=\"default-subscription\"").len(),
         1,
         "{events:?}"
+    );
+    assert!(
+        inputs(
+            &history(&mut client, &session).await,
+            "id=\"default-subscription\""
+        )
+        .is_empty(),
+        "the root takes nothing"
     );
 
     drop(client);

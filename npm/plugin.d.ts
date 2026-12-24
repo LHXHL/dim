@@ -256,7 +256,6 @@ export type EventHubListRequest = import('./branch-services.js').ListSubscriptio
 export type EventHubLastFailure = import('./branch-services.js').LastFailure;
 export type EventHubSubscription = import('./branch-services.js').Subscription;
 export type EventHubSubscriptionsReply = import('./branch-services.js').SubscriptionsReply;
-export type EventHubTarget = import('./branch-services.js').ToTarget;
 export type EventHubPublishRequest = import('./branch-services.js').PublishRequest;
 export type EventHubGoneCode = import('./branch-services.js').GoneCode;
 export type EventHubFailedCode = import('./branch-services.js').FailedCode;
