@@ -11420,9 +11420,7 @@ async fn member_implicit_local_poll_does_not_force_a_second_project_read() {
     let before = model.member_requests().len();
     run_turn(&mut client, member, "use the previously adopted rule").await;
     let events = session_events(&server, member).await;
-    let requests = model.member_requests();
-    server.shutdown();
-    server.join().await.unwrap();
+    let after_valid = events.last().unwrap().sequence;
     let controls = events
         .iter()
         .filter(|event| {
@@ -11433,13 +11431,74 @@ async fn member_implicit_local_poll_does_not_force_a_second_project_read() {
         EventKind::TurnEnd(data) if event.sequence > through => Some(&data.outcome),
         _ => None,
     });
+    let requests_after_valid = model.member_requests();
     assert_eq!(
-        requests.len(),
+        requests_after_valid.len(),
         before + 1,
         "outcome {outcome:?}, extra configure requests {controls}"
     );
-    assert!(requests[before].contains("LOCAL_POLL_ALREADY_ADOPTED"));
+    assert!(requests_after_valid[before].contains("LOCAL_POLL_ALREADY_ADOPTED"));
     assert_eq!(controls, 0);
+
+    std::fs::write(&path, [0xff_u8]).unwrap();
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            let events = session_events(&server, member).await;
+            if events.iter().any(|event| {
+                event.sequence > after_valid
+                    && matches!(
+                        &event.kind,
+                        EventKind::InputMessage(data)
+                            if data.blocks.iter().any(|block| matches!(
+                                block,
+                                InputBlock::Raw { text, .. }
+                                    if text.contains(r#"source="dim/instructions/project""#)
+                                        && text.contains(r#"op="revoke""#)
+                            ))
+                    )
+                    && events.iter().any(|other| {
+                        matches!(
+                            &other.kind,
+                            EventKind::InputApplied(data) if data.input_id == event.id
+                        )
+                    })
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("periodic check must revoke adopted project rule when file becomes unreadable");
+    let before_revoke = model.member_requests().len();
+    run_turn(&mut client, member, "after unreadable periodic poll").await;
+    let events_after_revoke = session_events(&server, member).await;
+    let requests = model.member_requests();
+    server.shutdown();
+    server.join().await.unwrap();
+    let revoked_in_timeline = events_after_revoke.iter().any(|event| {
+        event.sequence > after_valid
+            && matches!(
+                &event.kind,
+                EventKind::PromptChanged(data)
+                    if data.changes.iter().any(|change| matches!(
+                        change,
+                        dim_agent_types::PromptChange::Revoke { source, .. }
+                            if source == "dim/instructions/project"
+                    ))
+            )
+    });
+    assert!(
+        revoked_in_timeline,
+        "periodic check must record PromptChange::Revoke for project instructions"
+    );
+    assert_eq!(requests.len(), before_revoke + 1);
+    assert!(
+        requests[before_revoke]
+            .contains(r#"source=\"dim/instructions/project\" scope=\"branch\" op=\"revoke\""#),
+        "turn after unreadable periodic poll must carry project revoke: {}",
+        requests[before_revoke]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
