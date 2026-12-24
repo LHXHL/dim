@@ -11580,16 +11580,17 @@ async fn non_interactive_leaders_omit_member_approvals_and_partial_or_denied_all
     .unwrap_or_else(|_| panic!("the flow did not finish within {FLOW_GUARD:?}"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_approval_for_non_env_tool_omits_leader_env() {
     tokio::time::timeout(FLOW_GUARD, async {
         let (server, agent) = identity_approval_team().await;
-        let mut client = Client::connect(&server).await;
+        let mut client = Client::new_version(&server, false, 4).await;
         let created = client
             .rpc(
                 "session.create",
                 json!({
-                    "cwd": std::env::current_dir().unwrap(),
+                    "cwd": std::env::temp_dir(),
+                    "tools": ["agent", "echo", "wait", "danger", "member_approval_allow", "member_approval_reject"],
                     "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
                 }),
             )
