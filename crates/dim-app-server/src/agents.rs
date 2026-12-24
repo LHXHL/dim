@@ -10,7 +10,10 @@ use crate::{
     },
 };
 use dim_agent_capabilities::{
-    approval::Approval, methods::RpcError, provider_service::ProviderService,
+    approval::Approval,
+    methods::RpcError,
+    prompt_sources::{self, PromptSources},
+    provider_service::ProviderService,
 };
 use dim_agent_runtime::{
     AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
@@ -1914,7 +1917,14 @@ impl AgentIndex {
                         .family_environments
                         .get_or_insert_state(leader, || state));
                 }
-                Err(AgentError::InvalidInput(_)) => {
+                Err(error)
+                    if matches!(error, AgentError::InvalidInput(_))
+                        || (matches!(error, AgentError::Reloading(_))
+                            && matches!(
+                                session.session_service::<PromptSources>(),
+                                Ok(sources) if !prompt_sources::provides_environments(&sources)
+                            )) =>
+                {
                     let config = session.config().clone();
                     return Ok(self.directory.family_environments.get_or_insert_state(
                         leader,

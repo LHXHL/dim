@@ -12398,3 +12398,98 @@ async fn external_member_local_approval_is_allowed_after_parent_only_changes_def
     );
     assert_eq!(approvals[0].reason, None, "{:?}", approvals[0]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_and_empty_prompt_sources_omit_non_member_environments_while_members_inherit_parent()
+{
+    for empty_sources in [false, true] {
+        let home = Home::new();
+        let model = TeamScriptedModel::new(
+            vec![vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "profile": {
+                        "name": "scout",
+                        "description": "fixed/empty prompt assembly inheritance fixture",
+                        "systemPrompt": "fixed/empty prompt assembly inheritance fixture",
+                        "tools": []
+                    },
+                    "prompt": "check inherited environments"
+                }),
+            )]],
+            vec![vec![]],
+        );
+
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        if empty_sources {
+            dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+            builder.session_value(Arc::new(
+                dim_agent_capabilities::permission::PermissionRules::empty(),
+            ));
+            defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
+        } else {
+            defaults::install(&mut builder);
+        }
+        defaults::mock_model_hosts_with_model(
+            &mut builder,
+            HistoryRenderer::default(),
+            model.clone(),
+        );
+        defaults::tool_host(&mut builder, Arc::new(defaults::NoTools));
+        dim_app_server::collaboration::install(&mut builder);
+        let config = ServerConfig {
+            unix_path: Some(home.0.join("app.sock")),
+            file_roots: vec![home.0.clone()],
+            ..Default::default()
+        };
+        let server = serve(builder, config).await.unwrap();
+        let (remote_view, remote_task) =
+            mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a())
+                .await;
+        let mut client = Client::connect(&server).await;
+
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "envs": ["worker-a"],
+                    "defaultEnv": "worker-a",
+                    "tools": ["agent"],
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        assert!(created.get("error").is_none(), "{created}");
+        let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        model.bind_leader(&lead);
+        let attached = client
+            .rpc("session.attach", json!({"sessionId": lead}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+
+        let parent_env = client
+            .rpc("session.env.get", json!({"sessionId": lead}))
+            .await;
+        assert_eq!(
+            parent_env["error"]["data"]["appError"], "environments_unavailable",
+            "ordinary non-member session must not provide SessionEnvironments (empty_sources={empty_sources}): {parent_env}"
+        );
+
+        run_turn(&mut client, &lead, "delegate").await;
+        wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+        let results = tool_results(&session_events(&server, &lead).await);
+        let (_, member) = delivered_member(results.last().unwrap());
+
+        let member_env = client
+            .rpc("session.env.get", json!({"sessionId": member}))
+            .await;
+        assert_environments(&member_env, &["worker-a"], "worker-a");
+
+        drop(client);
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, remote_view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, remote_task).await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}

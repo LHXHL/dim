@@ -416,9 +416,39 @@ pub(crate) fn resolve_session_environments(
     }
 }
 
+pub(crate) fn resolve_managed_session_environments(
+    ctx: &Ctx,
+    session_id: &str,
+) -> rutis::Result<Option<SessionEnvironments>> {
+    match ctx.root_ctx().get::<SessionEnvironmentResolver>() {
+        Some(resolver) => resolver
+            .managed_environments_for(session_id)
+            .map_err(rutis::Error::msg),
+        None => Ok(None),
+    }
+}
+
 impl SessionEnvironmentResolver {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn managed_environments_for(
+        &self,
+        session: &str,
+    ) -> Result<Option<SessionEnvironments>, String> {
+        let Some(leader) = self.leader_of(session) else {
+            return Ok(None);
+        };
+        let state = self.live_state(&leader).ok_or_else(|| {
+            format!(
+                "member session {session} requires the shared environment state of parent {leader}"
+            )
+        })?;
+        Ok(Some(SessionEnvironments::from_shared(
+            state,
+            Some(TurnEnvironmentsCheck),
+        )))
     }
 
     pub fn environments_for(
@@ -426,16 +456,8 @@ impl SessionEnvironmentResolver {
         session: &str,
         config: &SessionConfig,
     ) -> Result<SessionEnvironments, String> {
-        if let Some(leader) = self.leader_of(session) {
-            let state = self.live_state(&leader).ok_or_else(|| {
-                format!(
-                    "member session {session} requires the shared environment state of parent {leader}"
-                )
-            })?;
-            return Ok(SessionEnvironments::from_shared(
-                state,
-                Some(TurnEnvironmentsCheck),
-            ));
+        if let Some(managed) = self.managed_environments_for(session)? {
+            return Ok(managed);
         }
         let state = self.get_or_insert_state(session, || SessionEnvironments::fresh_state(config));
         Ok(SessionEnvironments::from_shared(state, None))

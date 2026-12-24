@@ -2,8 +2,8 @@ use crate::{
     context_block,
     environment::{
         MountTarget, RemoteFsClient, RemoteHostInfo, RemotePlatformClient, RemoteShellStatus,
-        SessionEnvSnapshot, SessionEnvironments, describe_env, env_online, resolve_remote_path,
-        resolve_session_environments,
+        SessionEnvSnapshot, SessionEnvironments, describe_env, env_online,
+        resolve_managed_session_environments, resolve_remote_path, resolve_session_environments,
     },
     host::{
         CancelledFn, HostError, HostErrorKind, HostFuture, LoadPrompt, call_until_cancelled,
@@ -960,6 +960,7 @@ pub struct PromptSources {
     backing: SourceBacking,
     active: Arc<ActiveLoads>,
     closed: CancellationToken,
+    provides_environments: bool,
 }
 
 impl PromptSources {
@@ -971,6 +972,7 @@ impl PromptSources {
             },
             active: Arc::default(),
             closed,
+            provides_environments: false,
         }
     }
 
@@ -986,8 +988,18 @@ impl PromptSources {
             },
             active: Arc::default(),
             closed,
+            provides_environments: false,
         }
     }
+
+    fn with_environments(mut self) -> Self {
+        self.provides_environments = true;
+        self
+    }
+}
+
+pub fn provides_environments(sources: &PromptSources) -> bool {
+    sources.provides_environments
 }
 
 #[rutis::service]
@@ -1115,17 +1127,7 @@ impl DynPlugin for FixedPromptSourcesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let scope = ctx.require_at(&self.config)?;
-            let config = scope
-                .describe()
-                .map_err(|error| {
-                    rutis::Error::msg(format!("Session description unavailable: {error}"))
-                })?
-                .config;
-            let environments = Arc::new(resolve_session_environments(
-                ctx,
-                &scope.session_id(),
-                &config,
-            )?);
+            let environments = resolve_managed_session_environments(ctx, &scope.session_id())?;
             ctx.provide_at(
                 self.sources.clone(),
                 Arc::new(PromptSources::over(
@@ -1134,7 +1136,9 @@ impl DynPlugin for FixedPromptSourcesPlugin {
                     ctx.cancellation_token(),
                 )),
             )?;
-            ctx.provide_at(self.environments.clone(), environments)?;
+            if let Some(environments) = environments {
+                ctx.provide_at(self.environments.clone(), Arc::new(environments))?;
+            }
             Ok(Effect::Done)
         })
     }
@@ -1177,17 +1181,15 @@ impl DynPlugin for EmptyPromptSourcesPlugin {
                     })?
                     .config,
             );
-            let environments = Arc::new(resolve_session_environments(
-                ctx,
-                &scope.session_id(),
-                &config,
-            )?);
+            let environments = resolve_managed_session_environments(ctx, &scope.session_id())?;
             ctx.provide_at(
                 self.sources.clone(),
                 Arc::new(PromptSources::registry(config, ctx.cancellation_token())),
             )?;
             ctx.provide_at(self.registry.clone(), Arc::new(PromptRegistryReady))?;
-            ctx.provide_at(self.environments.clone(), environments)?;
+            if let Some(environments) = environments {
+                ctx.provide_at(self.environments.clone(), Arc::new(environments))?;
+            }
             Ok(Effect::Done)
         })
     }
@@ -1421,8 +1423,9 @@ impl DynPlugin for PromptSourcesPlugin {
                 language: language.clone(),
                 environments: environments.clone(),
             });
-            let prompt_sources =
-                Arc::new(PromptSources::registry(config, ctx.cancellation_token()));
+            let prompt_sources = Arc::new(
+                PromptSources::registry(config, ctx.cancellation_token()).with_environments(),
+            );
             for name in SOURCES {
                 prompt_sources.register(
                     ctx,
