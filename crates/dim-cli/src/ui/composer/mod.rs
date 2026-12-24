@@ -2859,6 +2859,27 @@ mod tests {
     }
 
     #[test]
+    fn enter_after_an_unrendered_edit_beats_a_matching_skill() {
+        let mut c = Composer::new(Vec::new());
+        c.set_skills(vec![palette::Skill {
+            name: "compact-notes".into(),
+            description: "Writes compact notes".into(),
+            display_name: None,
+            display_description: None,
+        }]);
+        typed(&mut c, "/compac");
+        c.handle_key(key(KeyCode::Down));
+        typed(&mut c, "t");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "compact".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
     fn enter_fills_an_exactly_typed_unavailable_argument_command() {
         let mut c = Composer::new(Vec::new());
         typed(&mut c, "/rename");
