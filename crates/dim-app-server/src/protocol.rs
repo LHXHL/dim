@@ -147,6 +147,7 @@ impl BoundAccess {
             | "session.catalog.workspaces"
             | "session.catalog.sessionIds"
             | "session.catalog.includeClosed"
+            | "session.catalog.archived"
             | "session.attach.expectedCwd"
             | "session.history.latestTurn"
             | "session.submit.authorization.binding"
@@ -192,6 +193,8 @@ pub enum Call {
     Idle(Idle),
     Close(SessionId),
     Delete(Delete),
+    Archive(SessionArchive),
+    Unarchive(SessionUnarchive),
     Fork(Fork),
     ForkPoint(ForkPoint),
     Export(SessionExport),
@@ -825,6 +828,15 @@ pub struct AgentDriverConfigPatch {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub expected_revision: Option<String>,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchivedFilter {
+    #[default]
+    Exclude,
+    Include,
+    Only,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Summaries {
@@ -832,6 +844,8 @@ pub struct Summaries {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub include_closed: bool,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub archived: Option<ArchivedFilter>,
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -858,6 +872,8 @@ pub struct Catalog {
     pub with_automation_sessions: bool,
     #[serde(default)]
     pub include_closed: bool,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub archived: Option<ArchivedFilter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1013,6 +1029,18 @@ pub struct Delete {
     pub session_id: String,
     #[serde(default)]
     pub require_inactive: bool,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionArchive {
+    pub session_id: String,
+    #[serde(default)]
+    pub require_inactive: bool,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionUnarchive {
+    pub session_id: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1314,7 +1342,7 @@ pub struct BranchCreate {
     pub creation_key: Option<String>,
 }
 
-const BUILTIN_METHODS: [&str; 57] = [
+const BUILTIN_METHODS: [&str; 59] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1351,6 +1379,8 @@ const BUILTIN_METHODS: [&str; 57] = [
     "session.idle",
     "session.close",
     "session.delete",
+    "session.archive",
+    "session.unarchive",
     "session.fork",
     "session.fork.resolve",
     "session.export",
@@ -1489,6 +1519,8 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.idle" => Call::Idle(params(raw_params)?),
             "session.close" => Call::Close(params(raw_params)?),
             "session.delete" => Call::Delete(params(raw_params)?),
+            "session.archive" => Call::Archive(params(raw_params)?),
+            "session.unarchive" => Call::Unarchive(params(raw_params)?),
             "session.fork" => Call::Fork(params(raw_params)?),
             "session.fork.resolve" => Call::ForkPoint(params(raw_params)?),
             "session.export" => Call::Export(params(raw_params)?),
@@ -1821,8 +1853,28 @@ pub struct SessionInfo {
     pub origin: Option<SessionOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
     #[serde(flatten)]
     pub title: Option<crate::storage::TitleFields>,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveResult {
+    pub session_id: String,
+    pub archived_at: u64,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUnarchiveResult {
+    pub session_id: String,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveChanged {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2022,6 +2074,8 @@ pub enum Reply {
     Export(SessionExportResult),
     Import(SessionImportResult),
     Deleted(DeleteResult),
+    Archived(SessionArchiveResult),
+    Unarchived(SessionUnarchiveResult),
     Attach(AttachResult),
     Summaries(Vec<SessionSummary>),
     ActiveSessions(Vec<ActiveSession>),
@@ -2142,6 +2196,7 @@ macro_rules! notifications {
 notifications! {
     AttentionChanged(AttentionNotice) = "session.attention.changed",
     AttentionReset(Empty) = "session.attention.reset",
+    ArchiveChanged(SessionArchiveChanged) = "session.archive.changed",
     UiExtensionsChanged { revision: u64 } = "ui.extensions.changed",
     McpState(McpStateResult) = "session.mcp.state",
     UiShutdown(UiShutdownNotice) = "ui.shutdown",

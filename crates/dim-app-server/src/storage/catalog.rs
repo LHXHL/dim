@@ -373,6 +373,7 @@ impl SessionStore {
         let _cancel_on_drop = token.clone().drop_guard();
         let cancel = token.clone();
         call_until_cancelled(cancelled, token, async move {
+            let archived = request.archived.unwrap_or_default();
             let digest = format!(
                 "{:x}",
                 Sha256::digest(
@@ -386,6 +387,7 @@ impl SessionStore {
                         request.with_acp_history,
                         request.with_automation_sessions,
                         request.include_closed,
+                        archived,
                     ))
                     .map_err(error)?
                 )
@@ -440,7 +442,7 @@ impl SessionStore {
                  m.revision, m.title, m.title_source, c.preview, c.updated_at_ms AS updated_at_ms, \
                  CASE WHEN json_valid(s.config) THEN json_extract(s.config, '$.model.providerId') END, \
                  CASE WHEN json_valid(s.config) THEN json_extract(s.config, '$.model.modelId') END, \
-                 s.origin, s.leader_session_id \
+                 s.origin, s.leader_session_id, s.archived_at_ms \
                  FROM session_catalog c{forced_index} CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
                  CROSS JOIN session_owners o ON o.session_id=c.session_id \
                  CROSS JOIN timeline_branches b ON b.session_id=c.session_id AND b.branch_id='main' \
@@ -460,6 +462,15 @@ impl SessionStore {
             if !request.with_internal { sql.push_str(" AND s.origin != 'internal'"); }
             if !request.with_acp_sessions { sql.push_str(" AND s.origin != 'acp'"); }
             if !request.with_automation_sessions { sql.push_str(" AND s.origin != 'automation'"); }
+            match archived {
+                crate::protocol::ArchivedFilter::Exclude => {
+                    sql.push_str(" AND s.archived_at_ms IS NULL");
+                }
+                crate::protocol::ArchivedFilter::Include => {}
+                crate::protocol::ArchivedFilter::Only => {
+                    sql.push_str(" AND s.archived_at_ms IS NOT NULL");
+                }
+            }
             if let Some(agent) = agent { values.push(agent.into()); sql.push_str(&format!(" AND o.agent_id=?{}", values.len())); }
             if let Some(cwd) = request.cwd { values.push(serde_json::to_string(&cwd).map_err(error)?.into()); sql.push_str(&format!(" AND c.cwd IN (SELECT value FROM json_each(?{}))", values.len())); }
             if let Some(session_ids) = request.session_ids { values.push(serde_json::to_string(&session_ids).map_err(error)?.into()); sql.push_str(&format!(" AND c.session_id IN (SELECT value FROM json_each(?{}))", values.len())); }
@@ -509,6 +520,15 @@ impl SessionStore {
                             },
                             origin: Some(stored_origin(row, 12)?),
                             parent_session_id: row.get(13).map_err(error)?,
+                            archived_at: match row.get::<_, Option<i64>>(14).map_err(error)? {
+                                Some(value) if value >= 0 => Some(value as u64),
+                                Some(_) => {
+                                    return Err(AgentError::Storage(
+                                        "negative archived timestamp".into(),
+                                    ));
+                                }
+                                None => None,
+                            },
                             running: false,
                             attached_clients: 0,
                         },
@@ -582,6 +602,7 @@ impl SessionStore {
                  WHERE o.protocol_version<=?1 \
                  AND o.agent_id IN (SELECT value FROM json_each(?2)) \
                  AND s.origin!='internal' \
+                 AND s.archived_at_ms IS NULL \
                  AND c.session_id NOT IN (SELECT value FROM json_each(?3))");
             sql.push_str(" AND (");
             sql.push_str(DECODABLE);
