@@ -8,7 +8,7 @@ use dim_agent_types::ToolResult;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key};
 use rutis_bridge::session::{
-    Error as SessionError, HostDispatch, Value as SessionValue, call_service, host_key,
+    Error as SessionError, HostDispatch, Value as SessionValue, call_service, code, host_key,
     host_key_in, settle,
 };
 use serde::{Deserialize, Serialize};
@@ -546,9 +546,17 @@ pub enum RemoteEnvError {
         service: &'static str,
         method: &'static str,
         message: String,
+        code: Option<String>,
     },
     #[error("remote operation cancelled")]
     Cancelled,
+}
+
+impl RemoteEnvError {
+    pub(crate) fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Offline { .. })
+            || matches!(self, Self::CallFailed { code: Some(c), .. } if c == code::PEER_GONE)
+    }
 }
 
 #[derive(Clone)]
@@ -791,6 +799,7 @@ fn map_session_error(
         service,
         method,
         message: error.to_string(),
+        code: error.code().map(str::to_owned),
     }
 }
 
@@ -836,6 +845,7 @@ impl RemoteFsClient {
             service: SERVICE_FS_HOST,
             method,
             message: error.to_string(),
+            code: None,
         })?;
         let reply = self
             .dispatch
@@ -857,6 +867,7 @@ impl RemoteFsClient {
             service: SERVICE_FS_HOST,
             method,
             message: error.to_string(),
+            code: None,
         })
     }
 
@@ -943,6 +954,7 @@ impl RemoteFsClient {
             service: SERVICE_FS_HOST,
             method: "stageSessionFile",
             message: error.to_string(),
+            code: None,
         })?;
         let data = Arc::new(data);
         let offset = Arc::new(Mutex::new(0usize));
@@ -995,6 +1007,7 @@ impl RemoteFsClient {
             service: SERVICE_FS_HOST,
             method: "stageSessionFile",
             message: error.to_string(),
+            code: None,
         })
     }
 }
@@ -1006,6 +1019,11 @@ pub struct RemotePlatformClient {
 }
 
 impl RemotePlatformClient {
+    #[cfg(feature = "testing")]
+    pub(crate) fn from_dispatch(target: MountTarget, dispatch: Arc<dyn HostDispatch>) -> Self {
+        Self { target, dispatch }
+    }
+
     pub fn resolve(ctx: &Ctx, target: &MountTarget) -> Result<Self, RemoteEnvError> {
         let root = ctx.root_ctx();
         let dispatch = root
@@ -1058,6 +1076,7 @@ impl RemotePlatformClient {
                 service: SERVICE_HOST_PLATFORM,
                 method,
                 message: error.to_string(),
+                code: None,
             })
     }
 
@@ -1071,6 +1090,7 @@ impl RemotePlatformClient {
             service: SERVICE_HOST_PLATFORM,
             method,
             message: error.to_string(),
+            code: None,
         })
     }
 

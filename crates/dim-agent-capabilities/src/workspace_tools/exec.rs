@@ -1,7 +1,9 @@
 use super::{
     WorkspaceTools,
-    background::{AdoptError, AdoptRequest, BackgroundExec},
-    files::{env_offline_result, env_unknown_result},
+    background::{
+        AdoptRefusal, AdoptRequest, BackgroundExec, StopReport, adopt_target as adopt_background,
+    },
+    files::{disconnected_command_message, env_offline_result, env_unknown_result},
 };
 use crate::{
     environment::{
@@ -1739,6 +1741,40 @@ fn offload_failed(reason: &str) -> ToolResult {
     )
 }
 
+fn disconnected_result(target: &MountTarget, on_demand: bool) -> ToolResult {
+    ToolResult {
+        structured_content: Some(object(json!({
+            "code": "env_offline",
+            "env": target.as_str(),
+        }))),
+        ..ToolResult::error(disconnected_command_message(target, on_demand))
+    }
+}
+
+pub(super) fn disconnected_background_result(
+    target: &MountTarget,
+    on_demand: bool,
+    task_id: &str,
+    output_path: &str,
+) -> (ExecStatus, ToolResult) {
+    let summary = disconnected_command_message(target, on_demand);
+    let content = format!("{summary}\nTask ID: {task_id}\nOutput: {output_path}");
+    let structured = object(json!({
+        "type": "finished",
+        "status": "failed",
+        "taskId": task_id,
+        "outputPath": output_path,
+        "env": target.as_str(),
+    }));
+    (
+        ExecStatus::Failed,
+        ToolResult {
+            structured_content: Some(structured),
+            ..ToolResult::error(content)
+        },
+    )
+}
+
 pub(super) fn recovered_result(env: Option<&str>, task_id: &str, output_path: &str) -> ToolResult {
     let mut fields = object(json!({
         "type": "finished",
@@ -2162,8 +2198,9 @@ async fn hand_off(
         stop_and_settle(platform, host_task_id).await;
         return Ok((cancelled_result(), None));
     }
-    let started = background
-        .adopt(AdoptRequest {
+    let started = adopt_background(
+        background,
+        AdoptRequest {
             turn_id: context.turn_id.clone(),
             request_id: context.request_id.clone(),
             call_id: call.id.clone(),
@@ -2180,15 +2217,28 @@ async fn hand_off(
             title: request.title.map(String::from),
             output_path: retained.clone(),
             env: env.map(str::to_owned),
-        })
-        .await;
+        },
+        MountTarget::Local,
+        false,
+        None,
+    )
+    .await;
     let task_id = match started {
         Ok(task_id) => task_id,
-        Err(AdoptError::Closing) => {
-            return Ok((start_failed("the branch is closing"), None));
+        Err(AdoptRefusal::Disconnected) => {
+            return Ok((
+                start_failed(
+                    "the execution host is not connected",
+                    StopReport::Unconfirmed,
+                ),
+                None,
+            ));
         }
-        Err(AdoptError::Timeline { reason }) => {
-            return Ok((start_failed(&reason), None));
+        Err(AdoptRefusal::Closing { stop }) => {
+            return Ok((start_failed("the branch is closing", stop), None));
+        }
+        Err(AdoptRefusal::Timeline { reason, stop }) => {
+            return Ok((start_failed(&reason, stop), None));
         }
     };
     let preview = match platform
@@ -2300,11 +2350,16 @@ fn spawn_failed(error: HostPlatformError) -> ToolResult {
     };
     failed(message, code)
 }
-fn start_failed(reason: &str) -> ToolResult {
+fn start_failed(reason: &str, stop: StopReport) -> ToolResult {
+    let outcome = match stop {
+        StopReport::Stopped => "The command was stopped; retry it.",
+        StopReport::Ended => "The command ended; check its result before deciding to repeat it.",
+        StopReport::Unconfirmed => {
+            "The stop was not confirmed; the command may still be running. Check before repeating it."
+        }
+    };
     failed(
-        format!(
-            "Background task could not be registered: {reason}. The command was stopped; retry it."
-        ),
+        format!("Background task could not be registered: {reason}. {outcome}"),
         "background_start_failed",
     )
 }
@@ -2427,6 +2482,7 @@ async fn execute_remote(
             &spawn.task_id,
             None,
             true,
+            on_demand,
             &cancel,
         )
         .await?
@@ -2453,6 +2509,7 @@ async fn execute_remote(
                     &spawn.task_id,
                     Some(reply),
                     false,
+                    on_demand,
                     &cancel,
                 )
                 .await?
@@ -2531,6 +2588,7 @@ async fn hand_off_remote(
     host_task_id: &str,
     reply: Option<WaitReply>,
     immediate: bool,
+    on_demand: bool,
     cancel: &CancellationToken,
 ) -> Result<(ToolResult, Option<CommandExit>), HostError> {
     let retained = match remote.retain_output(host_task_id.to_owned()).await {
@@ -2538,7 +2596,14 @@ async fn hand_off_remote(
         Err(error) => {
             let _ = remote.kill(host_task_id.to_owned()).await;
             let _ = remote.settle(host_task_id.to_owned()).await;
-            return Ok((offload_failed(&error.to_string()), None));
+            return Ok((
+                if error.is_disconnected() {
+                    disconnected_result(target, on_demand)
+                } else {
+                    offload_failed(&error.to_string())
+                },
+                None,
+            ));
         }
     };
     if cancel.is_cancelled() {
@@ -2546,8 +2611,9 @@ async fn hand_off_remote(
         let _ = remote.settle(host_task_id.to_owned()).await;
         return Ok((cancelled_result(), None));
     }
-    let started = background
-        .adopt(AdoptRequest {
+    let started = adopt_background(
+        background,
+        AdoptRequest {
             turn_id: context.turn_id.clone(),
             request_id: context.request_id.clone(),
             call_id: call.id.clone(),
@@ -2564,15 +2630,22 @@ async fn hand_off_remote(
             title: request.title.map(String::from),
             output_path: retained.clone(),
             env: Some(target.as_str().to_owned()),
-        })
-        .await;
+        },
+        target.clone(),
+        on_demand,
+        Some(remote.clone()),
+    )
+    .await;
     let task_id = match started {
         Ok(task_id) => task_id,
-        Err(AdoptError::Closing) => {
-            return Ok((start_failed("the branch is closing"), None));
+        Err(AdoptRefusal::Disconnected) => {
+            return Ok((disconnected_result(target, on_demand), None));
         }
-        Err(AdoptError::Timeline { reason }) => {
-            return Ok((start_failed(&reason), None));
+        Err(AdoptRefusal::Closing { stop }) => {
+            return Ok((start_failed("the branch is closing", stop), None));
+        }
+        Err(AdoptRefusal::Timeline { reason, stop }) => {
+            return Ok((start_failed(&reason, stop), None));
         }
     };
     let preview = match remote.tail(host_task_id.to_owned()).await {
@@ -3227,4 +3300,25 @@ fn local_missing_output_file_falls_back_to_preview_and_existing_file_keeps_forma
         result_text(&empty_inline_fail),
         "Command exited with code 1."
     );
+}
+
+#[cfg(test)]
+#[test]
+fn start_failure_text_matches_the_stop_report() {
+    let stopped = start_failed("the branch is closing", StopReport::Stopped);
+    assert_eq!(
+        result_text(&stopped),
+        "Background task could not be registered: the branch is closing. The command was stopped; retry it."
+    );
+
+    let ended = start_failed("the branch is closing", StopReport::Ended);
+    assert!(result_text(&ended).contains("The command ended"));
+    assert!(result_text(&ended).contains("check its result before deciding to repeat it"));
+    assert!(!result_text(&ended).contains("was stopped"));
+    assert!(!result_text(&ended).contains("retry"));
+
+    let unconfirmed = start_failed("the branch is closing", StopReport::Unconfirmed);
+    assert!(result_text(&unconfirmed).contains("may still be running"));
+    assert!(!result_text(&unconfirmed).contains("was stopped"));
+    assert!(!result_text(&unconfirmed).contains("retry"));
 }

@@ -1,4 +1,4 @@
-use super::exec::{background_result, recovered_result};
+use super::exec::{background_result, disconnected_background_result, recovered_result};
 use crate::{
     context_block,
     environment::{MountTarget, RemotePlatformClient, remote_error_to_platform_error},
@@ -45,6 +45,19 @@ pub enum AdoptError {
     Closing,
     #[error("{reason}")]
     Timeline { reason: String },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopReport {
+    Stopped,
+    Ended,
+    Unconfirmed,
+}
+
+pub(crate) enum AdoptRefusal {
+    Disconnected,
+    Closing { stop: StopReport },
+    Timeline { reason: String, stop: StopReport },
 }
 
 #[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
@@ -104,19 +117,25 @@ impl ExecPlatform {
         &self,
         request: WaitRequest,
         cancel: Option<&CancellationToken>,
-    ) -> Result<WaitReply, HostPlatformError> {
+    ) -> Result<WaitReply, PlatformWaitError> {
         match self {
             Self::Local(platform) => {
                 let cb = match cancel {
                     Some(token) => cancelled_fn(token),
                     None => never_cancelled(),
                 };
-                platform.wait(request, cb).await
+                platform
+                    .wait(request, cb)
+                    .await
+                    .map_err(PlatformWaitError::Platform)
             }
-            Self::Remote(remote) => remote
-                .wait(&request, cancel.cloned())
-                .await
-                .map_err(remote_error_to_platform_error),
+            Self::Remote(remote) => match remote.wait(&request, cancel.cloned()).await {
+                Ok(reply) => Ok(reply),
+                Err(error) if error.is_disconnected() => Err(PlatformWaitError::Disconnected),
+                Err(error) => Err(PlatformWaitError::Platform(remote_error_to_platform_error(
+                    error,
+                ))),
+            },
         }
     }
 
@@ -233,12 +252,33 @@ fn missing_reply(output_path: &str) -> WaitReply {
     }
 }
 
+enum OwnerWait {
+    Ended(WaitReply),
+    Disconnected,
+    Failed,
+}
+
+enum PlatformWaitError {
+    Disconnected,
+    Platform(HostPlatformError),
+}
+
+fn unloaded_remote_without_stop(
+    platform: &ExecPlatform,
+    reply: &WaitReply,
+    cancel: &CancellationToken,
+) -> bool {
+    matches!(platform, ExecPlatform::Remote(_))
+        && !cancel.is_cancelled()
+        && matches!(reply.failure, Some(TaskFailure::OwnerUnloaded))
+}
+
 async fn wait_owner(
     platform: &ExecPlatform,
     host_task_id: &str,
     cancel: &CancellationToken,
     pending: Option<&watch::Sender<bool>>,
-) -> Option<WaitReply> {
+) -> OwnerWait {
     let waited = platform
         .wait(
             WaitRequest {
@@ -249,8 +289,12 @@ async fn wait_owner(
         )
         .await;
     match waited {
-        Ok(reply) => Some(reply),
-        Err(HostPlatformError::Cancelled) => {
+        Ok(reply) if unloaded_remote_without_stop(platform, &reply, cancel) => {
+            OwnerWait::Disconnected
+        }
+        Ok(reply) => OwnerWait::Ended(reply),
+        Err(PlatformWaitError::Disconnected) => OwnerWait::Disconnected,
+        Err(PlatformWaitError::Platform(HostPlatformError::Cancelled)) => {
             let killed = platform.kill(host_task_id).await;
             match killed {
                 Ok(()) | Err(HostPlatformError::TaskUnknown | HostPlatformError::TaskEnded) => {}
@@ -260,7 +304,7 @@ async fn wait_owner(
                     }
                 }
             }
-            platform
+            match platform
                 .wait(
                     WaitRequest {
                         task_id: host_task_id.to_owned(),
@@ -269,15 +313,19 @@ async fn wait_owner(
                     None,
                 )
                 .await
-                .ok()
+            {
+                Ok(reply) => OwnerWait::Ended(reply),
+                Err(PlatformWaitError::Disconnected) => OwnerWait::Disconnected,
+                Err(PlatformWaitError::Platform(_)) => OwnerWait::Failed,
+            }
         }
-        Err(_) => None,
+        Err(PlatformWaitError::Platform(_)) => OwnerWait::Failed,
     }
 }
 
-async fn stop_owner(platform: &ExecPlatform, host_task_id: &str) {
-    let _ = platform.kill(host_task_id).await;
-    let _ = platform
+async fn stop_owner(platform: &ExecPlatform, host_task_id: &str) -> StopReport {
+    let killed = platform.kill(host_task_id).await;
+    let waited = platform
         .wait(
             WaitRequest {
                 task_id: host_task_id.to_owned(),
@@ -287,6 +335,36 @@ async fn stop_owner(platform: &ExecPlatform, host_task_id: &str) {
         )
         .await;
     let _ = platform.settle(host_task_id).await;
+    match waited {
+        Ok(reply) if matches!(&reply.failure, Some(TaskFailure::OwnerUnloaded)) => {
+            StopReport::Unconfirmed
+        }
+        Ok(reply) if reply.status == WaitStatus::Running => StopReport::Unconfirmed,
+        Ok(reply) if killed.is_ok() && reply.status == WaitStatus::Cancelled => StopReport::Stopped,
+        Ok(reply)
+            if reply.status == WaitStatus::Failed
+                && matches!(&reply.failure, Some(TaskFailure::TerminateFailed { .. })) =>
+        {
+            StopReport::Unconfirmed
+        }
+        Ok(_) => StopReport::Ended,
+        Err(_) if matches!(killed, Err(HostPlatformError::TaskEnded)) => StopReport::Ended,
+        Err(_) => StopReport::Unconfirmed,
+    }
+}
+
+#[cfg(feature = "testing")]
+pub async fn remote_stop_report_for_test(
+    target: MountTarget,
+    dispatch: Arc<dyn rutis_bridge::session::HostDispatch>,
+    task_id: &str,
+) -> &'static str {
+    let platform = ExecPlatform::Remote(RemotePlatformClient::from_dispatch(target, dispatch));
+    match stop_owner(&platform, task_id).await {
+        StopReport::Stopped => "stopped",
+        StopReport::Ended => "ended",
+        StopReport::Unconfirmed => "unconfirmed",
+    }
 }
 
 fn cancelled_fn(token: &CancellationToken) -> crate::host::CancelledFn {
@@ -337,164 +415,17 @@ pub struct BackgroundExec {
 #[rutis::service]
 impl BackgroundExec {
     pub async fn adopt(&self, request: AdoptRequest) -> Result<String, AdoptError> {
-        #[cfg(feature = "testing")]
-        testing::pause(&request.output_path).await;
-        let _handover = self.inner.tasks.token();
         let target = request
             .env
             .as_deref()
             .and_then(|raw| MountTarget::parse(raw).ok())
             .unwrap_or(MountTarget::Local);
-        let exec_platform =
-            match ExecPlatform::for_target(&self.inner.platform, &self.inner.ctx, &target) {
-                Ok(platform) => platform,
-                Err(_) => return Err(AdoptError::Closing),
-            };
-        if self.inner.state.lock().unwrap().closing {
-            stop_owner(&exec_platform, &request.host_task_id).await;
-            return Err(AdoptError::Closing);
-        }
-        let (acquired_tx, acquired_rx) = oneshot::channel::<()>();
-        let release_hold = CancellationToken::new();
-        let wait_hold = release_hold.clone();
-        let release_hold = release_hold.drop_guard();
-        let hold_scope = self.inner.scope.clone();
-        let hold_ctx = self.inner.ctx.clone();
-        let hold_task = self.inner.tasks.spawn(async move {
-            let _ = hold_scope
-                .keep(&hold_ctx, move || {
-                    Box::pin(async move {
-                        let _ = acquired_tx.send(());
-                        wait_hold.cancelled().await;
-                        Ok(serde_json::Value::Null)
-                    })
-                })
-                .await;
-        });
-        if acquired_rx.await.is_err() {
-            drop(release_hold);
-            let _ = hold_task.await;
-            stop_owner(&exec_platform, &request.host_task_id).await;
-            return Err(AdoptError::Closing);
-        }
-        let cancel = self.inner.lifecycle.child_token();
-        let description = request.description.clone();
-        let host_task_id = request.host_task_id.clone();
-        let env_label = request.env.clone();
-        let committed = {
-            let mut state = self.inner.state.lock().unwrap();
-            if state.closing {
-                Err(AgentError::Closed("BackgroundExec".into()))
-            } else {
-                let committed = self.inner.timeline.append(
-                    EventKind::ExecStarted(ExecStartedData {
-                        turn_id: request.turn_id,
-                        request_id: request.request_id,
-                        call_id: request.call_id,
-                        task_id: request.task_id,
-                        description: request.description,
-                        title: request.title,
-                        output_path: request.output_path,
-                        env: env_label.clone(),
-                    })
-                    .into(),
-                );
-                if let Ok(event) = &committed {
-                    let EventKind::ExecStarted(data) = &event.kind else {
-                        unreachable!("exec/started kind is preserved")
-                    };
-                    state.tasks.insert(
-                        data.task_id.clone(),
-                        Task::new(
-                            description.clone(),
-                            cancel.clone(),
-                            Some(host_task_id.clone()),
-                            target.clone(),
-                            data.env.clone(),
-                            data.output_path.clone(),
-                        ),
-                    );
-                }
-                committed
-            }
-        };
-        let event = match committed {
-            Ok(event) => event,
-            Err(error) => {
-                stop_owner(&exec_platform, &host_task_id).await;
-                drop(release_hold);
-                let _ = hold_task.await;
-                return Err(if self.inner.state.lock().unwrap().closing {
-                    AdoptError::Closing
-                } else {
-                    AdoptError::Timeline {
-                        reason: error.to_string(),
-                    }
-                });
-            }
-        };
-        let EventKind::ExecStarted(data) = &event.kind else {
-            unreachable!("exec/started kind is preserved")
-        };
-        let task_id = data.task_id.clone();
-        let output_path = data.output_path.clone();
-        let owner = Arc::clone(&self.inner);
-        let platform = exec_platform;
-        let supervised = task_id.clone();
-        let parent = dim_agent_runtime::core::current_parent_call_id();
-        let pending = self.pending_stop(&supervised);
-        self.inner.tasks.spawn(async move {
-            let run = async {
-                let reply = wait_owner(&platform, &host_task_id, &cancel, pending.as_ref()).await;
-                if let Some(reply) = &reply {
-                    let mut state = owner.state.lock().unwrap();
-                    if let Some(task) = state.tasks.get_mut(&supervised) {
-                        task.final_preview = Some(reply.preview.clone());
-                    }
-                }
-                let (status, result) = match reply {
-                    Some(reply) => background_result(&supervised, env_label.as_deref(), &reply),
-                    None => background_result(
-                        &supervised,
-                        env_label.as_deref(),
-                        &missing_reply(&output_path),
-                    ),
-                };
-                let mut ended = owner.timeline.append(
-                    EventKind::ExecEnded(ExecEndedData {
-                        task_id: supervised.clone(),
-                        status,
-                        result,
-                    })
-                    .into(),
-                );
-                let _ = platform.settle(&host_task_id).await;
-                drop(release_hold);
-                let _ = hold_task.await;
-                if let Ok(event) = &ended {
-                    let published = owner.timeline.published(event.sequence).await.is_ok()
-                        || owner.timeline.publication_state().published >= event.sequence;
-                    if !published
-                        && let Some(error) = owner.timeline.failure().map(AgentError::from)
-                    {
-                        ended = Err(error);
-                    }
-                }
-                let mut state = owner.state.lock().unwrap();
-                if let Err(error) = ended {
-                    tracing::warn!(%error, task_id = supervised, "exec/ended was not written");
-                    state.tasks.remove(&supervised);
-                } else if let Some(task) = state.tasks.get_mut(&supervised) {
-                    task.host_task_id = None;
-                }
-            };
-            if let Some(parent) = parent {
-                dim_agent_runtime::core::with_parent_call_id(parent, run).await
-            } else {
-                run.await
-            }
-        });
-        Ok(task_id)
+        self.adopt_target(request, target, false, None)
+            .await
+            .map_err(|refusal| match refusal {
+                AdoptRefusal::Disconnected | AdoptRefusal::Closing { .. } => AdoptError::Closing,
+                AdoptRefusal::Timeline { reason, .. } => AdoptError::Timeline { reason },
+            })
     }
 
     pub async fn output(&self, task_id: String) -> Result<String, TaskError> {
@@ -930,6 +861,18 @@ impl BackgroundExec {
     }
 }
 
+pub(crate) async fn adopt_target(
+    background: &BackgroundExec,
+    request: AdoptRequest,
+    target: MountTarget,
+    on_demand: bool,
+    launched_on: Option<RemotePlatformClient>,
+) -> Result<String, AdoptRefusal> {
+    background
+        .adopt_target(request, target, on_demand, launched_on)
+        .await
+}
+
 struct UnpostedWake {
     event_id: String,
     data: ExecEndedData,
@@ -939,6 +882,194 @@ struct UnpostedWake {
 }
 
 impl BackgroundExec {
+    async fn adopt_target(
+        &self,
+        request: AdoptRequest,
+        target: MountTarget,
+        on_demand: bool,
+        launched_on: Option<RemotePlatformClient>,
+    ) -> Result<String, AdoptRefusal> {
+        #[cfg(feature = "testing")]
+        testing::pause(&request.output_path).await;
+        let _handover = self.inner.tasks.token();
+        let launched_on_remote = launched_on.is_some();
+        let exec_platform = match launched_on {
+            Some(remote) => ExecPlatform::Remote(remote),
+            None => {
+                match ExecPlatform::for_target(&self.inner.platform, &self.inner.ctx, &target) {
+                    Ok(platform) => platform,
+                    Err(_) => return Err(AdoptRefusal::Disconnected),
+                }
+            }
+        };
+        if self.inner.state.lock().unwrap().closing {
+            let stop = stop_owner(&exec_platform, &request.host_task_id).await;
+            return Err(AdoptRefusal::Closing { stop });
+        }
+        if launched_on_remote
+            && !target.is_local()
+            && let ExecPlatform::Remote(original) = &exec_platform
+        {
+            let current = match RemotePlatformClient::resolve(&self.inner.ctx, &target) {
+                Ok(current) => current,
+                Err(_) => return Err(AdoptRefusal::Disconnected),
+            };
+            if !original.same_dispatch(&current) {
+                return Err(AdoptRefusal::Disconnected);
+            }
+        }
+        let (acquired_tx, acquired_rx) = oneshot::channel::<()>();
+        let release_hold = CancellationToken::new();
+        let wait_hold = release_hold.clone();
+        let release_hold = release_hold.drop_guard();
+        let hold_scope = self.inner.scope.clone();
+        let hold_ctx = self.inner.ctx.clone();
+        let hold_task = self.inner.tasks.spawn(async move {
+            let _ = hold_scope
+                .keep(&hold_ctx, move || {
+                    Box::pin(async move {
+                        let _ = acquired_tx.send(());
+                        wait_hold.cancelled().await;
+                        Ok(serde_json::Value::Null)
+                    })
+                })
+                .await;
+        });
+        if acquired_rx.await.is_err() {
+            drop(release_hold);
+            let _ = hold_task.await;
+            let stop = stop_owner(&exec_platform, &request.host_task_id).await;
+            return Err(AdoptRefusal::Closing { stop });
+        }
+        let cancel = self.inner.lifecycle.child_token();
+        let description = request.description.clone();
+        let host_task_id = request.host_task_id.clone();
+        let env_label = request.env.clone();
+        let committed = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.closing {
+                Err(AgentError::Closed("BackgroundExec".into()))
+            } else {
+                let committed = self.inner.timeline.append(
+                    EventKind::ExecStarted(ExecStartedData {
+                        turn_id: request.turn_id,
+                        request_id: request.request_id,
+                        call_id: request.call_id,
+                        task_id: request.task_id,
+                        description: request.description,
+                        title: request.title,
+                        output_path: request.output_path,
+                        env: env_label.clone(),
+                    })
+                    .into(),
+                );
+                if let Ok(event) = &committed {
+                    let EventKind::ExecStarted(data) = &event.kind else {
+                        unreachable!("exec/started kind is preserved")
+                    };
+                    state.tasks.insert(
+                        data.task_id.clone(),
+                        Task::new(
+                            description.clone(),
+                            cancel.clone(),
+                            Some(host_task_id.clone()),
+                            target.clone(),
+                            data.env.clone(),
+                            data.output_path.clone(),
+                        ),
+                    );
+                }
+                committed
+            }
+        };
+        let event = match committed {
+            Ok(event) => event,
+            Err(error) => {
+                let stop = stop_owner(&exec_platform, &host_task_id).await;
+                drop(release_hold);
+                let _ = hold_task.await;
+                return Err(if self.inner.state.lock().unwrap().closing {
+                    AdoptRefusal::Closing { stop }
+                } else {
+                    AdoptRefusal::Timeline {
+                        reason: error.to_string(),
+                        stop,
+                    }
+                });
+            }
+        };
+        let EventKind::ExecStarted(data) = &event.kind else {
+            unreachable!("exec/started kind is preserved")
+        };
+        let task_id = data.task_id.clone();
+        let output_path = data.output_path.clone();
+        let owner = Arc::clone(&self.inner);
+        let platform = exec_platform;
+        let supervised = task_id.clone();
+        let parent = dim_agent_runtime::core::current_parent_call_id();
+        let pending = self.pending_stop(&supervised);
+        self.inner.tasks.spawn(async move {
+            let run = async {
+                let outcome = wait_owner(&platform, &host_task_id, &cancel, pending.as_ref()).await;
+                if let OwnerWait::Ended(reply) = &outcome {
+                    let mut state = owner.state.lock().unwrap();
+                    if let Some(task) = state.tasks.get_mut(&supervised) {
+                        task.final_preview = Some(reply.preview.clone());
+                    }
+                }
+                let (status, result) = match outcome {
+                    OwnerWait::Ended(reply) => {
+                        background_result(&supervised, env_label.as_deref(), &reply)
+                    }
+                    OwnerWait::Disconnected => disconnected_background_result(
+                        &target,
+                        on_demand,
+                        &supervised,
+                        &output_path,
+                    ),
+                    OwnerWait::Failed => background_result(
+                        &supervised,
+                        env_label.as_deref(),
+                        &missing_reply(&output_path),
+                    ),
+                };
+                let mut ended = owner.timeline.append(
+                    EventKind::ExecEnded(ExecEndedData {
+                        task_id: supervised.clone(),
+                        status,
+                        result,
+                    })
+                    .into(),
+                );
+                let _ = platform.settle(&host_task_id).await;
+                drop(release_hold);
+                let _ = hold_task.await;
+                if let Ok(event) = &ended {
+                    let published = owner.timeline.published(event.sequence).await.is_ok()
+                        || owner.timeline.publication_state().published >= event.sequence;
+                    if !published
+                        && let Some(error) = owner.timeline.failure().map(AgentError::from)
+                    {
+                        ended = Err(error);
+                    }
+                }
+                let mut state = owner.state.lock().unwrap();
+                if let Err(error) = ended {
+                    tracing::warn!(%error, task_id = supervised, "exec/ended was not written");
+                    state.tasks.remove(&supervised);
+                } else if let Some(task) = state.tasks.get_mut(&supervised) {
+                    task.host_task_id = None;
+                }
+            };
+            if let Some(parent) = parent {
+                dim_agent_runtime::core::with_parent_call_id(parent, run).await
+            } else {
+                run.await
+            }
+        });
+        Ok(task_id)
+    }
+
     async fn rebuild(&self) -> dim_agent_runtime::Result<(u64, Vec<UnpostedWake>)> {
         let through = self.inner.timeline.committed();
         let mut pending = self.query(
@@ -1448,5 +1579,108 @@ pub mod testing {
             let _ = arrive.send(());
             let _ = released.await;
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::host_platform::{
+        ExecShellRuntime, OutputEncoding, ShellEdition, ShellSource, ShellStatus, SpawnConfine,
+        SpawnRequest, SpawnStdin, StderrSink, StdoutSink, testing,
+    };
+    use std::path::{Path, PathBuf};
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dim-stop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn local_platform() -> HostPlatform {
+        testing::current(ShellStatus::Available(ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: ShellEdition::Sh,
+            source: ShellSource::Fallback,
+            output_encoding: OutputEncoding::Utf8,
+        }))
+    }
+
+    fn local_request(task_id: &str, command: &str, dir: &Path) -> SpawnRequest {
+        let dir = dir.to_string_lossy().into_owned();
+        SpawnRequest {
+            task_id: task_id.into(),
+            command: command.into(),
+            cwd: dir.clone(),
+            workspace: dir.clone(),
+            roots: vec![dir.clone()],
+            grants: Vec::new(),
+            output_dir: dir,
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            program: None,
+            args: Vec::new(),
+            stdin: SpawnStdin::Null,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_stop_counts_only_a_cancelled_terminal_as_stopped() {
+        let dir = temp_dir();
+
+        let host = local_platform();
+        host.spawn(
+            local_request("stopped", "sleep 30", &dir),
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+        let stopped = stop_owner(&ExecPlatform::Local(Arc::new(host)), "stopped").await;
+        assert!(matches!(stopped, StopReport::Stopped));
+
+        let host = local_platform();
+        host.spawn(local_request("ended", "true", &dir), never_cancelled())
+            .await
+            .unwrap();
+        let ended = host
+            .wait(
+                WaitRequest {
+                    task_id: "ended".into(),
+                    timeout_ms: None,
+                },
+                never_cancelled(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ended.status, WaitStatus::Exited);
+        let report = stop_owner(&ExecPlatform::Local(Arc::new(host)), "ended").await;
+        assert!(matches!(report, StopReport::Ended));
+
+        let host = local_platform();
+        host.spawn(local_request("gone", "true", &dir), never_cancelled())
+            .await
+            .unwrap();
+        host.wait(
+            WaitRequest {
+                task_id: "gone".into(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+        host.settle(TaskRequest {
+            task_id: "gone".into(),
+        })
+        .await
+        .unwrap();
+        let report = stop_owner(&ExecPlatform::Local(Arc::new(host)), "gone").await;
+        assert!(matches!(report, StopReport::Unconfirmed));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
