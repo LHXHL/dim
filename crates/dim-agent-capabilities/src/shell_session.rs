@@ -288,6 +288,7 @@ pub struct ShellSession {
     session_id: String,
     branch_id: String,
     background: Arc<BackgroundExec>,
+    on_demand: bool,
     tasks: Arc<tokio::sync::Mutex<TaskTracker>>,
     this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
@@ -347,6 +348,7 @@ impl ShellSession {
             session_id,
             branch_id,
             background,
+            on_demand: false,
             tasks: Arc::new(tokio::sync::Mutex::new(TaskTracker::new())),
             this: std::sync::OnceLock::new(),
         }
@@ -451,6 +453,7 @@ impl ShellSession {
             self.background.clone(),
         );
         child.env_routing = self.env_routing.clone();
+        child.on_demand = on_demand;
         let child = Arc::new(child);
         child.bind();
         let mut map = self.remote_shells.lock().await;
@@ -1742,17 +1745,20 @@ impl ShellSession {
         let omitted = page.as_ref().is_some_and(|page| page.truncated);
         let started = self
             .background
-            .adopt(AdoptRequest {
-                turn_id: context.turn_id.clone(),
-                request_id: context.request_id.clone(),
-                call_id: context.call_id.clone(),
-                task_id: command_id.to_owned(),
-                host_task_id: command_id.to_owned(),
-                description: describe(command),
-                title: title.map(str::to_owned),
-                output_path: output_path_text.clone(),
-                env: self.env_label(),
-            })
+            .adopt_with_on_demand(
+                AdoptRequest {
+                    turn_id: context.turn_id.clone(),
+                    request_id: context.request_id.clone(),
+                    call_id: context.call_id.clone(),
+                    task_id: command_id.to_owned(),
+                    host_task_id: command_id.to_owned(),
+                    description: describe(command),
+                    title: title.map(str::to_owned),
+                    output_path: output_path_text.clone(),
+                    env: self.env_label(),
+                },
+                self.on_demand,
+            )
             .await
             .map_err(|error| match error {
                 AdoptError::Closing => "shell session closed".to_owned(),
@@ -1856,17 +1862,20 @@ impl ShellSession {
         .map_err(|error| error.to_string())?;
         let started = self
             .background
-            .adopt(AdoptRequest {
-                turn_id: context.turn_id.clone(),
-                request_id: context.request_id.clone(),
-                call_id: context.call_id.clone(),
-                task_id: task_id.clone(),
-                host_task_id: task_id,
-                description,
-                title: title.map(str::to_owned),
-                output_path: output_path_text,
-                env: self.env_label(),
-            })
+            .adopt_with_on_demand(
+                AdoptRequest {
+                    turn_id: context.turn_id.clone(),
+                    request_id: context.request_id.clone(),
+                    call_id: context.call_id.clone(),
+                    task_id: task_id.clone(),
+                    host_task_id: task_id,
+                    description,
+                    title: title.map(str::to_owned),
+                    output_path: output_path_text,
+                    env: self.env_label(),
+                },
+                self.on_demand,
+            )
             .await
             .map_err(|error| match error {
                 AdoptError::Closing => "shell session closed".to_owned(),

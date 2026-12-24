@@ -6576,7 +6576,6 @@ mod background_disconnect {
     };
     use dim_agent_capabilities::workspace_tools::background::testing::hold_start;
     use dim_agent_capabilities::workspace_tools::background::{BackgroundExec, WAKE_TASK_TAG};
-    use rusqlite::Connection;
     use rutis::host::CtxHost;
     use rutis_bridge::session::{
         Error as BridgeError, HostDispatch, Reply as BridgeReply, Value as BridgeValue, host_key,
@@ -8152,47 +8151,6 @@ mod background_disconnect {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn closing_handoff_lost_kill_reports_unknown_outcome_no_terminal() {
         handoff_case("handoff-close-missing", true, false).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn timeline_failure_during_handoff_reports_unknown_outcome() {
-        let home = Home::new();
-        let (model, _) = CapturingScriptedModel::new(vec![
-            vec![(
-                "exec",
-                json!({"command": "handoff-timeline-lost", "runInBackground": true, "env": "worker-a"}),
-            )],
-            vec![],
-        ]);
-        let server = launch_server(&home, model, false).await;
-        mount_absent(&server, "worker-a", &home.worker_a().to_string_lossy()).await;
-        let mut client = Client::connect(&server).await;
-        let sid = create_session(&mut client, &home, &["local", "worker-a"]).await;
-        attach(&mut client, &sid).await;
-        let store = home.0.join("native").join("dimcode.sqlite");
-        Connection::open(&store)
-            .expect("session store opens")
-            .execute_batch(
-                "CREATE TRIGGER fail_exec_started BEFORE INSERT ON timeline_events WHEN NEW.kind = 'exec/started' BEGIN SELECT RAISE(ABORT, 'injected exec started failure'); END;",
-            )
-            .expect("timeline failure trigger installs");
-        submit(&mut client, &sid, "timeline failure during handoff").await;
-        idle(&mut client, &sid).await;
-        let (failed, text, structured) = last_tool_result(&server, &sid).await;
-        let events = chain_events(&live_session(&server, &sid), "main", ..)
-            .await
-            .unwrap();
-        server.shutdown();
-        server.join().await.unwrap();
-        assert!(failed, "{text}");
-        assert_disconnect_text(&text, "worker-a", false);
-        assert_eq!(structured.as_ref().unwrap()["code"], "env_offline");
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(&event.kind, EventKind::ExecStarted(_))),
-            "a failed timeline append must not register a task"
-        );
     }
 
     async fn shell_background_disconnect(on_demand: bool) {

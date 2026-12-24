@@ -1,9 +1,7 @@
 use super::exec::{background_result, disconnected_background_result, recovered_result};
 use crate::{
     context_block,
-    environment::{
-        MountTarget, RemotePlatformClient, SessionEnvironments, remote_error_to_platform_error,
-    },
+    environment::{MountTarget, RemotePlatformClient, remote_error_to_platform_error},
     host_platform::{
         HostPlatform, HostPlatformError, OutputFileRequest, OutputPageReply, OutputRequest,
         TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus,
@@ -488,17 +486,19 @@ pub struct BackgroundExec {
 #[rutis::service]
 impl BackgroundExec {
     pub async fn adopt(&self, request: AdoptRequest) -> Result<String, AdoptError> {
+        self.adopt_with_on_demand(request, false).await
+    }
+
+    pub(crate) async fn adopt_with_on_demand(
+        &self,
+        request: AdoptRequest,
+        on_demand: bool,
+    ) -> Result<String, AdoptError> {
         let target = request
             .env
             .as_deref()
             .and_then(|raw| MountTarget::parse(raw).ok())
             .unwrap_or(MountTarget::Local);
-        let on_demand = self
-            .inner
-            .ctx
-            .get::<SessionEnvironments>()
-            .and_then(|envs| envs.resolve(Some(target.as_str())).ok())
-            .is_some_and(|resolved| resolved.on_demand);
         self.adopt_target(request, target, on_demand, None)
             .await
             .map_err(|refusal| match refusal {
