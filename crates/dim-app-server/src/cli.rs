@@ -475,19 +475,17 @@ pub fn run_with(
                     Some(PathBuf::from(args.next().ok_or("--links requires a path")?));
             }
             "--secrets-store" => {
-                let value = args.next().ok_or("--secrets-store requires a file path")?;
-                if value.is_empty() {
-                    return Err("--secrets-store requires a file path".into());
-                }
+                let value = args
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                    .ok_or("--secrets-store requires a file path")?;
                 config.secrets_store = Some(PathBuf::from(value));
             }
             "--secrets-key-file" => {
                 let value = args
                     .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
                     .ok_or("--secrets-key-file requires a file path")?;
-                if value.is_empty() {
-                    return Err("--secrets-key-file requires a file path".into());
-                }
                 config.secrets_key_file = Some(PathBuf::from(value));
             }
             "--help" => {

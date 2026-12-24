@@ -57,6 +57,8 @@ pub enum SecretStoreError {
     CorruptStore(String),
     #[error("secret reference not found")]
     NotFound,
+    #[error("secret store exceeds maximum size limit")]
+    StoreLimitExceeded,
     #[error("secret encryption failed")]
     Crypto,
     #[error("secret store I/O failed: {0}")]
@@ -119,12 +121,18 @@ impl EncryptedSecretStore {
         };
         if store.key_path.exists() || store.store_path.exists() {
             let _lock = store.acquire_lock(false)?;
-            if store.key_path.exists() {
+            if store.store_path.exists() {
+                let document = store.read_document()?;
+                if !document.entries.is_empty() {
+                    let mut key = store.load_key_for_populated(&document)?;
+                    key.fill(0);
+                } else if store.key_path.exists() {
+                    let mut key = store.load_key()?;
+                    key.fill(0);
+                }
+            } else if store.key_path.exists() {
                 let mut key = store.load_key()?;
                 key.fill(0);
-            }
-            if store.store_path.exists() {
-                let _ = store.read_document()?;
             }
         }
         Ok(store)
@@ -172,9 +180,13 @@ impl EncryptedSecretStore {
     ) -> Result<SecretSummary, SecretStoreError> {
         Self::validate_reference(reference)?;
         let _lock = self.acquire_lock(true)?;
-        let mut key = self.load_or_create_key()?;
+        let mut document = self.read_document()?;
+        let mut key = if !document.entries.is_empty() {
+            self.load_key_for_populated(&document)?
+        } else {
+            self.load_or_create_key()?
+        };
         let result = (|| {
-            let mut document = self.read_document()?;
             let entry = encrypt_entry(&key, reference, secret)?;
             let summary = SecretSummary {
                 reference: reference.to_owned(),
@@ -224,6 +236,10 @@ impl EncryptedSecretStore {
             return Ok(false);
         }
         let mut document = self.read_document()?;
+        if !document.entries.is_empty() {
+            let mut key = self.load_key_for_populated(&document)?;
+            key.fill(0);
+        }
         let deleted = document.entries.remove(reference).is_some();
         if deleted {
             self.write_document(&document)?;
@@ -327,45 +343,74 @@ impl EncryptedSecretStore {
         Ok(key)
     }
 
+    fn load_key_for_populated(
+        &self,
+        document: &VaultDocument,
+    ) -> Result<[u8; KEY_BYTES], SecretStoreError> {
+        let mut key = match self.load_key() {
+            Ok(key) => key,
+            Err(SecretStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SecretStoreError::CorruptKey(
+                    "key file is missing for populated secret store",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+        if !document.entries.is_empty()
+            && !document
+                .entries
+                .iter()
+                .any(|(reference, entry)| decrypt_entry(&key, reference, entry).is_ok())
+        {
+            key.fill(0);
+            return Err(SecretStoreError::CorruptKey(
+                "key file does not match existing secret store",
+            ));
+        }
+        Ok(key)
+    }
+
     fn load_or_create_key(&self) -> Result<[u8; KEY_BYTES], SecretStoreError> {
         match self.load_key() {
             Ok(key) => Ok(key),
             Err(SecretStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                let parent = self.key_path.parent().ok_or_else(|| {
+                    SecretStoreError::InvalidPath("secrets key file has no parent".into())
+                })?;
                 let mut key = [0u8; KEY_BYTES];
                 getrandom::fill(&mut key).map_err(|_| SecretStoreError::Crypto)?;
                 let mut encoded = base64::engine::general_purpose::STANDARD
                     .encode(key)
                     .into_bytes();
                 encoded.push(b'\n');
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let result = match options.open(&self.key_path) {
-                    Ok(mut file) => match file
-                        .write_all(&encoded)
-                        .and_then(|()| file.sync_all())
-                        .map_err(SecretStoreError::from)
-                        .and_then(|()| sync_parent(&self.key_path))
+                let result = (|| {
+                    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+                    #[cfg(unix)]
                     {
-                        Ok(()) => Ok(key),
+                        use std::os::unix::fs::PermissionsExt;
+                        temp.as_file()
+                            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    }
+                    temp.write_all(&encoded)?;
+                    temp.as_file().sync_all()?;
+                    match temp.persist_noclobber(&self.key_path) {
+                        Ok(_) => {
+                            sync_parent(&self.key_path)?;
+                            Ok(key)
+                        }
+                        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            key.fill(0);
+                            self.load_key()
+                        }
                         Err(error) => {
                             key.fill(0);
-                            Err(error)
+                            Err(SecretStoreError::Io(error.error))
                         }
-                    },
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                        key.fill(0);
-                        self.load_key()
                     }
-                    Err(error) => {
-                        key.fill(0);
-                        Err(error.into())
-                    }
-                };
+                })();
+                if result.is_err() {
+                    key.fill(0);
+                }
                 encoded.fill(0);
                 result
             }
@@ -414,6 +459,9 @@ impl EncryptedSecretStore {
         let mut bytes = serde_json::to_vec_pretty(document)
             .map_err(|error| SecretStoreError::CorruptStore(error.to_string()))?;
         bytes.push(b'\n');
+        if bytes.len() as u64 > MAX_STORE_BYTES {
+            return Err(SecretStoreError::StoreLimitExceeded);
+        }
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         #[cfg(unix)]
         {
@@ -544,6 +592,7 @@ fn secret_error(error: SecretStoreError) -> RpcError {
             return RpcError::invalid(error.to_string());
         }
         SecretStoreError::NotFound => "secret_not_found",
+        SecretStoreError::StoreLimitExceeded => "secret_store_limit_exceeded",
         SecretStoreError::InsecurePermissions(_) => "secret_store_insecure",
         SecretStoreError::CorruptKey(_) | SecretStoreError::CorruptStore(_) => {
             "secret_store_corrupt"
@@ -642,12 +691,24 @@ impl DynPlugin for ProviderSecretHostPlugin {
                             }
                             "secrets.list" => {
                                 let _: Empty = params(value)?;
-                                reply(SecretList {
-                                    secrets: store.list(cancel).await.map_err(secret_error)?,
-                                })
+                                let secrets = store
+                                    .list(cancel)
+                                    .await
+                                    .map_err(secret_error)?
+                                    .into_iter()
+                                    .filter(|entry| {
+                                        !entry.reference.starts_with(MANAGED_SECRET_PREFIX)
+                                    })
+                                    .collect();
+                                reply(SecretList { secrets })
                             }
                             "secrets.delete" => {
                                 let p: DeleteSecret = params(value)?;
+                                if p.reference.starts_with(MANAGED_SECRET_PREFIX) {
+                                    return Err(RpcError::invalid(
+                                        "Secret references starting with 'managed:' are reserved",
+                                    ));
+                                }
                                 reply(DeleteSecretReply {
                                     deleted: store
                                         .delete(p.reference, cancel)

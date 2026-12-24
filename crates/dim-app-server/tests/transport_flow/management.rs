@@ -212,6 +212,11 @@ async fn secrets_methods_are_local_only_and_absent_without_secrets_store() {
         .await;
     assert!(reserved.get("error").is_some(), "{reserved}");
 
+    let reserved_delete = local
+        .rpc("secrets.delete", json!({"reference": "managed:spoofed"}))
+        .await;
+    assert!(reserved_delete.get("error").is_some(), "{reserved_delete}");
+
     let bad_header = local
         .rpc(
             "secrets.put",
@@ -389,8 +394,48 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
         String::from_utf8_lossy(&empty_store.stderr)
     );
 
+    let option_shaped_store = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--product-home",
+            base.join("p-opt").to_str().unwrap(),
+            "--secrets-store",
+            "--no-ws",
+        ])
+        .output()
+        .unwrap();
+    assert!(!option_shaped_store.status.success());
+    assert!(
+        String::from_utf8_lossy(&option_shaped_store.stderr)
+            .contains("--secrets-store requires a file path"),
+        "{}",
+        String::from_utf8_lossy(&option_shaped_store.stderr)
+    );
+
+    let option_shaped_key = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--product-home",
+            base.join("p-opt-key").to_str().unwrap(),
+            "--secrets-store",
+            base.join("opt.enc").to_str().unwrap(),
+            "--secrets-key-file",
+            "--no-ws",
+        ])
+        .output()
+        .unwrap();
+    assert!(!option_shaped_key.status.success());
+    assert!(
+        String::from_utf8_lossy(&option_shaped_key.stderr)
+            .contains("--secrets-key-file requires a file path"),
+        "{}",
+        String::from_utf8_lossy(&option_shaped_key.stderr)
+    );
+
     let captured_auth: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(vec![]));
     let auth_sink = captured_auth.clone();
+    let conflict_entered = Arc::new(tokio::sync::Notify::new());
+    let conflict_release = Arc::new(tokio::sync::Notify::new());
+    let entered_route = conflict_entered.clone();
+    let release_route = conflict_release.clone();
     let router = axum::Router::new()
         .route(
             "/v1/chat/completions",
@@ -417,9 +462,23 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
             axum::routing::get(|| async {
                 axum::Json(json!({"data": [{"id": "test-model"}]}))
             }),
+        )
+        .route(
+            "/conflict/v1/models",
+            axum::routing::get(move || {
+                let entered = entered_route.clone();
+                let release = release_route.clone();
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    axum::Json(json!({"data": [{"id": "test-model"}]}))
+                }
+            }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let endpoint = format!("http://{addr}/v1");
+    let conflict_endpoint = format!("http://{addr}/conflict/v1");
     let server_cancel = CancellationToken::new();
     let stop_server = server_cancel.clone();
     let mock_http = tokio::spawn(async move {
@@ -489,12 +548,29 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
                     )
                     .await,
             );
-            (child, client, state_home)
+            (child, client, state_home, socket)
         }
     };
 
-    let (mut child_a, mut client_a, state_a) = spawn_profile("profile-a").await;
-    let (mut child_b, mut client_b, state_b) = spawn_profile("profile-b").await;
+    let (mut child_a, mut client_a, state_a, socket_a) = spawn_profile("profile-a").await;
+    let (mut child_b, mut client_b, state_b, _socket_b) = spawn_profile("profile-b").await;
+    let mut client_a2 = Client {
+        transport: Transport::Unix(BufReader::new(
+            UnixStream::connect(&socket_a).await.unwrap(),
+        )),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &client_a2
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
 
     let provider_a = "00000000-0000-4000-8000-000000000101";
     let provider_b = "00000000-0000-4000-8000-000000000102";
@@ -580,45 +656,158 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
     assert!(!mgmt_a_str.contains("sk-vault-initial-123"));
     assert!(!mgmt_a_str.contains(&managed_ref_1));
 
+    let vault_entries = || {
+        dim_app_server::provider::EncryptedSecretStore::open(
+            vault_path.clone(),
+            Some(key_path.clone()),
+        )
+        .unwrap()
+        .list_sync()
+        .unwrap()
+    };
+    let vault_resolve = |reference: &str| {
+        dim_app_server::provider::EncryptedSecretStore::open(
+            vault_path.clone(),
+            Some(key_path.clone()),
+        )
+        .unwrap()
+        .resolve_sync(reference)
+        .unwrap()
+    };
+
     let listed_a = client_a.rpc("secrets.list", json!({})).await;
     assert_ok(&listed_a);
-    assert_eq!(listed_a["result"]["secrets"].as_array().unwrap().len(), 1);
-    assert_eq!(listed_a["result"]["secrets"][0]["reference"], managed_ref_1);
-    assert_eq!(listed_a["result"]["secrets"][0]["kind"], "token");
+    assert!(listed_a["result"]["secrets"].as_array().unwrap().is_empty());
+    let initial_entries = vault_entries();
+    assert_eq!(initial_entries.len(), 1);
+    assert_eq!(initial_entries[0].reference, managed_ref_1);
+    assert_eq!(
+        initial_entries[0].kind,
+        dim_app_server::provider::SecretKind::Token
+    );
+    let initial_updated_at_ms = initial_entries[0].updated_at_ms;
 
-    let conflict_update = client_a
+    let delete_managed_rpc = client_a
+        .rpc("secrets.delete", json!({"reference": managed_ref_1}))
+        .await;
+    assert!(
+        delete_managed_rpc.get("error").is_some(),
+        "{delete_managed_rpc}"
+    );
+    let adopt_on_create = client_b
+        .rpc(
+            "provider.create",
+            json!({
+                "providerId": "00000000-0000-4000-8000-000000000199",
+                "displayName": "Adopt Managed Ref",
+                "connection": {
+                    "driverKind": "openai-compatible",
+                    "auth": {"type": "bearer"},
+                    "baseUrl": endpoint,
+                    "credential": {"action": "set_ref", "reference": managed_ref_1}
+                },
+                "models": [model_entry],
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        adopt_on_create["error"]["data"]["appError"],
+        "provider_invalid_config"
+    );
+    let adopt_on_update = client_a
         .rpc(
             "provider.update",
             json!({
                 "providerId": provider_a,
-                "expectedVersion": 99,
+                "expectedVersion": 1,
                 "patch": {
-                    "credential": {"action": "set", "value": "sk-conflict-should-rollback"}
+                    "credential": {"action": "set_ref", "reference": managed_ref_1}
                 }
             }),
         )
         .await;
-    assert!(conflict_update.get("error").is_some(), "{conflict_update}");
-    let listed_after_conflict = client_a.rpc("secrets.list", json!({})).await;
-    assert_ok(&listed_after_conflict);
     assert_eq!(
-        listed_after_conflict["result"]["secrets"]
-            .as_array()
+        adopt_on_update["error"]["data"]["appError"],
+        "provider_invalid_config"
+    );
+    let adopt_on_probe = client_b
+        .rpc(
+            "provider.probe",
+            json!({
+                "providerId": "00000000-0000-4000-8000-000000000199",
+                "connection": {
+                    "driverKind": "openai-compatible",
+                    "auth": {"type": "bearer"},
+                    "baseUrl": endpoint,
+                    "credential": {"action": "set_ref", "reference": managed_ref_1}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        adopt_on_probe["error"]["data"]["appError"],
+        "provider_invalid_config"
+    );
+
+    let conflict_future = client_a2.rpc(
+        "provider.update",
+        json!({
+            "providerId": provider_a,
+            "expectedVersion": 1,
+            "patch": {
+                "baseUrl": conflict_endpoint,
+                "credential": {"action": "set", "value": "sk-late-conflict-should-rollback"}
+            }
+        }),
+    );
+    let rename_future = async {
+        conflict_entered.notified().await;
+        let renamed = client_a
+            .rpc(
+                "provider.update",
+                json!({
+                    "providerId": provider_a,
+                    "expectedVersion": 1,
+                    "patch": {"displayName": "Renamed During Discovery"}
+                }),
+            )
+            .await;
+        assert_ok(&renamed);
+        conflict_release.notify_one();
+    };
+    let (conflict_update, ()) = tokio::join!(conflict_future, rename_future);
+    assert_eq!(
+        conflict_update["error"]["data"]["appError"],
+        "provider_conflict"
+    );
+    assert!(
+        conflict_update["error"]["message"]
+            .as_str()
             .unwrap()
-            .len(),
-        1
+            .contains("Provider version or admitted configuration changed"),
+        "{conflict_update}"
     );
+    let entries_after_conflict = vault_entries();
+    assert_eq!(entries_after_conflict.len(), 1);
+    assert_eq!(entries_after_conflict[0].reference, managed_ref_1);
     assert_eq!(
-        listed_after_conflict["result"]["secrets"][0]["reference"],
-        managed_ref_1
+        entries_after_conflict[0].updated_at_ms,
+        initial_updated_at_ms
     );
+    match vault_resolve(&managed_ref_1) {
+        dim_app_server::provider::ProviderSecret::Token(value) => {
+            assert_eq!(value, "sk-vault-initial-123");
+        }
+        dim_app_server::provider::ProviderSecret::Aws(_) => panic!("expected token secret"),
+    }
 
     let updated_a = client_a
         .rpc(
             "provider.update",
             json!({
                 "providerId": provider_a,
-                "expectedVersion": 1,
+                "expectedVersion": 2,
                 "patch": {
                     "credential": {"action": "set", "value": "sk-vault-updated-234"}
                 }
@@ -634,19 +823,121 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
     let managed_ref_2 = extract_secret_ref(&body_updated);
     assert!(managed_ref_2.starts_with("managed:"), "{managed_ref_2}");
     assert_ne!(managed_ref_2, managed_ref_1);
-    let listed_after_rotate = client_a.rpc("secrets.list", json!({})).await;
-    assert_ok(&listed_after_rotate);
-    assert_eq!(
-        listed_after_rotate["result"]["secrets"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+    let entries_after_rotate = vault_entries();
+    assert_eq!(entries_after_rotate.len(), 1);
+    assert_eq!(entries_after_rotate[0].reference, managed_ref_2);
+
+    assert_ok(
+        &client_a
+            .rpc(
+                "provider.update",
+                json!({
+                    "providerId": provider_a,
+                    "expectedVersion": 3,
+                    "patch": {
+                        "enabled": false,
+                        "credential": {"action": "clear"}
+                    }
+                }),
+            )
+            .await,
     );
-    assert_eq!(
-        listed_after_rotate["result"]["secrets"][0]["reference"],
-        managed_ref_2
+    assert!(vault_entries().is_empty());
+
+    assert_ok(
+        &client_a
+            .rpc(
+                "provider.update",
+                json!({
+                    "providerId": provider_a,
+                    "expectedVersion": 4,
+                    "patch": {
+                        "enabled": true,
+                        "credential": {"action": "set", "value": "sk-vault-recreated-345"}
+                    }
+                }),
+            )
+            .await,
     );
+    let managed_ref_3 = extract_secret_ref(&read_provider_body(&state_a, provider_a));
+    assert!(managed_ref_3.starts_with("managed:"), "{managed_ref_3}");
+    assert_ne!(managed_ref_3, managed_ref_2);
+
+    let provider_race = "00000000-0000-4000-8000-000000000103";
+    let (race_a, race_b) = tokio::join!(
+        client_a.rpc(
+            "provider.create",
+            json!({
+                "providerId": provider_race,
+                "displayName": "Race A",
+                "connection": {
+                    "driverKind": "openai-compatible",
+                    "auth": {"type": "bearer"},
+                    "baseUrl": endpoint,
+                    "credential": {"action": "set", "value": "sk-race-token-a"}
+                },
+                "models": [model_entry],
+                "enabled": true
+            }),
+        ),
+        client_a2.rpc(
+            "provider.create",
+            json!({
+                "providerId": provider_race,
+                "displayName": "Race B",
+                "connection": {
+                    "driverKind": "openai-compatible",
+                    "auth": {"type": "bearer"},
+                    "baseUrl": endpoint,
+                    "credential": {"action": "set", "value": "sk-race-token-b"}
+                },
+                "models": [model_entry],
+                "enabled": true
+            }),
+        ),
+    );
+    let expected_race_token = match (race_a.get("error").is_none(), race_b.get("error").is_none()) {
+        (true, false) => {
+            assert_eq!(race_b["error"]["data"]["appError"], "provider_conflict");
+            "sk-race-token-a"
+        }
+        (false, true) => {
+            assert_eq!(race_a["error"]["data"]["appError"], "provider_conflict");
+            "sk-race-token-b"
+        }
+        other => {
+            panic!("expected exactly one concurrent create winner: {other:?} {race_a} {race_b}")
+        }
+    };
+    let race_ref = extract_secret_ref(&read_provider_body(&state_a, provider_race));
+    assert!(race_ref.starts_with("managed:"), "{race_ref}");
+    let entries_after_race = vault_entries();
+    assert_eq!(entries_after_race.len(), 2);
+    assert!(
+        entries_after_race
+            .iter()
+            .any(|entry| entry.reference == managed_ref_3)
+    );
+    assert!(
+        entries_after_race
+            .iter()
+            .any(|entry| entry.reference == race_ref)
+    );
+    match vault_resolve(&race_ref) {
+        dim_app_server::provider::ProviderSecret::Token(value) => {
+            assert_eq!(value, expected_race_token);
+        }
+        dim_app_server::provider::ProviderSecret::Aws(_) => panic!("expected token secret"),
+    }
+    assert_ok(
+        &client_a
+            .rpc(
+                "provider.delete",
+                json!({"providerId": provider_race, "expectedVersion": 1}),
+            )
+            .await,
+    );
+    assert_eq!(vault_entries().len(), 1);
 
     assert_ok(
         &client_a
@@ -686,21 +977,25 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
         &client_a
             .rpc(
                 "provider.delete",
-                json!({"providerId": provider_a, "expectedVersion": 2}),
+                json!({"providerId": provider_a, "expectedVersion": 5}),
             )
             .await,
     );
     let listed_after_delete = client_a.rpc("secrets.list", json!({})).await;
     assert_ok(&listed_after_delete);
-    let remaining_refs: Vec<&str> = listed_after_delete["result"]["secrets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["reference"].as_str().unwrap())
+    assert!(
+        listed_after_delete["result"]["secrets"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let remaining_refs: Vec<String> = vault_entries()
+        .into_iter()
+        .map(|entry| entry.reference)
         .collect();
-    assert!(!remaining_refs.contains(&managed_ref_2.as_str()));
-    assert!(remaining_refs.contains(&deepseek_ref_a.as_str()));
-    assert!(remaining_refs.contains(&deepseek_ref_b.as_str()));
+    assert!(!remaining_refs.contains(&managed_ref_3));
+    assert!(remaining_refs.contains(&deepseek_ref_a));
+    assert!(remaining_refs.contains(&deepseek_ref_b));
 
     assert_ok(
         &client_a
@@ -839,6 +1134,7 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
     );
 
     drop(client_a);
+    drop(client_a2);
     drop(client_b);
     let _ = child_a.kill().await;
     let _ = child_b.kill().await;

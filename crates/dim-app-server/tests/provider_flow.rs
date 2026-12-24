@@ -13682,5 +13682,64 @@ fn encrypted_secret_store_round_trip_tamper_permissions_and_cross_handle_reload(
         ));
     }
 
+    assert!(matches!(
+        store_a.put_sync(
+            "oversize",
+            &ProviderSecret::Token("x".repeat(13 * 1024 * 1024))
+        ),
+        Err(SecretStoreError::StoreLimitExceeded)
+    ));
+    match store_b.resolve_sync("tok-a").unwrap() {
+        ProviderSecret::Token(value) => assert_eq!(value, rotated),
+        ProviderSecret::Aws(_) => panic!("expected token secret"),
+    }
+    let reopened = EncryptedSecretStore::open(store_path.clone(), None).unwrap();
+    match reopened.resolve_sync("tok-a").unwrap() {
+        ProviderSecret::Token(value) => assert_eq!(value, rotated),
+        ProviderSecret::Aws(_) => panic!("expected token secret"),
+    }
+
+    let custom_store_path = home.join("vault/custom.enc");
+    let custom_key_path = home.join("vault/custom.key");
+    let default_custom_key_path = home.join("vault/custom.enc.key");
+    let default_handle_before =
+        EncryptedSecretStore::open(custom_store_path.clone(), None).unwrap();
+    let custom_store =
+        EncryptedSecretStore::open(custom_store_path.clone(), Some(custom_key_path.clone()))
+            .unwrap();
+    custom_store
+        .put_sync("k1", &ProviderSecret::Token("secret-k1".into()))
+        .unwrap();
+    assert!(matches!(
+        EncryptedSecretStore::open(custom_store_path.clone(), None),
+        Err(SecretStoreError::CorruptKey(_))
+    ));
+    assert!(!default_custom_key_path.exists());
+    assert!(matches!(
+        default_handle_before.put_sync("k2", &ProviderSecret::Token("secret-k2".into())),
+        Err(SecretStoreError::CorruptKey(_))
+    ));
+    assert!(!default_custom_key_path.exists());
+    assert!(matches!(
+        default_handle_before.delete_sync("k1"),
+        Err(SecretStoreError::CorruptKey(_))
+    ));
+    assert!(!default_custom_key_path.exists());
+    let wrong_key_path = home.join("vault/wrong.key");
+    let wrong_store =
+        EncryptedSecretStore::open(home.join("vault/wrong.enc"), Some(wrong_key_path.clone()))
+            .unwrap();
+    wrong_store
+        .put_sync("seed", &ProviderSecret::Token("seed".into()))
+        .unwrap();
+    assert!(matches!(
+        EncryptedSecretStore::open(custom_store_path.clone(), Some(wrong_key_path)),
+        Err(SecretStoreError::CorruptKey(_))
+    ));
+    match custom_store.resolve_sync("k1").unwrap() {
+        ProviderSecret::Token(value) => assert_eq!(value, "secret-k1"),
+        ProviderSecret::Aws(_) => panic!("expected token secret"),
+    }
+
     std::fs::remove_dir_all(home).unwrap();
 }

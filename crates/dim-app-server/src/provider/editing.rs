@@ -293,12 +293,31 @@ impl ProviderPatch {
     }
 }
 
+fn reject_reserved_secret_ref(update: Option<&CredentialUpdate>) -> Result<(), ProviderError> {
+    if let Some(CredentialUpdate::SetRef { reference }) = update
+        && is_managed_secret_ref(reference)
+    {
+        return Err(ProviderError::InvalidConfig(
+            "Secret references starting with 'managed:' are reserved".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl ProviderService {
     pub async fn probe(
         self: &Arc<Self>,
         input: ProbeProvider,
         cancel: &CancellationToken,
     ) -> Result<ProbeResult, ProviderError> {
+        match &input {
+            ProbeProvider::New { connection, .. } => {
+                reject_reserved_secret_ref(connection.credential.as_ref())?;
+            }
+            ProbeProvider::Existing { connection, .. } => {
+                reject_reserved_secret_ref(connection.credential.as_ref())?;
+            }
+        }
         let owner = self.clone();
         self.owned(cancel, move |cancel| {
             Box::pin(async move {
@@ -366,6 +385,7 @@ impl ProviderService {
         input: CreateProvider,
         cancel: &CancellationToken,
     ) -> Result<ManagementProvider, ProviderError> {
+        reject_reserved_secret_ref(input.connection.credential.as_ref())?;
         if !uuid::Uuid::parse_str(&input.provider_id)
             .is_ok_and(|id| id.to_string() == input.provider_id)
         {
@@ -507,6 +527,7 @@ impl ProviderService {
         reply: UpdateReplyKind,
         cancel: &CancellationToken,
     ) -> Result<UpdateReply, ProviderError> {
+        reject_reserved_secret_ref(patch.credential.as_ref())?;
         if self.oauth.contains(&provider_id, cancel).await? {
             return Err(ProviderError::Unsupported(
                 "Managed Provider configuration belongs to its account owner".into(),
