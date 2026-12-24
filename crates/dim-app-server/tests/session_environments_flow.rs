@@ -12099,8 +12099,9 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
         .expect("parent switch must return within the bounded member refresh deadline");
     assert_environments(&bounded_reply, &["local", "worker-a"], "worker-a");
 
-    let pending_operation = session_events(&server, member)
-        .await
+    let before_detach_events = session_events(&server, member).await;
+    let before_detach_seq = before_detach_events.last().unwrap().sequence;
+    let pending_operation = before_detach_events
         .iter()
         .rev()
         .find_map(|event| match &event.kind {
@@ -12129,19 +12130,12 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
     tokio::time::timeout(WAIT_TIMEOUT, async {
         loop {
             let events = session_events(&server, member).await;
-            if let Some(event) = events.iter().find(|event| {
+            if events.iter().any(|event| {
                 matches!(
                     &event.kind,
                     EventKind::PromptConfigureResult(data) if data.operation_id == pending_operation
                 )
             }) {
-                live_session(&server, member)
-                    .line("main")
-                    .unwrap()
-                    .context()
-                    .wait_dispatched(event.sequence)
-                    .await
-                    .unwrap();
                 break;
             }
             tokio::task::yield_now().await;
@@ -12157,34 +12151,51 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
     let before = model.member_requests().len();
     model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
     run_turn(&mut other, member, "verify current local target").await;
-    let tools = member_tool_results(&server, member).await;
+    let final_events = session_events(&server, member).await;
+    let tools = tool_results(&final_events);
     assert!(
         tools
             .last()
             .is_some_and(|result| !result.1 && result.2.contains("LOCAL_MARKER")),
         "member must execute on current local target: {tools:?}"
     );
-    let active_entry = |source: &str| {
-        live_session(&server, member)
-            .line("main")
-            .unwrap()
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
-            .unwrap()
-            .entries
-            .into_values()
-            .find(|entry| entry.source == source)
-            .map(|entry| entry.body)
+    let latest_prompt = |source: &str| {
+        final_events.iter().rev().find_map(|event| {
+            let EventKind::PromptChanged(data) = &event.kind else {
+                return None;
+            };
+            data.changes.iter().rev().find_map(|change| match change {
+                dim_agent_types::PromptChange::Set { entry } if entry.source == source => {
+                    Some((event.sequence, Some(entry.body.clone())))
+                }
+                dim_agent_types::PromptChange::Revoke { source: name, .. } if name == source => {
+                    Some((event.sequence, None))
+                }
+                _ => None,
+            })
+        })
     };
-    let active_env = active_entry(dim_agent_capabilities::prompt_sources::ENVIRONMENT)
-        .expect("active environment entry");
-    let active_rule = active_entry(dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS)
-        .expect("active project instructions entry");
-    let request = &model.member_requests()[before];
+    let (env_seq, active_env) = latest_prompt(dim_agent_capabilities::prompt_sources::ENVIRONMENT)
+        .expect("environment prompt entry");
+    let active_env = active_env.expect("environment entry must be active after detach");
+    assert!(
+        env_seq > before_detach_seq,
+        "ENVIRONMENT must be refreshed after detach: seq {env_seq} <= {before_detach_seq}"
+    );
     assert!(
         !active_env.contains("worker-a")
             && active_env.contains(&home.local_dir().display().to_string()),
         "active environment must be local-only after detach: {active_env}"
     );
+    let (rule_seq, active_rule) =
+        latest_prompt(dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS)
+            .expect("project instructions entry");
+    let active_rule = active_rule.expect("project instructions must be active after detach");
+    assert!(
+        rule_seq > before_detach_seq,
+        "PROJECT_INSTRUCTIONS must be refreshed after detach: seq {rule_seq} <= {before_detach_seq}"
+    );
+    let request = &model.member_requests()[before];
     assert!(
         active_rule.contains("LOCAL_RULE_AFTER_DETACH")
             && request.contains("LOCAL_RULE_AFTER_DETACH")
