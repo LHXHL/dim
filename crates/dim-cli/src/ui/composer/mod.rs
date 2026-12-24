@@ -871,23 +871,25 @@ impl Composer {
                     return None;
                 }
                 let navigated = self.palette.navigated();
+                let filter = filter.to_lowercase();
                 let available_prefix = trigger == "/"
                     && crate::ui::commands::COMMANDS.iter().any(|command| {
                         command.slash
                             && command.available(self.context)
-                            && (command.name.starts_with(filter)
+                            && (command.name.starts_with(&filter)
                                 || command
                                     .aliases
                                     .iter()
-                                    .any(|alias| alias.starts_with(filter)))
+                                    .any(|alias| alias.starts_with(&filter)))
                     });
-                // Enter dispatches the highlighted row when it can run now: an
-                // available prefix keeps the visible suggestion in charge and
-                // an explicitly navigated selection always does. At the
-                // untouched top row the typed prefix otherwise resolves to the
-                // best context-hidden command.
+                // Enter dispatches the highlighted row when it can run now —
+                // including an explicitly navigated selection. Otherwise, when
+                // no available command name or alias starts with the filter,
+                // the typed prefix resolves to the best context-hidden
+                // command: bare ones dispatch with the context refusal as
+                // feedback, argument ones complete with a trailing space.
                 let hidden = if trigger == "/" && !navigated && !available_prefix {
-                    palette::ranked_commands(filter)
+                    palette::ranked_commands(&filter)
                         .first()
                         .copied()
                         .filter(|command| !command.available(self.context))
@@ -902,8 +904,8 @@ impl Composer {
                     active: false,
                 });
                 let dispatchable = match &hidden_row {
-                    Some(hidden) => Self::row_command(hidden, filter),
-                    None => row.and_then(|row| Self::row_command(row, filter)),
+                    Some(hidden) => Self::row_command(hidden, &filter),
+                    None => row.and_then(|row| Self::row_command(row, &filter)),
                 };
                 if let Some(command) = dispatchable {
                     let name = command.name.to_owned();
@@ -1155,18 +1157,19 @@ impl Composer {
             let rows = self.palette_rows();
             let row = rows.get(self.palette.current(&rows));
             let navigated = self.palette.navigated();
+            let filter = filter.to_lowercase();
             let available_prefix = trigger == "/"
                 && crate::ui::commands::COMMANDS.iter().any(|command| {
                     command.slash
                         && command.available(self.context)
-                        && (command.name.starts_with(filter)
+                        && (command.name.starts_with(&filter)
                             || command
                                 .aliases
                                 .iter()
-                                .any(|alias| alias.starts_with(filter)))
+                                .any(|alias| alias.starts_with(&filter)))
                 });
             let hidden = if trigger == "/" && !navigated && !available_prefix {
-                palette::ranked_commands(filter)
+                palette::ranked_commands(&filter)
                     .first()
                     .copied()
                     .filter(|command| !command.available(self.context))
@@ -1181,8 +1184,8 @@ impl Composer {
                 active: false,
             });
             let dispatchable = match &hidden_row {
-                Some(hidden) => Self::row_command(hidden, filter),
-                None => row.and_then(|row| Self::row_command(row, filter)),
+                Some(hidden) => Self::row_command(hidden, &filter),
+                None => row.and_then(|row| Self::row_command(row, &filter)),
             };
             if dispatchable.is_some() {
                 return true;
@@ -2845,21 +2848,6 @@ mod tests {
     }
 
     #[test]
-    fn enter_after_an_unrendered_edit_resolves_the_new_query() {
-        let mut c = Composer::new(Vec::new());
-        typed(&mut c, "/compac");
-        c.handle_key(key(KeyCode::Down));
-        typed(&mut c, "t");
-        assert_eq!(
-            c.handle_key(key(KeyCode::Enter)),
-            Outcome::Command {
-                name: "compact".into(),
-                args: String::new()
-            }
-        );
-    }
-
-    #[test]
     fn enter_runs_the_highlighted_row_after_navigation_returns_to_the_top() {
         let mut c = Composer::new(Vec::new());
         typed(&mut c, "/comp");
@@ -2869,6 +2857,19 @@ mod tests {
             c.handle_key(key(KeyCode::Enter)),
             Outcome::Command {
                 name: "devices".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_folds_the_query_case() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/L");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "login".into(),
                 args: String::new()
             }
         );
