@@ -87,7 +87,6 @@ struct EnvHandler {
     key: Key<SessionEnvironments>,
     gate: tokio::sync::Mutex<()>,
     store: Option<Arc<SessionStore>>,
-    member: bool,
 }
 
 impl EnvHandler {
@@ -155,8 +154,18 @@ impl EnvHandler {
         }
     }
 
+    fn managed_by_parent(&self) -> bool {
+        if let Some(cell) = self.ctx.get_at(&self.key) {
+            return dim_agent_capabilities::environment::managed_parent(cell.as_ref()).is_some();
+        }
+        self.ctx
+            .root_ctx()
+            .get::<dim_agent_capabilities::environment::SessionEnvironmentResolver>()
+            .is_some_and(|resolver| resolver.leader_of(&self.scope.session_id()).is_some())
+    }
+
     fn writable(&self) -> Result<(), RpcError> {
-        if self.member {
+        if self.managed_by_parent() {
             return Err(RpcError::app(
                 -32000,
                 "env_managed_by_parent",
@@ -168,7 +177,7 @@ impl EnvHandler {
 
     async fn get(&self) -> Result<Value, RpcError> {
         let cell = self.cell()?;
-        if self.member {
+        if dim_agent_capabilities::environment::managed_parent(cell.as_ref()).is_some() {
             let snapshot = cell.get();
             if let Some(message) = &snapshot.invalid {
                 return Err(RpcError::app(
@@ -658,13 +667,6 @@ impl DynPlugin for SessionEnvironmentsPlugin {
             };
 
             let session_id = scope.session_id().clone();
-            let member = scope
-                .describe()
-                .map(|description| {
-                    description.config.collaboration_role
-                        == dim_agent_runtime::CollaborationRole::Member
-                })
-                .unwrap_or(false);
             let cleanup_root = ctx.root_ctx();
             let tasks = TaskTracker::new();
             let handler = Arc::new(EnvHandler {
@@ -674,7 +676,6 @@ impl DynPlugin for SessionEnvironmentsPlugin {
                 key: self.environments.clone(),
                 gate: tokio::sync::Mutex::new(()),
                 store,
-                member,
             });
             let availability_handler = handler.clone();
             let availability_session_id = session_id.clone();

@@ -9181,6 +9181,8 @@ async fn remote_hosted_member_without_a_local_parent_runs_on_its_own_configurati
     set_member_relation(&database, &member, None);
 
     let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
     let mut client = Client::connect(&server).await;
     let attached = client
         .rpc("session.attach", json!({"sessionId": member}))
@@ -9204,13 +9206,31 @@ async fn remote_hosted_member_without_a_local_parent_runs_on_its_own_configurati
     let attach = client
         .rpc(
             "session.env.attach",
+            json!({"sessionId": member, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attach, &["local", "worker-a"], "worker-a");
+    let switch = client
+        .rpc(
+            "session.env.set_default",
+            json!({"sessionId": member, "target": "local"}),
+        )
+        .await;
+    assert_environments(&switch, &["local", "worker-a"], "local");
+    let detach = client
+        .rpc(
+            "session.env.detach",
             json!({"sessionId": member, "target": "worker-a"}),
         )
         .await;
-    assert_eq!(
-        attach["error"]["data"]["appError"], "env_managed_by_parent",
-        "a hosted member still has no environment selector: {attach}"
+    assert_environments(&detach, &["local"], "local");
+    assert!(
+        !server.has_session_slot(&lead),
+        "modifying a remote-hosted member's environments must not load a parent"
     );
+    drop(client);
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
     server.shutdown();
     server.join().await.unwrap();
 }
