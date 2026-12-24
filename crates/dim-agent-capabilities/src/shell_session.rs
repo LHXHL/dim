@@ -1988,6 +1988,7 @@ impl DynPlugin for ShellSessionPlugin {
             );
             let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
             let identity = branch_lifecycle.identity();
+            let session_id = identity.session_id.clone();
             let owner = ctx.get::<SessionFiles>();
             let home = host
                 .info()
@@ -2016,7 +2017,11 @@ impl DynPlugin for ShellSessionPlugin {
             session.env_routing = Some((
                 ctx.clone(),
                 self.environments.clone(),
-                Arc::new(SessionEnvironments::from_config(&config)),
+                Arc::new(crate::environment::resolve_session_environments(
+                    ctx,
+                    &session_id,
+                    &config,
+                )?),
             ));
             let session = Arc::new(session);
             session.bind();

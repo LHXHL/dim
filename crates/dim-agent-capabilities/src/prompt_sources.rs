@@ -3,6 +3,7 @@ use crate::{
     environment::{
         MountTarget, RemoteFsClient, RemoteHostInfo, RemotePlatformClient, RemoteShellStatus,
         SessionEnvSnapshot, SessionEnvironments, describe_env, env_online, resolve_remote_path,
+        resolve_session_environments,
     },
     host::{
         CancelledFn, HostError, HostErrorKind, HostFuture, LoadPrompt, call_until_cancelled,
@@ -114,7 +115,9 @@ pub fn install_fixed(
         "PromptSources",
         move |names| {
             Ok(Box::new(FixedPromptSourcesPlugin {
+                config: names.key()?,
                 sources: names.key()?,
+                environments: names.key()?,
                 host: host.clone(),
                 initial: initial.clone(),
             }))
@@ -1095,7 +1098,9 @@ impl PromptSources {
 }
 
 struct FixedPromptSourcesPlugin {
+    config: Key<SessionScope>,
     sources: Key<PromptSources>,
+    environments: Key<SessionEnvironments>,
     host: Arc<dyn LoadPrompt>,
     initial: Option<ConfigureUpdate>,
 }
@@ -1105,10 +1110,22 @@ impl DynPlugin for FixedPromptSourcesPlugin {
         "PromptSources"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![]
+        vec![self.config.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
+            let scope = ctx.require_at(&self.config)?;
+            let config = scope
+                .describe()
+                .map_err(|error| {
+                    rutis::Error::msg(format!("Session description unavailable: {error}"))
+                })?
+                .config;
+            let environments = Arc::new(resolve_session_environments(
+                ctx,
+                &scope.session_id(),
+                &config,
+            )?);
             ctx.provide_at(
                 self.sources.clone(),
                 Arc::new(PromptSources::over(
@@ -1117,6 +1134,7 @@ impl DynPlugin for FixedPromptSourcesPlugin {
                     ctx.cancellation_token(),
                 )),
             )?;
+            ctx.provide_at(self.environments.clone(), environments)?;
             Ok(Effect::Done)
         })
     }
@@ -1126,6 +1144,7 @@ struct EmptyPromptSourcesPlugin {
     config: Key<SessionScope>,
     sources: Key<PromptSources>,
     registry: Key<PromptRegistryReady>,
+    environments: Key<SessionEnvironments>,
 }
 
 impl EmptyPromptSourcesPlugin {
@@ -1135,6 +1154,7 @@ impl EmptyPromptSourcesPlugin {
             config: names.key()?,
             sources: names.key()?,
             registry: registry_ready_key(session),
+            environments: names.key()?,
         })
     }
 }
@@ -1148,19 +1168,26 @@ impl DynPlugin for EmptyPromptSourcesPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
+            let scope = ctx.require_at(&self.config)?;
             let config = Arc::new(
-                ctx.require_at(&self.config)?
+                scope
                     .describe()
                     .map_err(|error| {
                         rutis::Error::msg(format!("Session description unavailable: {error}"))
                     })?
                     .config,
             );
+            let environments = Arc::new(resolve_session_environments(
+                ctx,
+                &scope.session_id(),
+                &config,
+            )?);
             ctx.provide_at(
                 self.sources.clone(),
                 Arc::new(PromptSources::registry(config, ctx.cancellation_token())),
             )?;
             ctx.provide_at(self.registry.clone(), Arc::new(PromptRegistryReady))?;
+            ctx.provide_at(self.environments.clone(), environments)?;
             Ok(Effect::Done)
         })
     }
@@ -1343,8 +1370,9 @@ impl DynPlugin for PromptSourcesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let platform = ctx.require_at(&self.platform)?;
+            let scope = ctx.require_at(&self.config)?;
             let config = Arc::new(
-                ctx.require_at(&self.config)?
+                scope
                     .describe()
                     .map_err(|error| {
                         rutis::Error::msg(format!("Session description unavailable: {error}"))
@@ -1353,7 +1381,11 @@ impl DynPlugin for PromptSourcesPlugin {
             );
             let tools = ctx.require_at(&self.tools)?;
             let language = Arc::new(SessionLanguage::new(config.language));
-            let environments = Arc::new(SessionEnvironments::from_config(&config));
+            let environments = Arc::new(resolve_session_environments(
+                ctx,
+                &scope.session_id(),
+                &config,
+            )?);
             let mut policy = self.policy.clone();
             if policy.base.is_none() {
                 let settings = match &self.settings {
@@ -1438,6 +1470,7 @@ impl DynPlugin for PromptSourcesBranchPlugin {
             let prompts = ctx.require_at(&self.prompts)?;
             let language = ctx.require_at(&self.language)?;
             let environments = ctx.require_at(&self.environments)?;
+            let managed_environments = crate::environment::managed_parent(&environments).is_some();
             let (every, lifecycle) = (self.every, ctx.cancellation_token());
             let initial_opening = branch.phase() != BranchPhase::Active;
             let prompts = prompts.subscribe();
@@ -1453,14 +1486,15 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     {
                         return;
                     }
-                    if !reconcile_environments(
-                        &lifecycle,
-                        &branch,
-                        &host,
-                        &configure,
-                        &environments,
-                    )
-                    .await
+                    if !managed_environments
+                        && !reconcile_environments(
+                            &lifecycle,
+                            &branch,
+                            &host,
+                            &configure,
+                            &environments,
+                        )
+                        .await
                     {
                         return;
                     }
@@ -1521,14 +1555,15 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     {
                         return;
                     }
-                    if !reconcile_environments(
-                        &lifecycle,
-                        &branch,
-                        &host,
-                        &configure,
-                        &environments,
-                    )
-                    .await
+                    if !managed_environments
+                        && !reconcile_environments(
+                            &lifecycle,
+                            &branch,
+                            &host,
+                            &configure,
+                            &environments,
+                        )
+                        .await
                     {
                         return;
                     }

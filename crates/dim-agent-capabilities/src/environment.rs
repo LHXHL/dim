@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use dim_agent_runtime::{SessionConfig, SessionEnvEntry, SessionEnvironmentsConfig};
@@ -28,6 +28,10 @@ use crate::host_platform::{
 use crate::workspace_tools::files::{WorkspaceReadReply, WorkspaceWriteReply};
 
 pub const LOCAL_TARGET: &str = "local";
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
+
 pub const SERVICE_FS_HOST: &str = "fsHost";
 pub const SERVICE_HOST_PLATFORM: &str = "hostPlatform";
 pub const ENV_MANIFEST_PREFIX: &str = "env@";
@@ -295,7 +299,7 @@ pub struct ResolvedSessionEnv {
     pub on_demand: bool,
 }
 
-struct SessionEnvState {
+pub struct SessionEnvState {
     envs: BTreeMap<MountTarget, SessionEnvEntry>,
     default_env: MountTarget,
     on_demand_envs: BTreeSet<String>,
@@ -303,8 +307,12 @@ struct SessionEnvState {
     invalid: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnEnvironmentsCheck;
+
 pub struct SessionEnvironments {
-    state: Mutex<SessionEnvState>,
+    state: Arc<Mutex<SessionEnvState>>,
+    check: Option<TurnEnvironmentsCheck>,
 }
 
 impl SessionEnvironments {
@@ -321,27 +329,34 @@ impl SessionEnvironments {
     }
 
     pub fn from_config(config: &SessionConfig) -> Self {
+        Self::from_shared(Self::fresh_state(config), None)
+    }
+
+    pub fn from_shared(
+        state: Arc<Mutex<SessionEnvState>>,
+        check: Option<TurnEnvironmentsCheck>,
+    ) -> Self {
+        Self { state, check }
+    }
+
+    pub fn fresh_state(config: &SessionConfig) -> Arc<Mutex<SessionEnvState>> {
         if let Some(configured) = &config.environments {
-            return match parse_session_env_config(configured) {
-                Ok((envs, default_env)) => Self {
-                    state: Mutex::new(SessionEnvState {
-                        on_demand_envs: config.on_demand_envs.clone(),
-                        envs,
-                        default_env,
-                        version: 0,
-                        invalid: None,
-                    }),
+            return Arc::new(Mutex::new(match parse_session_env_config(configured) {
+                Ok((envs, default_env)) => SessionEnvState {
+                    on_demand_envs: config.on_demand_envs.clone(),
+                    envs,
+                    default_env,
+                    version: 0,
+                    invalid: None,
                 },
-                Err(error) => Self {
-                    state: Mutex::new(SessionEnvState {
-                        envs: BTreeMap::new(),
-                        default_env: MountTarget::Local,
-                        on_demand_envs: BTreeSet::new(),
-                        version: 0,
-                        invalid: Some(error.to_string()),
-                    }),
+                Err(error) => SessionEnvState {
+                    envs: BTreeMap::new(),
+                    default_env: MountTarget::Local,
+                    on_demand_envs: BTreeSet::new(),
+                    version: 0,
+                    invalid: Some(error.to_string()),
                 },
-            };
+            }));
         }
         let mut envs = BTreeMap::new();
         envs.insert(
@@ -350,15 +365,13 @@ impl SessionEnvironments {
                 cwd: config.cwd.clone(),
             },
         );
-        Self {
-            state: Mutex::new(SessionEnvState {
-                envs,
-                default_env: MountTarget::Local,
-                on_demand_envs: BTreeSet::new(),
-                version: 0,
-                invalid: None,
-            }),
-        }
+        Arc::new(Mutex::new(SessionEnvState {
+            envs,
+            default_env: MountTarget::Local,
+            on_demand_envs: BTreeSet::new(),
+            version: 0,
+            invalid: None,
+        }))
     }
 
     fn render_state(&self, state: &SessionEnvState) -> SessionEnvironmentsState {
@@ -373,6 +386,119 @@ impl SessionEnvironments {
             version: state.version,
             invalid: state.invalid.clone(),
         }
+    }
+}
+
+#[derive(Default)]
+pub struct SessionEnvironmentResolver {
+    families: Mutex<HashMap<String, String>>,
+    states: Mutex<HashMap<String, Weak<Mutex<SessionEnvState>>>>,
+}
+
+pub fn shared_state(environments: &SessionEnvironments) -> Arc<Mutex<SessionEnvState>> {
+    environments.state.clone()
+}
+
+pub fn managed_parent(environments: &SessionEnvironments) -> Option<&TurnEnvironmentsCheck> {
+    environments.check.as_ref()
+}
+
+pub(crate) fn resolve_session_environments(
+    ctx: &Ctx,
+    session_id: &str,
+    config: &SessionConfig,
+) -> rutis::Result<SessionEnvironments> {
+    match ctx.root_ctx().get::<SessionEnvironmentResolver>() {
+        Some(resolver) => resolver
+            .environments_for(session_id, config)
+            .map_err(rutis::Error::msg),
+        None => Ok(SessionEnvironments::from_config(config)),
+    }
+}
+
+impl SessionEnvironmentResolver {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn environments_for(
+        &self,
+        session: &str,
+        config: &SessionConfig,
+    ) -> Result<SessionEnvironments, String> {
+        if let Some(leader) = self.leader_of(session) {
+            let state = self.live_state(&leader).ok_or_else(|| {
+                format!(
+                    "member session {session} requires the shared environment state of parent {leader}"
+                )
+            })?;
+            return Ok(SessionEnvironments::from_shared(
+                state,
+                Some(TurnEnvironmentsCheck),
+            ));
+        }
+        let state = self.get_or_insert_state(session, || SessionEnvironments::fresh_state(config));
+        Ok(SessionEnvironments::from_shared(state, None))
+    }
+
+    pub fn link(&self, member: &str, leader: &str) {
+        self.families
+            .lock()
+            .expect("session environment families")
+            .insert(member.to_owned(), leader.to_owned());
+    }
+
+    pub fn unlink(&self, member: &str) {
+        self.families
+            .lock()
+            .expect("session environment families")
+            .remove(member);
+    }
+
+    pub fn leader_of(&self, session: &str) -> Option<String> {
+        self.families
+            .lock()
+            .expect("session environment families")
+            .get(session)
+            .cloned()
+    }
+
+    pub fn live_state(&self, key: &str) -> Option<Arc<Mutex<SessionEnvState>>> {
+        let mut states = self.states.lock().expect("session environment states");
+        if let Some(state) = states.get(key).and_then(Weak::upgrade) {
+            return Some(state);
+        }
+        states.remove(key);
+        None
+    }
+
+    pub fn get_or_insert_state(
+        &self,
+        key: &str,
+        build: impl FnOnce() -> Arc<Mutex<SessionEnvState>>,
+    ) -> Arc<Mutex<SessionEnvState>> {
+        let mut states = self.states.lock().expect("session environment states");
+        if let Some(existing) = states.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        states.retain(|_, weak| weak.strong_count() > 0);
+        let state = build();
+        states.insert(key.to_owned(), Arc::downgrade(&state));
+        state
+    }
+
+    pub fn prune(&self) {
+        self.states
+            .lock()
+            .expect("session environment states")
+            .retain(|_, weak| weak.strong_count() > 0);
+    }
+
+    pub fn state_for(&self, session: &str) -> Option<Arc<Mutex<SessionEnvState>>> {
+        let key = self
+            .leader_of(session)
+            .unwrap_or_else(|| session.to_owned());
+        self.live_state(&key)
     }
 }
 
@@ -451,6 +577,11 @@ pub fn replace_session_environments(
     config: SessionEnvironmentsConfig,
     on_demand_envs: BTreeSet<String>,
 ) -> Result<SessionEnvironmentsState, SessionEnvError> {
+    if environments.check.is_some() {
+        return Err(SessionEnvError::Invalid {
+            message: "a member session follows its parent session's environments".into(),
+        });
+    }
     let (envs, default_env) = parse_session_env_config(&config)?;
     let mut state = environments.state.lock().expect("session environments");
     state.on_demand_envs = on_demand_envs;
