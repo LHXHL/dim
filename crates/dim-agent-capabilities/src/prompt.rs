@@ -464,12 +464,6 @@ impl Prompt {
         }
     }
 
-    #[cfg(feature = "testing")]
-    pub(crate) async fn test_pause(&self, name: &str) {
-        let tag = format!("{name}:{}", self.timeline.branch_id());
-        testing::read_checked(&self.branch_phase.identity().session_id, &tag).await;
-    }
-
     async fn load(
         &self,
         update: &ConfigureUpdate,
@@ -487,7 +481,7 @@ impl Prompt {
             }
             #[cfg(feature = "testing")]
             if target.source == crate::prompt_sources::USER_INSTRUCTIONS {
-                self.test_pause("load-user").await;
+                test_pause(self, "load-user").await;
             }
             let span = tracing::info_span!(
                 "prompt.load",
@@ -1912,12 +1906,18 @@ pub(crate) fn settle_instruction_unchanged(prompt: &Prompt, loaded: InstructionL
     prompt.record_instruction_stamps(&[(loaded.stamp, true)]);
 }
 
+#[cfg(feature = "testing")]
+pub(crate) async fn test_pause(prompt: &Prompt, name: &str) {
+    let tag = format!("{name}:{}", prompt.timeline.branch_id());
+    testing::read_checked(&prompt.branch_phase.identity().session_id, &tag).await;
+}
+
 pub(crate) async fn configure_periodic(
     prompt: &Prompt,
     changed: LoadedPrompts,
 ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
     #[cfg(feature = "testing")]
-    prompt.test_pause("periodic-ready").await;
+    test_pause(prompt, "periodic-ready").await;
     let mut targets = Vec::with_capacity(changed.len());
     let mut given = BTreeMap::new();
     {
@@ -1957,7 +1957,7 @@ pub(crate) async fn configure_periodic(
             .await
     };
     #[cfg(feature = "testing")]
-    prompt.test_pause("periodic-done").await;
+    test_pause(prompt, "periodic-done").await;
     outcome
 }
 
