@@ -1013,6 +1013,7 @@ impl Connection {
                                             }
                                             features.extend(LOCAL_EXECUTION_METHODS);
                                             features.push(HOST_INSTRUCTIONS_FEATURE);
+                                            features.push(HOST_INSTRUCTIONS_UPDATE_FEATURE);
                                         }
                                         if local {
                                             if params.protocol_version == PROTOCOL_VERSION
@@ -2141,12 +2142,23 @@ impl Connection {
                 Reply::McpAppCall(outcome.map_err(mcp::app_error)?)
             }
             Call::HostConfigGet(_) => Reply::HostConfig(
-                host_config::get(&rpc.index, session, self.offers(HOST_INSTRUCTIONS_FEATURE))
-                    .await?,
+                host_config::get(
+                    &rpc.index,
+                    session,
+                    self.offers(HOST_INSTRUCTIONS_FEATURE)
+                        || self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE),
+                )
+                .await?,
             ),
-            Call::HostConfigUpdate(p) => {
-                Reply::HostConfig(host_config::update(&rpc.index, session, p).await?)
-            }
+            Call::HostConfigUpdate(p) => Reply::HostConfig(
+                host_config::update(
+                    &rpc.index,
+                    session,
+                    p,
+                    self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE),
+                )
+                .await?,
+            ),
             Call::PermissionGet(p) => {
                 let state = session
                     .line(&p.branch_id)

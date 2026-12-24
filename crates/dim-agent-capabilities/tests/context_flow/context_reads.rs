@@ -6693,8 +6693,10 @@ async fn a_root_binding_restart_recovers_a_pending_update_in_the_same_registry()
             &session,
             initial.clone(),
             0,
-            Some(vec!["echo".into()]),
-            None,
+            dim_agent_capabilities::host_config::Patch {
+                tools: Some(vec!["echo".into()]),
+                ..Default::default()
+            },
         );
         tokio::pin!(first);
         assert!(futures_util::poll!(&mut first).is_pending());
@@ -6709,7 +6711,16 @@ async fn a_root_binding_restart_recovers_a_pending_update_in_the_same_registry()
             held.arrived().await;
             assert!(Arc::ptr_eq(&initial_registry, &registry()));
             assert!(matches!(get(&session), Err(AgentError::Reloading(_))));
-            let refused = update(&session, initial, 0, Some(vec![]), None).await;
+            let refused = update(
+                &session,
+                initial,
+                0,
+                dim_agent_capabilities::host_config::Patch {
+                    tools: Some(vec![]),
+                    ..Default::default()
+                },
+            )
+            .await;
             assert!(matches!(refused, Err(UpdateError::Runtime(_))));
             held.release();
         };
@@ -6725,9 +6736,17 @@ async fn a_root_binding_restart_recovers_a_pending_update_in_the_same_registry()
         let version = restored.version;
         assert!(version > 0);
         assert_eq!(restored.settings.tools.as_ref().unwrap(), &["echo"]);
-        let next = update(&session, restored, version, Some(vec![]), None)
-            .await
-            .unwrap();
+        let next = update(
+            &session,
+            restored,
+            version,
+            dim_agent_capabilities::host_config::Patch {
+                tools: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
         assert!(next.version > version);
         assert_eq!(get(&session).unwrap().version, next.version);
         let history = chain_events(&session, "main", ..).await.unwrap();

@@ -122,7 +122,8 @@ fn reply(
 ) -> HostConfigResult {
     HostConfigResult {
         version: snapshot.version,
-        settings: snapshot.settings,
+        tools: snapshot.settings.tools,
+        append_system_prompt: snapshot.settings.append_system_prompt,
         project_instructions: instructions.map(|m| m.project_instructions),
         user_instructions: instructions.map(|m| m.user_instructions),
     }
@@ -134,19 +135,24 @@ pub(super) async fn get(
     negotiated: bool,
 ) -> Result<HostConfigResult, RpcError> {
     let snapshot = read(index, session, None, None).await?;
-    Ok(reply(
-        snapshot,
-        negotiated.then_some(session.config().instructions),
-    ))
+    let instructions = negotiated.then(|| snapshot.effective_instructions(session.config()));
+    Ok(reply(snapshot, instructions))
 }
 
 pub(super) async fn update(
     index: &AgentIndex,
     session: &Session,
     params: UpdateHostConfig,
+    negotiated: bool,
 ) -> Result<HostConfigResult, RpcError> {
-    if params.tools.is_none() && params.append_system_prompt.is_none() {
-        return Err(RpcError::invalid("specify tools or appendSystemPrompt"));
+    if params.tools.is_none()
+        && params.append_system_prompt.is_none()
+        && params.project_instructions.is_none()
+        && params.user_instructions.is_none()
+    {
+        return Err(RpcError::invalid(
+            "specify tools, appendSystemPrompt, projectInstructions or userInstructions",
+        ));
     }
     if params.previous_append_system_prompt.is_some() && params.append_system_prompt.is_none() {
         return Err(RpcError::invalid(
@@ -160,15 +166,23 @@ pub(super) async fn update(
         Some(params.expected_version),
     )
     .await?;
+    let config = session.config();
     host_config::update(
         session,
         current,
         params.expected_version,
-        params.tools,
-        params.append_system_prompt,
+        host_config::Patch {
+            tools: params.tools,
+            append_system_prompt: params.append_system_prompt,
+            project_instructions: params.project_instructions,
+            user_instructions: params.user_instructions,
+        },
     )
     .await
-    .map(|snapshot| reply(snapshot, None))
+    .map(|snapshot| {
+        let instructions = negotiated.then(|| snapshot.effective_instructions(config));
+        reply(snapshot, instructions)
+    })
     .map_err(|error| match error {
         UpdateError::Conflict { current } => conflict(current),
         UpdateError::Runtime(error) => runtime_error(error),

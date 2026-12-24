@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_capabilities::host_config::{UpdateError, get, update};
+use dim_agent_capabilities::host_config::{Patch, UpdateError, get, update};
 use dim_app_server::storage::timeline_testing::hold_publication;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -33,12 +33,23 @@ async fn ordinary_turns_follow_the_allocation_order_of_unpublished_root_writes()
         &session,
         initial.clone(),
         0,
-        Some(vec!["wait".into()]),
-        Some("NEW".into()),
+        Patch {
+            tools: Some(vec!["wait".into()]),
+            append_system_prompt: Some("NEW".into()),
+            ..Default::default()
+        },
     );
     tokio::pin!(patch);
     assert!(futures_util::poll!(&mut patch).is_pending());
-    let competing = update(&session, initial, 0, Some(vec![]), None);
+    let competing = update(
+        &session,
+        initial,
+        0,
+        Patch {
+            tools: Some(vec![]),
+            ..Default::default()
+        },
+    );
     tokio::pin!(competing);
     assert!(futures_util::poll!(&mut competing).is_pending());
     let allocated = root.timeline().committed();
@@ -102,13 +113,23 @@ async fn closing_a_session_during_a_host_write_rejects_both_waiters() {
         &session,
         initial.clone(),
         0,
-        Some(vec!["echo".into()]),
-        None,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["echo".into()]),
+            ..Default::default()
+        },
     );
     tokio::pin!(first);
     assert!(futures_util::poll!(&mut first).is_pending());
     settled("the host write is blocked", writing.arrived()).await;
-    let other = update(&session, initial, 0, Some(vec![]), None);
+    let other = update(
+        &session,
+        initial,
+        0,
+        Patch {
+            tools: Some(vec![]),
+            ..Default::default()
+        },
+    );
     tokio::pin!(other);
     assert!(futures_util::poll!(&mut other).is_pending());
     let closing = tokio::spawn({
@@ -173,8 +194,10 @@ async fn a_rebuilding_root_rejects_writes_until_the_previous_publication_is_cons
         &session,
         initial.clone(),
         0,
-        Some(vec!["echo".into()]),
-        None,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["echo".into()]),
+            ..Default::default()
+        },
     );
     tokio::pin!(first);
     assert!(futures_util::poll!(&mut first).is_pending());
@@ -200,7 +223,16 @@ async fn a_rebuilding_root_rejects_writes_until_the_previous_publication_is_cons
     )
     .await;
     assert!(get(&session).is_err());
-    let rejected = update(&session, initial, 0, Some(vec![]), None).await;
+    let rejected = update(
+        &session,
+        initial,
+        0,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec![]),
+            ..Default::default()
+        },
+    )
+    .await;
     assert!(
         matches!(rejected, Err(UpdateError::Runtime(_))),
         "{rejected:?}"
@@ -221,7 +253,15 @@ async fn a_rebuilding_root_rejects_writes_until_the_previous_publication_is_cons
     let version = restored.version;
     let changed = settled(
         "a later write can make progress",
-        update(&session, restored, version, Some(vec![]), None),
+        update(
+            &session,
+            restored,
+            version,
+            dim_agent_capabilities::host_config::Patch {
+                tools: Some(vec![]),
+                ..Default::default()
+            },
+        ),
     )
     .await
     .unwrap();
@@ -236,6 +276,78 @@ async fn a_rebuilding_root_rejects_writes_until_the_previous_publication_is_cons
         2
     );
     assert_eq!(get(&session).unwrap().version, changed.version);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_binding_reload_rejects_instruction_changes_before_they_commit() {
+    use dim_agent_capabilities::prompt::testing::hold_host_restore;
+    use dim_agent_runtime::InstructionMode;
+
+    let store = Store::new();
+    let tools = ToolReload::default();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    tools.install(&mut builder, Arc::new(MockTools));
+    let socket = private_temp_dir("dh-");
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(socket.path().join("ipc/server.sock")),
+            ..store.config()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let id = deletion::session(&mut client).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let initial = get(&session).unwrap();
+    let gate = tools.hold_next();
+    let restart = tokio::spawn(async move { tools.restart().await });
+    settled("the binding generation ended", async {
+        while get(&session).is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let mut held = hold_host_restore(&id, "main");
+    let rejected = update(
+        &session,
+        initial,
+        0,
+        dim_agent_capabilities::host_config::Patch {
+            project_instructions: Some(InstructionMode::Off),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        matches!(rejected, Err(UpdateError::Runtime(_))),
+        "{rejected:?}"
+    );
+    gate.notify_one();
+    settled(
+        "the host configuration cutoff has been read",
+        held.arrived(),
+    )
+    .await;
+    held.release();
+    settled("the owner restarted", restart).await.unwrap();
+    let restored = settled("the new binding is ready", async {
+        loop {
+            if let Ok(state) = get(&session) {
+                break state;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(restored.settings.project_instructions, None);
+    assert_eq!(restored.version, 0);
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -263,8 +375,10 @@ async fn a_turn_pins_its_version_before_preparation_and_repairs_early_branches()
         &session,
         get(&session).unwrap(),
         0,
-        None,
-        Some("FIRST".into()),
+        Patch {
+            append_system_prompt: Some("FIRST".into()),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -277,9 +391,17 @@ async fn a_turn_pins_its_version_before_preparation_and_repairs_early_branches()
         .await;
     settled("the first preparation is held", held.arrived()).await;
     let version = first.version;
-    let second = update(&session, first, version, None, Some("NEXT".into()))
-        .await
-        .unwrap();
+    let second = update(
+        &session,
+        first,
+        version,
+        Patch {
+            append_system_prompt: Some("NEXT".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     assert_eq!(root.get::<PromptSnapshot>().unwrap().system, "BASE\n\nOLD");
     held.release();
     assert_ok(&client.response(submit).await);
@@ -317,9 +439,17 @@ async fn a_turn_pins_its_version_before_preparation_and_repairs_early_branches()
         branches.push(child);
     }
     let version = second.version;
-    update(&session, second, version, None, Some(String::new()))
-        .await
-        .unwrap();
+    update(
+        &session,
+        second,
+        version,
+        Patch {
+            append_system_prompt: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     for branch in branches {
         assert_ok(
             &client
@@ -371,8 +501,11 @@ async fn a_live_child_adopts_the_last_publication_after_its_root_closes() {
         &session,
         get(&session).unwrap(),
         0,
-        Some(vec!["echo".into()]),
-        Some("FINAL_APPEND".into()),
+        Patch {
+            tools: Some(vec!["echo".into()]),
+            append_system_prompt: Some("FINAL_APPEND".into()),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
