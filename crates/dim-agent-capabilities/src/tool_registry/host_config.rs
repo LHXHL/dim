@@ -12,8 +12,8 @@ use dim_agent_runtime::{
     Timeline, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
-    EventDraft, EventKind, ExtensionEvent, PromptChange, PromptDelivery, PromptEntry, PromptScope,
-    ROOT_BRANCH_ID, ToolDefinition, ToolMode, ToolSourceVersion,
+    EventDraft, EventKind, ExtensionEvent, PromptChange, PromptDelivery, PromptEntry,
+    PromptReference, PromptScope, ROOT_BRANCH_ID, ToolDefinition, ToolMode, ToolSourceVersion,
 };
 use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
@@ -1047,15 +1047,28 @@ impl From<UpdateError> for BasePromptError {
 
 type BranchAdoptions = Vec<Option<String>>;
 
-fn branch_prompts(session: &Session) -> Result<Vec<PromptSnapshot>> {
+#[derive(PartialEq, Eq)]
+struct BranchState {
+    lines: Vec<(String, BranchDirectoryState)>,
+    open: Vec<(String, Option<PromptReference>)>,
+}
+
+struct BranchScan {
+    state: BranchState,
+    prompts: Vec<PromptSnapshot>,
+}
+fn branch_prompts(session: &Session) -> Result<BranchScan> {
     let tree = session.session_service::<crate::timeline_tree::TimelineTree>()?;
+    let mut state = BranchState {
+        lines: Vec::new(),
+        open: Vec::new(),
+    };
     let mut prompts = Vec::new();
-    for entry in tree
-        .directory()
-        .lines
-        .into_iter()
-        .filter(|entry| entry.state == BranchDirectoryState::Open)
-    {
+    for entry in tree.directory().lines {
+        state.lines.push((entry.info.id.clone(), entry.state));
+        if entry.state != BranchDirectoryState::Open {
+            continue;
+        }
         let line = match session.line(&entry.info.id) {
             Ok(line) => line,
             Err(error) if entry.info.id == ROOT_BRANCH_ID => return Err(error),
@@ -1067,18 +1080,76 @@ fn branch_prompts(session: &Session) -> Result<Vec<PromptSnapshot>> {
             }
             return Err(reloading());
         };
+        state.open.push((entry.info.id, snapshot.revision.clone()));
         prompts.push(snapshot);
     }
-    Ok(prompts)
+    Ok(BranchScan { state, prompts })
 }
 
 fn branch_adoptions(branches: &[PromptSnapshot], source: &str) -> BranchAdoptions {
     branches
         .iter()
         .map(|prompts| {
-            crate::prompt::branch_entry(prompts, source).map(|entry| entry.version.clone())
+            crate::prompt::branch_entry(prompts, source).map(|entry| sha256_version(&entry.body))
         })
         .collect()
+}
+
+fn ensure_same_generation(
+    session: &Session,
+    root: &Line,
+    registry: &ToolRegistry,
+    generation: &CancellationToken,
+) -> Result<()> {
+    if generation.is_cancelled() {
+        return Err(reloading());
+    }
+    ensure_open(session, root, registry)
+}
+
+async fn stable_prompt_inputs(
+    session: &Session,
+    registry: &ToolRegistry,
+) -> std::result::Result<
+    Option<(
+        prompt_sources::ResolvedBasePrompts,
+        Snapshot,
+        Vec<PromptSnapshot>,
+        Line,
+        CancellationToken,
+    )>,
+    BasePromptError,
+> {
+    let root = session.line(ROOT_BRANCH_ID)?;
+    let generation = registry.host_config.lock().unwrap().active_generation()?;
+    let (settings, _) = commit(session, &root, registry, generation.clone(), None, |_| {
+        Ok(None)
+    })
+    .await?;
+    let no_skills = session.config().skills.as_ref().is_some_and(Vec::is_empty);
+    if settings.settings.base_prompt.is_some()
+        && (settings.settings.skills_instructions.is_some() || no_skills)
+    {
+        let Some(resolved) = prompt_sources::resolve_base_prompts(session).await? else {
+            ensure_same_generation(session, &root, registry, &generation)?;
+            return Ok(None);
+        };
+        ensure_same_generation(session, &root, registry, &generation)?;
+        return Ok(Some((resolved, settings, Vec::new(), root, generation)));
+    }
+    let mut before = branch_prompts(session)?;
+    loop {
+        let Some(resolved) = prompt_sources::resolve_base_prompts(session).await? else {
+            ensure_same_generation(session, &root, registry, &generation)?;
+            return Ok(None);
+        };
+        let after = branch_prompts(session)?;
+        if before.state == after.state {
+            ensure_same_generation(session, &root, registry, &generation)?;
+            return Ok(Some((resolved, settings, after.prompts, root, generation)));
+        }
+        before = after;
+    }
 }
 
 fn prompt_text(text: &str, adopted: Option<&String>, branches: &BranchAdoptions) -> BasePromptText {
@@ -1127,14 +1198,11 @@ pub async fn base_prompt_get(
         .base_prompt_refresh
         .clone();
     let _refresh = refresh.lock().await;
-    let root = session.line(ROOT_BRANCH_ID)?;
-    let generation = registry.host_config.lock().unwrap().active_generation()?;
-    commit(session, &root, &registry, generation, None, |_| Ok(None)).await?;
-    let Some(resolved) = prompt_sources::resolve_base_prompts(session).await? else {
+    let Some((resolved, settings, branches, _, _)) =
+        stable_prompt_inputs(session, &registry).await?
+    else {
         return Ok(None);
     };
-    let settings = get(session)?;
-    let branches = branch_prompts(session)?;
     let base = branch_adoptions(&branches, BASE);
     let skills = branch_adoptions(&branches, INSTRUCTIONS_SOURCE);
     Ok(Some(base_prompt_state(
@@ -1153,14 +1221,13 @@ pub async fn base_prompt_refresh(
         .base_prompt_refresh
         .clone();
     let _refresh = refresh.lock().await;
-    let Some(resolved) = prompt_sources::resolve_base_prompts(session).await? else {
+    let Some((resolved, _, branches, root, generation)) =
+        stable_prompt_inputs(session, &registry).await?
+    else {
         return Ok(None);
     };
-    let root = session.line(ROOT_BRANCH_ID)?;
-    let branches = branch_prompts(session)?;
     let base = branch_adoptions(&branches, BASE);
     let skills = branch_adoptions(&branches, INSTRUCTIONS_SOURCE);
-    let generation = registry.host_config.lock().unwrap().active_generation()?;
     let (committed, written) = commit(session, &root, &registry, generation, None, |latest| {
         let state = base_prompt_state(latest, &resolved, &base, &skills);
         let changed = !state.base.current()

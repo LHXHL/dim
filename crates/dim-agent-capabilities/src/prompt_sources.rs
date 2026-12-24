@@ -1292,6 +1292,8 @@ pub(crate) async fn resolve_base_prompts(
         return Ok(None);
     };
     let cancel = builtin.ctx.cancellation_token().child_token();
+    let skills = Key::<crate::skills::SessionSkills>::of().instance(session.instance()?);
+    let skills = builtin.ctx.get_at(&skills);
     let texts = match builtin
         .settings
         .as_ref()
@@ -1310,11 +1312,7 @@ pub(crate) async fn resolve_base_prompts(
     #[cfg(feature = "testing")]
     crate::prompt::testing::read_checked(session.id(), "base-prompt-pair").await;
     let base = builtin.resolve_base_from(texts.base.as_ref());
-    let key = Key::<crate::skills::SessionSkills>::of().instance(session.instance()?);
-    let skills = match builtin.ctx.get_at(&key) {
-        Some(skills) => skills.resolve_instructions_from(texts.skills.as_ref()),
-        None => None,
-    };
+    let skills = skills.and_then(|skills| skills.resolve_instructions_from(texts.skills.as_ref()));
     Ok(Some(ResolvedBasePrompts { base, skills }))
 }
 

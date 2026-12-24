@@ -2192,3 +2192,500 @@ async fn get_during_a_closing_child_stays_current() {
 async fn refresh_during_a_closing_child_writes_nothing() {
     close_during_scan(true).await;
 }
+
+async fn interleaved_child(refresh: bool) {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    set_branch_text(
+        &session,
+        &child,
+        dim_agent_capabilities::prompt_sources::BASE,
+        "CHILD_BASE",
+    )
+    .await;
+    let initial = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&initial);
+    assert_eq!(
+        initial["result"]["base"]["adoptedVersion"],
+        text_version("CHILD_BASE")
+    );
+    let initial_base = initial["result"]["base"]["version"].clone();
+    let mut held = hold_read_after_check(&id, "base-prompt-pair");
+    let request = client
+        .send(
+            if refresh { BASE_REFRESH } else { BASE_GET },
+            json!({"sessionId":id}),
+        )
+        .await;
+    settled("the first branch scan read settings", held.arrived()).await;
+    set_prompts(&mut client, json!({"base":"SETTINGS_B"})).await;
+    let ended = client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId":id,"branchId":child}),
+        )
+        .await;
+    assert_ok(&ended);
+    held.release();
+    let result = client.response(request).await;
+    assert_ok(&result);
+    if refresh {
+        assert_eq!(result["result"]["outcome"], "adopted", "{result}");
+        let (system, _) = turn(&mut client, &model, &id, "after interleaved refresh").await;
+        assert!(system.contains("SETTINGS_B"), "{system}");
+    } else {
+        assert_eq!(
+            result["result"]["base"]["version"],
+            text_version("SETTINGS_B"),
+            "{result}"
+        );
+        assert_eq!(
+            result["result"]["base"]["adoptedVersion"], initial_base,
+            "{result}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_during_a_child_end_reports_the_old_pair() {
+    interleaved_child(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_during_a_child_end_writes_the_new_pair() {
+    interleaved_child(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_main_text_change_during_the_window_is_current() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, _) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let mut held = hold_read_after_check(&id, "base-prompt-pair");
+    let request = client.send(BASE_GET, json!({"sessionId":id})).await;
+    settled("the first branch scan read settings", held.arrived()).await;
+    set_prompts(&mut client, json!({"base":"MAIN_B"})).await;
+    set_branch_text(
+        &session,
+        "main",
+        dim_agent_capabilities::prompt_sources::BASE,
+        "MAIN_B",
+    )
+    .await;
+    held.release();
+    let result = client.response(request).await;
+    assert_ok(&result);
+    assert_current(&result["result"]);
+    assert_eq!(result["result"]["base"]["version"], text_version("MAIN_B"));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_body_with_different_entry_versions_is_current() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, _) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"same"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    set_prompts(&mut client, json!({"base":"SAME_BODY"})).await;
+    set_branch_text(
+        &session,
+        "main",
+        dim_agent_capabilities::prompt_sources::BASE,
+        "SAME_BODY",
+    )
+    .await;
+    set_branch_text(
+        &session,
+        &child,
+        dim_agent_capabilities::prompt_sources::BASE,
+        "SAME_BODY",
+    )
+    .await;
+    let result = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&result);
+    assert_current(&result["result"]);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_after_interrupted_refresh() {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    assert!(system_of(&session, child).contains(BUILTIN_BASE));
+    let line = session.line("main").unwrap();
+    let params = json!({"sessionId":id});
+    set_prompts(&mut client, json!({"base":"PENDING_A","skills":"RULES_A"})).await;
+    let initial = client.rpc(BASE_GET, params.clone()).await;
+    assert_ok(&initial);
+    assert_ne!(
+        initial["result"]["base"]["adoptedVersion"],
+        text_version("PENDING_A")
+    );
+    let mut writer = hold_publication(&id, "main", "test/barrier");
+    let barrier = line
+        .timeline()
+        .append(
+            EventKind::Extension(
+                dim_agent_types::ExtensionEvent::new("test", "barrier", json!({})).unwrap(),
+            )
+            .into(),
+        )
+        .unwrap();
+    settled("earlier batch blocks publication", writer.arrived()).await;
+    let first = client.send(BASE_REFRESH, params.clone()).await;
+    settled("first allocation", async {
+        while line.timeline().committed() <= barrier.sequence {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let allocated = line.timeline().committed();
+    settled("RPC restart", server.restart("Rpc")).await.unwrap();
+    let interrupted = client.response(first).await;
+    assert_eq!(
+        interrupted["error"]["data"]["appError"],
+        "operation_interrupted"
+    );
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut held = hold_read_after_check(&id, "base-prompt-pair");
+    let retry = client.send(BASE_REFRESH, params.clone()).await;
+    set_prompts(&mut client, json!({"base":"PENDING_B","skills":"RULES_B"})).await;
+    assert!(line.sequence() < barrier.sequence);
+    let persisted = rusqlite::Connection::open(root.join("native/dimcode.sqlite")).unwrap()
+        .query_row(
+            "SELECT count(*) FROM timeline_events WHERE session_id=?1 AND kind='host-config/updated'",
+            [&id], |row| row.get::<_, i64>(0),
+        ).unwrap();
+    assert_eq!(persisted, 0);
+    assert!(
+        dim_agent_capabilities::host_config::get(&session)
+            .unwrap()
+            .settings
+            .base_prompt
+            .is_none()
+    );
+    assert!(system_of(&session, child).contains(BUILTIN_BASE));
+    writer.release();
+    settled("unpublished update consumed", line.reached(allocated))
+        .await
+        .unwrap();
+    settled("retry read B after publication", held.arrived()).await;
+    held.release();
+    let reply = client.response(retry).await;
+    assert_ok(&reply);
+    assert_eq!(reply["result"]["outcome"], "adopted", "{reply}");
+    let later = client.rpc(BASE_GET, params).await;
+    assert_ok(&later);
+    let (system, _) = turn_on(&mut client, &model, &id, child, "after retry").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        reply["result"]["base"]["version"],
+        text_version("PENDING_B")
+    );
+    assert_eq!(
+        later["result"]["base"]["version"],
+        text_version("PENDING_B")
+    );
+    assert!(system.contains("PENDING_B") && !system.contains("PENDING_A"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_across_registry_reload() {
+    use dim_agent_capabilities::host_config::{base_prompt_get, get};
+    use dim_agent_capabilities::tool_registry::ToolRegistry;
+    use dim_agent_runtime::testing::hold_lifecycle;
+    use rutis::host::CtxHost;
+
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, _) = product(&root, None).await;
+    let id = create_host(&mut client, &root).await;
+    let params = json!({"sessionId":id});
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let old = session.session_service::<ToolRegistry>().unwrap();
+    let part = session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|part| part.name == "ToolRegistry")
+        .unwrap()
+        .id;
+    let view = server.root().view(part).unwrap();
+    set_prompts(&mut client, json!({"base":"REG_A","skills":"RULES_A"})).await;
+    let initial = client.rpc(BASE_GET, params.clone()).await;
+    assert_ok(&initial);
+    assert_ne!(
+        initial["result"]["base"]["adoptedVersion"],
+        text_version("REG_A")
+    );
+
+    let mut entry = hold_lifecycle(&id, "main");
+    let query = tokio::spawn({
+        let session = session.clone();
+        async move { base_prompt_get(&session).await }
+    });
+    assert_eq!(settled("get found the root", entry.arrived()).await, "main");
+    let mut scan = hold_lifecycle(&id, "main");
+    entry.release();
+    assert_eq!(
+        settled("first scan entered main", scan.arrived()).await,
+        "main"
+    );
+    settled("registry restarted", view.restart()).await.unwrap();
+    settled("fresh services are available", async {
+        loop {
+            if let Ok(fresh) = session.session_service::<ToolRegistry>()
+                && !Arc::ptr_eq(&fresh, &old)
+                && get(&session).is_ok()
+                && session
+                    .line("main")
+                    .unwrap()
+                    .get::<PromptSnapshot>()
+                    .is_some()
+                && session
+                    .line("main")
+                    .unwrap()
+                    .service::<dim_agent_capabilities::skills::SkillsBranch>()
+                    .is_ok()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(get(&session).unwrap().settings.base_prompt.is_none());
+    let mut refreshing = hold_read_after_check(&id, "base-prompt-pair");
+    let write = client.send(BASE_REFRESH, params.clone()).await;
+    settled("fresh registry read A", refreshing.arrived()).await;
+    let mut reading = hold_read_after_check(&id, "base-prompt-pair");
+    scan.release();
+    settled("old query read A using fresh sources", reading.arrived()).await;
+    set_prompts(&mut client, json!({"base":"REG_B","skills":"RULES_B"})).await;
+    assert!(get(&session).unwrap().settings.base_prompt.is_none());
+    refreshing.release();
+    let written = client.response(write).await;
+    assert_ok(&written);
+    assert_eq!(written["result"]["outcome"], "adopted");
+    assert_eq!(
+        written["result"]["base"]["adoptedVersion"],
+        text_version("REG_A")
+    );
+    reading.release();
+    let observed = settled("old get finished", query).await.unwrap();
+    assert!(
+        matches!(
+            observed,
+            Err(
+                dim_agent_capabilities::host_config::BasePromptError::Runtime(
+                    dim_agent_runtime::AgentError::Reloading(_)
+                )
+            )
+        ),
+        "old get did not return reloading after a registry generation change"
+    );
+    let later = client.rpc(BASE_GET, params).await;
+    assert_ok(&later);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(later["result"]["base"]["version"], text_version("REG_B"));
+    assert_eq!(
+        later["result"]["base"]["adoptedVersion"],
+        text_version("REG_A")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_skills_stored_target() {
+    use dim_agent_capabilities::host_config::{base_prompt_get, get};
+    use dim_agent_runtime::testing::hold_lifecycle;
+
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, _) = product(&root, None).await;
+    let id = create_host_with_skills(&mut client, &root, &["glob", "branch"], Some(vec![])).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    set_prompts(&mut client, json!({"base":"ONLY_BASE"})).await;
+    let written = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&written);
+    assert_eq!(written["result"]["outcome"], "adopted");
+    let stored = get(&session).unwrap().settings;
+    assert_eq!(stored.base_prompt.as_deref(), Some("ONLY_BASE"));
+    assert!(stored.skills_instructions.is_none());
+
+    let mut lookup = hold_lifecycle(&id, child);
+    let mut query = tokio::spawn({
+        let session = session.clone();
+        async move { base_prompt_get(&session).await.unwrap().unwrap() }
+    });
+    let (scanned, result) = settled("stored base query", async {
+        tokio::select! {
+            result = &mut query => (false, result.unwrap()),
+            hit = lookup.arrived() => {
+                lookup.release();
+                assert_eq!(hit, child);
+                (true, query.await.unwrap())
+            }
+        }
+    })
+    .await;
+    assert!(result.skills.is_none());
+    assert_eq!(result.base.version, text_version("ONLY_BASE"));
+    assert_eq!(
+        result.base.adopted_version.as_ref(),
+        Some(&result.base.version)
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        !scanned,
+        "scanned an irrelevant child despite a complete base-only target"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skills_reload_during_get() {
+    use dim_agent_capabilities::skills::SkillsBranch;
+    use rutis::host::CtxHost;
+
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, _) = product(&root, None).await;
+    let id = create_host(&mut client, &root).await;
+    let params = json!({"sessionId":id});
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let part = session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|part| part.name == "Skills")
+        .unwrap()
+        .id;
+    let view = server.root().view(part).unwrap();
+    set_prompts(&mut client, json!({"base":"FIXED_A","skills":"OLD_RULES"})).await;
+    let stored = client.rpc(BASE_REFRESH, params.clone()).await;
+    assert_ok(&stored);
+    assert_eq!(stored["result"]["outcome"], "adopted");
+    set_prompts(&mut client, json!({"base":"FIXED_A","skills":"NEW_RULES"})).await;
+    let initial = client.rpc(BASE_GET, params.clone()).await;
+    assert_ok(&initial);
+    assert_eq!(
+        initial["result"]["skills"]["version"],
+        text_version("NEW_RULES")
+    );
+    assert_eq!(
+        initial["result"]["skills"]["adoptedVersion"],
+        text_version("OLD_RULES")
+    );
+    let mut reading = hold_read_after_check(&id, "base-prompt-pair");
+    let query = client.send(BASE_GET, params.clone()).await;
+    settled("get sampled A and new rules", reading.arrived()).await;
+    set_prompts(
+        &mut client,
+        json!({"base":"FIXED_B","skills":"OTHER_RULES"}),
+    )
+    .await;
+    let mut replacing = hold_read_after_check(&id, "skills-provider");
+    let restarting = tokio::spawn(view.restart());
+    settled("new Skills provider not yet published", replacing.arrived()).await;
+    assert!(
+        session
+            .line("main")
+            .unwrap()
+            .service::<SkillsBranch>()
+            .is_err()
+    );
+    reading.release();
+    let observed = client.response(query).await;
+    assert_ok(&observed);
+    assert!(
+        observed["result"].get("skills").is_some(),
+        "get lost Skills while retaining the earlier base: {observed}"
+    );
+    replacing.release();
+    settled("Skills provider returned", restarting)
+        .await
+        .unwrap()
+        .unwrap();
+    settled("Skills branch returned", async {
+        while session
+            .line("main")
+            .unwrap()
+            .service::<SkillsBranch>()
+            .is_err()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let later = client.rpc(BASE_GET, params).await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_ok(&later);
+    assert_eq!(later["result"]["base"]["version"], text_version("FIXED_B"));
+    assert_eq!(
+        later["result"]["skills"]["version"],
+        text_version("OTHER_RULES")
+    );
+}

@@ -370,6 +370,12 @@ impl DynPlugin for SkillsPlugin {
                 let check = check.clone();
                 Box::pin(async move { check.check(request, cancelled).await })
             })?;
+            #[cfg(feature = "testing")]
+            crate::prompt::testing::read_checked(
+                &ctx.require_at(&self.config)?.session_id(),
+                "skills-provider",
+            )
+            .await;
             ctx.provide_at(self.skills.clone(), skills)?;
             Ok(Effect::Done)
         })
