@@ -831,8 +831,11 @@ impl Composer {
         if key.code == KeyCode::Enter && trigger == "/" && self.exact_hidden(filter) {
             return Some(self.submit());
         }
+        let rows = self.palette_rows();
+        let navigated = self.palette.current(&rows) != 0;
         if key.code == KeyCode::Enter
             && trigger == "/"
+            && !navigated
             && let Some(command) = palette::ranked_commands(filter)
                 .first()
                 .copied()
@@ -1138,7 +1141,10 @@ impl Composer {
             if trigger == "/" && self.exact_hidden(filter) {
                 return true;
             }
+            let rows = self.palette_rows();
+            let navigated = self.palette.current(&rows) != 0;
             if trigger == "/"
+                && !navigated
                 && let Some(command) = palette::ranked_commands(filter)
                     .first()
                     .copied()
@@ -2796,6 +2802,20 @@ mod tests {
         assert_eq!(c.handle_key(key(KeyCode::Enter)), Outcome::Handled);
         assert_eq!(c.text(), "/rename ");
         assert!(!c.palette_open());
+    }
+
+    #[test]
+    fn enter_honors_navigation_over_a_hidden_prefix() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/comp");
+        c.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "tools".into(),
+                args: String::new()
+            }
+        );
     }
 
     #[test]
