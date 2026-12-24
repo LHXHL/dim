@@ -418,23 +418,26 @@ impl DynPlugin for PermissionRulesPlugin {
                                         p.path,
                                     )
                                     .await?;
-                                    let path = if targets.legacy_process.is_some() {
-                                        let existing = store
-                                            .workspace_grants(Some(workspace_root.clone()))
+                                    let target = match targets {
+                                        GrantRemovalTargets::Direct(path) => Some(path),
+                                        targets @ GrantRemovalTargets::Tilde { .. } => {
+                                            let existing = store
+                                                .workspace_grants(Some(workspace_root.clone()))
+                                                .await
+                                                .map_err(workspace_grant_error)?;
+                                            select_grant_removal_target(
+                                                targets,
+                                                existing.iter().map(|grant| grant.path.as_path()),
+                                            )
+                                            .map_err(RpcError::invalid)?
+                                        }
+                                    };
+                                    if let Some(path) = target {
+                                        store
+                                            .remove_workspace_grant(workspace_root, path)
                                             .await
                                             .map_err(workspace_grant_error)?;
-                                        select_grant_removal_target(
-                                            targets,
-                                            existing.iter().map(|grant| grant.path.as_path()),
-                                        )
-                                        .map_err(RpcError::invalid)?
-                                    } else {
-                                        targets.primary
-                                    };
-                                    store
-                                        .remove_workspace_grant(workspace_root, path)
-                                        .await
-                                        .map_err(workspace_grant_error)?;
+                                    }
                                     reply(Empty {})
                                 }
                                 _ => unreachable!("registered workspace grants method"),

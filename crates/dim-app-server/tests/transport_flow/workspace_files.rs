@@ -1574,7 +1574,359 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         session_grant_paths(&boundary_upgrade_home, &boundary_sid).is_empty(),
         "boundary server without --platform-home must still revoke pre-upgrade process-home session grants via ~/"
     );
+
+    let notadir_name = format!("dim-notadir-{}", uuid::Uuid::new_v4());
+    std::fs::write(boundary_home_dir.join(&notadir_name), "file-blocks-dir").unwrap();
+    let legacy_notadir_target = canonical_process_home
+        .join(&notadir_name)
+        .join("todo.txt")
+        .to_string_lossy()
+        .into_owned();
+    let tilde_notadir = format!("~/{notadir_name}/todo.txt");
+    assert_ok(
+        &boundary_client
+            .rpc(
+                "workspace.grants.add",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": legacy_notadir_target,
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &boundary_client
+            .rpc(
+                "session.grants.add",
+                json!({
+                    "sessionId": boundary_sid,
+                    "path": legacy_notadir_target,
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &boundary_client
+            .rpc(
+                "workspace.grants.remove",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": tilde_notadir
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &boundary_client
+            .rpc(
+                "session.grants.remove",
+                json!({
+                    "sessionId": boundary_sid,
+                    "path": tilde_notadir
+                }),
+            )
+            .await,
+    );
+    let boundary_ws_after_notadir = boundary_client
+        .rpc(
+            "workspace.grants.list",
+            json!({"workspaceRoot": canonical_grant_ws}),
+        )
+        .await;
+    assert_ok(&boundary_ws_after_notadir);
+    assert!(
+        boundary_ws_after_notadir["result"]["grants"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "NotADirectory on boundary_home must not prevent revoking a unique legacy workspace grant: {boundary_ws_after_notadir}"
+    );
+    assert!(
+        session_grant_paths(&boundary_upgrade_home, &boundary_sid).is_empty(),
+        "NotADirectory on boundary_home must not prevent revoking a unique legacy session grant"
+    );
+    let missing_notadir_ws = boundary_client
+        .rpc(
+            "workspace.grants.remove",
+            json!({
+                "workspaceRoot": canonical_grant_ws,
+                "path": tilde_notadir
+            }),
+        )
+        .await;
+    assert_eq!(
+        missing_notadir_ws["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "NotADirectory on boundary_home without a stored legacy grant must fail: {missing_notadir_ws}"
+    );
     drop(boundary_client);
     boundary_server.shutdown();
     boundary_server.join().await.unwrap();
+
+    let homeless_state = temp.path().join("homeless-state");
+    let homeless_product = temp.path().join("homeless-product");
+    std::fs::create_dir_all(&homeless_state).unwrap();
+    std::fs::create_dir_all(&homeless_product).unwrap();
+    let seed_sock = temp.path().join("homeless-seed.sock");
+    let mut seed_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--unix",
+            seed_sock.to_str().unwrap(),
+            "--no-ws",
+            "--product-home",
+            homeless_product.to_str().unwrap(),
+            "--home",
+            homeless_state.to_str().unwrap(),
+        ])
+        .env("HOME", &host_home)
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut seed_stdout = BufReader::new(seed_child.stdout.take().unwrap());
+    let mut seed_ready = String::new();
+    seed_stdout.read_line(&mut seed_ready).await.unwrap();
+    assert!(!seed_ready.is_empty(), "homeless seed server failed");
+    let mut seed_client = Client {
+        transport: Transport::Unix(BufReader::new(
+            UnixStream::connect(&seed_sock).await.unwrap(),
+        )),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &seed_client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
+    let caps = dim_agent_types::CatalogCapabilities::with_limits(32000, 2048);
+    let model_entry =
+        json!({"modelId":"alpha","displayName":"alpha","status":"active","capabilities":caps});
+    assert_ok(
+        &seed_client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000099",
+                    "displayName": "Fixture",
+                    "connection": {
+                        "driverKind": "openai-compatible",
+                        "baseUrl": "https://model.example/v1",
+                        "auth": {"type": "bearer"},
+                        "credential": {"action": "set", "value": "fixture-access"}
+                    },
+                    "models": [model_entry],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &seed_client
+            .rpc(
+                "provider.select",
+                json!({
+                    "providerId": "018ec73f-0000-7000-8000-000000000099",
+                    "modelId": "alpha"
+                }),
+            )
+            .await,
+    );
+    let homeless_session = seed_client
+        .rpc("session.create", json!({"cwd": canonical_grant_ws}))
+        .await;
+    assert_ok(&homeless_session);
+    let homeless_sid = homeless_session["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &seed_client
+            .rpc(
+                "workspace.grants.add",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": "~/notes/todo.txt",
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &seed_client
+            .rpc(
+                "session.grants.add",
+                json!({
+                    "sessionId": homeless_sid,
+                    "path": "~/notes/todo.txt",
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    let _ = seed_client
+        .rpc("daemon.shutdown", json!({"force": false}))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), seed_child.wait()).await;
+
+    let homeless_sock = temp.path().join("homeless-isolated.sock");
+    let mut homeless_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--unix",
+            homeless_sock.to_str().unwrap(),
+            "--no-ws",
+            "--product-home",
+            homeless_product.to_str().unwrap(),
+            "--home",
+            homeless_state.to_str().unwrap(),
+            "--platform-home",
+            isolated_home.to_str().unwrap(),
+        ])
+        .env_remove("HOME")
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut homeless_stdout = BufReader::new(homeless_child.stdout.take().unwrap());
+    let mut homeless_ready = String::new();
+    homeless_stdout
+        .read_line(&mut homeless_ready)
+        .await
+        .unwrap();
+    assert!(!homeless_ready.is_empty(), "HOME-less server failed");
+    let mut homeless_client = Client {
+        transport: Transport::Unix(BufReader::new(
+            UnixStream::connect(&homeless_sock).await.unwrap(),
+        )),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &homeless_client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
+    let homeless_ws_remove = homeless_client
+        .rpc(
+            "workspace.grants.remove",
+            json!({
+                "workspaceRoot": canonical_grant_ws,
+                "path": "~/notes/todo.txt"
+            }),
+        )
+        .await;
+    assert_eq!(
+        homeless_ws_remove["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "HOME-less --platform-home must refuse tilde removal when a matching stored legacy grant cannot be verified: {homeless_ws_remove}"
+    );
+    let homeless_session_remove = homeless_client
+        .rpc(
+            "session.grants.remove",
+            json!({
+                "sessionId": homeless_sid,
+                "path": "~/notes/todo.txt"
+            }),
+        )
+        .await;
+    assert_eq!(
+        homeless_session_remove["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "HOME-less --platform-home must refuse session tilde removal when a matching stored legacy grant cannot be verified: {homeless_session_remove}"
+    );
+    let exact_legacy_host_note = host_home
+        .canonicalize()
+        .unwrap()
+        .join("notes")
+        .join("todo.txt")
+        .to_string_lossy()
+        .into_owned();
+    assert_ok(
+        &homeless_client
+            .rpc(
+                "workspace.grants.remove",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": exact_legacy_host_note
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &homeless_client
+            .rpc(
+                "session.grants.remove",
+                json!({
+                    "sessionId": homeless_sid,
+                    "path": exact_legacy_host_note
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &homeless_client
+            .rpc(
+                "workspace.grants.add",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": "~/isolated-only-marker.txt",
+                    "kind": "file",
+                    "mode": "read"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &homeless_client
+            .rpc(
+                "workspace.grants.remove",
+                json!({
+                    "workspaceRoot": canonical_grant_ws,
+                    "path": "~/isolated-only-marker.txt"
+                }),
+            )
+            .await,
+    );
+    let homeless_ws_final = homeless_client
+        .rpc(
+            "workspace.grants.list",
+            json!({"workspaceRoot": canonical_grant_ws}),
+        )
+        .await;
+    assert_ok(&homeless_ws_final);
+    assert!(
+        homeless_ws_final["result"]["grants"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "HOME-less --platform-home must remove legacy exact grant and normal isolated tilde grant cleanly: {homeless_ws_final}"
+    );
+    assert!(
+        session_grant_paths(&homeless_state, &homeless_sid).is_empty(),
+        "HOME-less --platform-home exact removal must delete session grant"
+    );
+    let _ = homeless_client
+        .rpc("daemon.shutdown", json!({"force": false}))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), homeless_child.wait()).await;
 }

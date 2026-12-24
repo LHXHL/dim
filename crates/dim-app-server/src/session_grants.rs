@@ -208,21 +208,24 @@ impl DynPlugin for SessionGrantsPlugin {
                                 let p: RemoveGrant = params(value)?;
                                 let targets =
                                     resolve_removal_targets(&cwd, files.as_deref(), p.path).await?;
-                                let path = if targets.legacy_process.is_some() {
-                                    let existing =
-                                        store.grants(&session_id).await.map_err(failed)?;
-                                    select_grant_removal_target(
-                                        targets,
-                                        existing.iter().map(|grant| grant.path.as_path()),
-                                    )
-                                    .map_err(RpcError::invalid)?
-                                } else {
-                                    targets.primary
+                                let target = match targets {
+                                    GrantRemovalTargets::Direct(path) => Some(path),
+                                    targets @ GrantRemovalTargets::Tilde { .. } => {
+                                        let existing =
+                                            store.grants(&session_id).await.map_err(failed)?;
+                                        select_grant_removal_target(
+                                            targets,
+                                            existing.iter().map(|grant| grant.path.as_path()),
+                                        )
+                                        .map_err(RpcError::invalid)?
+                                    }
                                 };
-                                store
-                                    .remove_grant(&session_id, path)
-                                    .await
-                                    .map_err(failed)?;
+                                if let Some(path) = target {
+                                    store
+                                        .remove_grant(&session_id, path)
+                                        .await
+                                        .map_err(failed)?;
+                                }
                                 reply(crate::protocol::Empty {})
                             }
                             _ => unreachable!("registered session grants method"),
