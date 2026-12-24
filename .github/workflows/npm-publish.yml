@@ -111,8 +111,9 @@ jobs:
             :
           else
             [[ "$channel" == stable ]] || { echo 'Only stable releases may publish from a source outside main.' >&2; exit 1; }
-            git branch -r --contains "$source_sha" | grep -q ' origin/release/' \
-              || { echo "Stable release $RELEASE_TAG must come from an origin/release/* branch." >&2; exit 1; }
+            release_branch="origin/release/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            git branch -r --contains "$source_sha" | grep -q " ${release_branch}$" \
+              || { echo "Stable release $RELEASE_TAG must come from ${release_branch}." >&2; exit 1; }
           fi
           {
             echo "sha=$source_sha"
