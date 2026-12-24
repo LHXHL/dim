@@ -7,6 +7,7 @@ use dim_agent_capabilities::{
     host::cancelled_on,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
     workspace_tools::{
+        FileToolBoundary,
         mentions::{self, MentionIndex},
         repository::repository_workspaces,
     },
@@ -43,6 +44,7 @@ pub(crate) struct WorkspaceFilesPlugin {
     index: Key<MentionIndex>,
     projects: Option<(Key<Settings>, Key<FileStorage>, Key<AgentIndex>)>,
     platform_home: Option<PathBuf>,
+    workspace_boundary: Option<Arc<FileToolBoundary>>,
 }
 
 impl WorkspaceFilesPlugin {
@@ -56,11 +58,17 @@ impl WorkspaceFilesPlugin {
                 None
             },
             platform_home: None,
+            workspace_boundary: None,
         })
     }
 
     pub(crate) fn with_platform_home(mut self, home: Option<PathBuf>) -> Self {
         self.platform_home = home;
+        self
+    }
+
+    pub(crate) fn with_workspace_boundary(mut self, boundary: Option<FileToolBoundary>) -> Self {
+        self.workspace_boundary = boundary.map(Arc::new);
         self
     }
 }
@@ -97,6 +105,7 @@ impl DynPlugin for WorkspaceFilesPlugin {
                 None
             };
             let platform_home = self.platform_home.clone();
+            let workspace_boundary = self.workspace_boundary.clone();
             let files = ctx.get::<FileStorage>();
             ManagementMethods::register_handler(
                 &methods,
@@ -112,11 +121,13 @@ impl DynPlugin for WorkspaceFilesPlugin {
                     let index = index.clone();
                     let projects = projects.clone();
                     let platform_home = platform_home.clone();
+                    let boundary = workspace_boundary.clone();
                     let files = files.clone();
                     Box::pin(async move {
                         if method == native_files::WORKTREES {
                             let native_files::Worktrees { cwd } = params(value)?;
                             let cwd = crate::protocol::session_cwd(&cwd).await?;
+                            check_boundary(boundary.as_deref(), Path::new(&cwd))?;
                             return reply(repository_workspaces(&cwd).await);
                         }
                         if method == "workspace.files.complete" {
@@ -132,7 +143,12 @@ impl DynPlugin for WorkspaceFilesPlugin {
                             };
                             return reply(
                                 tokio::task::spawn_blocking(move || {
-                                    completion::complete(&index, request, effective_home.as_deref())
+                                    completion::complete(
+                                        &index,
+                                        request,
+                                        effective_home.as_deref(),
+                                        boundary.as_deref(),
+                                    )
                                 })
                                 .await
                                 .map_err(|e| {
@@ -142,16 +158,20 @@ impl DynPlugin for WorkspaceFilesPlugin {
                         }
                         if method == DIRECTORIES {
                             let DirectoryRequest { path } = params(value)?;
-                            let page = tokio::task::spawn_blocking(move || directories(path))
-                                .await
-                                .map_err(|e| {
-                                    RpcError::service("directory_failed", e.to_string())
-                                })??;
+                            let page = tokio::task::spawn_blocking(move || {
+                                directories(path, boundary.as_deref())
+                            })
+                            .await
+                            .map_err(|e| RpcError::service("directory_failed", e.to_string()))??;
                             return reply(page);
                         }
                         let Search { cwd, query, limit } = params(value)?;
                         let limit = mentions::parse_limit(limit);
                         if method == SEARCH_PROJECT {
+                            if boundary.is_some() {
+                                let resolved = crate::protocol::session_cwd(&cwd).await?;
+                                check_boundary(boundary.as_deref(), Path::new(&resolved))?;
+                            }
                             let (settings, files, agents) =
                                 projects.expect("registered project search");
                             let root = match settings::project_root(&settings, Path::new(&cwd)) {
@@ -217,6 +237,7 @@ impl DynPlugin for WorkspaceFilesPlugin {
                             .map_err(|error| {
                                 RpcError::app(-32000, "session_files_failed", error.to_string())
                             })??;
+                        check_boundary(boundary.as_deref(), &root)?;
                         let found =
                             tokio::task::spawn_blocking(move || index.search(&root, &query, limit))
                                 .await
@@ -265,7 +286,46 @@ struct Directory {
     path: String,
 }
 
-fn directories(path: Option<String>) -> Result<DirectoryPage, RpcError> {
+fn check_boundary(boundary: Option<&FileToolBoundary>, path: &Path) -> Result<(), RpcError> {
+    let Some(boundary) = boundary else {
+        return Ok(());
+    };
+    if boundary.write_space().any(|root| path.starts_with(root)) {
+        Ok(())
+    } else {
+        Err(RpcError::invalid(
+            "path is outside the configured workspace roots",
+        ))
+    }
+}
+
+fn directories(
+    path: Option<String>,
+    boundary: Option<&FileToolBoundary>,
+) -> Result<DirectoryPage, RpcError> {
+    if let Some(boundary) = boundary
+        && path.as_deref().unwrap_or_default().is_empty()
+    {
+        let mut directories: Vec<Directory> = boundary
+            .write_space()
+            .filter(|root| root.is_dir())
+            .filter_map(|root| {
+                let path = root.to_str()?.to_owned();
+                let name = root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.clone());
+                Some(Directory { name, path })
+            })
+            .collect();
+        directories.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+        return Ok(DirectoryPage {
+            path: None,
+            parent: None,
+            directories,
+        });
+    }
     #[cfg(windows)]
     if path.as_deref().unwrap_or_default().is_empty() {
         let directories = ('A'..='Z')
@@ -283,6 +343,7 @@ fn directories(path: Option<String>) -> Result<DirectoryPage, RpcError> {
         });
     }
     let dir = canonical_cwd(path.as_deref().unwrap_or("/"))?;
+    check_boundary(boundary, &dir)?;
     let fail = |err: std::io::Error| RpcError::service("directory_failed", err.to_string());
     let mut directories = Vec::new();
     for entry in std::fs::read_dir(&dir).map_err(fail)? {
@@ -296,6 +357,15 @@ fn directories(path: Option<String>) -> Result<DirectoryPage, RpcError> {
             continue;
         };
         if !metadata.is_dir() {
+            continue;
+        }
+        if let Some(boundary) = boundary
+            && entry.path().canonicalize().ok().is_none_or(|resolved| {
+                !boundary
+                    .write_space()
+                    .any(|root| resolved.starts_with(root))
+            })
+        {
             continue;
         }
         #[cfg(windows)]
@@ -316,9 +386,13 @@ fn directories(path: Option<String>) -> Result<DirectoryPage, RpcError> {
     directories.sort_by(|a, b| a.name.cmp(&b.name));
     let parent = dir
         .parent()
+        .filter(|parent| {
+            boundary
+                .is_none_or(|boundary| boundary.write_space().any(|root| parent.starts_with(root)))
+        })
         .and_then(|p| p.to_str())
         .map(String::from)
-        .or_else(|| cfg!(windows).then(String::new));
+        .or_else(|| (boundary.is_none() && cfg!(windows)).then(String::new));
     Ok(DirectoryPage {
         path: Some(
             dir.into_os_string()

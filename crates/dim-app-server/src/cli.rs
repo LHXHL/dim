@@ -821,8 +821,13 @@ fn workspace_boundary_from_roots(
     let workspace = canonical[0].clone();
     let write_roots = canonical[1..].to_vec();
     let home = platform_home
+        .and_then(|home| {
+            std::fs::canonicalize(home).ok().or_else(|| {
+                dim_agent_capabilities::workspace_tools::files::canonical_prefix(home.to_path_buf())
+                    .ok()
+            })
+        })
         .filter(|home| canonical.iter().any(|root| home.starts_with(root)))
-        .map(Path::to_path_buf)
         .unwrap_or_else(|| workspace.clone());
     Ok((
         canonical,

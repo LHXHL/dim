@@ -1,7 +1,10 @@
 use dim_agent_capabilities::{
     images,
     methods::RpcError,
-    workspace_tools::mentions::{self, MentionIndex},
+    workspace_tools::{
+        FileToolBoundary, files,
+        mentions::{self, MentionIndex},
+    },
 };
 use dim_agent_types::native_files::{Complete, Completions, FileCandidate};
 use std::io::ErrorKind;
@@ -11,8 +14,10 @@ pub(super) fn complete(
     index: &MentionIndex,
     request: Complete,
     platform_home: Option<&Path>,
+    boundary: Option<&FileToolBoundary>,
 ) -> Result<Completions, RpcError> {
     let root = super::canonical_cwd(&request.cwd)?;
+    super::check_boundary(boundary, &root)?;
     let home = platform_home
         .map(Path::to_path_buf)
         .or_else(std::env::home_dir)
@@ -32,13 +37,23 @@ pub(super) fn complete(
     let explicit = prefix.starts_with("~/")
         || Path::new(prefix).is_absolute()
         || prefix.split('/').any(|c| c == "..");
-    let candidates = if explicit || root.parent().is_none() || home.as_deref() == Some(&root) {
+    let os_home = std::env::home_dir().and_then(|path| path.canonicalize().ok());
+    let is_home_root = os_home.as_deref() == Some(&root)
+        || (home.as_deref() == Some(&root)
+            && boundary.is_none_or(|b| {
+                std::fs::canonicalize(&b.workspace).ok().as_deref() != Some(&root)
+            }));
+    let candidates = if explicit || root.parent().is_none() || is_home_root {
         let dir = if let Some(rest) = prefix.strip_prefix("~/") {
             home.ok_or_else(|| RpcError::invalid("Home directory unavailable"))?
                 .join(rest)
         } else {
             root.join(prefix)
         };
+        if let Some(boundary) = boundary {
+            let resolved = files::canonical_prefix(dir.clone()).map_err(RpcError::invalid)?;
+            super::check_boundary(Some(boundary), &resolved)?;
+        }
         let mut entries = Vec::new();
         let needle = needle.to_lowercase();
         let children = match std::fs::read_dir(dir) {
@@ -58,6 +73,17 @@ pub(super) fn complete(
                 continue;
             };
             if name.starts_with('.') && !needle.starts_with('.') {
+                continue;
+            }
+            if let Some(boundary) = boundary
+                && files::canonical_prefix(entry.path())
+                    .ok()
+                    .is_none_or(|resolved| {
+                        !boundary
+                            .write_space()
+                            .any(|root| resolved.starts_with(root))
+                    })
+            {
                 continue;
             }
             if let Some(score) = mentions::score(&needle, &name.to_lowercase()) {

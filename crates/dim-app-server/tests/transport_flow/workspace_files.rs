@@ -2188,6 +2188,103 @@ async fn cli_root_flag_enforces_workspace_boundary() {
         "session.create outside --root must be refused, got: {rejected}"
     );
 
+    let search_outside = client
+        .rpc(
+            "workspace.files.search",
+            json!({"cwd": outside, "query": "secret"}),
+        )
+        .await;
+    assert!(
+        search_outside.get("error").is_some(),
+        "workspace.files.search outside --root must fail: {search_outside}"
+    );
+
+    let worktrees_outside = client
+        .rpc("workspace.files.worktrees", json!({"cwd": outside}))
+        .await;
+    assert!(
+        worktrees_outside.get("error").is_some(),
+        "workspace.files.worktrees outside --root must fail: {worktrees_outside}"
+    );
+
+    for escape_query in [
+        format!("{}/", outside.display()),
+        "../outside/".to_owned(),
+        "~/".to_owned(),
+    ] {
+        let escaped = client
+            .rpc(
+                "workspace.files.complete",
+                json!({"cwd": root_a, "query": escape_query}),
+            )
+            .await;
+        assert!(
+            escaped.get("error").is_some(),
+            "workspace.files.complete must block escape {escape_query:?}: {escaped}"
+        );
+    }
+
+    let complete_inside = client
+        .rpc(
+            "workspace.files.complete",
+            json!({"cwd": root_a, "query": "seed"}),
+        )
+        .await;
+    assert_ok(&complete_inside);
+    assert!(
+        !candidates(&complete_inside).is_empty(),
+        "workspace.files.complete inside --root must succeed: {complete_inside}"
+    );
+
+    let dirs_root = client.rpc("workspace.files.directories", json!({})).await;
+    assert_ok(&dirs_root);
+    let root_paths: Vec<String> = dirs_root["result"]["directories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        root_paths.len(),
+        2,
+        "directories() without path must list only configured --root dirs: {dirs_root}"
+    );
+    assert!(
+        root_paths.contains(
+            &root_a
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    assert!(
+        root_paths.contains(
+            &root_b
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+
+    let dirs_in_a = client
+        .rpc("workspace.files.directories", json!({"path": root_a}))
+        .await;
+    assert_ok(&dirs_in_a);
+    assert!(
+        dirs_in_a["result"]["parent"].is_null(),
+        "directories() at a --root must not expose parent above root: {dirs_in_a}"
+    );
+
+    let dirs_outside = client
+        .rpc("workspace.files.directories", json!({"path": outside}))
+        .await;
+    assert!(
+        dirs_outside.get("error").is_some(),
+        "directories() outside --root must fail: {dirs_outside}"
+    );
+
     let created_b = client.rpc("session.create", json!({"cwd": root_b})).await;
     assert_ok(&created_b);
 
