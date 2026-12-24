@@ -4814,3 +4814,558 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
     }
     host.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frames() {
+    let fixture = Fixture::new().await;
+
+    let line1_runtime = run_one(&fixture, vec!["codemode"], r#"throw new Error("line one")"#).await;
+    let msg = text(&line1_runtime);
+    assert_eq!(line1_runtime.is_error, Some(true));
+    assert!(msg.contains("Error: line one (program.js:1:11)"), "{msg}");
+    assert!(
+        msg.contains(r#"  1 | throw new Error("line one")"#),
+        "{msg}"
+    );
+    assert!(msg.contains("at <anonymous> (program.js:1:11)"), "{msg}");
+    assert!(!msg.contains("eval_script"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+    assert!(!msg.contains("program.js:2"), "{msg}");
+
+    let line1_syntax = run_one(&fixture, vec!["codemode"], "const x = ;").await;
+    let msg = text(&line1_syntax);
+    assert_eq!(line1_syntax.is_error, Some(true));
+    assert!(msg.contains("SyntaxError:"), "{msg}");
+    assert!(msg.contains("(program.js:1:11)"), "{msg}");
+    assert!(msg.contains("  1 | const x = ;"), "{msg}");
+    assert!(!msg.contains("eval_script"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let eof_syntax = run_one(&fixture, vec!["codemode"], "const a = 1;\nreturn (").await;
+    let msg = text(&eof_syntax);
+    assert_eq!(eof_syntax.is_error, Some(true));
+    assert!(msg.contains("SyntaxError:"), "{msg}");
+    assert!(msg.contains("(program.js:2)"), "{msg}");
+    assert!(msg.contains("  2 | return ("), "{msg}");
+    assert!(!msg.contains("program.js:3"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let mut syntax_1170_lines = vec!["void 0;".to_owned(); 1169];
+    syntax_1170_lines.push("const broken = String.raw`a`[[`;".to_owned());
+    let syntax_1170 = run_one(&fixture, vec!["codemode"], &syntax_1170_lines.join("\n")).await;
+    let msg = text(&syntax_1170);
+    assert_eq!(syntax_1170.is_error, Some(true));
+    assert!(msg.contains("SyntaxError:"), "{msg}");
+    assert!(msg.contains("program.js:1170:"), "{msg}");
+    assert!(
+        msg.contains("  1170 | const broken = String.raw`a`[[`;"),
+        "{msg}"
+    );
+    assert!(!msg.contains("program.js:1171"), "{msg}");
+    assert!(!msg.contains("eval_script"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let mut backtick_lines = vec!["void 0;".to_owned(); 40];
+    backtick_lines.push("const bad = `foo` `bar`;".to_owned());
+    let backtick_41 = run_one(&fixture, vec!["codemode"], &backtick_lines.join("\n")).await;
+    let msg = text(&backtick_41);
+    assert_eq!(backtick_41.is_error, Some(true));
+    assert!(msg.contains("TypeError: not a function"), "{msg}");
+    assert!(msg.contains("program.js:41:"), "{msg}");
+    assert!(msg.contains("  41 | const bad = `foo` `bar`;"), "{msg}");
+    assert!(!msg.contains("program.js:42"), "{msg}");
+    assert!(!msg.contains("eval_script"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let leading_comment_ok = run_one(
+        &fixture,
+        vec!["codemode"],
+        "// leading comment\nreturn 42; // trailing comment",
+    )
+    .await;
+    assert_eq!(leading_comment_ok.is_error, None);
+    assert_eq!(text(&leading_comment_ok), "42");
+
+    let comment_error = run_one(
+        &fixture,
+        vec!["codemode"],
+        "// leading comment\nconst a = 1;\nthrow new ReferenceError(\"on three\") // trailing",
+    )
+    .await;
+    let msg = text(&comment_error);
+    assert_eq!(comment_error.is_error, Some(true));
+    assert!(
+        msg.contains("ReferenceError: on three (program.js:3:"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(r#"  3 | throw new ReferenceError("on three") // trailing"#),
+        "{msg}"
+    );
+    assert!(!msg.contains("program.js:4"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let nested = run_one(
+        &fixture,
+        vec!["codemode"],
+        "function inner() {\n  return missingName;\n}\nfunction outer() {\n  return inner();\n}\nreturn outer();",
+    )
+    .await;
+    let msg = text(&nested);
+    assert_eq!(nested.is_error, Some(true));
+    assert!(msg.contains("ReferenceError:"), "{msg}");
+    assert!(msg.contains("(program.js:2:"), "{msg}");
+    assert!(msg.contains("  2 |   return missingName;"), "{msg}");
+    assert!(msg.contains("at inner (program.js:2:"), "{msg}");
+    assert!(msg.contains("at outer (program.js:5:"), "{msg}");
+    assert!(msg.contains("at <anonymous> (program.js:7:"), "{msg}");
+    assert!(!msg.contains("program.js:8"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let async_err = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        "const r = await tools.call(\"echo\", {text: \"ok\"});\nconst empty = null;\nreturn empty.missing;",
+    )
+    .await;
+    let msg = text(&async_err);
+    assert_eq!(async_err.is_error, Some(true));
+    assert!(msg.contains("TypeError:"), "{msg}");
+    assert!(msg.contains("(program.js:3:"), "{msg}");
+    assert!(msg.contains("  3 | return empty.missing;"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let tool_err = run_one(
+        &fixture,
+        vec!["codemode", "fail"],
+        "const step = 1;\nawait tools.call(\"fail\", {});",
+    )
+    .await;
+    let msg = text(&tool_err);
+    assert_eq!(tool_err.is_error, Some(true));
+    assert!(msg.contains("ToolCallError: boom (program.js:2:"), "{msg}");
+    assert!(
+        msg.contains("  2 | await tools.call(\"fail\", {});"),
+        "{msg}"
+    );
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let job_err = run_one(
+        &fixture,
+        vec!["codemode", "slow"],
+        "queueMicrotask(() => {\n  throw new Error(\"microtask boom\");\n});\nawait tools.call(\"slow\", {millis: 50});\nreturn \"ok\";",
+    )
+    .await;
+    let msg = text(&job_err);
+    assert_eq!(job_err.is_error, Some(true));
+    assert!(
+        msg.contains("Error: microtask boom (program.js:2:"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(r#"  2 |   throw new Error("microtask boom");"#),
+        "{msg}"
+    );
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let huge_prefix = "中".repeat(400);
+    let huge_suffix = "🚀".repeat(400);
+    let huge_line = format!(
+        "const a = \"{huge_prefix}\"; const bad = missingHugeIdentifier; const b = \"{huge_suffix}\";"
+    );
+    let huge_err = run_one(&fixture, vec!["codemode"], &huge_line).await;
+    let msg = text(&huge_err);
+    assert_eq!(huge_err.is_error, Some(true));
+    assert!(msg.contains("ReferenceError:"), "{msg}");
+    assert!(msg.contains("program.js:1:"), "{msg}");
+    let excerpt_line = msg
+        .lines()
+        .find(|line| line.starts_with("  1 | "))
+        .expect("bounded excerpt line is present");
+    let excerpt_body = excerpt_line.strip_prefix("  1 | ").unwrap();
+    assert!(
+        excerpt_body.chars().count() <= 160,
+        "excerpt must stay bounded: {} chars ({excerpt_body})",
+        excerpt_body.chars().count()
+    );
+    assert!(
+        excerpt_body.contains("missingHugeIdentifier"),
+        "excerpt should center around offending column: {excerpt_body}"
+    );
+    assert!(
+        excerpt_body.starts_with("...") && excerpt_body.ends_with("..."),
+        "excerpt should mark truncation on both sides: {excerpt_body}"
+    );
+
+    let circular = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = {}; a.self = a; return a;",
+    )
+    .await;
+    let msg = text(&circular);
+    assert_eq!(circular.is_error, Some(true));
+    assert!(msg.contains("TypeError:"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let lf_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\nthrow new Error(\"eol\")",
+    )
+    .await;
+    let crlf_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\r\nthrow new Error(\"eol\")",
+    )
+    .await;
+    let cr_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\rthrow new Error(\"eol\")",
+    )
+    .await;
+    let lf_msg = text(&lf_err);
+    assert_eq!(lf_err.is_error, Some(true));
+    assert!(lf_msg.contains("Error: eol (program.js:2:11)"), "{lf_msg}");
+    assert!(
+        lf_msg.contains(r#"  2 | throw new Error("eol")"#),
+        "{lf_msg}"
+    );
+    assert_eq!(crlf_err.is_error, Some(true));
+    assert_eq!(text(&crlf_err), lf_msg);
+    assert_eq!(cr_err.is_error, Some(true));
+    assert_eq!(text(&cr_err), lf_msg);
+
+    let trailing_cr_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\nthrow new Error(\"eol\")\r",
+    )
+    .await;
+    let trailing_cr_msg = text(&trailing_cr_err);
+    assert_eq!(trailing_cr_err.is_error, Some(true));
+    assert!(
+        trailing_cr_msg.contains("Error: eol (program.js:2:11)"),
+        "{trailing_cr_msg}"
+    );
+    assert!(
+        trailing_cr_msg.contains(r#"  2 | throw new Error("eol")"#),
+        "{trailing_cr_msg}"
+    );
+    assert_eq!(
+        trailing_cr_msg.matches("at <anonymous>").count(),
+        1,
+        "{trailing_cr_msg}"
+    );
+    assert!(
+        !trailing_cr_msg.contains("program.js:3"),
+        "{trailing_cr_msg}"
+    );
+    assert!(
+        !trailing_cr_msg.contains("<codemode-host>"),
+        "{trailing_cr_msg}"
+    );
+    assert_eq!(trailing_cr_msg, lf_msg);
+
+    let leading_newline = run_one(
+        &fixture,
+        vec!["codemode"],
+        "\nthrow new Error(\"after leading newline\")",
+    )
+    .await;
+    let msg = text(&leading_newline);
+    assert_eq!(leading_newline.is_error, Some(true));
+    assert!(
+        msg.contains("Error: after leading newline (program.js:2:11)"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(r#"  2 | throw new Error("after leading newline")"#),
+        "{msg}"
+    );
+    assert!(!msg.contains("program.js:3"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let u2028_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\nconst b = 2;\u{2028}throw new Error(\"u2028\")",
+    )
+    .await;
+    let msg = text(&u2028_err);
+    assert_eq!(u2028_err.is_error, Some(true));
+    assert!(msg.contains("Error: u2028 (program.js:3:11)"), "{msg}");
+    assert!(msg.contains(r#"  3 | throw new Error("u2028")"#), "{msg}");
+    assert_eq!(msg.matches("at <anonymous>").count(), 1, "{msg}");
+    assert!(!msg.contains("program.js:4"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let u2028_col1_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\u{2028}missingAfterU2028()",
+    )
+    .await;
+    let msg = text(&u2028_col1_err);
+    assert_eq!(u2028_col1_err.is_error, Some(true));
+    assert!(msg.contains("ReferenceError:"), "{msg}");
+    assert!(msg.contains("(program.js:2:1)"), "{msg}");
+    assert!(msg.contains("  2 | missingAfterU2028()"), "{msg}");
+    assert_eq!(msg.matches("at <anonymous>").count(), 1, "{msg}");
+    assert!(!msg.contains("program.js:3"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let u2029_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\nconst b = 2;\u{2029}throw new Error(\"u2029\")",
+    )
+    .await;
+    let msg = text(&u2029_err);
+    assert_eq!(u2029_err.is_error, Some(true));
+    assert!(msg.contains("Error: u2029 (program.js:3:11)"), "{msg}");
+    assert!(msg.contains(r#"  3 | throw new Error("u2029")"#), "{msg}");
+    assert_eq!(msg.matches("at <anonymous>").count(), 1, "{msg}");
+    assert!(!msg.contains("program.js:4"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let u2029_col1_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\u{2029}missingAfterU2029()",
+    )
+    .await;
+    let msg = text(&u2029_col1_err);
+    assert_eq!(u2029_col1_err.is_error, Some(true));
+    assert!(msg.contains("ReferenceError:"), "{msg}");
+    assert!(msg.contains("(program.js:2:1)"), "{msg}");
+    assert!(msg.contains("  2 | missingAfterU2029()"), "{msg}");
+    assert_eq!(msg.matches("at <anonymous>").count(), 1, "{msg}");
+    assert!(!msg.contains("program.js:3"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_semantics() {
+    let fixture = Fixture::new().await;
+
+    let direct_known = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        "const step = 1;\nawait tools.echo({text: \"hi\"});",
+    )
+    .await;
+    let msg = text(&direct_known);
+    assert_eq!(direct_known.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("echo", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:2:"), "{msg}");
+    assert!(
+        msg.contains(r#"  2 | await tools.echo({text: "hi"});"#),
+        "{msg}"
+    );
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let direct_known_line1 = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        r#"tools.echo({text: "hi"});"#,
+    )
+    .await;
+    let msg = text(&direct_known_line1);
+    assert_eq!(direct_known_line1.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("echo", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:1:"), "{msg}");
+    assert!(msg.contains(r#"  1 | tools.echo({text: "hi"});"#), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let direct_known_bracket = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        r#"await tools["echo"]({text: "hi"});"#,
+    )
+    .await;
+    let msg = text(&direct_known_bracket);
+    assert_eq!(direct_known_bracket.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("echo", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:1:"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let caught_known = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        r#"try { await tools.echo({text: "hi"}); } catch (error) { return { name: error.name, message: error.message }; }"#,
+    )
+    .await;
+    assert_eq!(caught_known.is_error, None);
+    let caught_value: serde_json::Value = serde_json::from_str(text(&caught_known)).unwrap();
+    assert_eq!(caught_value["name"], "TypeError");
+    assert_eq!(caught_value["message"], "not a function");
+
+    let nullish_fallback = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        r#"const callEcho = tools.echo ?? ((args) => tools.call("echo", args)); return await callEcho({text: "fallback"});"#,
+    )
+    .await;
+    assert_eq!(
+        nullish_fallback.is_error,
+        None,
+        "{}",
+        text(&nullish_fallback)
+    );
+    assert_eq!(text(&nullish_fallback), r#"{"content":"fallback"}"#);
+
+    let direct_unknown_exec = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        "const step = 1;\nawait tools.exec_stop({taskId: \"t1\"});",
+    )
+    .await;
+    let msg = text(&direct_unknown_exec);
+    assert_eq!(direct_unknown_exec.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("exec_stop", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:2:"), "{msg}");
+    assert!(
+        msg.contains(r#"  2 | await tools.exec_stop({taskId: "t1"});"#),
+        "{msg}"
+    );
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let direct_unknown_read = run_one(
+        &fixture,
+        vec!["codemode"],
+        r#"const label = "中文中文中文中文中文中文中文中文中文中文"; await tools.read({path: "a.txt"});"#,
+    )
+    .await;
+    let msg = text(&direct_unknown_read);
+    assert_eq!(direct_unknown_read.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("read", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:1:"), "{msg}");
+    assert!(
+        msg.contains(
+            r#"  1 | const label = "中文中文中文中文中文中文中文中文中文中文"; await tools.read({path: "a.txt"});"#
+        ),
+        "{msg}"
+    );
+
+    let direct_bracket = run_one(
+        &fixture,
+        vec!["codemode"],
+        r#"await tools["exec_stop"]({taskId: "t1"});"#,
+    )
+    .await;
+    let msg = text(&direct_bracket);
+    assert_eq!(direct_bracket.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("exec_stop", args) instead)"#
+        ),
+        "{msg}"
+    );
+
+    let shadowed_tools = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        "const tools = { exec: 5 }; tools.exec();",
+    )
+    .await;
+    let msg = text(&shadowed_tools);
+    assert_eq!(shadowed_tools.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("exec", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(!msg.contains("tools.exec() is not a function"), "{msg}");
+    assert!(msg.contains("(program.js:1:"), "{msg}");
+    assert!(
+        msg.contains("  1 | const tools = { exec: 5 }; tools.exec();"),
+        "{msg}"
+    );
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let unrelated_call = run_one(
+        &fixture,
+        vec!["codemode"],
+        r#"const bad = null; bad(); tools.exec_stop({taskId: "t1"});"#,
+    )
+    .await;
+    let msg = text(&unrelated_call);
+    assert_eq!(unrelated_call.is_error, Some(true));
+    assert!(msg.contains("TypeError: not a function"), "{msg}");
+    assert!(!msg.contains("tools.call("), "{msg}");
+
+    let return_tools = run_one(&fixture, vec!["codemode", "echo"], "return tools;").await;
+    assert_eq!(return_tools.is_error, None, "{}", text(&return_tools));
+    assert_eq!(text(&return_tools), "{}");
+
+    let semantics = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        r#"
+        return {
+          echoType: typeof tools.echo,
+          echoUndefined: tools.echo === undefined,
+          echoInTools: "echo" in tools,
+          thenType: typeof tools.then,
+          toStringResult: tools.toString(),
+          valueOfSelf: tools.valueOf() === tools,
+          constructorIsObject: tools.constructor === Object,
+          hasOwnCall: tools.hasOwnProperty("call"),
+          hasOwnEcho: tools.hasOwnProperty("echo"),
+          symbolTag: typeof tools[Symbol.toStringTag],
+          customSymbol: typeof tools[Symbol("custom")],
+          keys: Object.keys(tools),
+          echoContent: (await tools.call("echo", {text: "ok"})).content,
+        };
+        "#,
+    )
+    .await;
+    assert_eq!(semantics.is_error, None, "{}", text(&semantics));
+    let value: serde_json::Value = serde_json::from_str(text(&semantics)).unwrap();
+    assert_eq!(value["echoType"], "undefined");
+    assert_eq!(value["echoUndefined"], true);
+    assert_eq!(value["echoInTools"], false);
+    assert_eq!(value["thenType"], "undefined");
+    assert_eq!(value["toStringResult"], "[object Object]");
+    assert_eq!(value["valueOfSelf"], true);
+    assert_eq!(value["constructorIsObject"], true);
+    assert_eq!(value["hasOwnCall"], true);
+    assert_eq!(value["hasOwnEcho"], false);
+    assert_eq!(value["symbolTag"], "undefined");
+    assert_eq!(value["customSymbol"], "undefined");
+    assert_eq!(value["keys"], json!(["list", "search", "schema", "call"]));
+    assert_eq!(value["echoContent"], "ok");
+
+    fixture.shutdown().await;
+}
