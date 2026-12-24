@@ -38,7 +38,7 @@ const EFFECTS_WARNING: &str =
 const HOST_FILENAME: &str = "<codemode-host>";
 const PROGRAM_FILENAME: &str = "program.js";
 const PROGRAM_PREFIX: &str = "(function(tools) { return (async () => {";
-const PROGRAM_SUFFIX: &str = "\n})(); })";
+const PROGRAM_SUFFIX: &str = "\n\n})(); })";
 const MAX_EXCERPT_CHARS: usize = 160;
 
 const RUN_PROGRAM: &str = r#"

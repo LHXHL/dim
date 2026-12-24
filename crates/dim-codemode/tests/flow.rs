@@ -5032,6 +5032,37 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
     assert_eq!(cr_err.is_error, Some(true));
     assert_eq!(text(&cr_err), lf_msg);
 
+    let trailing_cr_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\nthrow new Error(\"eol\")\r",
+    )
+    .await;
+    let trailing_cr_msg = text(&trailing_cr_err);
+    assert_eq!(trailing_cr_err.is_error, Some(true));
+    assert!(
+        trailing_cr_msg.contains("Error: eol (program.js:2:11)"),
+        "{trailing_cr_msg}"
+    );
+    assert!(
+        trailing_cr_msg.contains(r#"  2 | throw new Error("eol")"#),
+        "{trailing_cr_msg}"
+    );
+    assert_eq!(
+        trailing_cr_msg.matches("at <anonymous>").count(),
+        1,
+        "{trailing_cr_msg}"
+    );
+    assert!(
+        !trailing_cr_msg.contains("program.js:3"),
+        "{trailing_cr_msg}"
+    );
+    assert!(
+        !trailing_cr_msg.contains("<codemode-host>"),
+        "{trailing_cr_msg}"
+    );
+    assert_eq!(trailing_cr_msg, lf_msg);
+
     let leading_newline = run_one(
         &fixture,
         vec!["codemode"],
