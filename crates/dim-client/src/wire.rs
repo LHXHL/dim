@@ -646,6 +646,49 @@ pub struct MethodDeclaration {
     pub mutating: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchivedFilter {
+    Exclude,
+    Include,
+    Only,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionArchive {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_inactive: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveResult {
+    pub session_id: String,
+    pub archived_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionUnarchive {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUnarchiveResult {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveChanged {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentGet {
@@ -688,6 +731,111 @@ pub struct AgentDetail {
     #[serde(default)]
     pub driver: Option<Value>,
     pub profile: AgentProfile,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventHubOrigin {
+    Tool,
+    Client,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubTypeReport {
+    pub r#type: String,
+    pub description: String,
+    pub mode: dim_agent_types::InputMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubSourceReport {
+    pub source: String,
+    pub guide: String,
+    pub types: Vec<EventHubTypeReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubSourcesReply {
+    pub sources: Vec<EventHubSourceReport>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubSubscriptionsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubTarget {
+    pub session_id: String,
+    pub branch_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct EventHubLastFailure {
+    pub code: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubSubscription {
+    pub id: String,
+    pub types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "match")]
+    pub matches: Option<std::collections::BTreeMap<String, String>>,
+    pub target: EventHubTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<dim_agent_types::InputMode>,
+    pub origin: EventHubOrigin,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<EventHubLastFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubSubscriptionsReply {
+    pub subscriptions: Vec<EventHubSubscription>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubSubscribeTarget {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubSubscribeRequest {
+    pub types: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "match")]
+    pub matches: Option<std::collections::BTreeMap<String, String>>,
+    #[serde(default)]
+    pub target: EventHubSubscribeTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<dim_agent_types::InputMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventHubSubscribeReply {
+    pub subscription_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventHubUnsubscribeRequest {
+    pub session_id: String,
+    pub subscription_id: String,
 }
 
 #[cfg(test)]
@@ -944,6 +1092,60 @@ mod tests {
     }
 
     #[test]
+    fn session_archive_wire_types_round_trip() {
+        let req = serde_json::json!({
+            "sessionId": "s1",
+            "requireInactive": true,
+        });
+        let parsed: SessionArchive = serde_json::from_value(req.clone()).unwrap();
+        assert_eq!(parsed.session_id, "s1");
+        assert!(parsed.require_inactive);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), req);
+        assert!(
+            serde_json::from_value::<SessionArchive>(serde_json::json!({
+                "sessionId": "s1",
+                "extra": true
+            }))
+            .is_err()
+        );
+
+        let reply: SessionArchiveResult = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "archivedAt": 1700000000000u64,
+        }))
+        .unwrap();
+        assert_eq!(reply.archived_at, 1700000000000);
+
+        let unarchive: SessionUnarchive =
+            serde_json::from_value(serde_json::json!({"sessionId": "s1"})).unwrap();
+        assert_eq!(unarchive.session_id, "s1");
+
+        let archived_notice: SessionArchiveChanged = serde_json::from_value(serde_json::json!({
+            "sessionId": "s1",
+            "archivedAt": 1700000000000u64,
+        }))
+        .unwrap();
+        assert_eq!(archived_notice.archived_at, Some(1700000000000));
+
+        let unarchived_notice: SessionArchiveChanged =
+            serde_json::from_value(serde_json::json!({"sessionId": "s1"})).unwrap();
+        assert_eq!(unarchived_notice.archived_at, None);
+
+        for (raw, expected) in [
+            ("exclude", ArchivedFilter::Exclude),
+            ("include", ArchivedFilter::Include),
+            ("only", ArchivedFilter::Only),
+        ] {
+            let parsed: ArchivedFilter = serde_json::from_value(serde_json::json!(raw)).unwrap();
+            assert_eq!(parsed, expected);
+            assert_eq!(
+                serde_json::to_value(parsed).unwrap(),
+                serde_json::json!(raw)
+            );
+        }
+    }
+
+    #[test]
     fn agent_crud_wire_types_round_trip() {
         let get_json = serde_json::json!({"agentId": "a1"});
         let get: AgentGet = serde_json::from_value(get_json.clone()).unwrap();
@@ -1003,5 +1205,25 @@ mod tests {
         assert_eq!(detail.sessions, 2);
         assert_eq!(detail.driver, None);
         assert_eq!(detail.profile, profile);
+    }
+
+    #[test]
+    fn eventhub_wire_types_round_trip() {
+        let sub_req = serde_json::json!({
+            "types": ["im.*"],
+            "match": {"channel": "general"},
+            "target": {"sessionId": "s1", "branchId": "main"},
+            "mode": "queue",
+        });
+        let parsed: EventHubSubscribeRequest = serde_json::from_value(sub_req.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), sub_req);
+
+        let unsub_req = serde_json::json!({
+            "sessionId": "s1",
+            "subscriptionId": "sub-1",
+        });
+        let parsed_unsub: EventHubUnsubscribeRequest =
+            serde_json::from_value(unsub_req.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed_unsub).unwrap(), unsub_req);
     }
 }

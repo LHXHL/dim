@@ -2,6 +2,7 @@ mod catalog;
 mod error;
 mod face;
 mod hub;
+mod methods;
 mod model;
 mod publish;
 mod session;
@@ -11,7 +12,7 @@ mod subscribe;
 mod text;
 
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope};
-use dim_app_server::{ProcessActivity, Sessions};
+use dim_app_server::{ProcessActivity, Sessions, methods::ManagementMethods};
 pub use face::EventHub;
 use hub::Shared;
 use rutis::Ctx;
@@ -114,6 +115,7 @@ pub struct EventHubPlugin {
     files: Key<dim_app_server::plugin_files::PluginFiles>,
     sessions: Key<Sessions>,
     parts: Key<PartRegistry>,
+    methods: Key<ManagementMethods>,
     hub: Key<EventHub>,
     activity: Key<ProcessActivity>,
     state: Arc<InstanceState>,
@@ -130,6 +132,7 @@ impl EventHubPlugin {
             files: names.key()?,
             sessions: names.key()?,
             parts: names.key()?,
+            methods: names.key()?,
             hub: names.key()?,
             activity: names.key()?,
             state,
@@ -147,6 +150,7 @@ impl DynPlugin for EventHubPlugin {
             self.files.erase(),
             self.sessions.erase(),
             self.parts.erase(),
+            self.methods.erase(),
             self.activity.erase(),
         ]
     }
@@ -154,6 +158,7 @@ impl DynPlugin for EventHubPlugin {
         Box::pin(async move {
             let files = ctx.require_at(&self.files)?;
             let sessions = ctx.require_at(&self.sessions)?;
+            let methods = ctx.require_at(&self.methods)?;
             let store = Arc::new(store::Store::new(files, self.state.clone()));
             store
                 .reload(&ctx.cancellation_token())
@@ -184,6 +189,7 @@ impl DynPlugin for EventHubPlugin {
                     Ok(())
                 })?;
             }
+            methods::register_management(&methods, ctx, shared.clone())?;
             {
                 let shared = shared.clone();
                 ctx.listen::<dim_app_server::SessionDeleted>()

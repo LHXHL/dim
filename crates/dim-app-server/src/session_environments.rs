@@ -38,6 +38,7 @@ pub struct SessionEnvView {
     pub target: MountTarget,
     pub cwd: String,
     pub online: bool,
+    pub on_demand: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<EnvironmentManifest>,
 }
@@ -130,10 +131,12 @@ impl EnvHandler {
                     None => (target.is_local(), None),
                 },
             };
+            let on_demand = snapshot.on_demand_envs.contains(target.as_str());
             envs.push(SessionEnvView {
                 target,
                 cwd: entry.cwd,
                 online,
+                on_demand,
                 manifest,
             });
         }
@@ -219,6 +222,8 @@ impl EnvHandler {
             #[serde(default)]
             owner: bool,
             #[serde(default)]
+            on_demand: bool,
+            #[serde(default)]
             provision: Option<EnvProvisionProvider>,
         }
         let Params {
@@ -227,8 +232,14 @@ impl EnvHandler {
             cwd,
             make_default,
             owner,
+            on_demand,
             provision,
         } = params(value)?;
+        if on_demand && provision.is_some() {
+            return Err(RpcError::invalid(
+                "provisioned environments cannot be marked as on-demand",
+            ));
+        }
         let explicit_cwd = cwd
             .as_deref()
             .map(str::trim)
@@ -254,7 +265,12 @@ impl EnvHandler {
                     None => MountTarget::remote(generated_e2b_target_name())
                         .expect("generated e2b target is valid"),
                 };
-                let _ = self.cell()?;
+                let cell = self.cell()?;
+                if cell.get().on_demand_envs.contains(target.as_str()) {
+                    return Err(RpcError::invalid(
+                        "a provisioned environment cannot take over an on-demand target",
+                    ));
+                }
                 let e2b = self.e2b().ok_or_else(|| {
                     RpcError::app(-32000, UNAVAILABLE, "E2B sandbox environments unavailable")
                 })?;
@@ -278,6 +294,11 @@ impl EnvHandler {
                 })?;
                 let target = MountTarget::parse(&raw_target)
                     .map_err(|error| RpcError::invalid(error.to_string()))?;
+                if on_demand && target.is_local() {
+                    return Err(RpcError::invalid(
+                        "the local environment cannot be marked as on-demand",
+                    ));
+                }
                 let resolved_cwd = match explicit_cwd {
                     Some(path) if target.is_local() => crate::protocol::session_cwd(&path).await?,
                     Some(path) => path,
@@ -357,6 +378,19 @@ impl EnvHandler {
         }
 
         let current = cell.get();
+        if provision_guard.is_some() && current.on_demand_envs.contains(target.as_str()) {
+            if let Some(guard) = provision_guard.take() {
+                guard.rollback().await;
+            }
+            return Err(RpcError::invalid(
+                "a provisioned environment cannot take over an on-demand target",
+            ));
+        }
+        if on_demand && self.e2b().is_some_and(|e2b| e2b.manages(&target)) {
+            return Err(RpcError::invalid(
+                "E2B sandbox environments cannot be marked as on-demand",
+            ));
+        }
         let mut envs = current.envs;
         envs.insert(
             target.as_str().to_owned(),
@@ -364,23 +398,38 @@ impl EnvHandler {
                 cwd: resolved_cwd.clone(),
             },
         );
+        let mut on_demand_envs = current.on_demand_envs;
+        if on_demand {
+            on_demand_envs.insert(target.as_str().to_owned());
+        }
         let default_env = if make_default {
             target.as_str().to_owned()
         } else {
             current.default_env
         };
         let persisted = dim_agent_runtime::SessionEnvironmentsConfig { envs, default_env };
-        if let Some(store) = self.store.as_deref()
-            && let Err(error) = store
-                .set_session_environments(&session_id, Some(persisted.clone()))
-                .await
-        {
-            if let Some(guard) = provision_guard.take() {
-                guard.rollback().await;
+        if let Some(store) = self.store.as_deref() {
+            let written = if on_demand {
+                store
+                    .mark_session_environment_on_demand(&session_id, &persisted, target.as_str())
+                    .await
+            } else {
+                store
+                    .set_session_environments(&session_id, Some(persisted.clone()), None)
+                    .await
+            };
+            if let Err(error) = written {
+                if let Some(guard) = provision_guard.take() {
+                    guard.rollback().await;
+                }
+                return Err(RpcError::app(-32000, FAILED, error.to_string()));
             }
-            return Err(RpcError::app(-32000, FAILED, error.to_string()));
         }
-        let updated = match cell.set(persisted) {
+        let updated = match dim_agent_capabilities::environment::replace_session_environments(
+            &cell,
+            persisted,
+            on_demand_envs,
+        ) {
             Ok(updated) => updated,
             Err(error) => {
                 if let Some(guard) = provision_guard.take() {
@@ -435,11 +484,16 @@ impl EnvHandler {
         };
         if let Some(store) = self.store.as_deref() {
             store
-                .set_session_environments(&session_id, Some(persisted.clone()))
+                .set_session_environments(&session_id, Some(persisted.clone()), None)
                 .await
                 .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
         }
-        let updated = cell.set(persisted).map_err(map_env_error)?;
+        let updated = dim_agent_capabilities::environment::replace_session_environments(
+            &cell,
+            persisted,
+            current.on_demand_envs,
+        )
+        .map_err(map_env_error)?;
         let outcome = self.adopt_all(&cancel).await?;
         let reply = self.render_snapshot(updated, Some(outcome), None);
         self.broadcast(&session_id, &reply);
@@ -474,6 +528,8 @@ impl EnvHandler {
         }
         let mut envs = current.envs;
         envs.remove(target.as_str());
+        let mut on_demand_envs = current.on_demand_envs;
+        on_demand_envs.remove(target.as_str());
         let default_env = if current.default_env == target.as_str() {
             envs.keys()
                 .next()
@@ -485,11 +541,16 @@ impl EnvHandler {
         let persisted = dim_agent_runtime::SessionEnvironmentsConfig { envs, default_env };
         if let Some(store) = self.store.as_deref() {
             store
-                .set_session_environments(&session_id, Some(persisted.clone()))
+                .set_session_environments(&session_id, Some(persisted.clone()), None)
                 .await
                 .map_err(|error| RpcError::app(-32000, FAILED, error.to_string()))?;
         }
-        let updated = cell.set(persisted).map_err(map_env_error)?;
+        let updated = dim_agent_capabilities::environment::replace_session_environments(
+            &cell,
+            persisted,
+            on_demand_envs,
+        )
+        .map_err(map_env_error)?;
         if let Some(e2b) = self.e2b() {
             let _ = e2b.disconnect_if_owned_by(&target, &session_id).await;
         }

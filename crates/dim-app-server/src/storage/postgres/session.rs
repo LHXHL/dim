@@ -461,6 +461,63 @@ impl PostgresStorage {
         self.set_config_json(id, field, json_value.as_ref()).await
     }
 
+    pub(in crate::storage) async fn set_environment_record(
+        &self,
+        id: &str,
+        environments: Option<&serde_json::Value>,
+        on_demand: Option<&serde_json::Value>,
+        keep_listed_marks: bool,
+        mark_target: Option<&str>,
+    ) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(db_error)?;
+        let row = tx
+            .query_opt(
+                "SELECT config FROM agent_sessions WHERE session_id=$1 FOR UPDATE",
+                &[&id],
+            )
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| AgentError::Closed(id.into()))?;
+        let mut members: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(row.get(0)).map_err(|err| AgentError::Storage(err.to_string()))?;
+        let on_demand: Option<serde_json::Value> = match mark_target {
+            Some(target) => crate::storage::timeline::retained_on_demand_envs_for_target(
+                row.get(0),
+                environments,
+                target,
+            )?,
+            None if keep_listed_marks => {
+                crate::storage::timeline::retained_on_demand_envs(row.get(0), environments)?
+            }
+            None => on_demand.cloned(),
+        };
+        let on_demand = on_demand.as_ref();
+        for (field, value) in [("environments", environments), ("onDemandEnvs", on_demand)] {
+            match value {
+                Some(value) => {
+                    members.insert(
+                        field.to_owned(),
+                        serde_json::value::to_raw_value(value)
+                            .map_err(|err| AgentError::Storage(err.to_string()))?,
+                    );
+                }
+                None => {
+                    members.remove(field);
+                }
+            }
+        }
+        let wire =
+            serde_json::to_string(&members).map_err(|err| AgentError::Storage(err.to_string()))?;
+        tx.execute(
+            "UPDATE agent_sessions SET config=$2 WHERE session_id=$1",
+            &[&id, &wire],
+        )
+        .await
+        .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)
+    }
+
     pub(in crate::storage) async fn set_config_json(
         &self,
         id: &str,
@@ -518,6 +575,125 @@ impl PostgresStorage {
             .ok_or_else(|| AgentError::Closed(id.into()))?;
         let origin = crate::storage::timeline::origin_from_stored(row.get(0))?;
         Ok((origin, row.get(1)))
+    }
+
+    pub(in crate::storage) async fn session_protocol_version(
+        &self,
+        id: &str,
+    ) -> Result<Option<u32>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT protocol_version FROM session_owners WHERE session_id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(db_error)?;
+        row.map(|row| {
+            u32::try_from(row.get::<_, i32>(0))
+                .map_err(|_| AgentError::Storage("invalid session protocol version".into()))
+        })
+        .transpose()
+    }
+
+    pub(in crate::storage) async fn archived_at(&self, id: &str) -> Result<Option<u64>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT archived_at_ms FROM agent_sessions WHERE session_id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(db_error)?;
+        match row.and_then(|row| row.get::<_, Option<i64>>(0)) {
+            Some(value) if value >= 0 => Ok(Some(value as u64)),
+            Some(_) => Err(AgentError::Storage("negative archived timestamp".into())),
+            None => Ok(None),
+        }
+    }
+
+    pub(in crate::storage) async fn archive_session(
+        &self,
+        id: &str,
+        now_ms: u64,
+    ) -> Result<crate::storage::ArchiveStoreOutcome> {
+        let now = i64::try_from(now_ms)
+            .map_err(|_| AgentError::InvalidInput("archive timestamp overflow".into()))?;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(db_error)?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT archived_at_ms, is_member FROM agent_sessions WHERE session_id=$1 FOR UPDATE",
+                &[&id],
+            )
+            .await
+            .map_err(db_error)?
+        else {
+            tx.commit().await.map_err(db_error)?;
+            return Ok(crate::storage::ArchiveStoreOutcome::NotFound);
+        };
+        if row.get::<_, bool>(1) {
+            tx.commit().await.map_err(db_error)?;
+            return Ok(crate::storage::ArchiveStoreOutcome::MemberRefused);
+        }
+        if let Some(existing) = row.get::<_, Option<i64>>(0) {
+            if existing < 0 {
+                return Err(AgentError::Storage("negative archived timestamp".into()));
+            }
+            tx.commit().await.map_err(db_error)?;
+            return Ok(crate::storage::ArchiveStoreOutcome::Archived {
+                archived_at: existing as u64,
+                changed: false,
+            });
+        }
+        tx.execute(
+            "UPDATE agent_sessions SET archived_at_ms=$2 WHERE session_id=$1",
+            &[&id, &now],
+        )
+        .await
+        .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(crate::storage::ArchiveStoreOutcome::Archived {
+            archived_at: now_ms,
+            changed: true,
+        })
+    }
+
+    pub(in crate::storage) async fn unarchive_session(
+        &self,
+        id: &str,
+    ) -> Result<crate::storage::UnarchiveStoreOutcome> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(db_error)?;
+        let Some(row) = tx
+            .query_opt(
+                "SELECT archived_at_ms, is_member FROM agent_sessions WHERE session_id=$1 FOR UPDATE",
+                &[&id],
+            )
+            .await
+            .map_err(db_error)?
+        else {
+            tx.commit().await.map_err(db_error)?;
+            return Ok(crate::storage::UnarchiveStoreOutcome::NotFound);
+        };
+        if row.get::<_, bool>(1) {
+            tx.commit().await.map_err(db_error)?;
+            return Ok(crate::storage::UnarchiveStoreOutcome::MemberRefused);
+        }
+        if row.get::<_, Option<i64>>(0).is_none() {
+            tx.commit().await.map_err(db_error)?;
+            return Ok(crate::storage::UnarchiveStoreOutcome::Unarchived { changed: false });
+        }
+        tx.execute(
+            "UPDATE agent_sessions SET archived_at_ms=NULL WHERE session_id=$1",
+            &[&id],
+        )
+        .await
+        .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)?;
+        Ok(crate::storage::UnarchiveStoreOutcome::Unarchived { changed: true })
     }
 
     pub(in crate::storage) async fn owner(&self, id: &str) -> Result<Option<String>> {
@@ -701,7 +877,8 @@ mod tests {
     };
     use dim_agent_capabilities::defaults;
     use dim_agent_runtime::{
-        AgentBuilder, AgentConfig, CollaborationRole, ReplyLanguage, ToolMode,
+        AgentBuilder, AgentConfig, CollaborationRole, ReplyLanguage, SessionEnvEntry,
+        SessionEnvironmentsConfig, ToolMode,
     };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -895,5 +1072,603 @@ mod tests {
         drop(store);
         server.shutdown();
         server.join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a disposable PostgreSQL database via DIM_TEST_POSTGRES_URL_FILE"]
+    async fn postgres_environment_marks_write_once_and_survive_fork_and_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().canonicalize().unwrap();
+        let url_file =
+            std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE");
+        let local = directory.join("settings.sqlite");
+        let serve = || {
+            let mut builder = AgentBuilder::new(AgentConfig::default());
+            defaults::install(&mut builder);
+            defaults::mock_hosts(&mut builder);
+            crate::serve(
+                builder,
+                ServerConfig {
+                    database_path: Some(local.clone()),
+                    session_postgres_url_file: Some(url_file.clone().into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let server = serve().await.unwrap();
+        let store = server.service::<SessionStore>().unwrap();
+        let agent = server
+            .service::<AgentIndex>()
+            .unwrap()
+            .default_agent_id()
+            .to_owned();
+        let id = uuid::Uuid::new_v4().to_string();
+        let fork = uuid::Uuid::new_v4().to_string();
+        let (a, b, c) = (
+            directory.join("a"),
+            directory.join("b"),
+            directory.join("c"),
+        );
+        for root in [&a, &b, &c] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let mut envs = std::collections::BTreeMap::new();
+        envs.insert(
+            "worker-a".to_owned(),
+            SessionEnvEntry {
+                cwd: a.to_string_lossy().into_owned(),
+            },
+        );
+        envs.insert(
+            "worker-b".to_owned(),
+            SessionEnvEntry {
+                cwd: b.to_string_lossy().into_owned(),
+            },
+        );
+        let config = SessionConfig {
+            cwd: a.to_string_lossy().into_owned(),
+            environments: Some(SessionEnvironmentsConfig {
+                envs: envs.clone(),
+                default_env: "worker-a".to_owned(),
+            }),
+            on_demand_envs: ["worker-a".to_owned()].into(),
+            ..Default::default()
+        };
+        store
+            .create_owned_session(&id, &config, &agent, 4, None, SessionOrigin::Client, None)
+            .await
+            .unwrap();
+
+        let mut changed = envs;
+        changed.insert(
+            "worker-c".to_owned(),
+            SessionEnvEntry {
+                cwd: c.to_string_lossy().into_owned(),
+            },
+        );
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                Some(["worker-b".to_owned()].into()),
+            )
+            .await
+            .unwrap();
+        let mut invalid = changed.clone();
+        invalid.insert(
+            "local".to_owned(),
+            SessionEnvEntry {
+                cwd: directory.to_string_lossy().into_owned(),
+            },
+        );
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: invalid,
+                    default_env: "local".to_owned(),
+                }),
+                Some(["local".to_owned()].into()),
+            )
+            .await
+            .unwrap();
+        let accepted: SessionConfig =
+            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        assert_eq!(accepted.on_demand_envs, ["local".to_owned()].into());
+        store
+            .set_session_environments(&id, None, Some(["local".to_owned()].into()))
+            .await
+            .unwrap();
+        let cleared_text = store.session_config_text(&id).await.unwrap().unwrap();
+        let cleared_raw: serde_json::Value = serde_json::from_str(&cleared_text).unwrap();
+        assert!(cleared_raw.get("environments").is_none(), "{cleared_raw}");
+        assert!(cleared_raw.get("onDemandEnvs").is_none(), "{cleared_raw}");
+        let cleared: SessionConfig = serde_json::from_str(&cleared_text).unwrap();
+        assert!(cleared.environments.is_none());
+        assert!(cleared.on_demand_envs.is_empty());
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let readded: SessionConfig =
+            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        assert!(readded.environments.is_some());
+        assert!(readded.on_demand_envs.is_empty());
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                Some(["worker-b".to_owned()].into()),
+            )
+            .await
+            .unwrap();
+        store
+            .mark_session_environment_on_demand(
+                &id,
+                &SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                },
+                "worker-c",
+            )
+            .await
+            .unwrap();
+        let marked: SessionConfig =
+            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            marked.on_demand_envs,
+            ["worker-b".to_owned(), "worker-c".to_owned()].into()
+        );
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                Some(["worker-b".to_owned()].into()),
+            )
+            .await
+            .unwrap();
+
+        let text = store.session_config_text(&id).await.unwrap().unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(stored["onDemandEnvs"], serde_json::json!(["worker-b"]));
+        assert_eq!(stored["environments"]["defaultEnv"], "worker-c");
+        assert!(
+            stored["environments"]
+                .as_object()
+                .is_some_and(|environments| !environments.contains_key("onDemandEnvs")),
+            "{stored}"
+        );
+        store.fork_session(&id, &fork, 0, &text).await.unwrap();
+        let forked_text = store.session_config_text(&fork).await.unwrap().unwrap();
+        let forked: SessionConfig = serde_json::from_str(&forked_text).unwrap();
+        assert_eq!(forked.on_demand_envs, ["worker-b".to_owned()].into());
+        assert_eq!(forked.environments.unwrap().envs, changed);
+
+        drop(store);
+        server.shutdown();
+        server.join().await.unwrap();
+
+        let server = serve().await.unwrap();
+        let store = server.service::<SessionStore>().unwrap();
+        let restarted_text = store.session_config_text(&id).await.unwrap().unwrap();
+        let restarted: SessionConfig = serde_json::from_str(&restarted_text).unwrap();
+        assert_eq!(restarted.on_demand_envs, ["worker-b".to_owned()].into());
+        let environments = restarted.environments.expect("environments restored");
+        assert_eq!(environments.envs, changed);
+        assert_eq!(environments.default_env, "worker-c");
+        assert!(store.delete_session(&id).await.unwrap());
+        assert!(store.delete_session(&fork).await.unwrap());
+        drop(store);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_archive_and_unarchive_wire_parity() {
+        use crate::storage::{ArchiveStoreOutcome, UnarchiveStoreOutcome};
+        use deadpool_postgres::{Manager, Pool};
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_postgres::config::SslMode;
+        use tokio_postgres_rustls::MakeRustlsConnect;
+
+        fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(5 + payload.len());
+            out.push(tag);
+            out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn row_description(columns: &[(&str, i32, i16)]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&(columns.len() as i16).to_be_bytes());
+            for (name, oid, size) in columns {
+                body.extend_from_slice(name.as_bytes());
+                body.push(0);
+                body.extend_from_slice(&0i32.to_be_bytes());
+                body.extend_from_slice(&0i16.to_be_bytes());
+                body.extend_from_slice(&oid.to_be_bytes());
+                body.extend_from_slice(&size.to_be_bytes());
+                body.extend_from_slice(&(-1i32).to_be_bytes());
+                body.extend_from_slice(&1i16.to_be_bytes());
+            }
+            frame(b'T', &body)
+        }
+
+        fn data_row(values: &[Option<&[u8]>]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&(values.len() as i16).to_be_bytes());
+            for value in values {
+                match value {
+                    Some(bytes) => {
+                        body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                        body.extend_from_slice(bytes);
+                    }
+                    None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+                }
+            }
+            frame(b'D', &body)
+        }
+
+        fn parse_bind(body: &[u8]) -> (String, Vec<Vec<u8>>) {
+            let mut cursor = 0;
+            while cursor < body.len() && body[cursor] != 0 {
+                cursor += 1;
+            }
+            cursor += 1;
+            let stmt_start = cursor;
+            while cursor < body.len() && body[cursor] != 0 {
+                cursor += 1;
+            }
+            let stmt = std::str::from_utf8(&body[stmt_start..cursor])
+                .unwrap_or("")
+                .to_owned();
+            cursor += 1;
+            let format_count = u16::from_be_bytes([body[cursor], body[cursor + 1]]) as usize;
+            cursor += 2 + format_count * 2;
+            let param_count = u16::from_be_bytes([body[cursor], body[cursor + 1]]) as usize;
+            cursor += 2;
+            let mut params = Vec::with_capacity(param_count);
+            for _ in 0..param_count {
+                let len = i32::from_be_bytes([
+                    body[cursor],
+                    body[cursor + 1],
+                    body[cursor + 2],
+                    body[cursor + 3],
+                ]) as usize;
+                cursor += 4;
+                params.push(body[cursor..cursor + len].to_vec());
+                cursor += len;
+            }
+            (stmt, params)
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured_sql = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sql_log = captured_sql.clone();
+
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut hdr = [0u8; 8];
+            if socket.read_exact(&mut hdr).await.is_err() {
+                return;
+            }
+            let startup_len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let mut rest = vec![0u8; startup_len.saturating_sub(8)];
+            if socket.read_exact(&mut rest).await.is_err() {
+                return;
+            }
+            let mut boot = Vec::new();
+            boot.extend_from_slice(&frame(b'R', &0i32.to_be_bytes()));
+            boot.extend_from_slice(&frame(b'Z', b"I"));
+            if socket.write_all(&boot).await.is_err() {
+                return;
+            }
+
+            let mut state: HashMap<String, (Option<i64>, bool)> = HashMap::from([
+                ("s-open".to_owned(), (None, false)),
+                ("s-archived".to_owned(), (Some(1_700_000_000_000), false)),
+                ("s-member".to_owned(), (None, true)),
+            ]);
+            let mut statements: HashMap<String, String> = HashMap::new();
+            let mut active_sql = String::new();
+            let mut in_tx = false;
+
+            loop {
+                let mut msg_hdr = [0u8; 5];
+                if socket.read_exact(&mut msg_hdr).await.is_err() {
+                    break;
+                }
+                let tag = msg_hdr[0];
+                let len =
+                    u32::from_be_bytes([msg_hdr[1], msg_hdr[2], msg_hdr[3], msg_hdr[4]]) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if socket.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                match tag {
+                    b'Q' => {
+                        let query = std::str::from_utf8(&body)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        if query.starts_with("BEGIN") {
+                            in_tx = true;
+                        } else if query.starts_with("COMMIT") || query.starts_with("ROLLBACK") {
+                            in_tx = false;
+                        }
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&frame(b'C', b"OK\0"));
+                        out.extend_from_slice(&frame(b'Z', &[if in_tx { b'T' } else { b'I' }]));
+                        if socket.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                    b'P' => {
+                        let mut parts = body.split(|&b| b == 0);
+                        let stmt = std::str::from_utf8(parts.next().unwrap_or(&[]))
+                            .unwrap_or("")
+                            .to_owned();
+                        let sql = std::str::from_utf8(parts.next().unwrap_or(&[]))
+                            .unwrap_or("")
+                            .to_owned();
+                        sql_log.lock().unwrap().push(sql.clone());
+                        active_sql = sql.clone();
+                        statements.insert(stmt, sql);
+                        if socket.write_all(&frame(b'1', &[])).await.is_err() {
+                            break;
+                        }
+                    }
+                    b'D' => {
+                        let stmt = std::str::from_utf8(&body[1..])
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        let sql = statements
+                            .get(stmt)
+                            .map(String::as_str)
+                            .unwrap_or(&active_sql);
+                        let mut out = Vec::new();
+                        if sql.starts_with("SELECT archived_at_ms, is_member") {
+                            out.extend_from_slice(&frame(
+                                b't',
+                                &[&1i16.to_be_bytes()[..], &25i32.to_be_bytes()[..]].concat(),
+                            ));
+                            out.extend_from_slice(&row_description(&[
+                                ("archived_at_ms", 20, 8),
+                                ("is_member", 16, 1),
+                            ]));
+                        } else if sql.starts_with("SELECT protocol_version FROM session_owners") {
+                            out.extend_from_slice(&frame(
+                                b't',
+                                &[&1i16.to_be_bytes()[..], &25i32.to_be_bytes()[..]].concat(),
+                            ));
+                            out.extend_from_slice(&row_description(&[("protocol_version", 23, 4)]));
+                        } else if sql.starts_with("SELECT archived_at_ms FROM") {
+                            out.extend_from_slice(&frame(
+                                b't',
+                                &[&1i16.to_be_bytes()[..], &25i32.to_be_bytes()[..]].concat(),
+                            ));
+                            out.extend_from_slice(&row_description(&[("archived_at_ms", 20, 8)]));
+                        } else if sql.starts_with("UPDATE agent_sessions SET archived_at_ms=$2") {
+                            out.extend_from_slice(&frame(
+                                b't',
+                                &[
+                                    &2i16.to_be_bytes()[..],
+                                    &25i32.to_be_bytes()[..],
+                                    &20i32.to_be_bytes()[..],
+                                ]
+                                .concat(),
+                            ));
+                            out.extend_from_slice(&frame(b'n', &[]));
+                        } else {
+                            out.extend_from_slice(&frame(
+                                b't',
+                                &[&1i16.to_be_bytes()[..], &25i32.to_be_bytes()[..]].concat(),
+                            ));
+                            out.extend_from_slice(&frame(b'n', &[]));
+                        }
+                        if socket.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                    b'B' => {
+                        let (stmt, params) = parse_bind(&body);
+                        let sql = statements
+                            .get(&stmt)
+                            .map(String::as_str)
+                            .unwrap_or(&active_sql);
+                        let id = params
+                            .first()
+                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                            .unwrap_or("");
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&frame(b'2', &[]));
+                        if sql.starts_with("SELECT archived_at_ms, is_member") {
+                            if let Some((archived, is_member)) = state.get(id).copied() {
+                                let ts = archived.map(i64::to_be_bytes);
+                                let member = [u8::from(is_member)];
+                                out.extend_from_slice(&data_row(&[
+                                    ts.as_ref().map(|b| &b[..]),
+                                    Some(&member[..]),
+                                ]));
+                                out.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+                            } else {
+                                out.extend_from_slice(&frame(b'C', b"SELECT 0\0"));
+                            }
+                        } else if sql.starts_with("SELECT protocol_version FROM session_owners") {
+                            if state.contains_key(id) {
+                                let version = 4i32.to_be_bytes();
+                                out.extend_from_slice(&data_row(&[Some(&version[..])]));
+                                out.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+                            } else {
+                                out.extend_from_slice(&frame(b'C', b"SELECT 0\0"));
+                            }
+                        } else if sql.starts_with("SELECT archived_at_ms FROM") {
+                            if let Some((archived, _)) = state.get(id).copied() {
+                                let ts = archived.map(i64::to_be_bytes);
+                                out.extend_from_slice(&data_row(&[ts.as_ref().map(|b| &b[..])]));
+                                out.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+                            } else {
+                                out.extend_from_slice(&frame(b'C', b"SELECT 0\0"));
+                            }
+                        } else if sql.starts_with("UPDATE agent_sessions SET archived_at_ms=$2") {
+                            let ts = i64::from_be_bytes(params[1].as_slice().try_into().unwrap());
+                            if let Some(entry) = state.get_mut(id) {
+                                entry.0 = Some(ts);
+                            }
+                            out.extend_from_slice(&frame(b'C', b"UPDATE 1\0"));
+                        } else if sql.starts_with("UPDATE agent_sessions SET archived_at_ms=NULL") {
+                            if let Some(entry) = state.get_mut(id) {
+                                entry.0 = None;
+                            }
+                            out.extend_from_slice(&frame(b'C', b"UPDATE 1\0"));
+                        } else {
+                            out.extend_from_slice(&frame(b'C', b"OK\0"));
+                        }
+                        if socket.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                    b'S' => {
+                        let out = frame(b'Z', &[if in_tx { b'T' } else { b'I' }]);
+                        if socket.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                    b'X' => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host("127.0.0.1")
+            .port(port)
+            .user("dim")
+            .dbname("dim")
+            .ssl_mode(SslMode::Disable);
+        let tls = MakeRustlsConnect::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        let pool = Pool::builder(Manager::new(config, tls.clone()))
+            .build()
+            .unwrap();
+        let storage = PostgresStorage {
+            pool,
+            tls,
+            store_id: "test-store".into(),
+            initialized: OnceLock::new(),
+            round_trip: Duration::from_millis(1),
+            output_root: OnceLock::new(),
+            launch_flights: Default::default(),
+        };
+
+        assert_eq!(
+            storage.session_protocol_version("s-open").await.unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            storage.session_protocol_version("missing").await.unwrap(),
+            None
+        );
+        assert_eq!(storage.archived_at("s-open").await.unwrap(), None);
+        assert_eq!(
+            storage.archived_at("s-archived").await.unwrap(),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            storage
+                .archive_session("s-open", 1_800_000_000_000)
+                .await
+                .unwrap(),
+            ArchiveStoreOutcome::Archived {
+                archived_at: 1_800_000_000_000,
+                changed: true,
+            }
+        );
+        assert_eq!(
+            storage
+                .archive_session("s-open", 1_900_000_000_000)
+                .await
+                .unwrap(),
+            ArchiveStoreOutcome::Archived {
+                archived_at: 1_800_000_000_000,
+                changed: false,
+            }
+        );
+        assert_eq!(
+            storage
+                .archive_session("s-member", 1_800_000_000_000)
+                .await
+                .unwrap(),
+            ArchiveStoreOutcome::MemberRefused
+        );
+        assert_eq!(
+            storage
+                .archive_session("missing", 1_800_000_000_000)
+                .await
+                .unwrap(),
+            ArchiveStoreOutcome::NotFound
+        );
+        assert_eq!(
+            storage.unarchive_session("s-open").await.unwrap(),
+            UnarchiveStoreOutcome::Unarchived { changed: true }
+        );
+        assert_eq!(
+            storage.unarchive_session("s-open").await.unwrap(),
+            UnarchiveStoreOutcome::Unarchived { changed: false }
+        );
+        assert_eq!(
+            storage.unarchive_session("s-member").await.unwrap(),
+            UnarchiveStoreOutcome::MemberRefused
+        );
+        assert_eq!(
+            storage.unarchive_session("missing").await.unwrap(),
+            UnarchiveStoreOutcome::NotFound
+        );
+
+        let sql = captured_sql.lock().unwrap().clone();
+        assert!(
+            sql.iter()
+                .any(|query| query
+                    == "UPDATE agent_sessions SET archived_at_ms=$2 WHERE session_id=$1"),
+            "{sql:?}"
+        );
+        assert!(
+            sql.iter().any(|query| query
+                == "UPDATE agent_sessions SET archived_at_ms=NULL WHERE session_id=$1"),
+            "{sql:?}"
+        );
+
+        server.abort();
     }
 }

@@ -453,6 +453,8 @@ async fn render_session_environments(
                         fields.push(xml_tag("arch", &manifest.arch));
                     }
                     "online"
+                } else if snapshot.on_demand_envs.contains(target) {
+                    "not_started"
                 } else {
                     "offline"
                 }
@@ -486,10 +488,22 @@ async fn render_session_environments(
                 .into(),
         );
     }
-    rules.push(
-        "If a target environment is offline, report it to the user instead of falling back to another environment."
-            .into(),
-    );
+    if snapshot.on_demand_envs.is_empty() {
+        rules.push(
+            "If a target environment is offline, report it to the user instead of falling back to another environment."
+                .into(),
+        );
+    } else {
+        rules.push(
+            "If a target environment's status is `offline`, report it to the user instead of falling back to another environment."
+                .into(),
+        );
+        for target in &snapshot.on_demand_envs {
+            rules.push(format!(
+                "Environment `{target}` starts on demand; a `not_started` status is its normal idle state, not a failure, and does not need the user to reconnect anything. Start it per the host's instructions and then use it directly. Do not fall back to another environment."
+            ));
+        }
+    }
     rules.push(
         "Tool outputs and attachments annotated with `Env: <id>` or `env: <id>` exist on that environment; pass `env: \"<id>\"` when reading or inspecting them."
             .into(),

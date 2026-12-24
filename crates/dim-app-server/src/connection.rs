@@ -368,6 +368,7 @@ fn summary_record(
             agent_id: Some(host.agent_id.clone()),
             origin: None,
             parent_session_id: None,
+            archived_at: None,
             title: Some(crate::storage::TitleFields::default()),
         },
         cutoff,
@@ -869,6 +870,7 @@ impl Connection {
                                                     methods.push("session.catalog.origins");
                                                     methods.push("session.catalog.workspaces");
                                                     methods.push("session.catalog.includeClosed");
+                                                    methods.push("session.catalog.archived");
                                                     methods.push("session.catalog.acpHistory");
                                                     methods.push("session.catalog.automation");
                                                     methods.push("session.catalog.sessionIds");
@@ -897,6 +899,8 @@ impl Connection {
                                                 "session.input_lookup",
                                                 "session.create",
                                                 "session.delete",
+                                                "session.archive",
+                                                "session.unarchive",
                                                 "agent.get",
                                                 "agent.update",
                                                 "agent.delete",
@@ -935,6 +939,7 @@ impl Connection {
                                             if params.protocol_version >= 3 {
                                                 features.extend([
                                                     "session.create.envs",
+                                                    crate::protocol::SESSION_ENV_ON_DEMAND_FEATURE,
                                                     "session.history.display",
                                                     "session.history.detail",
                                                     dim_agent_types::MCP_IDENTITY_FEATURE,
@@ -1528,6 +1533,8 @@ impl Connection {
             Call::Stop(_)
                 | Call::Close(_)
                 | Call::Delete(_)
+                | Call::Archive(_)
+                | Call::Unarchive(_)
                 | Call::AgentDelete(_)
                 | Call::AgentClose(_)
                 | Call::ExecStop(_)
@@ -1689,6 +1696,8 @@ impl Connection {
                     | Call::ModelPreview(_)
                     | Call::AccountExpiration(_)
                     | Call::Delete(_)
+                    | Call::Archive(_)
+                    | Call::Unarchive(_)
                     | Call::Fork(_)
                     | Call::Export(_)
                     | Call::Import(_)
@@ -1831,6 +1840,18 @@ impl Connection {
                 }
                 (None, None)
             }
+            Call::Archive(p) => {
+                if p.session_id.is_empty() {
+                    return Err(RpcError::invalid("sessionId must not be empty"));
+                }
+                (Some(&p.session_id), None)
+            }
+            Call::Unarchive(p) => {
+                if p.session_id.is_empty() {
+                    return Err(RpcError::invalid("sessionId must not be empty"));
+                }
+                (Some(&p.session_id), None)
+            }
             Call::Fork(p) => {
                 if rpc.config.database_path.is_none() {
                     return Err(RpcError::app(
@@ -1957,7 +1978,15 @@ impl Connection {
         if id.is_empty() {
             return Err(RpcError::invalid("sessionId must not be empty"));
         }
-        let message = match rpc.index.version_of(id) {
+        self.authorize_recorded_version(rpc, id, rpc.index.version_of(id))
+    }
+    fn authorize_recorded_version(
+        &self,
+        rpc: &RpcService,
+        id: &str,
+        recorded: Option<u32>,
+    ) -> Result<(), RpcError> {
+        let message = match recorded {
             Some(recorded) if recorded > self.protocol_version() => format!(
                 "Session was created by protocol version {recorded}; this connection speaks {}",
                 self.protocol_version()
@@ -2795,7 +2824,7 @@ impl Connection {
                 }
             };
             let release_key = launch_input.clone();
-            let (cwd, environments, owned_envs, provision_guard) =
+            let (cwd, environments, on_demand_envs, owned_envs, provision_guard) =
                 match provision_create_environments(envs_plan, &rpc.unloading).await {
                     Ok(resolved) => resolved,
                     Err(error) => {
@@ -2809,7 +2838,7 @@ impl Connection {
                     }
                 };
             config.cwd = cwd;
-            config.environments = environments;
+            store_create_environments(&mut config, environments, on_demand_envs);
             let provision_slot = Arc::new(Mutex::new(provision_guard));
             let finish_provision = provision_slot.clone();
             let finish = move |session: Session| -> BoxFuture<
@@ -2888,7 +2917,7 @@ impl Connection {
                 }
             };
             let release_key = launch_input.clone();
-            let (cwd, environments, owned_envs, mut provision_guard) =
+            let (cwd, environments, on_demand_envs, owned_envs, mut provision_guard) =
                 match provision_create_environments(envs_plan, &rpc.unloading).await {
                     Ok(resolved) => resolved,
                     Err(error) => {
@@ -2902,7 +2931,7 @@ impl Connection {
                     }
                 };
             config.cwd = cwd;
-            config.environments = environments;
+            store_create_environments(&mut config, environments, on_demand_envs);
             let target = params.model.unwrap_or_else(|| {
                 host_profile
                     .model
@@ -3122,7 +3151,7 @@ impl Connection {
                 }
             };
             let release_key = launch_input.clone();
-            let (cwd, environments, owned_envs, provision_guard) =
+            let (cwd, environments, on_demand_envs, owned_envs, provision_guard) =
                 match provision_create_environments(envs_plan, &rpc.unloading).await {
                     Ok(resolved) => resolved,
                     Err(error) => {
@@ -3136,7 +3165,7 @@ impl Connection {
                     }
                 };
             config.cwd = cwd;
-            config.environments = environments;
+            store_create_environments(&mut config, environments, on_demand_envs);
             let provision_slot = Arc::new(Mutex::new(provision_guard));
             let finish_provision = provision_slot.clone();
             let finish = move |session: Session| -> BoxFuture<
@@ -3282,6 +3311,7 @@ struct PlannedProvisionEnv {
 
 struct CreateEnvsPlan {
     envs: BTreeMap<String, dim_agent_runtime::SessionEnvEntry>,
+    on_demand_envs: BTreeSet<String>,
     default_target: Option<dim_agent_capabilities::environment::MountTarget>,
     primary_cwd_fallback: Option<String>,
     worktree_requested: bool,
@@ -3333,6 +3363,7 @@ async fn plan_create_environments(
         }
         return Ok(CreateEnvsPlan {
             envs: BTreeMap::new(),
+            on_demand_envs: BTreeSet::new(),
             default_target: None,
             primary_cwd_fallback: Some(session_cwd(&params.cwd).await?),
             worktree_requested: params.worktree.is_some(),
@@ -3348,20 +3379,37 @@ async fn plan_create_environments(
     let mut seen = BTreeSet::new();
     let mut first_target = None;
     let mut owned = Vec::new();
+    let mut on_demand_envs = BTreeSet::new();
     let mut provisions = Vec::new();
     let registry = rpc.ctx.get::<crate::environment::ExecutionEnvironments>();
     for spec in specs {
-        let (raw_target, raw_cwd, owner, provision) = match spec {
-            CreateEnvSpec::Target(target) => (target.as_str(), None, false, None),
+        let (raw_target, raw_cwd, owner, on_demand, provision) = match spec {
+            CreateEnvSpec::Target(target) => (target.as_str(), None, false, false, None),
             CreateEnvSpec::Detailed(entry) => (
                 entry.target.as_str(),
                 entry.cwd.as_deref(),
                 entry.owner,
+                entry.on_demand,
                 entry.provision,
             ),
         };
         let target = dim_agent_capabilities::environment::MountTarget::parse(raw_target)
             .map_err(|error| RpcError::invalid(error.to_string()))?;
+        if on_demand && (target.is_local() || provision.is_some()) {
+            return Err(RpcError::invalid(
+                "only a remote environment that hosts start themselves can be marked as on-demand",
+            ));
+        }
+        if on_demand
+            && rpc
+                .ctx
+                .get::<crate::e2b_environment::E2bEnvironments>()
+                .is_some_and(|e2b| e2b.manages(&target))
+        {
+            return Err(RpcError::invalid(
+                "E2B sandbox environments cannot be marked as on-demand",
+            ));
+        }
         if !seen.insert(target.clone()) {
             return Err(RpcError::invalid(format!(
                 "duplicate environment target `{target}`"
@@ -3423,6 +3471,9 @@ async fn plan_create_environments(
         if owner {
             owned.push(target.clone());
         }
+        if on_demand {
+            on_demand_envs.insert(target.as_str().to_owned());
+        }
         envs.insert(
             target.as_str().to_owned(),
             dim_agent_runtime::SessionEnvEntry { cwd },
@@ -3461,6 +3512,7 @@ async fn plan_create_environments(
     };
     Ok(CreateEnvsPlan {
         envs,
+        on_demand_envs,
         default_target: Some(default_target),
         primary_cwd_fallback: None,
         worktree_requested: params.worktree.is_some(),
@@ -3477,6 +3529,7 @@ async fn provision_create_environments(
     (
         String,
         Option<dim_agent_runtime::SessionEnvironmentsConfig>,
+        BTreeSet<String>,
         Vec<dim_agent_capabilities::environment::MountTarget>,
         Option<crate::e2b_environment::ProvisionedE2bGuard>,
     ),
@@ -3486,6 +3539,7 @@ async fn provision_create_environments(
         return Ok((
             plan.primary_cwd_fallback.expect("cwd validated"),
             None,
+            BTreeSet::new(),
             Vec::new(),
             None,
         ));
@@ -3543,9 +3597,19 @@ async fn provision_create_environments(
             envs: plan.envs,
             default_env: default_target.as_str().to_owned(),
         }),
+        plan.on_demand_envs,
         plan.owned,
         guard,
     ))
+}
+
+fn store_create_environments(
+    config: &mut dim_agent_runtime::SessionConfig,
+    environments: Option<dim_agent_runtime::SessionEnvironmentsConfig>,
+    on_demand_envs: BTreeSet<String>,
+) {
+    config.environments = environments;
+    config.on_demand_envs = on_demand_envs;
 }
 
 pub(crate) fn configuration_outcome(
@@ -3911,6 +3975,43 @@ impl ConnectionHub {
             .filter_map(Weak::upgrade)
             .filter(|connection| connection.entry == entry)
             .collect()
+    }
+    pub(crate) fn broadcast_archive_changed(
+        &self,
+        session_id: &str,
+        session_version: Option<u32>,
+        archived_at: Option<u64>,
+    ) {
+        let Some(min_version) = session_version.map(|version| version.max(3)) else {
+            return;
+        };
+        let protected = self.config().protected_profile();
+        let connections: Vec<Arc<Connection>> = self
+            .connections
+            .lock()
+            .expect("connection index")
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for connection in connections {
+            if connection
+                .version
+                .get()
+                .is_none_or(|&version| version < min_version)
+            {
+                continue;
+            }
+            if connection.entry == Entry::Bare && protected {
+                continue;
+            }
+            let _ = connection.sender.send(
+                Outbound::notice(Notification::ArchiveChanged(SessionArchiveChanged {
+                    session_id: session_id.to_owned(),
+                    archived_at,
+                })),
+                false,
+            );
+        }
     }
     fn connection(&self, id: &str) -> Option<Arc<Connection>> {
         self.connections
@@ -4436,6 +4537,22 @@ impl RpcService {
         }
     }
 
+    async fn authorize_stored_version(
+        &self,
+        connection: &Connection,
+        session_id: &str,
+    ) -> Result<Option<u32>, RpcError> {
+        let session_version =
+            self.index
+                .resolved_version_of(session_id)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, %session_id, "Session version lookup failed");
+                    RpcError::from(error)
+                })?;
+        connection.authorize_recorded_version(self, session_id, session_version)?;
+        Ok(session_version)
+    }
     async fn handle(
         self: &Arc<Self>,
         connection: &Arc<Connection>,
@@ -4777,6 +4894,7 @@ impl RpcService {
             Call::Summaries(Summaries {
                 agent_id,
                 include_closed,
+                archived,
             }) => {
                 if let Some(agent_id) = agent_id.as_deref()
                     && let Some(reason) = self.index.unavailable_agent(agent_id)
@@ -4796,6 +4914,7 @@ impl RpcService {
                                     with_acp_sessions: true,
                                     with_automation_sessions: true,
                                     include_closed,
+                                    archived,
                                     ..Catalog::default()
                                 },
                                 agent_id,
@@ -4861,6 +4980,12 @@ impl RpcService {
                         }
                     };
                     record.attached_clients = connection.hub.attached_clients(&record.session_id);
+                    record.archived_at = self.index.archived_at_in_memory(&record.session_id);
+                    match archived.unwrap_or_default() {
+                        ArchivedFilter::Exclude if record.archived_at.is_some() => continue,
+                        ArchivedFilter::Only if record.archived_at.is_none() => continue,
+                        _ => {}
+                    }
                     summaries.push(SessionSummary {
                         attention: Some(crate::protocol::SessionAttention::read(&session)),
                         closed: self.index.closed(&record.session_id),
@@ -5048,6 +5173,146 @@ impl RpcService {
                     e2b.disconnect_owned_by(&params.session_id).await;
                 }
                 result
+            }
+            Call::Archive(params) => {
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ArchiveNotice {
+                    archived_at: Option<u64>,
+                }
+                match self
+                    .authorize_stored_version(connection, &params.session_id)
+                    .await
+                {
+                    Err(error) => Err(error),
+                    Ok(session_version) => match self
+                        .index
+                        .archive_session(&params.session_id, params.require_inactive)
+                        .await
+                    {
+                        Ok(crate::agents::ArchiveOutcome::Archived {
+                            archived_at,
+                            changed,
+                        }) => {
+                            if changed {
+                                let data = serde_json::to_value(ArchiveNotice {
+                                    archived_at: Some(archived_at),
+                                })
+                                .unwrap_or(serde_json::Value::Null);
+                                dim_agent_capabilities::session_broadcast::notify(
+                                    &self.ctx,
+                                    &params.session_id,
+                                    dim_agent_capabilities::session_broadcast::SessionNotice {
+                                        source: "SessionStore".into(),
+                                        kind: "archive".into(),
+                                        data,
+                                    },
+                                );
+                                let broadcast_version = match session_version {
+                                    Some(version) => Some(version),
+                                    None => self
+                                        .index
+                                        .resolved_version_of(&params.session_id)
+                                        .await
+                                        .ok()
+                                        .flatten(),
+                                };
+                                connection.hub.broadcast_archive_changed(
+                                    &params.session_id,
+                                    broadcast_version,
+                                    Some(archived_at),
+                                );
+                            }
+                            Ok(Reply::Archived(SessionArchiveResult {
+                                session_id: params.session_id,
+                                archived_at,
+                            }))
+                        }
+                        Ok(crate::agents::ArchiveOutcome::InUse(reason)) => {
+                            Err(RpcError::app(-32000, "session_active", reason))
+                        }
+                        Ok(crate::agents::ArchiveOutcome::NotFound) => Err(RpcError::app(
+                            -32000,
+                            "session_not_found",
+                            "Session does not exist",
+                        )),
+                        Ok(crate::agents::ArchiveOutcome::MemberRefused) => Err(RpcError::app(
+                            -32000,
+                            "session_invalid_input",
+                            "Collaborative member Sessions cannot be archived",
+                        )),
+                        Err(error) => {
+                            tracing::error!(%error, session_id=%params.session_id, "Session archive failed");
+                            Err(RpcError::from(error))
+                        }
+                    },
+                }
+            }
+            Call::Unarchive(params) => {
+                #[derive(serde::Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ArchiveNotice {
+                    archived_at: Option<u64>,
+                }
+                match self
+                    .authorize_stored_version(connection, &params.session_id)
+                    .await
+                {
+                    Err(error) => Err(error),
+                    Ok(session_version) => {
+                        match self.index.unarchive_session(&params.session_id).await {
+                            Ok(crate::agents::UnarchiveOutcome::Unarchived { changed }) => {
+                                if changed {
+                                    let data =
+                                        serde_json::to_value(ArchiveNotice { archived_at: None })
+                                            .unwrap_or(serde_json::Value::Null);
+                                    dim_agent_capabilities::session_broadcast::notify(
+                                        &self.ctx,
+                                        &params.session_id,
+                                        dim_agent_capabilities::session_broadcast::SessionNotice {
+                                            source: "SessionStore".into(),
+                                            kind: "archive".into(),
+                                            data,
+                                        },
+                                    );
+                                    let broadcast_version = match session_version {
+                                        Some(version) => Some(version),
+                                        None => self
+                                            .index
+                                            .resolved_version_of(&params.session_id)
+                                            .await
+                                            .ok()
+                                            .flatten(),
+                                    };
+                                    connection.hub.broadcast_archive_changed(
+                                        &params.session_id,
+                                        broadcast_version,
+                                        None,
+                                    );
+                                }
+                                Ok(Reply::Unarchived(SessionUnarchiveResult {
+                                    session_id: params.session_id,
+                                }))
+                            }
+                            Ok(crate::agents::UnarchiveOutcome::NotFound) => Err(RpcError::app(
+                                -32000,
+                                "session_not_found",
+                                "Session does not exist",
+                            )),
+                            Ok(crate::agents::UnarchiveOutcome::MemberRefused) => {
+                                Err(RpcError::app(
+                                    -32000,
+                                    "session_invalid_input",
+                                    "Collaborative member Sessions cannot be archived",
+                                ))
+                            }
+                            Err(error) => {
+                                tracing::error!(%error, session_id=%params.session_id, "Session unarchive failed");
+                                Err(RpcError::from(error))
+                            }
+                        }
+                    }
+                }
             }
             Call::Fork(params) => match self
                 .index
@@ -5682,6 +5947,33 @@ mod tests {
             ))
             .expect("an admitted frame");
         (sender, frame, outbound)
+    }
+
+    #[test]
+    fn unmarked_environment_entries_keep_the_legacy_fingerprint_text() {
+        let legacy: Create = serde_json::from_value(serde_json::json!({
+            "cwd": "/work",
+            "envs": [{"target": "box", "cwd": "/work"}]
+        }))
+        .expect("create params parse");
+        let legacy_fingerprint =
+            create_launch_fingerprint(&legacy, 4).expect("fingerprint serializes");
+        assert!(
+            !legacy_fingerprint.contains("onDemand"),
+            "an unmarked request must keep the pre-upgrade fingerprint: {legacy_fingerprint}"
+        );
+
+        let marked: Create = serde_json::from_value(serde_json::json!({
+            "cwd": "/work",
+            "envs": [{"target": "box", "cwd": "/work", "onDemand": true}]
+        }))
+        .expect("create params parse");
+        let marked_fingerprint =
+            create_launch_fingerprint(&marked, 4).expect("fingerprint serializes");
+        assert!(
+            marked_fingerprint.contains("\"onDemand\":true"),
+            "a marked request must take part in the fingerprint: {marked_fingerprint}"
+        );
     }
 
     #[tokio::test]

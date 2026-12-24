@@ -221,6 +221,11 @@ fn summary(row: &Row, id: String, updated_at: u64) -> Result<SessionSummary> {
                     .ok_or_else(|| AgentError::Storage("invalid stored Session origin".into()))?,
             ),
             parent_session_id: row.try_get(13).map_err(db_error)?,
+            archived_at: match row.try_get::<_, Option<i64>>(14).map_err(db_error)? {
+                Some(value) if value >= 0 => Some(value as u64),
+                Some(_) => return Err(AgentError::Storage("negative archived timestamp".into())),
+                None => None,
+            },
             running: false,
             attached_clients: 0,
         },
@@ -540,17 +545,22 @@ impl PostgresStorage {
         let query = request.query.map(|text| text.to_lowercase().into_bytes());
         let (time, id) = cursor.map(|(time, id)| (time as i64, id)).unzip();
         let limit = request.limit.map(|limit| (limit + 1) as i64);
+        let archived_clause = match request.archived.unwrap_or_default() {
+            crate::protocol::ArchivedFilter::Exclude => " AND s.archived_at_ms IS NULL",
+            crate::protocol::ArchivedFilter::Include => "",
+            crate::protocol::ArchivedFilter::Only => " AND s.archived_at_ms IS NOT NULL",
+        };
         let sql = format!(
             "SELECT c.session_id, c.cwd, s.created_at_ms, b.sequence, o.agent_id, \
             COALESCE(m.revision,0), m.title, m.title_source, c.preview, c.updated_at_ms, \
-            c.model_provider_id, c.model_id, s.origin, s.leader_session_id \
+            c.model_provider_id, c.model_id, s.origin, s.leader_session_id, s.archived_at_ms \
             FROM session_catalog c JOIN agent_sessions s ON s.session_id=c.session_id COLLATE \"default\" \
             JOIN session_owners o ON o.session_id=s.session_id JOIN timeline_branches b ON b.session_id=s.session_id \
             LEFT JOIN session_metadata m ON m.session_id=s.session_id WHERE b.branch_id='main' \
             AND {DECODABLE} AND o.protocol_version<=$1 AND o.agent_id=ANY($2) \
             AND (c.session_id<>ALL($3) OR ($4 AND s.origin='acp')) \
             AND (NOT $5 OR c.preview IS NOT NULL OR ($4 AND s.origin='acp')) \
-            AND ($6 OR s.origin<>'internal') AND ($7 OR s.origin<>'acp') AND ($8 OR s.origin<>'automation') \
+            AND ($6 OR s.origin<>'internal') AND ($7 OR s.origin<>'acp') AND ($8 OR s.origin<>'automation'){archived_clause} \
             AND ($9::text IS NULL OR o.agent_id=$9) AND ($10::text[] IS NULL OR c.cwd=ANY($10)) \
             AND ($11::text[] IS NULL OR c.session_id=ANY($11)) \
             AND ($12::bytea IS NULL OR position($12 IN dim_catalog_fold(c.preview))>0 \
@@ -840,7 +850,7 @@ impl PostgresStorage {
             min(s.created_at_ms), max(c.updated_at_ms) FROM session_catalog c \
             JOIN agent_sessions s ON s.session_id=c.session_id COLLATE \"default\" JOIN session_owners o ON o.session_id=s.session_id \
             WHERE {DECODABLE} AND o.protocol_version<=$1 AND o.agent_id=ANY($2) \
-            AND c.session_id<>ALL($3) AND s.origin<>'internal' AND ($4::text[] IS NULL OR c.cwd=ANY($4)) \
+            AND c.session_id<>ALL($3) AND s.origin<>'internal' AND s.archived_at_ms IS NULL AND ($4::text[] IS NULL OR c.cwd=ANY($4)) \
             GROUP BY c.cwd ORDER BY max(c.updated_at_ms) DESC, c.cwd"
         );
         self.query_cancellable(

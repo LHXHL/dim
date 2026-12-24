@@ -68,6 +68,7 @@ pub struct WorkspaceFs {
     home: PathBuf,
     boundary: Option<FileToolBoundary>,
     locks: Arc<FileWriteCoordinator>,
+    image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
     #[cfg(test)]
     before_lock: Option<ResolveHook>,
     #[cfg(test)]
@@ -110,6 +111,7 @@ impl WorkspaceFs {
             home,
             boundary,
             locks,
+            image_decode_budget: Arc::default(),
             #[cfg(test)]
             before_lock: None,
             #[cfg(test)]
@@ -119,6 +121,18 @@ impl WorkspaceFs {
             #[cfg(test)]
             before_search: None,
         }
+    }
+
+    pub fn with_image_decode_budget(
+        mut self,
+        image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
+    ) -> Self {
+        self.image_decode_budget = image_decode_budget;
+        self
+    }
+
+    pub(crate) fn image_decode_budget(&self) -> &Arc<crate::images::ImageDecodeBudget> {
+        &self.image_decode_budget
     }
 
     pub(crate) fn home(&self) -> &Path {
@@ -178,6 +192,32 @@ pub(crate) fn env_offline_result(target: &MountTarget) -> ToolResult {
         format!(
             "Environment `{target}` is currently offline. Do not fall back to another environment; ask the user to reconnect or switch environments."
         ),
+        json!({ "code": "env_offline", "env": target.as_str() }),
+    )
+}
+
+pub(crate) fn not_sent_message(target: &MountTarget) -> String {
+    format!(
+        "Environment `{target}` is not connected right now, which is its normal on-demand state, not a failure. The call was not sent and will not be replayed. Do not ask the user to reconnect it and do not fall back to another environment; start it per the host's instructions, then call the tool again."
+    )
+}
+
+pub(crate) fn env_not_started_result(target: &MountTarget) -> ToolResult {
+    failed(
+        not_sent_message(target),
+        json!({ "code": "env_offline", "env": target.as_str() }),
+    )
+}
+
+pub(crate) fn unknown_outcome_message(target: &MountTarget) -> String {
+    format!(
+        "Environment `{target}` is not connected now. If this call was already sent, its outcome is unknown; check the result before deciding to repeat it. Do not ask the user to reconnect, do not fall back to another environment, and start it per the host's instructions."
+    )
+}
+
+pub(crate) fn env_unknown_result(target: &MountTarget) -> ToolResult {
+    failed(
+        unknown_outcome_message(target),
         json!({ "code": "env_offline", "env": target.as_str() }),
     )
 }
@@ -426,6 +466,7 @@ pub struct FileExecutionEnv<'a> {
     pub remote_host: Option<FsHost>,
     pub session_id: &'a str,
     pub show_env: bool,
+    pub on_demand: bool,
 }
 
 pub(crate) struct FileEnv<'a> {
@@ -435,6 +476,7 @@ pub(crate) struct FileEnv<'a> {
     pub(crate) boundary: Option<WorkspaceBoundary>,
     pub(crate) session_id: &'a str,
     pub(crate) show_env: bool,
+    pub(crate) on_demand: bool,
 }
 
 pub(crate) type FsHostResolver = Arc<
@@ -503,6 +545,14 @@ impl FileTools {
 
     pub fn with_fs_host_resolver(mut self, resolver: FsHostResolver) -> Self {
         self.fs_host_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_image_decode_budget(
+        mut self,
+        image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
+    ) -> Self {
+        self.fs = self.fs.with_image_decode_budget(image_decode_budget);
         self
     }
 
@@ -590,6 +640,7 @@ impl FileTools {
                 remote_host: None,
                 session_id: "",
                 show_env: false,
+                on_demand: false,
             },
             call,
             reads,
@@ -611,6 +662,7 @@ impl FileTools {
         let host = match request.remote_host {
             Some(host) => Some(host),
             None if request.target.is_local() => self.resolve_fs_host(&cancel).await,
+            None if request.on_demand => return Ok(env_unknown_result(request.target)),
             None => return Ok(env_offline_result(request.target)),
         };
         let boundary = if request.target.is_local() {
@@ -625,6 +677,7 @@ impl FileTools {
             boundary,
             session_id: request.session_id,
             show_env: request.show_env,
+            on_demand: request.on_demand,
         };
         let input = &call.input;
         let outcome = match call.name.as_str() {
@@ -639,6 +692,7 @@ impl FileTools {
         };
         match outcome {
             Ok(result) => Ok(result),
+            Err(FsHostError::Offline(target)) if env.on_demand => Ok(env_unknown_result(&target)),
             Err(FsHostError::Offline(target)) => Ok(env_offline_result(&target)),
             Err(FsHostError::Host(error)) => Err(error),
         }
@@ -3929,6 +3983,30 @@ mod bounded_search_tests {
             "{structured:?}"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dim_agent_types::ToolContent;
+
+    #[test]
+    fn the_unknown_outcome_text_names_the_risk_and_the_next_step() {
+        let target = MountTarget::remote("box").expect("valid target");
+        let result = env_unknown_result(&target);
+        let ToolContent::Text(text) = &result.content else {
+            panic!("text content");
+        };
+        assert_eq!(
+            text,
+            "Environment `box` is not connected now. If this call was already sent, its outcome is unknown; check the result before deciding to repeat it. Do not ask the user to reconnect, do not fall back to another environment, and start it per the host's instructions."
+        );
+        let structured = result.structured_content.expect("structured content");
+        assert_eq!(
+            serde_json::to_value(structured).expect("structured content is JSON")["code"],
+            "env_offline"
+        );
     }
 }
 

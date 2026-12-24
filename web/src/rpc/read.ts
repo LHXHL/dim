@@ -1038,6 +1038,7 @@ export function readSessionEnvironments(value: unknown): SessionEnvironmentsRepl
       target: str(entry, "target", `${at}.envs[${index}]`),
       cwd: str(entry, "cwd", `${at}.envs[${index}]`),
       online: bool(entry, "online", `${at}.envs[${index}]`),
+      onDemand: entry.onDemand === undefined ? false : bool(entry, "onDemand", `${at}.envs[${index}]`),
       ...(manifest === undefined ? {} : { manifest }),
     }
   })

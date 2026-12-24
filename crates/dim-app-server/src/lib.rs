@@ -163,6 +163,8 @@ pub struct ServerConfig {
     pub testing_migration_fault: Option<fn(&str) -> dim_agent_runtime::Result<()>>,
     #[cfg(feature = "testing")]
     pub testing_startup_clock: Option<dim_agent_runtime::TestStartupClock>,
+    #[cfg(feature = "testing")]
+    pub image_decode_budget: Option<Arc<dim_agent_capabilities::images::ImageDecodeBudget>>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -215,6 +217,8 @@ impl Default for ServerConfig {
             testing_migration_fault: None,
             #[cfg(feature = "testing")]
             testing_startup_clock: None,
+            #[cfg(feature = "testing")]
+            image_decode_budget: None,
         }
     }
 }
@@ -1064,6 +1068,13 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         Arc::new(move || credential_variables.clone()),
     ))
     .map_err(|error| ServerError::Runtime(error.into()))?;
+    #[cfg(feature = "testing")]
+    let image_decode_budget = config.image_decode_budget.clone().unwrap_or_default();
+    #[cfg(not(feature = "testing"))]
+    let image_decode_budget =
+        Arc::new(dim_agent_capabilities::images::ImageDecodeBudget::default());
+    root.provide_as::<dim_agent_capabilities::images::ImageDecodeBudget>(image_decode_budget)
+        .map_err(|error| ServerError::Runtime(error.into()))?;
     let control = {
         #[cfg(feature = "testing")]
         match &config.publication_hold {
