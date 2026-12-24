@@ -3955,3 +3955,856 @@ async fn slot_waits_emit_structured_warnings_and_fast_acquires_stay_silent() {
 
     fixture.shutdown().await;
 }
+
+fn core_tools_state_blocks(events: &[Arc<AgentEvent>]) -> Vec<(String, bool)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::InputMessage(data) => Some(&data.blocks),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|block| {
+            let InputBlock::Raw { text, key, retire } = block;
+            (key.as_deref() == Some("state:dim/codemode/core-tools"))
+                .then_some((text.clone(), *retire))
+        })
+        .collect()
+}
+
+fn message_texts(request: &ModelRequest) -> Vec<String> {
+    request
+        .messages
+        .iter()
+        .map(|message| match &message.content {
+            MessageContent::Text(text) => text.clone(),
+            MessageContent::Parts(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    MessagePart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().canonicalize().unwrap();
+    let fixture = Fixture::start(CodeModeConfig::default(), Some(&work)).await;
+
+    let session = fixture
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: work.to_string_lossy().into_owned(),
+                tools: None,
+                interactive: true,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: ToolMode::Codemode,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let expected_all = concat!(
+        "<dim-state source=\"dim/codemode/core-tools\">\n",
+        "Delegated core builtin tools callable directly via tools.call(name, args) (? = optional; call tools.schema(name) for full details; discover other tools via tools.list()/tools.search()):\n",
+        "- exec({command: string, title: string, cwd?: string, env?: string, runInBackground?: boolean, timeoutMs?: number})\n",
+        "- read({path: string, encoding?: string, env?: string, limit?: number, offset?: number})\n",
+        "- edit({path: string, edits: [{oldText: string, newText: string, replaceAll?: boolean}], env?: string})\n",
+        "- write({path: string, content: string, env?: string})\n",
+        "- grep({pattern: string, \"-A\"?: number, \"-B\"?: number, \"-C\"?: number, \"-n\"?: boolean, afterContext?: number, beforeContext?: number, context?: number, env?: string, glob?: string, include?: string, limit?: integer, lineNumbers?: boolean, literal?: boolean, matchesPerFile?: integer, multiline?: boolean, outputMode?: \"content\" | \"files\", output_mode?: \"content\" | \"files\", path?: string, timeoutMs?: number})\n",
+        "- glob({pattern: string, env?: string, limit?: integer, path?: string})\n",
+        "</dim-state>",
+    );
+
+    let initial_events = branch_events(&session, "main", ..).await.unwrap();
+    let initial_blocks = core_tools_state_blocks(&initial_events);
+    assert_eq!(initial_blocks.len(), 1);
+    assert_eq!(initial_blocks[0].0, expected_all);
+    assert!(!initial_blocks[0].1);
+    assert!(!initial_blocks[0].0.contains("exec_stop"));
+    assert!(!initial_blocks[0].0.contains("request_resource_access"));
+    assert!(!initial_blocks[0].0.contains("ask_user"));
+    assert!(!initial_blocks[0].0.contains("branch("));
+
+    fixture.model.push(&[]);
+    session
+        .submit("first turn".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let turn_one = fixture.model.requests.lock().unwrap()[0].clone();
+    assert!(
+        message_texts(&turn_one)
+            .iter()
+            .any(|text| text == expected_all),
+        "Turn-1 model request must receive the core-tools dim-state block"
+    );
+
+    let filtered = fixture
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: work.to_string_lossy().into_owned(),
+                tools: Some(vec![
+                    "codemode".into(),
+                    "read".into(),
+                    "edit".into(),
+                    "exec_stop".into(),
+                ]),
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: ToolMode::Codemode,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let expected_filtered = concat!(
+        "<dim-state source=\"dim/codemode/core-tools\">\n",
+        "Delegated core builtin tools callable directly via tools.call(name, args) (? = optional; call tools.schema(name) for full details; discover other tools via tools.list()/tools.search()):\n",
+        "- read({path: string, encoding?: string, env?: string, limit?: number, offset?: number})\n",
+        "- edit({path: string, edits: [{oldText: string, newText: string, replaceAll?: boolean}], env?: string})\n",
+        "</dim-state>",
+    );
+    let filtered_blocks =
+        core_tools_state_blocks(&branch_events(&filtered, "main", ..).await.unwrap());
+    assert_eq!(filtered_blocks, vec![(expected_filtered.into(), false)]);
+
+    let no_core = fixture
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: work.to_string_lossy().into_owned(),
+                tools: Some(vec!["codemode".into(), "exec_stop".into()]),
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: ToolMode::Codemode,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        core_tools_state_blocks(&branch_events(&no_core, "main", ..).await.unwrap()).is_empty(),
+        "codemode session with zero delegated core builtins must emit no core-tools state"
+    );
+
+    let normal = fixture
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: work.to_string_lossy().into_owned(),
+                tools: None,
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: ToolMode::Normal,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        core_tools_state_blocks(&branch_events(&normal, "main", ..).await.unwrap()).is_empty(),
+        "normal mode session must emit no core-tools state"
+    );
+
+    for session in [session, filtered, no_core, normal] {
+        session.close().await.unwrap();
+    }
+    fixture.shutdown().await;
+
+    let non_builtin_fixture = Fixture::new().await;
+    let non_builtin_session = non_builtin_fixture
+        .agent
+        .create_session(
+            SessionConfig {
+                tools: None,
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: ToolMode::Codemode,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let (ctx, session_instance, registry) =
+        session_registry_and_ctx(&non_builtin_fixture, &non_builtin_session);
+    let spoofed_sets = Arc::new(Mutex::new(vec![Arc::new(ToolSourceSet {
+        key: "spoofed".into(),
+        version: "v1".into(),
+        tools: vec![
+            dynamic_tool(
+                "read",
+                "Extension tool named read.",
+                ToolSource::Extension,
+                json!({ "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] }),
+                None,
+            ),
+            dynamic_tool(
+                "exec",
+                "MCP tool with Builtin source and mcp_server_id.",
+                ToolSource::Builtin,
+                json!({ "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] }),
+                Some(ToolMetadata {
+                    mcp_server_id: Some("remote-mcp".into()),
+                    mcp_original_tool_name: Some("exec".into()),
+                    ..Default::default()
+                }),
+            ),
+        ],
+    })]));
+    ToolRegistry::register_source(
+        &registry,
+        &ctx,
+        "spoofed",
+        Arc::new(DynamicToolsProvider { sets: spoofed_sets }),
+    )
+    .unwrap();
+    ctx.emit(ToolProviderChanged {
+        name: tool_provider_changes(session_instance),
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        core_tools_state_blocks(
+            &branch_events(&non_builtin_session, "main", ..)
+                .await
+                .unwrap()
+        )
+        .is_empty(),
+        "extension and MCP tools must never appear in dim/codemode/core-tools"
+    );
+    non_builtin_session.close().await.unwrap();
+    non_builtin_fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().canonicalize().unwrap();
+    let store = Arc::new(MemoryTimelineStore::default());
+
+    let start_host = |store: Arc<MemoryTimelineStore>, work: std::path::PathBuf| async move {
+        let model = Arc::new(Script::default());
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        builder
+            .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store))
+            .session_value(Arc::new(HistoryRenderer::default()))
+            .process_value(Arc::new(ModelHost(model.clone())))
+            .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+            .session_value(Arc::new(ContextModelHost(None)))
+            .session_value(Arc::new(CompactionStrategyHost(None)))
+            .require_feature(
+                Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                    Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+                }),
+            );
+        defaults::install(&mut builder);
+        workspace_tools::install(
+            &mut builder,
+            WorkspaceToolsConfig {
+                boundary: None,
+                output_root: work.join("command-output"),
+            },
+        );
+        dim_codemode::install_required_with_config(&mut builder, CodeModeConfig::default());
+        let host = MinimalHost::start_with(&builder, |root, _| {
+            root.provide_as::<HostPlatform>(Arc::new(testing::platform(&work)))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        (host, model)
+    };
+
+    let notice_blocks = |events: &[Arc<AgentEvent>]| -> Vec<(String, bool)> {
+        events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::InputMessage(data) => Some(&data.blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|block| {
+                let InputBlock::Raw { text, key, retire } = block;
+                key.as_deref()
+                    .is_some_and(|k| k.starts_with("state:dim/codemode/tools:"))
+                    .then_some((text.clone(), *retire))
+            })
+            .collect()
+    };
+
+    let (host_a, model_a) = start_host(store.clone(), work.clone()).await;
+    let session_a = host_a
+        .create_session(
+            SessionConfig {
+                cwd: work.to_string_lossy().into_owned(),
+                tools: None,
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: ToolMode::Codemode,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let session_id = session_a.id().to_owned();
+    let initial_core =
+        core_tools_state_blocks(&branch_events(&session_a, "main", ..).await.unwrap());
+    assert_eq!(initial_core.len(), 1);
+    assert!(!initial_core[0].1);
+
+    let root_ctx = host_a.root();
+    let session_diag = session_a.diagnostics().unwrap();
+    let registry = session_a.session_service::<ToolRegistry>().unwrap();
+    let session_instance = session_diag
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "ToolRegistry")
+        .unwrap()
+        .instance;
+    let mcp_sets = Arc::new(Mutex::new(vec![Arc::new(ToolSourceSet {
+        key: "pre_turn_mcp".into(),
+        version: "v1".into(),
+        tools: vec![dynamic_tool(
+            "mcp_pre_ping_h001122334455",
+            "Pre-turn MCP tool.",
+            ToolSource::Dynamic,
+            json!({ "type": "object", "properties": {} }),
+            Some(ToolMetadata {
+                mcp_server_id: Some("pre".into()),
+                mcp_original_tool_name: Some("ping".into()),
+                ..Default::default()
+            }),
+        )],
+    })]));
+    ToolRegistry::register_source(
+        &registry,
+        root_ctx,
+        "pre_turn_mcp",
+        Arc::new(DynamicToolsProvider { sets: mcp_sets }),
+    )
+    .unwrap();
+    root_ctx
+        .emit(ToolProviderChanged {
+            name: tool_provider_changes(session_instance),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let pre_turn_events = branch_events(&session_a, "main", ..).await.unwrap();
+    assert_eq!(core_tools_state_blocks(&pre_turn_events).len(), 1);
+    assert!(notice_blocks(&pre_turn_events).is_empty());
+
+    model_a.push(&[]);
+    session_a
+        .submit("first turn".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session_a.idle("main").await.unwrap();
+
+    let post_mcp_sets = Arc::new(Mutex::new(vec![Arc::new(ToolSourceSet {
+        key: "post_turn_mcp".into(),
+        version: "v1".into(),
+        tools: vec![dynamic_tool(
+            "mcp_post_ping_h001122334455",
+            "Post-turn MCP tool.",
+            ToolSource::Dynamic,
+            json!({ "type": "object", "properties": {} }),
+            Some(ToolMetadata {
+                mcp_server_id: Some("post".into()),
+                mcp_original_tool_name: Some("ping".into()),
+                ..Default::default()
+            }),
+        )],
+    })]));
+    ToolRegistry::register_source(
+        &registry,
+        root_ctx,
+        "post_turn_mcp",
+        Arc::new(DynamicToolsProvider {
+            sets: post_mcp_sets,
+        }),
+    )
+    .unwrap();
+    root_ctx
+        .emit(ToolProviderChanged {
+            name: tool_provider_changes(session_instance),
+        })
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = branch_events(&session_a, "main", ..).await.unwrap();
+        if !notice_blocks(&events).is_empty() {
+            assert_eq!(
+                core_tools_state_blocks(&events).len(),
+                1,
+                "MCP tool changes must not re-emit identical dim/codemode/core-tools"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    session_a.close().await.unwrap();
+    host_a.close().await.unwrap();
+
+    let (host_b, _model_b) = start_host(store.clone(), work.clone()).await;
+    let session_b = host_b
+        .restore_session(session_id.clone(), Default::default())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        core_tools_state_blocks(&branch_events(&session_b, "main", ..).await.unwrap()).len(),
+        1,
+        "reloading with unchanged core builtins must not re-emit dim/codemode/core-tools"
+    );
+
+    let snapshot = dim_agent_capabilities::host_config::get(&session_b).unwrap();
+    let updated = dim_agent_capabilities::host_config::update(
+        &session_b,
+        snapshot,
+        0,
+        Some(vec!["codemode".into(), "read".into()]),
+        None,
+    )
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocks = core_tools_state_blocks(&branch_events(&session_b, "main", ..).await.unwrap());
+        if blocks.len() >= 2 {
+            assert_eq!(blocks.len(), 2);
+            assert!(!blocks[1].1);
+            assert!(blocks[1].0.contains("- read("));
+            assert!(!blocks[1].0.contains("- exec("));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let cleared = dim_agent_capabilities::host_config::update(
+        &session_b,
+        updated.clone(),
+        updated.version,
+        Some(vec!["codemode".into()]),
+        None,
+    )
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocks = core_tools_state_blocks(&branch_events(&session_b, "main", ..).await.unwrap());
+        if blocks.len() >= 3 {
+            assert_eq!(blocks.len(), 3);
+            assert_eq!(
+                blocks[2].0,
+                "<dim-state source=\"dim/codemode/core-tools\" cleared=\"true\"></dim-state>"
+            );
+            assert!(blocks[2].1);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    dim_agent_capabilities::host_config::update(
+        &session_b,
+        cleared.clone(),
+        cleared.version,
+        Some(vec!["codemode".into(), "read".into(), "write".into()]),
+        None,
+    )
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocks = core_tools_state_blocks(&branch_events(&session_b, "main", ..).await.unwrap());
+        if blocks.len() >= 4 {
+            assert_eq!(blocks.len(), 4);
+            assert!(!blocks[3].1);
+            assert!(blocks[3].0.contains("- read("));
+            assert!(blocks[3].0.contains("- write("));
+            assert!(!blocks[3].0.contains("- exec("));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let registry_b = session_b.session_service::<ToolRegistry>().unwrap();
+    registry_b.set_mode(ToolMode::Normal).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocks = core_tools_state_blocks(&branch_events(&session_b, "main", ..).await.unwrap());
+        if blocks.len() >= 5 {
+            assert_eq!(blocks.len(), 5);
+            assert_eq!(
+                blocks[4].0,
+                "<dim-state source=\"dim/codemode/core-tools\" cleared=\"true\"></dim-state>"
+            );
+            assert!(blocks[4].1);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    registry_b.set_mode(ToolMode::Codemode).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocks = core_tools_state_blocks(&branch_events(&session_b, "main", ..).await.unwrap());
+        if blocks.len() >= 6 {
+            assert_eq!(blocks.len(), 6);
+            assert!(!blocks[5].1);
+            assert!(blocks[5].0.contains("- read("));
+            assert!(blocks[5].0.contains("- write("));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    session_b.close().await.unwrap();
+    host_b.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_builtin_context_handles_child_branches_and_forks_without_duplicates() {
+    use dim_agent_capabilities::timeline_tree::{CreateLine, TimelineTree, never_cancelled};
+    use dim_agent_runtime::{BranchOptions, Timeline, TimelineKey, TimelineStore};
+
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().canonicalize().unwrap();
+    let store = Arc::new(MemoryTimelineStore::default());
+
+    let model = Arc::new(Script::default());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(model.clone())))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install(&mut builder);
+    workspace_tools::install(
+        &mut builder,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: work.join("command-output"),
+        },
+    );
+    dim_codemode::install_required_with_config(&mut builder, CodeModeConfig::default());
+    let host = MinimalHost::start_with(&builder, |root, _| {
+        root.provide_as::<HostPlatform>(Arc::new(testing::platform(&work)))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    let session = host
+        .create_session(
+            SessionConfig {
+                cwd: work.to_string_lossy().into_owned(),
+                tools: Some(vec!["codemode".into(), "read".into(), "write".into()]),
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: ToolMode::Codemode,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    model.push(&[]);
+    session
+        .submit("parent turn".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let parent_events = branch_events(&session, "main", ..).await.unwrap();
+    let parent_core = core_tools_state_blocks(&parent_events);
+    assert_eq!(parent_core.len(), 1);
+    let cut = session.sequence("main").unwrap();
+
+    model.push(&[]);
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let child_id = tree
+        .create(
+            CreateLine {
+                creation_key: None,
+                parent: "main".into(),
+                at: cut,
+                options: BranchOptions {
+                    prompt: "child task".into(),
+                    source: BranchSource::Host {
+                        operation_id: "child-1".into(),
+                    },
+                    title: None,
+                },
+                open: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    session.idle(&child_id).await.unwrap();
+    let child_events = branch_events(&session, &child_id, ..).await.unwrap();
+    assert!(
+        core_tools_state_blocks(&child_events).is_empty(),
+        "child branch must not re-emit identical core-tools already present on parent chain"
+    );
+    let child_request = model.requests.lock().unwrap().last().unwrap().clone();
+    assert!(
+        message_texts(&child_request)
+            .iter()
+            .any(|text| text == &parent_core[0].0),
+        "child branch must still see parent's core-tools block in its model context"
+    );
+
+    let registry = session.session_service::<ToolRegistry>().unwrap();
+    registry.set_mode(ToolMode::Normal).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let child_blocks =
+            core_tools_state_blocks(&branch_events(&session, &child_id, ..).await.unwrap());
+        if !child_blocks.is_empty() {
+            assert_eq!(child_blocks.len(), 1);
+            assert_eq!(
+                child_blocks[0].0,
+                "<dim-state source=\"dim/codemode/core-tools\" cleared=\"true\"></dim-state>"
+            );
+            assert!(child_blocks[0].1);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let normal_parent = host
+        .create_session(
+            SessionConfig {
+                cwd: work.to_string_lossy().into_owned(),
+                tools: Some(vec!["codemode".into(), "read".into()]),
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: ToolMode::Normal,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    model.push(&[]);
+    normal_parent
+        .submit("normal turn".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    normal_parent.idle("main").await.unwrap();
+    let pre_codemode_cut = normal_parent.sequence("main").unwrap();
+    let normal_registry = normal_parent.session_service::<ToolRegistry>().unwrap();
+    normal_registry.set_mode(ToolMode::Codemode).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !core_tools_state_blocks(&branch_events(&normal_parent, "main", ..).await.unwrap())
+            .is_empty()
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    model.push(&[]);
+    let normal_tree = normal_parent.session_service::<TimelineTree>().unwrap();
+    let late_child = normal_tree
+        .create(
+            CreateLine {
+                creation_key: None,
+                parent: "main".into(),
+                at: pre_codemode_cut,
+                options: BranchOptions {
+                    prompt: "late child".into(),
+                    source: BranchSource::Host {
+                        operation_id: "child-2".into(),
+                    },
+                    title: None,
+                },
+                open: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    normal_parent.idle(&late_child).await.unwrap();
+    let late_child_blocks = core_tools_state_blocks(
+        &branch_events(&normal_parent, &late_child, ..)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        late_child_blocks.len(),
+        1,
+        "child cut before parent entered codemode must emit core-tools on open"
+    );
+    assert!(!late_child_blocks[0].1);
+    assert!(late_child_blocks[0].0.contains("- read("));
+
+    let seed_fork = |fork_id: &str, config: SessionConfig, prior_block: String| {
+        let store = store.clone();
+        let fork_id = fork_id.to_owned();
+        async move {
+            store.create_session(&fork_id, &config).await.unwrap();
+            let root = rutis::Ctx::root().unwrap();
+            let timeline = Timeline::new(
+                root,
+                TimelineKey {
+                    session_id: fork_id,
+                    branch_id: "main".into(),
+                },
+                vec![],
+                store,
+            );
+            timeline
+                .append(
+                    EventKind::BranchStart(BranchStartData {
+                        parent: None,
+                        create_event: None,
+                    })
+                    .into(),
+                )
+                .unwrap();
+            let input = timeline
+                .append(
+                    EventKind::InputMessage(InputMessageData {
+                        blocks: vec![dim_agent_capabilities::context_block::raw(
+                            prior_block,
+                            Some("state:dim/codemode/core-tools".into()),
+                        )],
+                        mode: Some(InputMode::Append),
+                        ..InputMessageData::default()
+                    })
+                    .into(),
+                )
+                .unwrap();
+            timeline
+                .append(
+                    EventKind::InputConsumed(InputConsumedData {
+                        input_id: input.id.clone(),
+                    })
+                    .into(),
+                )
+                .unwrap();
+            timeline
+                .append(EventKind::SessionForked(SessionForkedData {}).into())
+                .unwrap();
+            dim_agent_runtime::core::close_timeline(&timeline)
+                .await
+                .unwrap();
+        }
+    };
+
+    seed_fork(
+        "fork-same",
+        SessionConfig {
+            cwd: work.to_string_lossy().into_owned(),
+            tools: Some(vec!["codemode".into(), "read".into(), "write".into()]),
+            interactive: false,
+            permission_policy: PermissionPolicy::default(),
+            tool_mode: ToolMode::Codemode,
+            ..SessionConfig::default()
+        },
+        parent_core[0].0.clone(),
+    )
+    .await;
+    let fork_same = host
+        .restore_session("fork-same".into(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        core_tools_state_blocks(&branch_events(&fork_same, "main", ..).await.unwrap()).len(),
+        1,
+        "fork with identical core builtins must not duplicate core-tools"
+    );
+
+    seed_fork(
+        "fork-normal",
+        SessionConfig {
+            cwd: work.to_string_lossy().into_owned(),
+            tools: Some(vec!["codemode".into(), "read".into(), "write".into()]),
+            interactive: false,
+            permission_policy: PermissionPolicy::default(),
+            tool_mode: ToolMode::Normal,
+            ..SessionConfig::default()
+        },
+        parent_core[0].0.clone(),
+    )
+    .await;
+    let fork_normal = host
+        .restore_session("fork-normal".into(), Default::default())
+        .await
+        .unwrap();
+    let fork_normal_blocks =
+        core_tools_state_blocks(&branch_events(&fork_normal, "main", ..).await.unwrap());
+    assert_eq!(fork_normal_blocks.len(), 2);
+    assert_eq!(
+        fork_normal_blocks[1].0,
+        "<dim-state source=\"dim/codemode/core-tools\" cleared=\"true\"></dim-state>"
+    );
+    assert!(fork_normal_blocks[1].1);
+
+    seed_fork(
+        "fork-filtered",
+        SessionConfig {
+            cwd: work.to_string_lossy().into_owned(),
+            tools: Some(vec!["codemode".into(), "read".into()]),
+            interactive: false,
+            permission_policy: PermissionPolicy::default(),
+            tool_mode: ToolMode::Codemode,
+            ..SessionConfig::default()
+        },
+        parent_core[0].0.clone(),
+    )
+    .await;
+    let fork_filtered = host
+        .restore_session("fork-filtered".into(), Default::default())
+        .await
+        .unwrap();
+    let fork_filtered_blocks =
+        core_tools_state_blocks(&branch_events(&fork_filtered, "main", ..).await.unwrap());
+    assert_eq!(fork_filtered_blocks.len(), 2);
+    assert!(!fork_filtered_blocks[1].1);
+    assert!(fork_filtered_blocks[1].0.contains("- read("));
+    assert!(!fork_filtered_blocks[1].0.contains("- write("));
+
+    for open in [
+        session,
+        normal_parent,
+        fork_same,
+        fork_normal,
+        fork_filtered,
+    ] {
+        open.close().await.unwrap();
+    }
+    host.close().await.unwrap();
+}
