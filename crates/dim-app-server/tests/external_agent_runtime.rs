@@ -3632,6 +3632,36 @@ async fn branch_create_and_session_fork_preserve_history_at_cut_and_reject_unsup
         .await;
     assert_eq!(app_error(&rejected_fork), "unsupported");
 
+    let second = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": nh_session, "branchId": ROOT_BRANCH_ID, "text": "second question"
+            }),
+        )
+        .await;
+    assert_ok(&second);
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": nh_session, "branchId": ROOT_BRANCH_ID}),
+            )
+            .await,
+    );
+    let edit = client
+        .rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": nh_session, "parentBranchId": ROOT_BRANCH_ID,
+                "at": second["result"]["event"]["sequence"],
+                "submissionId": uuid::Uuid::new_v4().to_string(),
+                "text": "use the initial turn"
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&edit), "unsupported", "{edit}");
+
     server.shutdown();
     server.join().await.expect("server shutdown");
 }
