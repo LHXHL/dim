@@ -66,3 +66,15 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
   - **Backup recovery path:** Pre-upgrade native store backups (including `v67` archives) remain directly restorable without modifying the archive so the next open upgrades the restored store in place to `v68`; future or mismatched archive markers are rejected up front.
 - **Rejected alternatives:**
   - Leaving store format markers at `v67`/`v7` (lets older builds open stores containing `auto-review` permission changes and fail mid-history during replay).
+
+## 7. Per-Agent Skill Selection and Store Format Markers (`SQLite v69` / `PostgreSQL v9`)
+
+- **Status:** Proposed (`#3089` / PR `#3113`, awaiting maintainer acceptance).
+- **Question:** Persisted custom Agent configurations can carry a Skill selection that older builds cannot decode. How should a store stay safe when a build without this feature opens it?
+- **Decision:**
+  - **Custom Agent Skill selection:** A custom Agent may persist a Skill selection, and Sessions created from it inherit that selection at creation. Existing Sessions keep the selection recorded at their creation when the Agent changes later.
+  - **Store format markers (`SQLite v69`, `PostgreSQL v9`):** Advance the native SQLite store format marker from `v68` to `v69` and the PostgreSQL Session store format marker from `v8` to `v9` as pure marker upgrades with no table-layout changes. New builds upgrade supported older stores (including `v68`/`v8`) in place and preserve existing Agents, Sessions, history, and Skill selections across reopen, while older builds reject the store up front before reading Agents or Sessions.
+  - **Backup recovery path:** Pre-upgrade native store backups (including `v68` archives) remain directly restorable without modifying the archive so the next open upgrades the restored store in place to `v69`; future or mismatched archive markers are rejected up front.
+- **Rejected alternatives:**
+  - Leaving the store format markers at `v68`/`v8` (lets older builds open the store, fail to decode the custom Agent, and later fail Session reads).
+  - Requiring an offline migration, a manual export, or a separate database before the selection can be persisted.
