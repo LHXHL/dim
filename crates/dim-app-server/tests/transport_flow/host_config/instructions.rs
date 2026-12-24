@@ -4498,3 +4498,370 @@ async fn refresh_write_serializes_with_disable_and_revokes_on_next_turn() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+async fn child_open_env_keep_case(attach: bool, move_cwd: bool, disable: bool) {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    let home = private_temp_dir("di-env-open-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, user) = files(&root);
+    let skill = root.join("work/.agents/skills/docs-style");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: docs-style\ndescription: OPEN_ENV_SKILL_DESCRIPTION\n---\n\nFollow docs-style.\n",
+    )
+    .unwrap();
+    let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let first = turn_messages(&mut client, &model, &id, "main", "first").await;
+    assert!(first.contains("USER_RULE_2986") && !first.contains("OPEN_ENV_ALLOWED_USER"));
+    let before = model.requests.lock().unwrap().len();
+    std::fs::write(&user, "OPEN_ENV_ALLOWED_USER").unwrap();
+    std::fs::write(&project, "OPEN_ENV_CANDIDATE_PROJECT").unwrap();
+    let other = root.join(if move_cwd { "other" } else { "work" });
+    std::fs::create_dir_all(&other).unwrap();
+    let other_project = other.join("AGENTS.md");
+    if move_cwd {
+        std::fs::write(&other_project, "OPEN_ENV_OTHER_PROJECT").unwrap();
+    }
+    let mut held = hold_read_after_check(&id, "open-publish");
+    let reads = (
+        instruction_reads(&project),
+        instruction_reads(&user),
+        instruction_reads(&other_project),
+    );
+    let pending = client
+        .send(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": session.line("main").unwrap().sequence(),
+                "prompt": "child"
+            }),
+        )
+        .await;
+    settled("child collected initial reads", held.arrived()).await;
+    assert_eq!(instruction_reads(&project), reads.0 + 1);
+    assert_eq!(instruction_reads(&user), reads.1 + 1);
+    if disable {
+        let reply = r3_mode(&mut updates, &id, "projectInstructions", "off").await;
+        assert_eq!(reply["projectInstructions"], "off");
+    }
+    if attach {
+        let result = settled(
+            "attach environment during child open",
+            updates.rpc(
+                "session.env.attach",
+                json!({"sessionId": id, "target": "local", "cwd": other, "makeDefault": true}),
+            ),
+        )
+        .await;
+        assert_ok(&result);
+        assert!(
+            active_instruction_body(&server, &id, USER_INSTRUCTIONS)
+                .unwrap()
+                .contains("OPEN_ENV_ALLOWED_USER")
+        );
+    }
+    held.release();
+    let branch = settled("child branch opens cleanly", client.response(pending)).await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    let req = model.requests.lock().unwrap()[before].clone();
+    let body = serde_json::to_string(&req.messages).unwrap();
+    let system = serde_json::to_string(&req.system).unwrap();
+    let snapshot = session
+        .line(child)
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap();
+    let user_body = snapshot
+        .entries
+        .values()
+        .find(|entry| entry.source == USER_INSTRUCTIONS)
+        .map(|entry| entry.body.as_str())
+        .unwrap_or_default();
+    let second = turn_messages(&mut client, &model, &id, child, "next").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    if disable {
+        assert_eq!(
+            instruction_reads(&project),
+            reads.0 + 1,
+            "disabled project source must not be re-read on env change"
+        );
+        if move_cwd {
+            assert_eq!(
+                instruction_reads(&other_project),
+                reads.2,
+                "disabled project source must not read the new cwd AGENTS.md"
+            );
+        }
+        assert!(
+            !body.contains("OPEN_ENV_CANDIDATE_PROJECT")
+                && !body.contains("OPEN_ENV_OTHER_PROJECT"),
+            "{body}"
+        );
+        assert!(rule_revoked(&body, PROJECT_INSTRUCTIONS), "{body}");
+    } else {
+        assert_eq!(
+            instruction_reads(&project),
+            reads.0 + if attach && !move_cwd { 2 } else { 1 },
+            "child open must keep its initial project read without re-reading"
+        );
+    }
+    assert_eq!(
+        instruction_reads(&user),
+        reads.1 + if attach { 2 } else { 1 },
+        "child open must keep its initial user read without re-reading"
+    );
+    assert_eq!(
+        body.matches("OPEN_ENV_ALLOWED_USER").count(),
+        1,
+        "the separate user rule is still enabled: {body}"
+    );
+    assert!(user_body.contains("OPEN_ENV_ALLOWED_USER"), "{user_body}");
+    assert!(second.contains("OPEN_ENV_ALLOWED_USER"), "{second}");
+    assert_eq!(system.matches("BASE_HOST").count(), 1);
+    assert_eq!(system.matches("OLD_HOST").count(), 1);
+    assert_eq!(
+        body.matches("OPEN_ENV_SKILL_DESCRIPTION").count(),
+        first.matches("OPEN_ENV_SKILL_DESCRIPTION").count()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_open_keeps_eligible_user_when_project_disabled_without_env_change() {
+    child_open_env_keep_case(false, false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_open_keeps_eligible_user_when_env_changes_to_new_cwd() {
+    child_open_env_keep_case(true, true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_open_keeps_eligible_user_when_env_reattaches_same_cwd() {
+    child_open_env_keep_case(true, false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_open_keeps_eligible_instructions_on_env_reattach_without_disable() {
+    child_open_env_keep_case(true, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_open_keeps_eligible_user_on_env_change_and_disable_during_initial_read() {
+    use std::io::Write;
+    let home = private_temp_dir("di-env-init-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, user) = files(&root);
+    let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let first = turn_messages(&mut client, &model, &id, "main", "first").await;
+    assert!(first.contains("USER_RULE_2986") && !first.contains("R10_INIT_USER_NEW"));
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let other_project = other.join("AGENTS.md");
+    std::fs::write(&other_project, "R10_INIT_OTHER_PROJECT").unwrap();
+    std::fs::write(&project, "R10_INIT_OLD_PROJECT").unwrap();
+    replace_with_fifo(&user);
+    let before = model.requests.lock().unwrap().len();
+    let reads = (
+        instruction_reads(&project),
+        instruction_reads(&user),
+        instruction_reads(&other_project),
+    );
+    let pending = client
+        .send(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": session.line("main").unwrap().sequence(),
+                "prompt": "child"
+            }),
+        )
+        .await;
+    let mut fifo = r3_writer(&user).await;
+    assert_eq!(instruction_reads(&project), reads.0 + 1);
+    assert_eq!(instruction_reads(&user), reads.1 + 1);
+    std::fs::remove_file(&user).unwrap();
+    std::fs::write(&user, "R10_INIT_USER_NEW").unwrap();
+    let reply = r3_mode(&mut updates, &id, "projectInstructions", "off").await;
+    assert_eq!(reply["projectInstructions"], "off");
+    let attached = settled(
+        "attach environment during child initial read",
+        updates.rpc(
+            "session.env.attach",
+            json!({"sessionId": id, "target": "local", "cwd": other, "makeDefault": true}),
+        ),
+    )
+    .await;
+    assert_ok(&attached);
+    fifo.write_all(b"R10_INIT_USER_NEW").unwrap();
+    drop(fifo);
+    let branch = settled("child branch opens cleanly", client.response(pending)).await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    let body = serde_json::to_string(&model.requests.lock().unwrap()[before].messages).unwrap();
+    let second = turn_messages(&mut client, &model, &id, child, "next").await;
+    let branch_body = |branch_id: &str, source: &str| {
+        session
+            .line(branch_id)
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .into_values()
+            .find(|entry| entry.source == source)
+            .map(|entry| entry.body)
+    };
+    let main_project = branch_body("main", PROJECT_INSTRUCTIONS);
+    let child_project = branch_body(child, PROJECT_INSTRUCTIONS);
+    let main_user = branch_body("main", USER_INSTRUCTIONS);
+    let child_user = branch_body(child, USER_INSTRUCTIONS);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(instruction_reads(&project), reads.0 + 1);
+    assert_eq!(instruction_reads(&other_project), reads.2);
+    assert_eq!(instruction_reads(&user), reads.1 + 2);
+    assert!(
+        !body.contains("R10_INIT_OLD_PROJECT") && !body.contains("R10_INIT_OTHER_PROJECT"),
+        "{body}"
+    );
+    assert!(
+        !second.contains("R10_INIT_OLD_PROJECT") && !second.contains("R10_INIT_OTHER_PROJECT"),
+        "{second}"
+    );
+    assert!(rule_revoked(&body, PROJECT_INSTRUCTIONS), "{body}");
+    assert_eq!(body.matches("R10_INIT_USER_NEW").count(), 1, "{body}");
+    assert_eq!(second.matches("R10_INIT_USER_NEW").count(), 1, "{second}");
+    assert_eq!(main_project, None);
+    assert_eq!(child_project, None);
+    assert_eq!(child_user, main_user);
+    assert!(
+        child_user
+            .as_deref()
+            .is_some_and(|v| v.contains("R10_INIT_USER_NEW")),
+        "{child_user:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_open_keeps_eligible_user_on_disable_and_double_env_attach_before_publish() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    let home = private_temp_dir("di-env-twice-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, user) = files(&root);
+    let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let first = turn_messages(&mut client, &model, &id, "main", "first").await;
+    assert!(first.contains("USER_RULE_2986") && !first.contains("R10_TWICE_USER_NEW"));
+    let other_a = root.join("other-a");
+    let other_b = root.join("other-b");
+    std::fs::create_dir_all(&other_a).unwrap();
+    std::fs::create_dir_all(&other_b).unwrap();
+    let project_a = other_a.join("AGENTS.md");
+    let project_b = other_b.join("AGENTS.md");
+    std::fs::write(&project_a, "R10_TWICE_PROJECT_A").unwrap();
+    std::fs::write(&project_b, "R10_TWICE_PROJECT_B").unwrap();
+    std::fs::write(&project, "R10_TWICE_OLD_PROJECT").unwrap();
+    std::fs::write(&user, "R10_TWICE_USER_NEW").unwrap();
+    let mut held = hold_read_after_check(&id, "open-publish");
+    let before = model.requests.lock().unwrap().len();
+    let reads = (
+        instruction_reads(&project),
+        instruction_reads(&user),
+        instruction_reads(&project_a),
+        instruction_reads(&project_b),
+    );
+    let pending = client
+        .send(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": session.line("main").unwrap().sequence(),
+                "prompt": "child"
+            }),
+        )
+        .await;
+    settled("child collected initial reads", held.arrived()).await;
+    assert_eq!(instruction_reads(&project), reads.0 + 1);
+    assert_eq!(instruction_reads(&user), reads.1 + 1);
+    let reply = r3_mode(&mut updates, &id, "projectInstructions", "off").await;
+    assert_eq!(reply["projectInstructions"], "off");
+    for cwd in [&other_a, &other_b] {
+        let attached = settled(
+            "attach environment before child publish",
+            updates.rpc(
+                "session.env.attach",
+                json!({"sessionId": id, "target": "local", "cwd": cwd, "makeDefault": true}),
+            ),
+        )
+        .await;
+        assert_ok(&attached);
+    }
+    held.release();
+    let branch = settled("child branch opens cleanly", client.response(pending)).await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    let body = serde_json::to_string(&model.requests.lock().unwrap()[before].messages).unwrap();
+    let second = turn_messages(&mut client, &model, &id, child, "next").await;
+    let branch_body = |branch_id: &str, source: &str| {
+        session
+            .line(branch_id)
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .into_values()
+            .find(|entry| entry.source == source)
+            .map(|entry| entry.body)
+    };
+    let main_project = branch_body("main", PROJECT_INSTRUCTIONS);
+    let child_project = branch_body(child, PROJECT_INSTRUCTIONS);
+    let main_user = branch_body("main", USER_INSTRUCTIONS);
+    let child_user = branch_body(child, USER_INSTRUCTIONS);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(instruction_reads(&project), reads.0 + 1);
+    assert_eq!(instruction_reads(&project_a), reads.2);
+    assert_eq!(instruction_reads(&project_b), reads.3);
+    assert_eq!(instruction_reads(&user), reads.1 + 3);
+    assert!(
+        !body.contains("R10_TWICE_OLD_PROJECT")
+            && !body.contains("R10_TWICE_PROJECT_A")
+            && !body.contains("R10_TWICE_PROJECT_B"),
+        "{body}"
+    );
+    assert!(
+        !second.contains("R10_TWICE_OLD_PROJECT")
+            && !second.contains("R10_TWICE_PROJECT_A")
+            && !second.contains("R10_TWICE_PROJECT_B"),
+        "{second}"
+    );
+    assert!(rule_revoked(&body, PROJECT_INSTRUCTIONS), "{body}");
+    assert_eq!(body.matches("R10_TWICE_USER_NEW").count(), 1, "{body}");
+    assert_eq!(second.matches("R10_TWICE_USER_NEW").count(), 1, "{second}");
+    assert_eq!(main_project, None);
+    assert_eq!(child_project, None);
+    assert_eq!(child_user, main_user);
+    assert!(
+        child_user
+            .as_deref()
+            .is_some_and(|v| v.contains("R10_TWICE_USER_NEW")),
+        "{child_user:?}"
+    );
+}

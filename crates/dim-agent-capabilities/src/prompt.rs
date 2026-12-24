@@ -294,15 +294,12 @@ impl Prompt {
         Ok(Some((gate, start_seq, dedupe_with_project)))
     }
 
-    fn validate_instruction_stamp_with_env(
+    fn validate_instruction_stamp_locked(
         state: &PromptState,
-        current_env: Option<u64>,
         stamp: &InstructionStamp,
         root_branch_scope: bool,
     ) -> bool {
-        if stamp.gate.mode == InstructionMode::Auto
-            && (stamp.gate.off_token.is_cancelled() || current_env != Some(stamp.env_version))
-        {
+        if stamp.gate.mode == InstructionMode::Auto && stamp.gate.off_token.is_cancelled() {
             return false;
         }
         if !Self::instruction_admitted_locked(state, stamp.source, stamp.gate.mode) {
@@ -310,20 +307,6 @@ impl Prompt {
         }
         !root_branch_scope
             || stamp.start_seq >= state.instructions[stamp.source.index()].settled_seq
-    }
-
-    fn validate_instruction_stamp_locked(
-        state: &PromptState,
-        sources: &PromptSources,
-        stamp: &InstructionStamp,
-        root_branch_scope: bool,
-    ) -> bool {
-        Self::validate_instruction_stamp_with_env(
-            state,
-            crate::prompt_sources::env_version(sources),
-            stamp,
-            root_branch_scope,
-        )
     }
 
     fn write_checked_instructions(
@@ -334,18 +317,13 @@ impl Prompt {
         before: impl FnOnce(&PromptState) -> Result<()>,
         after: impl FnOnce(&mut PromptState, &[Arc<AgentEvent>]),
     ) -> Result<Vec<Arc<AgentEvent>>> {
-        let current_env = if accepted_stamps.is_empty() {
-            None
-        } else {
-            crate::prompt_sources::env_version(&self.sources)
-        };
         let mut state = self.state.lock().unwrap();
         before(&state)?;
         let _order = accepted_stamps
             .first()
             .map(|(stamp, _)| stamp.gate.order.read().unwrap());
         if !accepted_stamps.iter().all(|(stamp, root_scope)| {
-            Self::validate_instruction_stamp_with_env(&state, current_env, stamp, *root_scope)
+            Self::validate_instruction_stamp_locked(&state, stamp, *root_scope)
         }) {
             *retry_stale = true;
             return Err(AgentError::Cancelled("instruction stamp expired".into()));
@@ -357,7 +335,6 @@ impl Prompt {
     }
 
     fn collect_loaded_changes(
-        &self,
         current: &PromptSnapshot,
         state: &PromptState,
         loaded: &[(PromptSourceTarget, LoadedValue)],
@@ -388,12 +365,7 @@ impl Prompt {
                 LoadedValue::Instruction(None) => {}
                 LoadedValue::Instruction(Some(InstructionLoad { entry, stamp })) => {
                     let root_scope = is_root_branch_scope(&target.scope);
-                    if !Self::validate_instruction_stamp_locked(
-                        state,
-                        &self.sources,
-                        stamp,
-                        root_scope,
-                    ) {
+                    if !Self::validate_instruction_stamp_locked(state, stamp, root_scope) {
                         continue;
                     }
                     if stamp.gate.mode == InstructionMode::Off && root_scope {
@@ -423,9 +395,7 @@ impl Prompt {
             return;
         }
         for (stamp, root_scope) in accepted {
-            if *root_scope
-                && Self::validate_instruction_stamp_locked(&state, &self.sources, stamp, true)
-            {
+            if *root_scope && Self::validate_instruction_stamp_locked(&state, stamp, true) {
                 state.instructions[stamp.source.index()].settled_seq = stamp.start_seq;
             }
         }
@@ -939,7 +909,7 @@ impl Prompt {
                     self.finish(id, Ok(ConfigureOutcome::Superseded));
                     return Ok(());
                 }
-                self.collect_loaded_changes(&projection.snapshot, &state, &loaded, false)
+                Self::collect_loaded_changes(&projection.snapshot, &state, &loaded, false)
             };
             #[cfg(feature = "testing")]
             if !retried {
@@ -1731,7 +1701,7 @@ impl Prompt {
             let (changes, accepted_stamps) = {
                 let projection = self.projection.lock().unwrap();
                 let state = self.state.lock().unwrap();
-                self.collect_loaded_changes(&projection.snapshot, &state, &loaded, !adopt_initial)
+                Self::collect_loaded_changes(&projection.snapshot, &state, &loaded, !adopt_initial)
             };
             #[cfg(feature = "testing")]
             if !retried {
@@ -1946,14 +1916,10 @@ pub(crate) async fn configure_periodic(
             let entry = match &value {
                 LoadedValue::Plain(entry) => entry.as_ref(),
                 LoadedValue::Instruction(Some(loaded)) => {
-                    if !Prompt::validate_instruction_stamp_locked(
-                        &state,
-                        &prompt.sources,
-                        &loaded.stamp,
-                        true,
-                    ) || (state.owners.contains_key(&key)
-                        && state.instructions[loaded.stamp.source.index()].next_seq
-                            > loaded.stamp.start_seq)
+                    if !Prompt::validate_instruction_stamp_locked(&state, &loaded.stamp, true)
+                        || (state.owners.contains_key(&key)
+                            && state.instructions[loaded.stamp.source.index()].next_seq
+                                > loaded.stamp.start_seq)
                     {
                         continue;
                     }

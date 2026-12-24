@@ -525,7 +525,6 @@ async fn render_session_environments(
 pub(crate) struct InstructionStamp {
     pub source: InstructionSource,
     pub gate: InstructionGate,
-    pub env_version: u64,
     pub start_seq: u64,
 }
 
@@ -997,13 +996,6 @@ pub(crate) fn has_builtin_instructions(sources: &PromptSources) -> bool {
     sources.builtin.is_some()
 }
 
-pub(crate) fn env_version(sources: &PromptSources) -> Option<u64> {
-    sources
-        .builtin
-        .as_ref()
-        .map(|builtin| builtin.environments.get().version)
-}
-
 pub(crate) fn instruction_gate(
     sources: &PromptSources,
     source: InstructionSource,
@@ -1241,12 +1233,10 @@ impl Sources {
         cancel: &CancellationToken,
     ) -> std::result::Result<InstructionRead, PromptLoadError> {
         let off_token = &stamp.gate.off_token;
-        let stale =
-            || off_token.is_cancelled() || self.environments.get().version != stamp.env_version;
         if cancel.is_cancelled() {
             return Err(load_cancelled());
         }
-        if stale() {
+        if off_token.is_cancelled() {
             return Ok(InstructionRead::Stale);
         }
         let Ok(fs) = RemoteFsClient::resolve(&self.ctx, target) else {
@@ -1261,7 +1251,7 @@ impl Sources {
         let Some(manifest) = manifest else {
             return Ok(InstructionRead::Loaded(None));
         };
-        if stale() {
+        if off_token.is_cancelled() {
             return Ok(InstructionRead::Stale);
         }
         let path = match stamp.source {
@@ -1286,7 +1276,7 @@ impl Sources {
                 user
             }
         };
-        if stale() {
+        if off_token.is_cancelled() {
             return Ok(InstructionRead::Stale);
         }
         #[cfg(feature = "testing")]
@@ -1306,7 +1296,7 @@ impl Sources {
             }
             reply = &mut read_fut => reply,
         };
-        if stale() {
+        if off_token.is_cancelled() {
             return Ok(InstructionRead::Stale);
         }
         let body = reply
@@ -1334,20 +1324,16 @@ impl Sources {
             return Err(load_failed("prompt sources reloading"));
         }
         let env_state = self.environments.get();
-        let env_version = env_state.version;
         let stamp = InstructionStamp {
             source,
             gate,
-            env_version,
             start_seq,
         };
         if stamp.gate.mode == InstructionMode::Off {
             return Ok(Some(InstructionLoad { entry: None, stamp }));
         }
-        let is_stale = || {
-            stamp.gate.off_token.is_cancelled() || self.environments.get().version != env_version
-        };
-        if is_stale() {
+        let off_token = &stamp.gate.off_token;
+        if off_token.is_cancelled() {
             return Ok(None);
         }
         let body = if env_state.invalid.is_some() {
@@ -1362,27 +1348,27 @@ impl Sources {
                     let info = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => return Err(load_cancelled()),
-                        _ = stamp.gate.off_token.cancelled() => return Ok(None),
+                        _ = off_token.cancelled() => return Ok(None),
                         result = self.platform.info() => match result {
                             Ok(info) => info,
-                            Err(_) if is_stale() => return Ok(None),
+                            Err(_) if off_token.is_cancelled() => return Ok(None),
                             Err(error) => return Err(load_failed(error.to_string())),
                         }
                     };
-                    if is_stale() {
+                    if off_token.is_cancelled() {
                         return Ok(None);
                     }
                     let (cwd, home, token) = (
                         PathBuf::from(&entry.cwd),
                         PathBuf::from(&info.home),
-                        stamp.gate.off_token.clone(),
+                        off_token.clone(),
                     );
                     let outcome = tokio::task::spawn_blocking(move || {
                         read_instructions_checked(&cwd, &home, source, dedupe_with_project, &token)
                     })
                     .await
                     .map_err(|_| load_failed("AGENTS.md read task failed"))?;
-                    if is_stale() {
+                    if off_token.is_cancelled() {
                         return Ok(None);
                     }
                     match outcome {
@@ -1405,7 +1391,7 @@ impl Sources {
                 (_, None) => None,
             }
         };
-        if is_stale() {
+        if off_token.is_cancelled() {
             return Ok(None);
         }
         let order = if source == InstructionSource::Project {
