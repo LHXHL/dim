@@ -4,14 +4,15 @@ use super::{
 };
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
+    methods::SessionMethods,
     tool_registry::{
         McpBindingOwner, McpToolProvenance, ToolConcurrency, ToolContribution, ToolHandler,
         ToolProvider, ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
     },
 };
 use dim_agent_runtime::{
-    AgentBuilder, Names, PublicService, SESSION_GROUP, SessionLifecycle, SessionLoader,
-    SessionScope, StateCell,
+    AgentBuilder, CollaborationRole, Names, PublicService, SESSION_GROUP, SessionLifecycle,
+    SessionLoader, SessionScope, StateCell,
 };
 use dim_agent_types::{
     McpToolOrigin, McpToolSource, ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult,
@@ -176,6 +177,7 @@ pub struct McpSession {
     image_decode_budget: Arc<dim_agent_capabilities::images::ImageDecodeBudget>,
     session_id: String,
     connections: super::McpOwner,
+    elicitation: Arc<super::McpElicitation>,
     entries: Mutex<BTreeMap<String, Published>>,
     names: Mutex<BTreeMap<String, PublishedTool>>,
     state: StateCell<McpSessionState>,
@@ -183,6 +185,10 @@ pub struct McpSession {
     session: InstanceId,
     refresh: watch::Sender<()>,
     stopped: CancellationToken,
+}
+
+pub(super) fn elicitation(session: &McpSession) -> &Arc<super::McpElicitation> {
+    &session.elicitation
 }
 
 struct Published {
@@ -416,6 +422,8 @@ pub struct McpSessionPlugin {
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
+    methods: Key<SessionMethods>,
+    responders: Key<super::ElicitationResponders>,
 }
 impl McpSessionPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -429,6 +437,8 @@ impl McpSessionPlugin {
             loader: names.key()?,
             lifecycle: names.key()?,
             tools: names.key()?,
+            methods: names.key()?,
+            responders: names.key()?,
         })
     }
 }
@@ -444,6 +454,7 @@ impl DynPlugin for McpSessionPlugin {
             self.loader.erase(),
             self.lifecycle.erase(),
             self.tools.erase(),
+            self.methods.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -460,6 +471,15 @@ impl DynPlugin for McpSessionPlugin {
             let loader = ctx.require_at(&self.loader)?;
             let session = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
+            let methods = ctx.require_at(&self.methods)?;
+            let identity = ctx.require_at(&self.identity)?;
+            let session_id = identity.session_id();
+            let elicitation = super::McpElicitation::new(
+                ctx,
+                session_id.clone(),
+                config.interactive && config.collaboration_role == CollaborationRole::Leader,
+                ctx.get_at(&self.responders),
+            );
             let project = directory.project_root(Path::new(&config.cwd));
             let settings = super::config::settings_changes(ctx)?;
             let applied = directory.applied();
@@ -469,13 +489,15 @@ impl DynPlugin for McpSessionPlugin {
                 image_decode_budget: ctx
                     .get::<dim_agent_capabilities::images::ImageDecodeBudget>()
                     .unwrap_or_default(),
-                session_id: ctx.require_at(&self.identity)?.session_id(),
+                session_id,
                 connections: super::McpOwner::in_session(
                     ctx.clone(),
                     loader,
                     self.session,
-                    ctx.require_at(&self.identity)?,
+                    identity,
+                    elicitation.is_enabled().then(|| elicitation.clone()),
                 ),
+                elicitation: elicitation.clone(),
                 entries: Mutex::default(),
                 names: Mutex::default(),
                 state: StateCell::new(McpSessionState::default()),
@@ -490,6 +512,7 @@ impl DynPlugin for McpSessionPlugin {
             let drain = tasks.clone();
             let publication = directory.clone();
             ctx.effect(move || async move {
+                cleanup.elicitation.close();
                 drain.close();
                 drain.wait().await;
                 cleanup.entries.lock().unwrap().clear();
@@ -503,6 +526,23 @@ impl DynPlugin for McpSessionPlugin {
             })?;
             ctx.provide_at(self.mcp.clone(), owner.clone())?;
             ToolRegistry::register_source(&tools, ctx, "mcp", Arc::new(Sources(owner.clone())))?;
+            elicitation.register_methods(&methods, ctx)?;
+            let watcher = elicitation.clone();
+            let clients_disposer = ctx
+                .listen::<dim_agent_capabilities::environment_clients::ClientsChanged>()
+                .name(
+                    dim_agent_capabilities::environment_clients::clients_changes(&owner.session_id),
+                )
+                .on(move |_, _| {
+                    watcher.cancel_unanswered();
+                    async { Ok(None) }
+                })?;
+            let close_elicitation = elicitation;
+            ctx.effect(move || async move {
+                let _ = clients_disposer.dispose().await;
+                close_elicitation.close();
+                Ok(())
+            })?;
             let workers = tasks.clone();
             tasks.spawn(async move {
                 tokio::select! {
@@ -1040,7 +1080,7 @@ impl ToolHandler for McpToolHandler {
     fn execute(
         &self,
         call: ToolCall,
-        _: ToolExecutionContext,
+        context: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
         Box::pin(async move {
@@ -1048,9 +1088,18 @@ impl ToolHandler for McpToolHandler {
                 return Err(HostError::Cancelled("MCP Session closed".into()));
             }
             let cancel = cancel.child_token();
-            let operation = self
-                .connection
-                .call(self.original.clone(), call.input, &cancel);
+            let origin = super::elicitation::CallOrigin {
+                branch_id: context.branch_id,
+                call_id: call.id,
+                tool_name: self.original.clone(),
+                cancel: cancel.clone(),
+            };
+            let operation = self.connection.call_with_origin(
+                self.original.clone(),
+                call.input,
+                origin,
+                &cancel,
+            );
             tokio::pin!(operation);
             let result = tokio::select! {
                 biased;

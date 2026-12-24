@@ -11,6 +11,10 @@ pub const THREAD_REF_FEATURE: &str = "session.submit.threadRef";
 
 pub const SESSION_LAGGED_FEATURE: &str = "session.lagged";
 
+pub const MCP_ELICITATION_FORM_FEATURE: &str = "session.mcp_elicitation.form";
+
+pub const MCP_ELICITATION_URL_FEATURE: &str = "session.mcp_elicitation.url";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum McpToolSource {

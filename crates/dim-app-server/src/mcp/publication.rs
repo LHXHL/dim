@@ -37,6 +37,7 @@ pub struct McpOwner {
     scope: rutis::host::InstanceId,
     closed: CancellationToken,
     session: Option<Arc<SessionScope>>,
+    elicitation: Option<Arc<super::McpElicitation>>,
 }
 impl McpOwner {
     pub fn new(ctx: Ctx, loader: Loader) -> Self {
@@ -53,6 +54,7 @@ impl McpOwner {
             ctx,
             loader,
             session: None,
+            elicitation: None,
         }
     }
     pub(super) fn in_session(
@@ -60,6 +62,7 @@ impl McpOwner {
         loader: Arc<SessionLoader>,
         instance: rutis::host::InstanceId,
         session: Arc<SessionScope>,
+        elicitation: Option<Arc<super::McpElicitation>>,
     ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -68,6 +71,7 @@ impl McpOwner {
             ctx,
             loader,
             session: Some(session),
+            elicitation,
         }
     }
     fn admits(&self) -> bool {
@@ -802,7 +806,8 @@ impl Projection {
         }
         let reference = format!("mcp:{}", uuid::Uuid::new_v4());
         let key = Key::<McpServer>::dynamic(reference.clone()).instance(owner.scope);
-        let plugin = McpServerPlugin::new(&id, configuration.clone(), key.clone())?;
+        let plugin = McpServerPlugin::new(&id, configuration.clone(), key.clone())?
+            .with_elicitation(owner.elicitation.clone());
         let definition = (owner.scope, reference.clone());
         self.port
             .definitions
