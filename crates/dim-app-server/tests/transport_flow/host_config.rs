@@ -198,6 +198,8 @@ async fn host_config_is_adopted_once_per_version_by_each_branch() {
     server.join().await.unwrap();
 }
 
+#[path = "host_config/base_prompt.rs"]
+mod base_prompt;
 #[path = "host_config/instructions.rs"]
 mod instructions;
 #[path = "host_config/ordering.rs"]
@@ -346,6 +348,15 @@ async fn create_host(client: &mut Client, home: &Path) -> String {
 }
 
 async fn create_host_with(client: &mut Client, home: &Path, tools: &[&str]) -> String {
+    create_host_with_skills(client, home, tools, None).await
+}
+
+async fn create_host_with_skills(
+    client: &mut Client,
+    home: &Path,
+    tools: &[&str],
+    skills: Option<Vec<&str>>,
+) -> String {
     let provider = uuid::Uuid::new_v4().to_string();
     assert_ok(&client.rpc("provider.create",json!({
         "providerId":provider,"displayName":"Fixture",
@@ -363,10 +374,14 @@ async fn create_host_with(client: &mut Client, home: &Path, tools: &[&str]) -> S
     );
     let mut allowed = vec!["read"];
     allowed.extend_from_slice(tools);
-    let created = client.rpc("session.create",json!({
+    let mut params = json!({
         "cwd":home.join("work"), "tools":tools,"systemPrompt":"BASE_HOST",
         "appendSystemPrompt":"OLD_HOST","permissionPolicy":{"preset":"read-only","allowedTools":allowed}
-    })).await;
+    });
+    if let Some(skills) = skills {
+        params["skills"] = json!(skills);
+    }
+    let created = client.rpc("session.create", params).await;
     assert_ok(&created);
     created["result"]["sessionId"].as_str().unwrap().to_owned()
 }

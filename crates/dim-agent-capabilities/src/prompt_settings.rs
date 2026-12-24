@@ -27,7 +27,21 @@ impl From<HostError> for PromptSettingsError {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromptTexts {
+    pub base: Option<String>,
+    pub skills: Option<String>,
+}
+
 pub trait PromptSettingsRead: Send + Sync + 'static {
+    fn texts(&self, cancel: CancellationToken) -> HostFuture<'_, PromptTexts> {
+        Box::pin(async move {
+            Ok(PromptTexts {
+                base: self.base(cancel.clone()).await?,
+                skills: self.skills(cancel).await?,
+            })
+        })
+    }
     fn base(&self, _cancel: CancellationToken) -> HostFuture<'_, Option<String>> {
         Box::pin(async { Ok(None) })
     }
@@ -53,6 +67,13 @@ impl PromptSettings {
             skills: Option<String>,
         }
         impl PromptSettingsRead for Fixed {
+            fn texts(&self, _: CancellationToken) -> HostFuture<'_, PromptTexts> {
+                let texts = PromptTexts {
+                    base: self.base.clone(),
+                    skills: self.skills.clone(),
+                };
+                Box::pin(async move { Ok(texts) })
+            }
             fn base(&self, _: CancellationToken) -> HostFuture<'_, Option<String>> {
                 let text = self.base.clone();
                 Box::pin(async move { Ok(text) })
@@ -75,6 +96,19 @@ impl PromptSettings {
 }
 
 impl PublicService for PromptSettings {}
+
+pub(crate) async fn read_texts(
+    settings: &PromptSettings,
+    cancelled: CancelledFn,
+) -> std::result::Result<PromptTexts, PromptSettingsError> {
+    read_until_cancelled(
+        cancelled,
+        || HostError::Cancelled("prompt settings read cancelled".into()),
+        |cancel| settings.0.texts(cancel),
+    )
+    .await
+    .map_err(PromptSettingsError::from)
+}
 
 #[rutis::service(name = "promptSettings")]
 impl PromptSettings {

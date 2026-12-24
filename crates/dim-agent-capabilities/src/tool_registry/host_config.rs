@@ -1,7 +1,8 @@
 use crate::{
     prompt::{Prompt, PromptConfigure, PromptSourceAdoption},
-    prompt_sources::{self, SESSION, sha256_version},
+    prompt_sources::{self, BASE, SESSION, sha256_version},
     prompt_state::PromptSnapshot,
+    skills::INSTRUCTIONS_SOURCE,
     tool_registry::{Adoption, Declarations, ToolError, ToolRegistry},
 };
 use dim_agent_runtime::{
@@ -104,6 +105,28 @@ fn appended(body: &str, scope: PromptScope) -> Option<PromptEntry> {
     })
 }
 
+fn base_prompt_entry(body: &str, scope: PromptScope) -> Option<PromptEntry> {
+    (!body.trim().is_empty()).then(|| PromptEntry {
+        source: BASE.into(),
+        version: sha256_version(body),
+        body: body.into(),
+        scope,
+        delivery: PromptDelivery::System,
+        order: 0,
+    })
+}
+
+fn skills_instructions_entry(body: &str, scope: PromptScope) -> Option<PromptEntry> {
+    (!body.trim().is_empty()).then(|| PromptEntry {
+        source: INSTRUCTIONS_SOURCE.into(),
+        version: sha256_version(body),
+        body: body.into(),
+        scope,
+        delivery: PromptDelivery::System,
+        order: 30,
+    })
+}
+
 impl Creation {
     pub fn capture(system: &mut String, append: Option<&str>) -> Self {
         if let Some(text) = append {
@@ -180,13 +203,28 @@ impl Creation {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Created,
+    #[default]
+    Update,
+    Text,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub origin: Origin,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_instructions: Option<InstructionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,7 +258,10 @@ impl Snapshot {
             version: 0,
             settings: Settings {
                 tools: config.tools.clone(),
+                origin: Origin::Created,
                 append_system_prompt: append,
+                base_prompt: None,
+                skills_instructions: None,
                 project_instructions: None,
                 user_instructions: None,
             },
@@ -275,7 +316,7 @@ impl Snapshot {
 
     pub(super) fn effective_tools(&self, config: &SessionConfig) -> Option<Vec<String>> {
         let mut tools = self.settings.tools.clone()?;
-        if self.version != 0 {
+        if self.settings.origin == Origin::Update {
             let leader = config.collaboration_role == dim_agent_runtime::CollaborationRole::Leader;
             tools.retain(|name| match name.as_str() {
                 "ask_user"
@@ -331,6 +372,15 @@ impl Snapshot {
         if let Some(text) = &self.settings.append_system_prompt {
             change(APPEND, appended(text, scope.clone()));
         }
+        if let Some(text) = &self.settings.base_prompt {
+            change(BASE, base_prompt_entry(text, scope.clone()));
+        }
+        if let Some(text) = &self.settings.skills_instructions {
+            change(
+                INSTRUCTIONS_SOURCE,
+                skills_instructions_entry(text, scope.clone()),
+            );
+        }
         Ok(changes)
     }
 }
@@ -342,6 +392,7 @@ pub(crate) struct Shared {
     pending: Option<(Timeline, Arc<Snapshot>)>,
     off_tokens: [CancellationToken; 2],
     instruction_order: Arc<RwLock<()>>,
+    base_prompt_refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn reloading() -> AgentError {
@@ -828,8 +879,12 @@ pub async fn update(
             }
         }
     }
+    let changed = current.settings != original;
+    if changed {
+        current.settings.origin = Origin::Update;
+    }
     let generation = registry.host_config.lock().unwrap().active_generation()?;
-    let committed = commit(
+    let (snapshot, written) = commit(
         session,
         &root,
         &registry,
@@ -841,15 +896,11 @@ pub async fn update(
                     current: latest.version,
                 });
             }
-            Ok((current.settings != original).then(|| current.clone()))
+            Ok(changed.then(|| current.clone()))
         },
     )
     .await?;
-    Ok(if committed.version == current.version {
-        current
-    } else {
-        committed
-    })
+    Ok(if written { snapshot } else { current })
 }
 
 async fn commit(
@@ -859,7 +910,7 @@ async fn commit(
     generation: CancellationToken,
     expected: Option<u64>,
     next: impl Fn(&Snapshot) -> std::result::Result<Option<Snapshot>, UpdateError>,
-) -> std::result::Result<Snapshot, UpdateError> {
+) -> std::result::Result<(Snapshot, bool), UpdateError> {
     let consumed = |sequence| {
         let generation = &generation;
         async move {
@@ -901,7 +952,7 @@ async fn commit(
                     None => Snapshot::initial(&registry.config, None)?,
                 };
                 let Some(mut next) = next(&current)? else {
-                    return Ok(current);
+                    return Ok((current, false));
                 };
                 let order = state.instruction_order.clone();
                 let _order = match order.try_write() {
@@ -923,7 +974,148 @@ async fn commit(
         consumed(wait).await?;
         if let Some(next) = committed {
             ensure_open(session, root, registry)?;
-            return Ok(next);
+            return Ok((next, true));
         }
     }
+}
+
+pub struct BasePromptText {
+    pub version: String,
+    pub adopted_version: Option<String>,
+}
+
+impl BasePromptText {
+    fn current(&self) -> bool {
+        self.adopted_version.as_deref() == Some(self.version.as_str())
+    }
+}
+
+pub struct BasePromptState {
+    pub base: BasePromptText,
+    pub skills: Option<BasePromptText>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BasePromptError {
+    #[error(transparent)]
+    Runtime(#[from] AgentError),
+    #[error("prompt settings could not be read: {message}")]
+    Settings { message: String },
+}
+
+impl From<UpdateError> for BasePromptError {
+    fn from(error: UpdateError) -> Self {
+        match error {
+            UpdateError::Runtime(error) => Self::Runtime(error),
+            UpdateError::Conflict { current } => Self::Runtime(AgentError::InvalidInput(format!(
+                "base prompt refresh conflict, current version is {current}"
+            ))),
+        }
+    }
+}
+
+fn prompt_text(
+    source: &str,
+    text: &str,
+    adopted: Option<&String>,
+    prompts: Option<&PromptSnapshot>,
+) -> BasePromptText {
+    let adopted_version = adopted.map(|text| sha256_version(text)).or_else(|| {
+        prompts
+            .and_then(|prompts| {
+                prompts.entries.get(&(
+                    source.to_owned(),
+                    PromptScope::Branch {
+                        timeline: ROOT_BRANCH_ID.into(),
+                    },
+                ))
+            })
+            .map(|entry| entry.version.clone())
+    });
+    BasePromptText {
+        version: sha256_version(text),
+        adopted_version,
+    }
+}
+
+fn base_prompt_state(
+    settings: &Snapshot,
+    prompts: Option<&PromptSnapshot>,
+    resolved: &prompt_sources::ResolvedBasePrompts,
+) -> BasePromptState {
+    BasePromptState {
+        base: prompt_text(
+            BASE,
+            &resolved.base,
+            settings.settings.base_prompt.as_ref(),
+            prompts,
+        ),
+        skills: resolved.skills.as_ref().map(|text| {
+            prompt_text(
+                INSTRUCTIONS_SOURCE,
+                text,
+                settings.settings.skills_instructions.as_ref(),
+                prompts,
+            )
+        }),
+    }
+}
+
+pub async fn base_prompt_get(
+    session: &Session,
+) -> std::result::Result<Option<BasePromptState>, BasePromptError> {
+    let Some(resolved) = prompt_sources::resolve_base_prompts(session).await? else {
+        return Ok(None);
+    };
+    let settings = get(session)?;
+    let prompts = session.line(ROOT_BRANCH_ID)?.get::<PromptSnapshot>();
+    Ok(Some(base_prompt_state(
+        &settings,
+        prompts.as_ref(),
+        &resolved,
+    )))
+}
+
+pub async fn base_prompt_refresh(
+    session: &Session,
+) -> std::result::Result<Option<(bool, BasePromptState)>, BasePromptError> {
+    let registry = session.session_service::<ToolRegistry>()?;
+    let refresh = registry
+        .host_config
+        .lock()
+        .unwrap()
+        .base_prompt_refresh
+        .clone();
+    let _refresh = refresh.lock().await;
+    let Some(resolved) = prompt_sources::resolve_base_prompts(session).await? else {
+        return Ok(None);
+    };
+    let root = session.line(ROOT_BRANCH_ID)?;
+    let prompts = root.get::<PromptSnapshot>();
+    let generation = registry.host_config.lock().unwrap().active_generation()?;
+    let (committed, written) = commit(session, &root, &registry, generation, None, |latest| {
+        let state = base_prompt_state(latest, prompts.as_ref(), &resolved);
+        let changed = !state.base.current()
+            || state
+                .skills
+                .as_ref()
+                .is_some_and(|skills| !skills.current());
+        if !changed {
+            return Ok(None);
+        }
+        let mut next = latest.clone();
+        next.settings.origin = if latest.settings.origin == Origin::Update {
+            Origin::Update
+        } else {
+            Origin::Text
+        };
+        next.settings.base_prompt = Some(resolved.base.clone());
+        if resolved.skills.is_some() {
+            next.settings.skills_instructions = resolved.skills.clone();
+        }
+        Ok(Some(next))
+    })
+    .await?;
+    let state = base_prompt_state(&committed, prompts.as_ref(), &resolved);
+    Ok(Some((written, state)))
 }

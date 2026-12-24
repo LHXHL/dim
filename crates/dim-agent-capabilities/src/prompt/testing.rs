@@ -211,7 +211,7 @@ pub(super) async fn read_captured(session_id: &str, branch_id: &str) {
     stop(session_id, branch_id, Stage::Captured).await;
 }
 
-pub(super) async fn read_checked(session_id: &str, branch_id: &str) {
+pub(crate) async fn read_checked(session_id: &str, branch_id: &str) {
     stop(session_id, branch_id, Stage::Checked).await;
 }
 

@@ -9,8 +9,8 @@ use crate::{
     },
     prompt::{Prompt, PromptConfigure, PromptConfigureError, PromptSourceAdoption},
     prompt_sources::{
-        PromptRegistryReady, PromptSources, registry_ready_key, sha256_version, source_callback,
-        targets,
+        PromptRegistryReady, PromptSetting, PromptSources, registry_ready_key, sha256_version,
+        source_callback, targets,
     },
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
@@ -67,24 +67,44 @@ fn visible(view: View, selection: &Option<Vec<String>>) -> View {
     view
 }
 
-struct SessionSkills {
+pub(crate) struct SessionSkills {
     current: Mutex<View>,
     selection: Option<Vec<String>>,
     instructions: Arc<str>,
+    factory_instructions: Option<Arc<str>>,
     changed: watch::Sender<()>,
 }
 impl SessionSkills {
-    fn new(view: View, selection: Option<Vec<String>>, instructions: Arc<str>) -> Self {
+    fn new(
+        view: View,
+        selection: Option<Vec<String>>,
+        instructions: Arc<str>,
+        factory_instructions: Option<Arc<str>>,
+    ) -> Self {
         let view = visible(view, &selection);
         Self {
             current: Mutex::new(view),
             selection,
             instructions,
+            factory_instructions,
             changed: watch::Sender::new(()),
         }
     }
     fn is_empty_selection(&self) -> bool {
         is_empty_selection(&self.selection)
+    }
+
+    pub(crate) fn resolve_instructions_from(&self, text: Option<&String>) -> Option<String> {
+        if self.is_empty_selection() {
+            return None;
+        }
+        if let Some(factory) = &self.factory_instructions {
+            return Some(factory.to_string());
+        }
+        Some(
+            text.cloned()
+                .unwrap_or_else(|| super::INSTRUCTIONS.to_owned()),
+        )
     }
     fn offers(&self, name: &str) -> bool {
         self.selection
@@ -265,37 +285,29 @@ impl DynPlugin for SkillsPlugin {
             let factory = ctx
                 .get_at(&super::config_key(self.session))
                 .and_then(|config| config.instructions.clone());
-            let instructions: Arc<str> = match factory {
-                Some(text) => text,
-                None => {
-                    let settings = match &self.settings {
-                        Some(key) => ctx.get_at(key),
-                        None => None,
-                    };
-                    match settings {
-                        Some(settings) => match settings
-                            .skills(crate::host::cancelled_on(
-                                &ctx.cancellation_token().child_token(),
-                            ))
-                            .await
-                        {
-                            Ok(reply) => match reply.text {
-                                Some(text) => Arc::from(text),
-                                None => super::INSTRUCTIONS.into(),
-                            },
-                            Err(error) => {
-                                tracing::warn!(%error, "skills instructions setting was not read");
-                                super::INSTRUCTIONS.into()
-                            }
-                        },
-                        None => super::INSTRUCTIONS.into(),
+            let instructions: Arc<str> = match &factory {
+                Some(text) => text.clone(),
+                None => match PromptSetting::Skills
+                    .read(
+                        ctx,
+                        self.settings.as_ref(),
+                        ctx.cancellation_token().child_token(),
+                    )
+                    .await
+                {
+                    Ok(Some(text)) => Arc::from(text),
+                    Ok(None) => super::INSTRUCTIONS.into(),
+                    Err(error) => {
+                        tracing::warn!(%error, "skills instructions setting was not read");
+                        super::INSTRUCTIONS.into()
                     }
-                }
+                },
             };
             let skills = Arc::new(SessionSkills::new(
                 initial,
                 config.skills.clone(),
                 instructions,
+                factory,
             ));
             for source in [INSTRUCTIONS_SOURCE, LIST] {
                 prompts.register(
