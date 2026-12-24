@@ -1437,10 +1437,30 @@ const scenarios = [
         await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
         terminal.send('export');
         await terminal.waitFor('No matches');
-        backspace(terminal, 'export'.length);
+        terminal.key('Enter');
+        await terminal.waitFor('/export needs a session');
+        await terminal.waitFor('kept draft');
+        assert(terminal.capture().includes('kept draft'), 'the draft survives /export');
+
+        terminal.key('C-p');
+        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
         terminal.send('queue');
         await terminal.waitFor('No matches');
-        backspace(terminal, 'queue'.length);
+        terminal.key('Enter');
+        await terminal.waitFor('/queue needs a session');
+        await terminal.waitFor('kept draft');
+        assert(terminal.capture().includes('kept draft'), 'the draft survives /queue');
+
+        terminal.key('C-p');
+        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
+        terminal.send('compact');
+        terminal.key('Enter');
+        await terminal.waitFor('/compact needs a session');
+        await terminal.waitFor('kept draft');
+        assert(terminal.capture().includes('kept draft'), 'the draft survives /compact');
+
+        terminal.key('C-p');
+        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
         terminal.send('mcp list');
         await terminal.waitFor('/mcp', {describe: 'the /mcp entry'});
         terminal.key('Enter');

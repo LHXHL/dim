@@ -831,34 +831,6 @@ impl Composer {
         if key.code == KeyCode::Enter && trigger == "/" && self.exact_hidden(filter) {
             return Some(self.submit());
         }
-        let rows = self.palette_rows();
-        let navigated = self.palette.current(&rows) != 0;
-        if key.code == KeyCode::Enter
-            && trigger == "/"
-            && !navigated
-            && let Some(command) = palette::ranked_commands(filter)
-                .first()
-                .copied()
-                .filter(|command| !command.available(self.context))
-        {
-            let row = crate::ui::rows::Row {
-                kind: crate::ui::rows::Kind::Command(command),
-                label: String::new(),
-                detail: String::new(),
-                key: None,
-                active: false,
-            };
-            if Self::row_command(&row, filter).is_some() {
-                let name = command.name.to_owned();
-                self.clear();
-                self.palette_return = Some((filter.to_owned(), 0));
-                return Some(Outcome::Command {
-                    name,
-                    args: String::new(),
-                });
-            }
-            return Some(self.complete_row(&row));
-        }
         self.palette.set_query(&query);
         let rows = self.palette_rows();
         let ctrl_only = key.mods.contains(Modifiers::CTRL) && key.mods.0 == Modifiers::CTRL.0;
@@ -890,25 +862,67 @@ impl Composer {
                 Some(Outcome::Handled)
             }
             KeyCode::Enter => {
-                let Some(row) = rows.get(self.palette.current(&rows)) else {
-                    return (trigger == "$" && !newline_key(&key)).then_some(Outcome::Handled);
-                };
-                if matches!(row.kind, crate::ui::rows::Kind::Skill { .. }) && newline_key(&key) {
+                let row = rows.get(self.palette.current(&rows));
+                if matches!(
+                    row,
+                    Some(row) if matches!(row.kind, crate::ui::rows::Kind::Skill { .. })
+                ) && newline_key(&key)
+                {
                     return None;
                 }
-                match Self::row_command(row, filter) {
-                    Some(command) => {
-                        let name = command.name.to_owned();
-                        let menu = (filter.to_owned(), self.palette.current(&rows));
-                        self.clear();
-                        self.palette_return = Some(menu);
-                        Some(Outcome::Command {
-                            name,
-                            args: String::new(),
-                        })
-                    }
-                    None => Some(self.complete_row(row)),
+                let available_prefix = crate::ui::commands::COMMANDS.iter().any(|command| {
+                    command.slash
+                        && command.available(self.context)
+                        && (command.name.starts_with(filter)
+                            || command
+                                .aliases
+                                .iter()
+                                .any(|alias| alias.starts_with(filter)))
+                });
+                let hidden_top = (!available_prefix).then(|| {
+                    palette::ranked_commands(filter)
+                        .first()
+                        .copied()
+                        .filter(|command| !command.available(self.context))
+                });
+                let dispatchable = if available_prefix {
+                    row.and_then(|row| Self::row_command(row, filter))
+                } else {
+                    hidden_top.flatten().filter(|command| {
+                        let row = crate::ui::rows::Row {
+                            kind: crate::ui::rows::Kind::Command(command),
+                            label: String::new(),
+                            detail: String::new(),
+                            key: None,
+                            active: false,
+                        };
+                        Self::row_command(&row, filter).is_some()
+                    })
+                };
+                if let Some(command) = dispatchable {
+                    let name = command.name.to_owned();
+                    let menu = (filter.to_owned(), self.palette.current(&rows));
+                    self.clear();
+                    self.palette_return = Some(menu);
+                    return Some(Outcome::Command {
+                        name,
+                        args: String::new(),
+                    });
                 }
+                if let Some(command) = hidden_top.flatten() {
+                    let row = crate::ui::rows::Row {
+                        kind: crate::ui::rows::Kind::Command(command),
+                        label: String::new(),
+                        detail: String::new(),
+                        key: None,
+                        active: false,
+                    };
+                    return Some(self.complete_row(&row));
+                }
+                if let Some(row) = row {
+                    return Some(self.complete_row(row));
+                }
+                (trigger == "$" && !newline_key(&key)).then_some(Outcome::Handled)
             }
             KeyCode::Tab => {
                 let row = rows.get(self.palette.current(&rows))?;
@@ -1141,30 +1155,41 @@ impl Composer {
             if trigger == "/" && self.exact_hidden(filter) {
                 return true;
             }
+            self.palette.set_query(&query);
             let rows = self.palette_rows();
-            let navigated = self.palette.current(&rows) != 0;
-            if trigger == "/"
-                && !navigated
-                && let Some(command) = palette::ranked_commands(filter)
-                    .first()
-                    .copied()
-                    .filter(|command| !command.available(self.context))
+            let row = rows.get(self.palette.current(&rows));
+            let available_prefix = crate::ui::commands::COMMANDS.iter().any(|command| {
+                command.slash
+                    && command.available(self.context)
+                    && (command.name.starts_with(filter)
+                        || command
+                            .aliases
+                            .iter()
+                            .any(|alias| alias.starts_with(filter)))
+            });
+            let dispatchable = row.and_then(|row| Self::row_command(row, filter));
+            if available_prefix {
+                return dispatchable.is_some();
+            }
+            if let Some(command) = palette::ranked_commands(filter)
+                .first()
+                .copied()
+                .filter(|command| !command.available(self.context))
             {
-                let row = crate::ui::rows::Row {
+                let hidden = crate::ui::rows::Row {
                     kind: crate::ui::rows::Kind::Command(command),
                     label: String::new(),
                     detail: String::new(),
                     key: None,
                     active: false,
                 };
-                return Self::row_command(&row, filter).is_some();
+                if Self::row_command(&hidden, filter).is_some() {
+                    return true;
+                }
+                return row.is_none() && trigger == "/" && !newline_key(key);
             }
-            self.palette.set_query(&query);
-            let rows = self.palette_rows();
-            return match rows.get(self.palette.current(&rows)) {
-                None => trigger == "/" && !newline_key(key),
-                Some(row) => Self::row_command(row, filter).is_some(),
-            };
+            return dispatchable.is_some()
+                || (row.is_none() && trigger == "/" && !newline_key(key));
         }
         if self.mention_open()
             && key.mods.0 == 0
@@ -2805,14 +2830,14 @@ mod tests {
     }
 
     #[test]
-    fn enter_honors_navigation_over_a_hidden_prefix() {
+    fn enter_still_reaches_compact_after_navigation() {
         let mut c = Composer::new(Vec::new());
         typed(&mut c, "/comp");
         c.handle_key(key(KeyCode::Down));
         assert_eq!(
             c.handle_key(key(KeyCode::Enter)),
             Outcome::Command {
-                name: "tools".into(),
+                name: "compact".into(),
                 args: String::new()
             }
         );
