@@ -11159,18 +11159,20 @@ async fn host_config_routes_member_approval_from_the_delegating_branch() {
         &leader,
         get(&leader).unwrap(),
         0,
-        Some(
-            [
-                "agent",
-                "echo",
-                "danger",
-                "member_approval_allow",
-                "member_approval_reject",
-            ]
-            .map(String::from)
-            .to_vec(),
-        ),
-        None,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(
+                [
+                    "agent",
+                    "echo",
+                    "danger",
+                    "member_approval_allow",
+                    "member_approval_reject",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -11197,8 +11199,10 @@ async fn host_config_routes_member_approval_from_the_delegating_branch() {
         &leader,
         enabled,
         version,
-        Some(vec!["agent".into(), "echo".into(), "danger".into()]),
-        None,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["agent".into(), "echo".into(), "danger".into()]),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();

@@ -647,8 +647,10 @@ impl ToolReload {
         gate
     }
     async fn restart(&self) {
-        let view = self.0.lock().unwrap().last().cloned().expect("a Session");
-        view.restart().await.unwrap();
+        self.host().restart().await.unwrap();
+    }
+    fn host(&self) -> rutis::host::FiberView {
+        self.0.lock().unwrap().last().cloned().expect("a Session")
     }
 }
 struct ToolHostOwner {

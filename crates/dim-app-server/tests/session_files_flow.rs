@@ -2210,3 +2210,95 @@ async fn materialize_fails_a_current_image_lost_after_ownership_naming_it() {
     store.consumer.shutdown().await.unwrap();
     store.root.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn restore_upgrades_v70_backup_and_refuses_future_format_archive() {
+    use dim_app_server::storage::{STORE_FORMAT, SqliteStorage, backup_store, restore_store};
+    use sha2::{Digest, Sha256};
+
+    let home = Home::new();
+    let store = Store::mount(&home, true).await;
+    store.session("v70-session").await;
+    store.consumer.shutdown().await.unwrap();
+    store.root.shutdown().await.unwrap();
+    drop(store);
+
+    let archive = home.0.join("v70-archive");
+    backup_store(home.database(), archive.clone()).unwrap();
+    {
+        let db_path = archive.join("database.sqlite");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE agent_store_format;
+                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 70));
+                 INSERT INTO agent_store_format VALUES (70);",
+            )
+            .unwrap();
+        drop(connection);
+        let bytes = std::fs::read(&db_path).unwrap();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let manifest_path = archive.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["store_format"] = serde_json::json!(70);
+        manifest["database"]["bytes"] = serde_json::json!(bytes.len() as u64);
+        manifest["database"]["sha256"] = serde_json::json!(sha);
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    let manifest_before = std::fs::read(archive.join("manifest.json")).unwrap();
+    let db_before = std::fs::read(archive.join("database.sqlite")).unwrap();
+    let restored_parent = Home::new();
+    let restored_home = Home(restored_parent.0.join("restored-v70"));
+    restore_store(archive.clone(), restored_home.0.clone()).unwrap();
+    assert_eq!(
+        std::fs::read(archive.join("manifest.json")).unwrap(),
+        manifest_before
+    );
+    assert_eq!(
+        std::fs::read(archive.join("database.sqlite")).unwrap(),
+        db_before
+    );
+
+    let upgraded = SqliteStorage::open(restored_home.database()).unwrap();
+    let marker: u32 = Connection::open(restored_home.database())
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        marker >= 71,
+        "the v70 backup upgrade must write at least v71: {marker}"
+    );
+    assert_eq!(marker, STORE_FORMAT);
+    upgraded.close().await.unwrap();
+
+    let future = STORE_FORMAT + 1;
+    let future_archive = home.0.join("future-archive");
+    backup_store(home.database(), future_archive.clone()).unwrap();
+    {
+        let db_path = future_archive.join("database.sqlite");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(&format!(
+                "DROP TABLE agent_store_format;
+                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+                 INSERT INTO agent_store_format VALUES ({future});"
+            ))
+            .unwrap();
+        drop(connection);
+        let bytes = std::fs::read(&db_path).unwrap();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let manifest_path = future_archive.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["store_format"] = serde_json::json!(future);
+        manifest["database"]["bytes"] = serde_json::json!(bytes.len() as u64);
+        manifest["database"]["sha256"] = serde_json::json!(sha);
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+    let future_home = Home(restored_parent.0.join("restored-future"));
+    assert!(restore_store(future_archive, future_home.0.clone()).is_err());
+}

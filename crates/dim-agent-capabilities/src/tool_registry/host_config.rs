@@ -5,9 +5,10 @@ use crate::{
     tool_registry::{Adoption, Declarations, ToolError, ToolRegistry},
 };
 use dim_agent_runtime::{
-    AgentError, ConfigureOutcome, Dispatcher, QueryFilter, QueryOperand, QueryOrder, QueryOrderKey,
-    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Result, Session,
-    SessionConfig, Timeline, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
+    AgentError, ConfigureOutcome, Dispatcher, InstructionMode, InstructionSources, QueryFilter,
+    QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect,
+    QuerySpec, QueryValue, Result, Session, SessionConfig, Timeline, TimelineQuery,
+    TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
     EventDraft, EventKind, ExtensionEvent, PromptChange, PromptDelivery, PromptEntry, PromptScope,
@@ -17,11 +18,74 @@ use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use std::{
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock, TryLockError},
 };
 use tokio_util::sync::CancellationToken;
 
 const APPEND: &str = "dim/host-append";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InstructionSource {
+    Project = 0,
+    User = 1,
+}
+
+impl InstructionSource {
+    pub(crate) const ALL: [Self; 2] = [Self::Project, Self::User];
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            prompt_sources::PROJECT_INSTRUCTIONS => Some(Self::Project),
+            prompt_sources::USER_INSTRUCTIONS => Some(Self::User),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Project => prompt_sources::PROJECT_INSTRUCTIONS,
+            Self::User => prompt_sources::USER_INSTRUCTIONS,
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(crate) fn field(self) -> &'static str {
+        match self {
+            Self::Project => "projectInstructions",
+            Self::User => "userInstructions",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Patch {
+    pub tools: Option<Vec<String>>,
+    pub append_system_prompt: Option<String>,
+    pub project_instructions: Option<InstructionMode>,
+    pub user_instructions: Option<InstructionMode>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InstructionGate {
+    pub mode: InstructionMode,
+    pub off_token: CancellationToken,
+    pub project_off: bool,
+    pub order: Arc<RwLock<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TurnPin {
+    pub modes: [InstructionMode; 2],
+}
+
+impl TurnPin {
+    pub(crate) fn mode(self, source: InstructionSource) -> InstructionMode {
+        self.modes[source.index()]
+    }
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,6 +187,19 @@ pub struct Settings {
     pub tools: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_instructions: Option<InstructionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_instructions: Option<InstructionMode>,
+}
+
+impl Settings {
+    fn instruction_mut(&mut self, source: InstructionSource) -> &mut Option<InstructionMode> {
+        match source {
+            InstructionSource::Project => &mut self.project_instructions,
+            InstructionSource::User => &mut self.user_instructions,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -144,9 +221,35 @@ impl Snapshot {
             settings: Settings {
                 tools: config.tools.clone(),
                 append_system_prompt: append,
+                project_instructions: None,
+                user_instructions: None,
             },
             creation,
         })
+    }
+
+    pub fn effective_instructions(&self, config: &SessionConfig) -> InstructionSources {
+        InstructionSources {
+            project_instructions: self.instruction_mode(config, InstructionSource::Project),
+            user_instructions: self.instruction_mode(config, InstructionSource::User),
+        }
+    }
+
+    pub(crate) fn instruction_mode(
+        &self,
+        config: &SessionConfig,
+        source: InstructionSource,
+    ) -> InstructionMode {
+        match source {
+            InstructionSource::Project => self
+                .settings
+                .project_instructions
+                .unwrap_or(config.instructions.project_instructions),
+            InstructionSource::User => self
+                .settings
+                .user_instructions
+                .unwrap_or(config.instructions.user_instructions),
+        }
     }
 
     pub fn verify_creation(
@@ -237,6 +340,8 @@ pub(crate) struct Shared {
     last_generation: Option<CancellationToken>,
     published: Option<Arc<Snapshot>>,
     pending: Option<(Timeline, Arc<Snapshot>)>,
+    off_tokens: [CancellationToken; 2],
+    instruction_order: Arc<RwLock<()>>,
 }
 
 fn reloading() -> AgentError {
@@ -244,6 +349,30 @@ fn reloading() -> AgentError {
 }
 
 impl Shared {
+    fn is_off(&self, config: &SessionConfig, source: InstructionSource) -> bool {
+        let initial = match source {
+            InstructionSource::Project => config.instructions.project_instructions,
+            InstructionSource::User => config.instructions.user_instructions,
+        };
+        initial == InstructionMode::Off
+            || self
+                .published
+                .as_ref()
+                .is_some_and(|s| s.instruction_mode(config, source) == InstructionMode::Off)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|(_, s)| s.instruction_mode(config, source) == InstructionMode::Off)
+    }
+
+    fn sync_tokens(&mut self, config: &SessionConfig) {
+        for source in InstructionSource::ALL {
+            if self.is_off(config, source) {
+                self.off_tokens[source.index()].cancel();
+            }
+        }
+    }
+
     fn active_generation(&self) -> Result<CancellationToken> {
         self.last_generation
             .as_ref()
@@ -292,8 +421,33 @@ impl Shared {
             self.pending = None;
         }
         self.published = Some(Arc::new(snapshot));
+        self.sync_tokens(config);
         Ok(())
     }
+}
+
+pub(crate) fn instruction_gate(
+    registry: &ToolRegistry,
+    source: InstructionSource,
+) -> Result<InstructionGate> {
+    if registry.closed.is_cancelled() {
+        return Err(AgentError::Closed(registry.session_id.clone()));
+    }
+    let state = registry.host_config.lock().unwrap();
+    if state.last_generation.is_none() {
+        return Err(reloading());
+    }
+    let off_token = state.off_tokens[source.index()].clone();
+    Ok(InstructionGate {
+        mode: if off_token.is_cancelled() {
+            InstructionMode::Off
+        } else {
+            InstructionMode::Auto
+        },
+        off_token,
+        project_off: state.off_tokens[InstructionSource::Project.index()].is_cancelled(),
+        order: state.instruction_order.clone(),
+    })
 }
 
 fn decode<T: serde::de::DeserializeOwned>(key: &str, data: serde_json::Value) -> Result<T> {
@@ -317,6 +471,7 @@ pub(crate) struct HostAdoption {
     pub snapshot: Arc<Snapshot>,
     pub config: Arc<SessionConfig>,
     pub mount: Arc<Mount>,
+    pub pin: TurnPin,
     pub split_creation: bool,
 }
 
@@ -324,6 +479,7 @@ pub(crate) fn at_turn_start<T>(
     registry: &ToolRegistry,
     root: bool,
     previous: &Mount,
+    on_pin: impl FnOnce(TurnPin),
     write: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<HostAdoption>)> {
     let state = registry.host_config.lock().unwrap();
@@ -332,12 +488,18 @@ pub(crate) fn at_turn_start<T>(
     } else if state.last_generation.is_none() {
         return Err(reloading());
     }
-    let adoption = match &state.pending {
+    let snapshot = match &state.pending {
         Some((_, next)) if root => Some(next.clone()),
         _ => state.current(),
-    }
-    .filter(|snapshot| snapshot.version > 0 && snapshot.version != previous.version)
-    .map(|snapshot| HostAdoption {
+    };
+    let effective = snapshot.as_ref().map_or(registry.config.instructions, |s| {
+        s.effective_instructions(&registry.config)
+    });
+    let pending_snapshot = snapshot.filter(|s| s.version > 0 && s.version != previous.version);
+    let turn_pin = TurnPin {
+        modes: [effective.project_instructions, effective.user_instructions],
+    };
+    let adoption = pending_snapshot.map(|snapshot| HostAdoption {
         mount: Arc::new(Mount {
             version: snapshot.version,
             tools: snapshot.effective_tools(&registry.config),
@@ -347,9 +509,11 @@ pub(crate) fn at_turn_start<T>(
             && snapshot
                 .creation
                 .is_some_and(|creation| creation.append_bytes.is_some()),
+        pin: turn_pin,
         snapshot,
         config: registry.config.clone(),
     });
+    on_pin(turn_pin);
     Ok((write()?, adoption))
 }
 
@@ -535,17 +699,39 @@ pub(crate) async fn restore(
                 let EventKind::Extension(extension) = &event.kind else {
                     unreachable!()
                 };
-                let result = live.host_config.lock().unwrap().consume(
-                    &live.config,
-                    extension.key(),
-                    event.sequence,
-                    extension.data().clone(),
-                );
+                let (result, notify) = {
+                    let mut state = live.host_config.lock().unwrap();
+                    let before = state.published.as_ref().map_or_else(
+                        || live.config.tools.clone(),
+                        |snapshot| snapshot.effective_tools(&live.config),
+                    );
+                    let result = state.consume(
+                        &live.config,
+                        extension.key(),
+                        event.sequence,
+                        extension.data().clone(),
+                    );
+                    let after = state.published.as_ref().map_or_else(
+                        || live.config.tools.clone(),
+                        |snapshot| snapshot.effective_tools(&live.config),
+                    );
+                    (
+                        result,
+                        extension.key() == "host-config/updated" && before != after,
+                    )
+                };
+                if result.is_ok() && notify {
+                    live.mode_changes.send_replace(live.mode());
+                }
                 Box::pin(async move { result })
             }),
         )
         .await?;
-    registry.host_config.lock().unwrap().last_generation = Some(generation);
+    {
+        let mut state = registry.host_config.lock().unwrap();
+        state.sync_tokens(&registry.config);
+        state.last_generation = Some(generation);
+    }
     Ok(mount
         .lock()
         .unwrap()
@@ -581,8 +767,7 @@ pub async fn update(
     session: &Session,
     mut current: Snapshot,
     expected: u64,
-    tools: Option<Vec<String>>,
-    append: Option<String>,
+    patch: Patch,
 ) -> std::result::Result<Snapshot, UpdateError> {
     let root = session.line(ROOT_BRANCH_ID)?;
     let registry = session.session_service::<ToolRegistry>()?;
@@ -600,7 +785,7 @@ pub async fn update(
         Ok(())
     };
     ensure_open()?;
-    if let Some(tools) = &tools {
+    if let Some(tools) = &patch.tools {
         let mut seen = std::collections::HashSet::new();
         for name in tools {
             if name.trim().is_empty() || !seen.insert(name) {
@@ -612,10 +797,10 @@ pub async fn update(
         }
     }
     let original = current.settings.clone();
-    if let Some(names) = tools {
+    if let Some(names) = patch.tools {
         current.settings.tools = Some(names);
     }
-    if let Some(text) = append {
+    if let Some(text) = patch.append_system_prompt {
         if current.creation.is_none() {
             return Err(AgentError::InvalidInput(
                 "cannot verify the original appended prompt, update tools separately".into(),
@@ -623,6 +808,24 @@ pub async fn update(
             .into());
         }
         current.settings.append_system_prompt = Some(text);
+    }
+    for (source, requested) in [
+        (InstructionSource::Project, patch.project_instructions),
+        (InstructionSource::User, patch.user_instructions),
+    ] {
+        if let Some(mode) = requested {
+            let current_mode = current.instruction_mode(&registry.config, source);
+            if current_mode == InstructionMode::Off && mode == InstructionMode::Auto {
+                return Err(AgentError::InvalidInput(format!(
+                    "{} cannot be re-enabled in place; create a new session",
+                    source.field()
+                ))
+                .into());
+            }
+            if mode != current_mode {
+                *current.settings.instruction_mut(source) = Some(mode);
+            }
+        }
     }
     let generation = registry.host_config.lock().unwrap().active_generation()?;
     let consumed = |sequence| {
@@ -666,9 +869,20 @@ pub async fn update(
                 if current.settings == original {
                     return Ok(current);
                 }
+                let order = state.instruction_order.clone();
+                let _order = match order.try_write() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::WouldBlock) => {
+                        #[cfg(feature = "testing")]
+                        crate::prompt::testing::host_order_blocked(&registry.session_id);
+                        order.write().unwrap()
+                    }
+                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                };
                 let event = root.timeline().append(draft("updated", &current))?;
                 current.version = event.sequence;
                 state.pending = Some((root.timeline().clone(), Arc::new(current.clone())));
+                state.sync_tokens(&registry.config);
                 break event.sequence;
             }
         };

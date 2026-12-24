@@ -61,13 +61,18 @@ enum Title {
     Set(String),
 }
 
+enum EmptyText {
+    Fixed(&'static str),
+    Set(String),
+}
+
 pub struct ListPanel {
     title: Title,
     hint: String,
     lead: Option<String>,
     confirmation: Option<(String, String, String)>,
     loading_text: &'static str,
-    empty_text: &'static str,
+    empty_text: EmptyText,
     no_match_text: &'static str,
     inline_detail: bool,
     section_headings: bool,
@@ -106,7 +111,7 @@ impl ListPanel {
             lead: None,
             confirmation: None,
             loading_text,
-            empty_text,
+            empty_text: EmptyText::Fixed(empty_text),
             no_match_text,
             inline_detail: false,
             section_headings: false,
@@ -174,7 +179,11 @@ impl ListPanel {
     }
 
     pub fn set_empty_text(&mut self, empty_text: &'static str) {
-        self.empty_text = empty_text;
+        self.empty_text = EmptyText::Fixed(empty_text);
+    }
+
+    pub fn set_empty_message(&mut self, empty_text: impl Into<String>) {
+        self.empty_text = EmptyText::Set(empty_text.into());
     }
 
     pub fn with_notes(mut self, notes: Vec<String>) -> Self {
@@ -295,6 +304,12 @@ impl ListPanel {
         }
         let count = self.shown().iter().filter(|i| !i.heading).count();
         self.selected = self.selected.min(count.saturating_sub(1));
+    }
+
+    pub fn set_label(&mut self, id: &str, label: impl Into<String>) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            item.label = label.into();
+        }
     }
 
     pub fn set_detail(&mut self, id: &str, detail: impl Into<String>) {
@@ -557,7 +572,10 @@ impl ListPanel {
                     } else if let Some(error) = &self.error {
                         error.as_str()
                     } else if self.filter.is_empty() {
-                        t(self.empty_text)
+                        match &self.empty_text {
+                            EmptyText::Fixed(text) => t(text),
+                            EmptyText::Set(text) => text.as_str(),
+                        }
                     } else {
                         t(self.no_match_text)
                     };

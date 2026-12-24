@@ -1,8 +1,9 @@
 use super::*;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
-use dim_agent_types::{SystemPrompt, SystemPromptPart};
+use dim_agent_types::{SystemPrompt, SystemPromptPart, ToolContent, TurnOutcome};
 use rutis::host::CtxHost;
+use std::collections::HashSet;
 
 pub(super) struct NamedExtension(pub String, pub Arc<AtomicUsize>);
 impl Plugin for NamedExtension {
@@ -390,6 +391,91 @@ impl dim_agent_capabilities::host::ModelDriver for GatedModel {
     }
 }
 
+struct Reload {
+    parts: Vec<(rutis::host::FiberView, u64)>,
+}
+
+impl Reload {
+    fn of(root: &rutis::Ctx, restarted: rutis::host::PluginId) -> Self {
+        let snapshot = root.diagnostics();
+        let mut parts = HashSet::from([restarted]);
+        loop {
+            let grown: Vec<rutis::host::PluginId> = snapshot
+                .plugins
+                .iter()
+                .filter(|plugin| {
+                    plugin.parent.is_some_and(|parent| parts.contains(&parent))
+                        || plugin
+                            .resolved_dependencies
+                            .iter()
+                            .any(|dependency| parts.contains(&dependency.provider))
+                })
+                .map(|plugin| plugin.id)
+                .filter(|id| !parts.contains(id))
+                .collect();
+            if grown.is_empty() {
+                break;
+            }
+            parts.extend(grown);
+        }
+        Self {
+            parts: snapshot
+                .plugins
+                .iter()
+                .filter(|plugin| {
+                    parts.contains(&plugin.id) && plugin.state != rutis::host::FiberState::Disposed
+                })
+                .filter_map(|plugin| Some((root.view(plugin.id)?, plugin.generation)))
+                .collect(),
+        }
+    }
+    async fn settled(&self) {
+        for (view, generation) in &self.parts {
+            view.watch()
+                .wait_for(|snapshot| {
+                    snapshot.generation > *generation
+                        && snapshot.state == rutis::host::FiberState::Active
+                })
+                .await
+                .unwrap();
+        }
+    }
+}
+
+async fn turn_outcome(session: &dim_agent_runtime::Session, line: &str, after: u64) -> TurnOutcome {
+    chain_events(session, line, (after + 1)..)
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(data.outcome.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the turn submitted after {after} ended"))
+}
+
+async fn turn_result(session: &dim_agent_runtime::Session, line: &str, after: u64) -> String {
+    let recorded = chain_events(session, line, (after + 1)..).await.unwrap();
+    let outcome = recorded.iter().find_map(|event| match &event.kind {
+        EventKind::TurnEnd(data) => Some(&data.outcome),
+        _ => None,
+    });
+    assert!(
+        matches!(outcome, Some(TurnOutcome::Completed { .. })),
+        "the turn submitted after {after} ended as {outcome:?}"
+    );
+    recorded
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => match &data.results[0].result.content {
+                ToolContent::Text(text) => Some(text.clone()),
+                other => panic!("the turn submitted after {after} answered with {other:?}"),
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the turn submitted after {after} recorded no tool result"))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
     use dim_agent_capabilities::{
@@ -400,7 +486,7 @@ async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
             PrepareContextHost,
         },
     };
-    use dim_agent_types::{EventKind, TurnOutcome};
+    use dim_agent_types::EventKind;
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -438,16 +524,6 @@ async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
     assert_ok(&created);
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let session = server.agent().unwrap().get_session(&sid).unwrap();
-    let loop_generation = || {
-        session
-            .branch_diagnostics("main")
-            .unwrap()
-            .plugins
-            .into_iter()
-            .find(|plugin| plugin.name == "Loop")
-            .map(|plugin| (plugin.generation, plugin.state))
-    };
-    let (before, _) = loop_generation().unwrap();
     assert_ok(
         &client
             .rpc("session.submit", json!({"sessionId":sid,"text":"held"}))
@@ -455,16 +531,9 @@ async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
     );
     settled("the model request is in flight", entered.notified()).await;
 
+    let reload = Reload::of(server.root(), tools.host().id);
     tools.restart().await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !loop_generation().is_some_and(|(generation, state)| {
-            generation > before && state == rutis::host::FiberState::Active
-        }) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("Loop reloaded");
+    settled("every part the tool host restart reloads", reload.settled()).await;
     let mut published = session.publication("main").unwrap().watch();
     release.notify_one();
     let ended = settled("the turn ended", async {
@@ -491,21 +560,17 @@ async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
         }
     );
 
+    let resumed = session.sequence("main").unwrap();
     assert_ok(
         &client
             .rpc("session.submit", json!({"sessionId":sid,"text":"again"}))
             .await,
     );
     assert_ok(&client.rpc("session.idle", json!({"sessionId":sid})).await);
+    let ended = turn_outcome(&session, "main", resumed).await;
     assert!(
-        chain_events(&session, "main", ..)
-            .await
-            .unwrap()
-            .iter()
-            .any(|event| matches!(
-                &event.kind,
-                EventKind::TurnEnd(data) if matches!(data.outcome, TurnOutcome::Completed { .. })
-            ))
+        matches!(ended, TurnOutcome::Completed { .. }),
+        "the turn submitted after the restart ended as {ended:?}"
     );
     server.shutdown();
     server.join().await.unwrap();
@@ -594,7 +659,6 @@ async fn contributed_tools_follow_session_config_and_survive_tool_host_reload() 
             PrepareContextHost,
         },
     };
-    use dim_agent_types::EventKind;
     let declared = Arc::new(DeclaredTools(Default::default()));
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
@@ -645,40 +709,15 @@ async fn contributed_tools_follow_session_config_and_survive_tool_host_reload() 
             .find(|plugin| plugin.name == name && plugin.state == rutis::host::FiberState::Active)
             .map(|plugin| plugin.generation)
     };
-    let loop_generation = || {
-        session
-            .branch_diagnostics("main")
-            .unwrap()
-            .plugins
-            .into_iter()
-            .find(|plugin| plugin.name == "Loop" && plugin.state == rutis::host::FiberState::Active)
-            .map(|plugin| plugin.generation)
-    };
-    let last_result = async || {
-        chain_events(&session, "main", ..)
-            .await
-            .unwrap()
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                EventKind::ToolResult(data) => Some(serde_json::to_string(&data.results).unwrap()),
-                _ => None,
-            })
-            .unwrap()
-    };
     for expected in ["probe call 1", "probe call 2"] {
         if expected == "probe call 2" {
-            let (probe, before) = (generation("Probe").unwrap(), loop_generation().unwrap());
+            let probe = generation("Probe").unwrap();
+            let reload = Reload::of(server.root(), tools.host().id);
             tools.restart().await;
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !loop_generation().is_some_and(|current| current > before) {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await
-            .expect("Loop reloaded");
+            settled("every part the tool host restart reloads", reload.settled()).await;
             assert!(generation("Probe").is_some_and(|current| current > probe));
         }
+        let resumed = session.sequence("main").unwrap();
         assert_ok(
             &client
                 .rpc(
@@ -688,8 +727,7 @@ async fn contributed_tools_follow_session_config_and_survive_tool_host_reload() 
                 .await,
         );
         assert_ok(&client.rpc("session.idle", json!({"sessionId":sid})).await);
-        let result = last_result().await;
-        assert!(result.contains(expected), "{result}");
+        assert_eq!(turn_result(&session, "main", resumed).await, expected);
         assert_eq!(
             declared.0.lock().unwrap().last().unwrap(),
             &["probe", "echo"]
@@ -957,6 +995,7 @@ async fn attach_during_a_loop_reload_names_no_turn_and_the_successor_names_a_new
 
     let gate = tools.hold_next();
     let mut unloaded = session.watch("main").unwrap();
+    let reload = Reload::of(server.root(), tools.host().id);
     let restart = tokio::spawn({
         let tools = tools.clone();
         async move { tools.restart().await }
@@ -993,6 +1032,7 @@ async fn attach_during_a_loop_reload_names_no_turn_and_the_successor_names_a_new
         "the failed turn takes its identity with it: {recovered}"
     );
 
+    settled("every part the tool host restart reloads", reload.settled()).await;
     watcher.notices.clear();
     assert_ok(
         &client

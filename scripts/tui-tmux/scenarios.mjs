@@ -1789,7 +1789,9 @@ const scenarios = [
           terminal.key('Enter');
           await terminal.waitFor('vendor');
           assert(!terminal.capture().includes('.fixture-hidden'));
-          terminal.key('End', 'Up', 'Enter');
+          assert(!terminal.capture().includes('Start a session here'));
+          await terminal.waitFor('Ctrl+S start here');
+          terminal.key('C-s');
           await terminal.waitFor('OfficeFixture:');
           terminal.send('/devices');
           terminal.key('Enter');
@@ -1818,6 +1820,9 @@ const scenarios = [
           await devicesOverDraft();
           terminal.key('Home', 'Down', 'Enter');
           await terminal.waitFor('OfficeFixture · Sessions');
+          await terminal.waitFor('Live now (1)');
+          terminal.key('Home', 'Enter');
+          await terminal.waitFor('OfficeFixture · Live now (1)');
           terminal.key('Home', 'Enter');
           await terminal.waitFor('OfficeFixture:');
           await terminal.waitFor(topic);
@@ -1975,9 +1980,9 @@ const scenarios = [
         await disconnected.waitFor('OfficeFixture · Sessions');
         disconnected.key('End', 'Enter');
         await disconnected.waitFor('Enter a path…');
-        disconnected.key('End', 'Up');
-        await disconnected.waitFor('Start a session here');
-        disconnected.key('Enter');
+        await disconnected.waitFor('Ctrl+S start here');
+        assert(!disconnected.capture().includes('Start a session here'));
+        disconnected.key('C-s');
         remote('share', 'disable');
         await disconnected.waitFor('Disconnected · draft kept');
         disconnected.key('C-d');
@@ -2085,7 +2090,7 @@ const scenarios = [
         const terminal = await tui.launch([], {env, waitForComposer: true});
         terminal.send('/devices');
         terminal.key('Enter');
-        await terminal.waitFor('Computers');
+        await terminal.waitFor('Add by address');
         terminal.key('End', 'Enter');
         await terminal.waitFor('Connection method');
         terminal.key('Home', 'Enter');
@@ -2122,9 +2127,12 @@ const scenarios = [
         terminal.key('Home', 'Down', 'Enter');
         await terminal.waitFor('OfficeFixture · Sessions');
         const recent = await terminal.waitFor('Older fixture');
+        assert.ok(recent.includes('Live now (0)'));
+        assert.ok(recent.includes('PROJECTS'));
+        assert.ok(recent.includes('RECENT SESSIONS'));
         assert.ok(recent.indexOf('Newer fixture') < recent.indexOf('Older fixture'));
         assert.ok(!recent.includes('●'), 'a list with no open Session has no dot');
-        terminal.key('Down', 'Enter');
+        terminal.key('End', 'Up', 'Enter');
         await terminal.waitFor('older fixture session', {history: true});
         await terminal.waitFor('OfficeFixture:');
         const opened = await state();

@@ -49,6 +49,7 @@ struct Request {
 struct Preparation {
     through: u64,
     turn_start: u64,
+    turn_settled: Arc<AtomicBool>,
     host_config: Option<crate::host_config::HostAdoption>,
     turn_id: String,
     request_id: String,
@@ -58,6 +59,7 @@ struct Preparation {
 }
 struct Turn {
     host_config: Option<crate::host_config::HostAdoption>,
+    turn_settled: Arc<AtomicBool>,
     id: String,
     opened_at: Option<u64>,
     request: Option<Request>,
@@ -75,6 +77,7 @@ impl Turn {
         Self {
             id,
             host_config: None,
+            turn_settled: Arc::new(AtomicBool::new(false)),
             opened_at: None,
             request: None,
             ending: false,
@@ -391,10 +394,18 @@ fn start_prepared(
     let Some(reservation) = crate::model_provider::TurnReservation::acquire(&provider) else {
         return Ok(None);
     };
-    let (written, host_config) = owner.binding.start_turn(|| {
-        dim_agent_runtime::core::append_at_dispatch(&owner.dispatcher, through, events)
-    })?;
+    let (written, host_config) = match owner.binding.start_turn(
+        |pin| crate::prompt::pin_turn(&owner.prompt, turn_id.clone(), pin),
+        || dim_agent_runtime::core::append_at_dispatch(&owner.dispatcher, through, events),
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            crate::prompt::clear_turn_pin(&owner.prompt, &turn_id);
+            return Err(error);
+        }
+    };
     let Some(events) = written else {
+        crate::prompt::clear_turn_pin(&owner.prompt, &turn_id);
         return Ok(None);
     };
     reservation.bind(turn_id.clone(), model, connection);
@@ -595,10 +606,23 @@ impl NativeAgentLoop {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let mut turn = Turn::opening(id.clone());
-        let (_, host_config) = self.binding.start_turn(|| {
-            self.timeline
-                .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())
-        })?;
+        let (_, host_config) = match self.binding.start_turn(
+            |pin| crate::prompt::pin_turn(&self.prompt, id.clone(), pin),
+            || {
+                self.timeline.append(
+                    EventKind::TurnStart(TurnStartData {
+                        turn_id: id.clone(),
+                    })
+                    .into(),
+                )
+            },
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                crate::prompt::clear_turn_pin(&self.prompt, &id);
+                return Err(error);
+            }
+        };
         turn.host_config = host_config;
         *slot = Some(turn);
         Ok(())
@@ -1325,6 +1349,7 @@ impl NativeAgentLoop {
             if kind == "turn/start" {
                 restored = Some(Turn {
                     host_config: None,
+                    turn_settled: Arc::new(AtomicBool::new(true)),
                     id,
                     opened_at: Some(
                         sequence
@@ -1601,6 +1626,7 @@ impl NativeAgentLoop {
             let Preparation {
                 mut through,
                 turn_start,
+                turn_settled,
                 host_config,
                 turn_id,
                 request_id,
@@ -1610,13 +1636,31 @@ impl NativeAgentLoop {
             } = preparation;
             let previous = owner.projection.lock().unwrap().take();
             let work = AssertUnwindSafe(async {
-                #[cfg(feature = "testing")]
-                crate::prompt::testing::preparing(&owner.session_id,&owner.branch).await;
-                if let Some(snapshot) = host_config {
-                    owner
-                        .binding
-                        .adopt_host(&owner.prompt, &owner.timeline, snapshot, &cancel)
-                        .await?;
+                if !turn_settled.load(Ordering::Acquire) {
+                    #[cfg(feature = "testing")]
+                    crate::prompt::testing::preparing(&owner.session_id, &owner.branch).await;
+                    if let Some(snapshot) = host_config {
+                        owner
+                            .dispatcher
+                            .reached(turn_start)
+                            .await
+                            .map_err(AgentError::from)?;
+                        let delivery = crate::prompt::TurnDelivery {
+                            turn_id: turn_id.clone(),
+                            request_id: request_id.clone(),
+                        };
+                        owner
+                            .binding
+                            .adopt_host(
+                                &owner.prompt,
+                                &owner.timeline,
+                                snapshot,
+                                delivery,
+                                &cancel,
+                            )
+                            .await?;
+                    }
+                    turn_settled.store(true, Ordering::Release);
                 }
                 let environments = owner.environments.as_ref().and_then(|k| owner.ctx.get_at(k));
                 if recovery.is_none()
@@ -2145,6 +2189,7 @@ impl NativeAgentLoop {
                 }
                 request.preparation = Some(self.start_preparation(Preparation {
                     through: event.sequence,
+                    turn_settled: turn.turn_settled.clone(),
                     host_config: turn.host_config.clone(),
                     turn_start: turn.opened_at.expect("only open turns prepare requests"),
                     turn_id: turn.id.clone(),

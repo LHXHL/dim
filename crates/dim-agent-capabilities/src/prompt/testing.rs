@@ -225,6 +225,10 @@ pub(super) fn read_waiting(session_id: &str, branch_id: &str) {
     }
 }
 
+pub(crate) fn host_order_blocked(session_id: &str) {
+    read_waiting(session_id, "host-order");
+}
+
 pub(super) fn read_publishing(session_id: &str, branch_id: &str) {
     if let Some((_, _, publishing, _)) = armed(session_id, branch_id) {
         let _ = publishing.send(());

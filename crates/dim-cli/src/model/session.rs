@@ -330,6 +330,9 @@ pub enum Command {
         show_acp: bool,
         scope: SessionsScope,
     },
+    ListActiveSessions {
+        id: String,
+    },
     CloseSessions,
     ListModels,
     QueryModels {
@@ -1027,6 +1030,21 @@ pub struct SessionItem {
     pub closed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveSessionItem {
+    pub id: String,
+    pub title: Option<String>,
+    pub cwd: String,
+    pub running: bool,
+    pub updated_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActiveSessionsError {
+    Unsupported,
+    Failed(String),
+}
+
 pub fn stored_title(title: Option<&str>) -> Option<&str> {
     let title = title?.trim();
     (!title.is_empty() && !title.eq_ignore_ascii_case("new session")).then_some(title)
@@ -1249,6 +1267,10 @@ pub enum Update {
         id: String,
         paged: bool,
         result: Result<(Vec<SessionItem>, Option<String>), String>,
+    },
+    ActiveSessions {
+        id: String,
+        result: Result<Vec<ActiveSessionItem>, ActiveSessionsError>,
     },
     RepositoryWorkspaces {
         picker: uuid::Uuid,
