@@ -100,7 +100,7 @@ impl DynPlugin for WorkflowSession {
 fn declaration() -> ToolDefinition {
     let mut tool = definition(
         TOOL,
-        "Run a JavaScript workflow: the script delegates work to stages and returns one final result. Use it only when the user explicitly asks for a workflow; it is not the way to run an ordinary subtask. list names the saved scripts, start runs one, submit runs a new script under the current tool permission, status reads a run and its stages, or recent runs without run_id, control pauses, resumes or stops a run. Required: list none; start name; submit script; status none; control run_id and control. Other fields are optional only for the action they name; unrelated fields are rejected. A finished run reports its result back to this Session. Read the workflow-authoring Skill before submitting a script.",
+        "Run a JavaScript workflow: the script delegates work to stages and returns one final result. Use it only when the user explicitly asks for a workflow; it is not the way to run an ordinary subtask. list names the saved scripts, start runs one, submit runs a new script under the current tool permission, status reads a run with derived phases (summarizing recorded stages so far; started_at spans all attempts while counts and ended_at reflect latest attempts, reopening if re-entered), metrics, and stages, or recent runs without run_id, control pauses, resumes or stops a run. Required: list none; start name; submit script; status none; control run_id and control. Other fields are optional only for the action they name; unrelated fields are rejected. A finished run reports its result back to this Session. Read the workflow-authoring Skill before submitting a script.",
         serde_json::json!({
             "type": "object",
             "required": ["action"],
@@ -118,8 +118,8 @@ fn declaration() -> ToolDefinition {
                 "args": {"description": "submit: JSON arguments exposed to the script as args"},
                 "run_id": {"type": "string", "description": "status/control: the run to read or control; status may omit it for recent runs"},
                 "control": {"type": "string", "enum": ["pause", "resume", "stop"], "description": "control: pause, resume or stop"},
-                "cursor": {"type": "string", "description": "status: activity page cursor"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "status: activities per page, 1 to 50"}
+                "cursor": {"type": "string", "description": "status: page cursor for activities or recent runs"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "status: activities or recent runs per page, 1 to 50"}
             }
         }),
     );

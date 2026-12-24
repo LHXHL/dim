@@ -5572,6 +5572,7 @@ async fn store_result_replaces_an_oversized_tool_image_with_its_size_and_limit()
         &SessionFiles(files.clone()),
         "session",
         &mut result,
+        &Arc::default(),
         &CancellationToken::new(),
     )
     .await
@@ -5623,6 +5624,7 @@ async fn stored_blocks(blocks: Vec<ToolContentBlock>) -> (ToolResult, Arc<Stored
         &SessionFiles(files.clone()),
         "session",
         &mut result,
+        &Arc::default(),
         &CancellationToken::new(),
     )
     .await
@@ -5694,6 +5696,7 @@ async fn store_result_rejects_malformed_base64_at_the_encoded_limit() {
         &SessionFiles(files.clone()),
         "session",
         &mut result,
+        &Arc::default(),
         &CancellationToken::new(),
     )
     .await

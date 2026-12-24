@@ -227,6 +227,7 @@ pub async fn store_result(
     files: &SessionFiles,
     session: &str,
     result: &mut dim_agent_types::ToolResult,
+    decode_budget: &Arc<crate::images::ImageDecodeBudget>,
     cancel: &CancellationToken,
 ) -> Result<(), HostError> {
     let ToolContent::Blocks(blocks) = &mut result.content else {
@@ -254,16 +255,24 @@ pub async fn store_result(
             let bytes = STANDARD
                 .decode(data)
                 .map_err(|e| HostError::classified(HostErrorKind::InvalidRequest, e.to_string()))?;
+            let budget = decode_budget.clone();
+            let token = cancel.clone();
             let accepted = tokio::task::spawn_blocking(move || {
-                crate::images::scale_image(std::io::Cursor::new(bytes))
+                crate::images::scale_image_with_budget(std::io::Cursor::new(bytes), &budget, &token)
             })
             .await
             .map_err(|e| HostError::failed(e.to_string()))?;
-            let Ok(accepted) = accepted else {
-                *block = ToolContentBlock::Text {
-                    text: "[Image omitted: the image cannot be sent to this model.]".into(),
-                };
-                continue;
+            let accepted = match accepted {
+                Ok(accepted) => accepted,
+                Err(crate::images::ImageRefusal::Cancelled) => {
+                    return Err(HostError::Cancelled("Image processing cancelled".into()));
+                }
+                Err(_) => {
+                    *block = ToolContentBlock::Text {
+                        text: "[Image omitted: the image cannot be sent to this model.]".into(),
+                    };
+                    continue;
+                }
             };
             let stored = files
                 .0

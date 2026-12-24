@@ -1138,10 +1138,17 @@ fn copy_table_verbatim(
     let mut select = src
         .prepare(&format!("SELECT * FROM \"{table}\""))
         .map_err(error)?;
-    let columns = select.column_count();
+    let column_names: Vec<String> = select
+        .column_names()
+        .map(|name| format!("\"{name}\""))
+        .collect();
+    let columns = column_names.len();
     let placeholders = vec!["?"; columns].join(",");
+    let column_list = column_names.join(",");
     let mut insert = dest
-        .prepare(&format!("INSERT INTO \"{table}\" VALUES ({placeholders})"))
+        .prepare(&format!(
+            "INSERT INTO \"{table}\" ({column_list}) VALUES ({placeholders})"
+        ))
         .map_err(error)?;
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
