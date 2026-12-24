@@ -1103,7 +1103,7 @@ fn format_exception(exception: &Exception<'_>, code: &str) -> String {
     {
         let quoted = serde_json::to_string(&tool_name).expect("string serializes");
         message = format!(
-            "tools.{tool_name}() is not a function; use tools.call({quoted}, args) instead."
+            "{message} (if calling a Code Mode tool, use tools.call({quoted}, args) instead)"
         );
     }
 
@@ -1190,9 +1190,8 @@ fn normalize_stack(raw_stack: &str, lines: &[&str]) -> Vec<StackFrame> {
         if host_flags[index] {
             continue;
         }
-        if frame.location().is_some_and(FrameLocation::is_native)
-            && host_flags.get(index + 1).copied().unwrap_or(false)
-        {
+        let followed_by_host = host_flags.get(index + 1).copied().unwrap_or(false);
+        if frame.location().is_some_and(FrameLocation::is_native) && followed_by_host {
             continue;
         }
         if let StackFrame::Raw(ref raw) = frame
@@ -1200,7 +1199,7 @@ fn normalize_stack(raw_stack: &str, lines: &[&str]) -> Vec<StackFrame> {
         {
             continue;
         }
-        if is_outer_wrapper_call(&frame, lines.len()) {
+        if is_outer_wrapper_call(&frame, lines.len(), followed_by_host) {
             continue;
         }
         normalize_frame_location(&mut frame, lines);
@@ -1209,18 +1208,19 @@ fn normalize_stack(raw_stack: &str, lines: &[&str]) -> Vec<StackFrame> {
     filtered
 }
 
-fn is_outer_wrapper_call(frame: &StackFrame, line_count: usize) -> bool {
-    matches!(
-        frame,
-        StackFrame::Call {
-            location: FrameLocation::File {
-                filename,
-                line: Some(line),
-                ..
-            },
-            ..
-        } if filename == PROGRAM_FILENAME && *line > line_count
-    )
+fn is_outer_wrapper_call(frame: &StackFrame, line_count: usize, followed_by_host: bool) -> bool {
+    followed_by_host
+        && matches!(
+            frame,
+            StackFrame::Call {
+                func,
+                location: FrameLocation::File {
+                    filename,
+                    line: Some(line),
+                    col: Some(1),
+                },
+            } if func == "<anonymous>" && filename == PROGRAM_FILENAME && *line > line_count
+        )
 }
 
 fn normalize_frame_location(frame: &mut StackFrame, lines: &[&str]) {

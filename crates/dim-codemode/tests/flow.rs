@@ -5002,6 +5002,92 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
     assert!(msg.contains("TypeError:"), "{msg}");
     assert!(!msg.contains("<codemode-host>"), "{msg}");
 
+    let lf_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\nthrow new Error(\"eol\")",
+    )
+    .await;
+    let crlf_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\r\nthrow new Error(\"eol\")",
+    )
+    .await;
+    let cr_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\rthrow new Error(\"eol\")",
+    )
+    .await;
+    let lf_msg = text(&lf_err);
+    assert_eq!(lf_err.is_error, Some(true));
+    assert!(lf_msg.contains("Error: eol (program.js:2:11)"), "{lf_msg}");
+    assert!(
+        lf_msg.contains(r#"  2 | throw new Error("eol")"#),
+        "{lf_msg}"
+    );
+    assert_eq!(crlf_err.is_error, Some(true));
+    assert_eq!(text(&crlf_err), lf_msg);
+    assert_eq!(cr_err.is_error, Some(true));
+    assert_eq!(text(&cr_err), lf_msg);
+
+    let leading_newline = run_one(
+        &fixture,
+        vec!["codemode"],
+        "\nthrow new Error(\"after leading newline\")",
+    )
+    .await;
+    let msg = text(&leading_newline);
+    assert_eq!(leading_newline.is_error, Some(true));
+    assert!(
+        msg.contains("Error: after leading newline (program.js:2:11)"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(r#"  2 | throw new Error("after leading newline")"#),
+        "{msg}"
+    );
+    assert!(!msg.contains("program.js:3"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let u2028_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\nconst b = 2;\u{2028}throw new Error(\"u2028\")",
+    )
+    .await;
+    let msg = text(&u2028_err);
+    assert_eq!(u2028_err.is_error, Some(true));
+    assert!(msg.contains("Error: u2028 (program.js:2)"), "{msg}");
+    assert!(
+        msg.contains("  2 | const b = 2;\u{2028}throw new Error(\"u2028\")"),
+        "{msg}"
+    );
+    assert_eq!(msg.matches("at <anonymous>").count(), 1, "{msg}");
+    assert!(!msg.contains("program.js:3"), "{msg}");
+    assert!(!msg.contains("program.js:4"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let u2028_col1_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\u{2028}missingAfterU2028()",
+    )
+    .await;
+    let msg = text(&u2028_col1_err);
+    assert_eq!(u2028_col1_err.is_error, Some(true));
+    assert!(msg.contains("ReferenceError:"), "{msg}");
+    assert!(msg.contains("(program.js:1)"), "{msg}");
+    assert!(
+        msg.contains("  1 | const a = 1;\u{2028}missingAfterU2028()"),
+        "{msg}"
+    );
+    assert_eq!(msg.matches("at <anonymous>").count(), 1, "{msg}");
+    assert!(!msg.contains("program.js:2"), "{msg}");
+    assert!(!msg.contains("program.js:3"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
     fixture.shutdown().await;
 }
 
@@ -5051,9 +5137,12 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     .await;
     let msg = text(&direct_unknown_exec);
     assert_eq!(direct_unknown_exec.is_error, Some(true));
-    assert!(msg.contains("TypeError:"), "{msg}");
-    assert!(msg.contains("tools.exec_stop()"), "{msg}");
-    assert!(msg.contains(r#"tools.call("exec_stop", args)"#), "{msg}");
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("exec_stop", args) instead)"#
+        ),
+        "{msg}"
+    );
     assert!(msg.contains("(program.js:2:"), "{msg}");
     assert!(
         msg.contains(r#"  2 | await tools.exec_stop({taskId: "t1"});"#),
@@ -5069,9 +5158,12 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     .await;
     let msg = text(&direct_unknown_read);
     assert_eq!(direct_unknown_read.is_error, Some(true));
-    assert!(msg.contains("TypeError:"), "{msg}");
-    assert!(msg.contains("tools.read()"), "{msg}");
-    assert!(msg.contains(r#"tools.call("read", args)"#), "{msg}");
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("read", args) instead)"#
+        ),
+        "{msg}"
+    );
     assert!(msg.contains("(program.js:1:"), "{msg}");
     assert!(
         msg.contains(r#"  1 | const label = "中文"; await tools.read({path: "a.txt"});"#),
@@ -5086,8 +5178,34 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     .await;
     let msg = text(&direct_bracket);
     assert_eq!(direct_bracket.is_error, Some(true));
-    assert!(msg.contains("tools.exec_stop()"), "{msg}");
-    assert!(msg.contains(r#"tools.call("exec_stop", args)"#), "{msg}");
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("exec_stop", args) instead)"#
+        ),
+        "{msg}"
+    );
+
+    let shadowed_tools = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        "const tools = { exec: 5 }; tools.exec();",
+    )
+    .await;
+    let msg = text(&shadowed_tools);
+    assert_eq!(shadowed_tools.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("exec", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(!msg.contains("tools.exec() is not a function"), "{msg}");
+    assert!(msg.contains("(program.js:1:"), "{msg}");
+    assert!(
+        msg.contains("  1 | const tools = { exec: 5 }; tools.exec();"),
+        "{msg}"
+    );
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
 
     let unrelated_call = run_one(
         &fixture,
@@ -5098,7 +5216,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     let msg = text(&unrelated_call);
     assert_eq!(unrelated_call.is_error, Some(true));
     assert!(msg.contains("TypeError: not a function"), "{msg}");
-    assert!(!msg.contains("tools.exec_stop()"), "{msg}");
+    assert!(!msg.contains("tools.call("), "{msg}");
 
     let return_tools = run_one(&fixture, vec!["codemode", "echo"], "return tools;").await;
     assert_eq!(return_tools.is_error, None, "{}", text(&return_tools));
