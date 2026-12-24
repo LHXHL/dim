@@ -18,7 +18,7 @@ use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use std::{
     num::NonZeroU64,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock, TryLockError},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -73,6 +73,7 @@ pub(crate) struct InstructionGate {
     pub mode: InstructionMode,
     pub off_token: CancellationToken,
     pub project_off: bool,
+    pub order: Arc<RwLock<()>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,6 +341,7 @@ pub(crate) struct Shared {
     published: Option<Arc<Snapshot>>,
     pending: Option<(Timeline, Arc<Snapshot>)>,
     off_tokens: [CancellationToken; 2],
+    instruction_order: Arc<RwLock<()>>,
 }
 
 fn reloading() -> AgentError {
@@ -444,6 +446,7 @@ pub(crate) fn instruction_gate(
         },
         off_token,
         project_off: state.off_tokens[InstructionSource::Project.index()].is_cancelled(),
+        order: state.instruction_order.clone(),
     })
 }
 
@@ -848,6 +851,16 @@ pub async fn update(
                 if current.settings == original {
                     return Ok(current);
                 }
+                let order = state.instruction_order.clone();
+                let _order = match order.try_write() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::WouldBlock) => {
+                        #[cfg(feature = "testing")]
+                        crate::prompt::testing::host_order_blocked(&registry.session_id);
+                        order.write().unwrap()
+                    }
+                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                };
                 let event = root.timeline().append(draft("updated", &current))?;
                 current.version = event.sequence;
                 state.pending = Some((root.timeline().clone(), Arc::new(current.clone())));

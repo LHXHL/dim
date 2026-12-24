@@ -4243,3 +4243,258 @@ async fn child_open_project_disable_after_collect_before_publish_excludes_body()
 async fn child_open_user_disable_after_collect_before_publish_excludes_body() {
     child_open_disable_after_collect_before_publish(false).await;
 }
+
+struct WriteOrderGate {
+    main_branch: bool,
+    marker: &'static str,
+    entered: tokio::sync::Notify,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+struct WriteOrderPlugin(
+    rutis::host::Key<dim_agent_runtime::Timeline>,
+    Arc<WriteOrderGate>,
+);
+impl rutis::host::DynPlugin for WriteOrderPlugin {
+    fn name(&self) -> &str {
+        "WriteOrderGate"
+    }
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        vec![self.0.erase()]
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a rutis::Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            let timeline = ctx.require_at(&self.0)?;
+            let matches_branch = (timeline.branch_id() == "main") == self.1.main_branch;
+            if matches_branch {
+                let gate = self.1.clone();
+                dim_agent_runtime::testing::timeline_before(
+                    &timeline,
+                    ctx,
+                    "instruction-write-order",
+                    &["prompt/changed"],
+                    move |draft| {
+                        if !serde_json::to_string(&draft.kind)
+                            .unwrap()
+                            .contains(gate.marker)
+                        {
+                            return Ok(draft);
+                        }
+                        if let Some(rx) = gate.release.lock().unwrap().take() {
+                            gate.entered.notify_one();
+                            tokio::task::block_in_place(|| {
+                                rx.recv_timeout(Duration::from_secs(20))
+                            })
+                            .unwrap();
+                        }
+                        Ok(draft)
+                    },
+                )?;
+            }
+            Ok(rutis::host::Effect::Done)
+        })
+    }
+}
+
+async fn product_with_write_gate(
+    gate: Arc<WriteOrderGate>,
+    home: &Path,
+) -> (RunningServer, Client, Arc<Recorder>) {
+    let native = home.join("native");
+    std::fs::create_dir_all(home.join("user")).unwrap();
+    std::fs::create_dir_all(home.join("work")).unwrap();
+    let model = Arc::new(Recorder::default());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: native.join("outputs"),
+        },
+        Default::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    dim_codemode::install(&mut builder);
+    dim_agent_questions::install(&mut builder);
+    dim_app_server::collaboration::install(&mut builder);
+    defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
+    builder.require_feature(
+        Feature::new("WriteOrderGate").branch("WriteOrderGate", move |names| {
+            Ok(Box::new(WriteOrderPlugin(names.key()?, gate.clone())))
+        }),
+    );
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.into()),
+            platform_home: Some(home.join("user")),
+            target_home: Some(native.clone()),
+            unix_path: Some(native.join("daemon.sock")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let client = Client::new_version(&server, false, 3).await;
+    (server, client, model)
+}
+
+async fn child_open_write_serializes_with_disable(disable_project: bool) {
+    use dim_agent_capabilities::prompt::testing::hold_read;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: false,
+        marker: "SERIALIZED_PROJECT_NEW",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(rx)),
+    });
+    let home = private_temp_dir("di-order-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, user) = files(&root);
+    let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let first = turn_messages(&mut client, &model, &id, "main", "first").await;
+    assert!(first.contains("PROJECT_RULE_2986") && first.contains("USER_RULE_2986"));
+    let before = model.requests.lock().unwrap().len();
+    std::fs::write(&project, "SERIALIZED_PROJECT_NEW").unwrap();
+    std::fs::write(&user, "SERIALIZED_USER_NEW").unwrap();
+    let reads = (instruction_reads(&project), instruction_reads(&user));
+    let pending = client
+        .send(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": session.line("main").unwrap().sequence(),
+                "prompt": "child"
+            }),
+        )
+        .await;
+    settled("child entered timeline commit", gate.entered.notified()).await;
+    assert_eq!(
+        (instruction_reads(&project), instruction_reads(&user)),
+        (reads.0 + 1, reads.1 + 1)
+    );
+    let (field, source, pre_disable, other) = if disable_project {
+        (
+            "projectInstructions",
+            PROJECT_INSTRUCTIONS,
+            "SERIALIZED_PROJECT_NEW",
+            "SERIALIZED_USER_NEW",
+        )
+    } else {
+        (
+            "userInstructions",
+            USER_INSTRUCTIONS,
+            "SERIALIZED_USER_NEW",
+            "SERIALIZED_PROJECT_NEW",
+        )
+    };
+    let mut order_wait = hold_read(&id, "host-order");
+    let disable = r3_mode(&mut updates, &id, field, "off");
+    tokio::pin!(disable);
+    tokio::select! {
+        _ = order_wait.waiting() => {}
+        reply = &mut disable => {
+            panic!("disable must wait for in-flight child instruction write, got {reply}");
+        }
+    }
+    assert!(futures_util::poll!(&mut disable).is_pending());
+    assert_eq!(model.requests.lock().unwrap().len(), before);
+    tx.send(()).unwrap();
+    let (branch, disabled) = settled("both child open and disable complete", async {
+        tokio::join!(client.response(pending), &mut disable)
+    })
+    .await;
+    assert_ok(&branch);
+    assert_eq!(disabled[field], "off");
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    let body = serde_json::to_string(&model.requests.lock().unwrap()[before].messages).unwrap();
+    let pre_pos = body
+        .find(pre_disable)
+        .expect("pre-disable write precedes disable");
+    let revoke_pos = body
+        .rfind("revoke")
+        .expect("first turn revokes disabled source");
+    assert!(pre_pos < revoke_pos, "{body}");
+    assert_eq!(body.matches(other).count(), 1, "{body}");
+    assert!(rule_revoked(&body, source), "{body}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_open_project_write_serializes_with_disable_and_revokes_on_first_turn() {
+    child_open_write_serializes_with_disable(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_open_user_write_serializes_with_disable_and_revokes_on_first_turn() {
+    child_open_write_serializes_with_disable(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_write_serializes_with_disable_and_revokes_on_next_turn() {
+    use dim_agent_capabilities::prompt::testing::hold_read;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: true,
+        marker: "REFRESH_SERIALIZED_PROJECT",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(rx)),
+    });
+    let home = private_temp_dir("di-order-ref-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, user) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    let first = turn_messages(&mut client, &model, &id, "main", "first").await;
+    assert!(first.contains("PROJECT_RULE_2986") && first.contains("USER_RULE_2986"));
+    std::fs::write(&project, "REFRESH_SERIALIZED_PROJECT").unwrap();
+    std::fs::write(&user, "REFRESH_SERIALIZED_USER").unwrap();
+    let pending = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId": id, "branchId": "main"}),
+        )
+        .await;
+    settled("refresh entered timeline commit", gate.entered.notified()).await;
+    let mut order_wait = hold_read(&id, "host-order");
+    let disable = r3_mode(&mut updates, &id, "projectInstructions", "off");
+    tokio::pin!(disable);
+    tokio::select! {
+        _ = order_wait.waiting() => {}
+        reply = &mut disable => {
+            panic!("disable must wait for in-flight refresh write, got {reply}");
+        }
+    }
+    assert!(futures_util::poll!(&mut disable).is_pending());
+    tx.send(()).unwrap();
+    let (refreshed, disabled) = settled("both refresh and disable complete", async {
+        tokio::join!(client.response(pending), &mut disable)
+    })
+    .await;
+    assert_ok(&refreshed);
+    assert_eq!(disabled["projectInstructions"], "off");
+    let next = turn_messages(&mut client, &model, &id, "main", "after").await;
+    let pre_pos = next
+        .find("REFRESH_SERIALIZED_PROJECT")
+        .expect("pre-disable refresh precedes disable");
+    let revoke_pos = next
+        .rfind("revoke")
+        .expect("next turn revokes disabled project source");
+    assert!(pre_pos < revoke_pos, "{next}");
+    assert_eq!(next.matches("REFRESH_SERIALIZED_USER").count(), 1, "{next}");
+    assert!(rule_revoked(&next, PROJECT_INSTRUCTIONS), "{next}");
+    assert!(!rule_revoked(&next, USER_INSTRUCTIONS), "{next}");
+    server.shutdown();
+    server.join().await.unwrap();
+}

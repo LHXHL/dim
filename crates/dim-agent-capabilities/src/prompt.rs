@@ -294,15 +294,14 @@ impl Prompt {
         Ok(Some((gate, start_seq, dedupe_with_project)))
     }
 
-    fn validate_instruction_stamp_locked(
+    fn validate_instruction_stamp_with_env(
         state: &PromptState,
-        sources: &PromptSources,
+        current_env: Option<u64>,
         stamp: &InstructionStamp,
         root_branch_scope: bool,
     ) -> bool {
         if stamp.gate.mode == InstructionMode::Auto
-            && (stamp.gate.off_token.is_cancelled()
-                || crate::prompt_sources::env_version(sources) != Some(stamp.env_version))
+            && (stamp.gate.off_token.is_cancelled() || current_env != Some(stamp.env_version))
         {
             return false;
         }
@@ -311,6 +310,50 @@ impl Prompt {
         }
         !root_branch_scope
             || stamp.start_seq >= state.instructions[stamp.source.index()].settled_seq
+    }
+
+    fn validate_instruction_stamp_locked(
+        state: &PromptState,
+        sources: &PromptSources,
+        stamp: &InstructionStamp,
+        root_branch_scope: bool,
+    ) -> bool {
+        Self::validate_instruction_stamp_with_env(
+            state,
+            crate::prompt_sources::env_version(sources),
+            stamp,
+            root_branch_scope,
+        )
+    }
+
+    fn write_checked_instructions(
+        &self,
+        drafts: Vec<EventDraft>,
+        accepted_stamps: &[(InstructionStamp, bool)],
+        retry_stale: &mut bool,
+        before: impl FnOnce(&PromptState) -> Result<()>,
+        after: impl FnOnce(&mut PromptState, &[Arc<AgentEvent>]),
+    ) -> Result<Vec<Arc<AgentEvent>>> {
+        let current_env = if accepted_stamps.is_empty() {
+            None
+        } else {
+            crate::prompt_sources::env_version(&self.sources)
+        };
+        let mut state = self.state.lock().unwrap();
+        before(&state)?;
+        let _order = accepted_stamps
+            .first()
+            .map(|(stamp, _)| stamp.gate.order.read().unwrap());
+        if !accepted_stamps.iter().all(|(stamp, root_scope)| {
+            Self::validate_instruction_stamp_with_env(&state, current_env, stamp, *root_scope)
+        }) {
+            *retry_stale = true;
+            return Err(AgentError::Cancelled("instruction stamp expired".into()));
+        }
+        let events = self.write(drafts)?;
+        drop(_order);
+        after(&mut state, &events);
+        Ok(events)
     }
 
     fn collect_loaded_changes(
@@ -911,42 +954,39 @@ impl Prompt {
                     None,
                     context_rules,
                     |drafts| {
-                        let mut state = self.state.lock().unwrap();
-                        let pending_valid = !state.closed
-                            && state.pending.get(id).is_some_and(|pending| {
-                                !pending.cancel.is_cancelled()
-                                    && pending.versions.iter().all(|(key, version)| {
-                                        state
-                                            .adopted_versions
-                                            .get(key)
-                                            .is_none_or(|&adopted| *version >= adopted)
-                                    })
-                            });
-                        if !pending_valid {
-                            return Err(AgentError::Cancelled("prompt adoption superseded".into()));
-                        }
-                        if !accepted_stamps.iter().all(|(stamp, root_scope)| {
-                            Self::validate_instruction_stamp_locked(
-                                &state,
-                                &self.sources,
-                                stamp,
-                                *root_scope,
-                            )
-                        }) {
-                            retry_stale = true;
-                            return Err(AgentError::Cancelled("instruction stamp expired".into()));
-                        }
-                        let events = self.write(drafts)?;
-                        state
-                            .pending
-                            .get_mut(id)
-                            .expect("valid pending adoption")
-                            .waiting_through = events
-                            .iter()
-                            .rev()
-                            .find(|event| !matches!(event.kind, EventKind::InputMessage(_)))
-                            .map(|event| event.sequence);
-                        Ok(events)
+                        self.write_checked_instructions(
+                            drafts,
+                            &accepted_stamps,
+                            &mut retry_stale,
+                            |state| {
+                                let pending_valid = !state.closed
+                                    && state.pending.get(id).is_some_and(|pending| {
+                                        !pending.cancel.is_cancelled()
+                                            && pending.versions.iter().all(|(key, version)| {
+                                                state
+                                                    .adopted_versions
+                                                    .get(key)
+                                                    .is_none_or(|&adopted| *version >= adopted)
+                                            })
+                                    });
+                                if pending_valid {
+                                    Ok(())
+                                } else {
+                                    Err(AgentError::Cancelled("prompt adoption superseded".into()))
+                                }
+                            },
+                            |state, events| {
+                                state
+                                    .pending
+                                    .get_mut(id)
+                                    .expect("valid pending adoption")
+                                    .waiting_through = events
+                                    .iter()
+                                    .rev()
+                                    .find(|event| !matches!(event.kind, EventKind::InputMessage(_)))
+                                    .map(|event| event.sequence);
+                            },
+                        )
                     },
                 )
                 .await
@@ -1707,27 +1747,24 @@ impl Prompt {
                     None,
                     context_rules,
                     |drafts| {
-                        if cancel.is_cancelled()
-                            || matches!(
-                                self.branch_phase.phase(),
-                                BranchPhase::Closing | BranchPhase::Closed
-                            )
-                        {
-                            return Err(AgentError::Cancelled("initial prompt".into()));
-                        }
-                        let state = self.state.lock().unwrap();
-                        if !accepted_stamps.iter().all(|(stamp, root_scope)| {
-                            Self::validate_instruction_stamp_locked(
-                                &state,
-                                &self.sources,
-                                stamp,
-                                *root_scope,
-                            )
-                        }) {
-                            retry_stale = true;
-                            return Err(AgentError::Cancelled("instruction stamp expired".into()));
-                        }
-                        self.write(drafts)
+                        self.write_checked_instructions(
+                            drafts,
+                            &accepted_stamps,
+                            &mut retry_stale,
+                            |_| {
+                                if cancel.is_cancelled()
+                                    || matches!(
+                                        self.branch_phase.phase(),
+                                        BranchPhase::Closing | BranchPhase::Closed
+                                    )
+                                {
+                                    Err(AgentError::Cancelled("initial prompt".into()))
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |_, _| {},
+                        )
                     },
                 )
                 .await
