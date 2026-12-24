@@ -16380,8 +16380,7 @@ mod background_disconnect {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn remote_shell_foreground_overflow_disconnect_before_registration_reports_unknown_outcome()
-     {
+    async fn remote_shell_overflow_disconnect_before_registration_reports_unknown_outcome() {
         shell_disconnect_before_registration_case(false, false).await;
     }
 
