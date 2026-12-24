@@ -4366,3 +4366,98 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
     server.shutdown();
     server.join().await.unwrap();
 }
+
+async fn child_open_disable_after_collect_before_publish(disable_project: bool) {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    let home = private_temp_dir("di-open-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, user) = files(&root);
+    let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let first = turn_messages(&mut client, &model, &id, "main", "first").await;
+    assert!(first.contains("PROJECT_RULE_2986") && first.contains("USER_RULE_2986"));
+    let root_line = session.line("main").unwrap();
+    let before = model.requests.lock().unwrap().len();
+    std::fs::write(&project, "UNTRUSTED_POST_COLLECT_PROJECT").unwrap();
+    std::fs::write(&user, "UNTRUSTED_POST_COLLECT_USER").unwrap();
+    let reads_before = (instruction_reads(&project), instruction_reads(&user));
+    let mut hold = hold_read_after_check(&id, "open-publish");
+    let pending = client
+        .send(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": root_line.sequence(),
+                "prompt": "child"
+            }),
+        )
+        .await;
+    settled(
+        "child collected both initial instruction reads",
+        hold.arrived(),
+    )
+    .await;
+    assert_eq!(instruction_reads(&project), reads_before.0 + 1);
+    assert_eq!(instruction_reads(&user), reads_before.1 + 1);
+    let field = if disable_project {
+        "projectInstructions"
+    } else {
+        "userInstructions"
+    };
+    let disabled = settled(
+        "disable source before child open publication",
+        r3_mode(&mut updates, &id, field, "off"),
+    )
+    .await;
+    assert_ok(&disabled);
+    hold.release();
+    let branch = client.response(pending).await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    let first_req =
+        serde_json::to_string(&model.requests.lock().unwrap()[before].messages).unwrap();
+    if disable_project {
+        assert!(
+            !first_req.contains("UNTRUSTED_POST_COLLECT_PROJECT"),
+            "{first_req}"
+        );
+        assert!(
+            first_req.contains("UNTRUSTED_POST_COLLECT_USER"),
+            "{first_req}"
+        );
+        assert!(first_req.contains("PROJECT_RULE_2986"), "{first_req}");
+        assert!(
+            rule_revoked(&first_req, PROJECT_INSTRUCTIONS),
+            "{first_req}"
+        );
+        assert_eq!(instruction_reads(&project), reads_before.0 + 1);
+    } else {
+        assert!(
+            !first_req.contains("UNTRUSTED_POST_COLLECT_USER"),
+            "{first_req}"
+        );
+        assert!(
+            first_req.contains("UNTRUSTED_POST_COLLECT_PROJECT"),
+            "{first_req}"
+        );
+        assert!(first_req.contains("USER_RULE_2986"), "{first_req}");
+        assert!(rule_revoked(&first_req, USER_INSTRUCTIONS), "{first_req}");
+        assert_eq!(instruction_reads(&user), reads_before.1 + 1);
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_open_project_disable_after_collect_before_publish_excludes_body() {
+    child_open_disable_after_collect_before_publish(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_open_user_disable_after_collect_before_publish_excludes_body() {
+    child_open_disable_after_collect_before_publish(false).await;
+}

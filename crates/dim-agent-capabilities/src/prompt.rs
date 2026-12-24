@@ -1682,34 +1682,70 @@ impl Prompt {
                 "initial prompt contains an inactive scope".into(),
             ));
         }
-        let (changes, accepted_stamps) = {
-            let state = self.state.lock().unwrap();
-            self.collect_loaded_changes(&current, &state, &loaded, !adopt_initial)
-        };
         self.advance(self.timeline.sequence()).await?;
         self.ensure_scopes(&scopes, self.timeline.sequence())
             .await?;
-        self.adopt(
-            changes,
-            update.model.clone(),
-            None,
-            None,
-            context_rules,
-            |drafts| {
-                if cancel.is_cancelled()
-                    || matches!(
-                        self.branch_phase.phase(),
-                        BranchPhase::Closing | BranchPhase::Closed
-                    )
-                {
-                    Err(AgentError::Cancelled("initial prompt".into()))
-                } else {
-                    self.write(drafts)
+        #[cfg(feature = "testing")]
+        let mut retried = false;
+        loop {
+            let (changes, accepted_stamps) = {
+                let projection = self.projection.lock().unwrap();
+                let state = self.state.lock().unwrap();
+                self.collect_loaded_changes(&projection.snapshot, &state, &loaded, !adopt_initial)
+            };
+            #[cfg(feature = "testing")]
+            if !retried {
+                testing::read_checked(&self.branch_phase.identity().session_id, "open-publish")
+                    .await;
+            }
+            let mut retry_stale = false;
+            match self
+                .adopt(
+                    changes,
+                    update.model.clone(),
+                    None,
+                    None,
+                    context_rules,
+                    |drafts| {
+                        if cancel.is_cancelled()
+                            || matches!(
+                                self.branch_phase.phase(),
+                                BranchPhase::Closing | BranchPhase::Closed
+                            )
+                        {
+                            return Err(AgentError::Cancelled("initial prompt".into()));
+                        }
+                        let state = self.state.lock().unwrap();
+                        if !accepted_stamps.iter().all(|(stamp, root_scope)| {
+                            Self::validate_instruction_stamp_locked(
+                                &state,
+                                &self.sources,
+                                stamp,
+                                *root_scope,
+                            )
+                        }) {
+                            retry_stale = true;
+                            return Err(AgentError::Cancelled("instruction stamp expired".into()));
+                        }
+                        self.write(drafts)
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    self.record_instruction_stamps(&accepted_stamps);
+                    break;
                 }
-            },
-        )
-        .await?;
-        self.record_instruction_stamps(&accepted_stamps);
+                Err(AgentError::Cancelled(_)) if retry_stale => {
+                    #[cfg(feature = "testing")]
+                    {
+                        retried = true;
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
     }
 }
