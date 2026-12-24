@@ -1,4 +1,4 @@
-use crate::discovery::delegated_fingerprint;
+use crate::discovery::{core_tools_body, delegated_fingerprint};
 use dim_agent_capabilities::{
     context_block,
     tool_registry::{
@@ -28,11 +28,14 @@ use tokio_util::task::TaskTracker;
 
 const TOOLS_STATE_SOURCE: &str = "dim/codemode/tools";
 const TOOLS_CHANGED_BODY: &str = "Available Code Mode tools changed. Re-check with tools.list() or tools.search() and tools.schema() before calling tools.";
+const CORE_TOOLS_STATE_SOURCE: &str = "dim/codemode/core-tools";
+const CORE_TOOLS_STATE_KEY: &str = "state:dim/codemode/core-tools";
 
 struct DelegatedSnapshot {
     mode: ToolMode,
     fingerprint: [u8; 32],
     has_non_contributed: bool,
+    core_tools_state: Option<String>,
 }
 
 #[derive(Clone)]
@@ -41,6 +44,7 @@ struct WatchState {
     fingerprint: [u8; 32],
     notice_active: bool,
     seen_codemode_call: bool,
+    core_tools_state: Option<String>,
 }
 
 struct PriorNotice {
@@ -63,23 +67,59 @@ pub(crate) struct WatcherDeps {
     pub(crate) dispatcher: Arc<Dispatcher>,
 }
 
+fn core_tools_state_block(delegated: &[dim_agent_types::ToolDefinition]) -> Option<String> {
+    core_tools_body(delegated).map(|body| {
+        format!(
+            "<dim-state source=\"{CORE_TOOLS_STATE_SOURCE}\">\n{}\n</dim-state>",
+            context_block::text(&body)
+        )
+    })
+}
+
 fn current_snapshot(registry: &ToolRegistry) -> DelegatedSnapshot {
     let mode = registry.effective_mode();
     let declarations = registry.declarations();
-    let fingerprint = delegated_fingerprint(&project_delegated(mode, &declarations.tools));
+    let delegated = project_delegated(mode, &declarations.tools);
+    let fingerprint = delegated_fingerprint(&delegated);
     let has_non_contributed = declarations
         .sources
         .iter()
         .any(|source| !is_contributed(&source.key));
+    let core_tools_state = core_tools_state_block(&delegated);
     DelegatedSnapshot {
         mode,
         fingerprint,
         has_non_contributed,
+        core_tools_state,
     }
 }
 
 fn state_key(branch_id: &str) -> String {
     format!("state:{TOOLS_STATE_SOURCE}:branch:{branch_id}")
+}
+
+fn core_tools_input(text: String) -> InputMessageData {
+    InputMessageData {
+        blocks: vec![context_block::raw(
+            text,
+            Some(CORE_TOOLS_STATE_KEY.to_owned()),
+        )],
+        mode: Some(InputMode::Append),
+        ..InputMessageData::default()
+    }
+}
+
+fn core_tools_cleared_input() -> InputMessageData {
+    InputMessageData {
+        blocks: vec![context_block::retire(
+            format!(
+                "<dim-state source=\"{CORE_TOOLS_STATE_SOURCE}\" cleared=\"true\"></dim-state>"
+            ),
+            CORE_TOOLS_STATE_KEY.to_owned(),
+        )],
+        mode: Some(InputMode::Append),
+        ..InputMessageData::default()
+    }
 }
 
 fn changed_input(branch_id: &str) -> InputMessageData {
@@ -310,6 +350,111 @@ async fn prior_notice_state(
     })
 }
 
+async fn prior_core_tools_state(timeline: &Timeline) -> dim_agent_runtime::Result<Option<String>> {
+    let reply = timeline
+        .query(TimelineQuery {
+            scope: TimelineQueryScope::Chain,
+            from: None,
+            through: Some(timeline.sequence()),
+            include_publishing: false,
+            query: QuerySpec {
+                filter: Some(QueryFilter::And {
+                    conditions: vec![
+                        QueryFilter::In {
+                            value: QueryOperand::Field {
+                                path: "kind".into(),
+                            },
+                            values: vec!["input/message".into()],
+                        },
+                        QueryFilter::Any {
+                            field: "data.blocks".into(),
+                            condition: Box::new(QueryFilter::In {
+                                value: QueryOperand::Element { path: "key".into() },
+                                values: vec![CORE_TOOLS_STATE_KEY.into()],
+                            }),
+                        },
+                    ],
+                }),
+                select: QuerySelect::Fields {
+                    fields: vec![
+                        "data.blocks[].key".into(),
+                        "data.blocks[].text".into(),
+                        "data.blocks[].retire".into(),
+                    ],
+                },
+                group_by: vec![],
+                pick: Some(QueryPick::Last),
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
+        })
+        .await?;
+    let QueryOutput::Rows { rows } = reply.result else {
+        unreachable!("field selection returns rows")
+    };
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let [
+        QueryValue::Elements { values: keys },
+        QueryValue::Elements { values: texts },
+        QueryValue::Elements { values: retires },
+    ] = row.values.as_slice()
+    else {
+        unreachable!("input block projections retain array positions")
+    };
+    for ((found, text), retire) in keys.iter().zip(texts).zip(retires).rev() {
+        let matched = matches!(
+            found,
+            QueryValue::Value { value } if value.as_str() == Some(CORE_TOOLS_STATE_KEY)
+        );
+        if matched {
+            let retired = matches!(
+                retire,
+                QueryValue::Value {
+                    value: serde_json::Value::Bool(true)
+                }
+            );
+            if retired {
+                return Ok(None);
+            }
+            if let QueryValue::Value {
+                value: serde_json::Value::String(text),
+            } = text
+            {
+                return Ok(Some(text.clone()));
+            }
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
+async fn sync_core_tools(
+    timeline: &Timeline,
+    dispatcher: &Dispatcher,
+    current: &mut Option<String>,
+    desired: &Option<String>,
+    wait_dispatch: bool,
+) {
+    if current == desired {
+        return;
+    }
+    let data = match desired {
+        Some(text) => core_tools_input(text.clone()),
+        None => core_tools_cleared_input(),
+    };
+    match append_state(timeline, dispatcher, data, wait_dispatch).await {
+        Ok(()) => *current = desired.clone(),
+        Err(error) => {
+            tracing::warn!(%error, "codemode core tools state was not appended");
+        }
+    }
+}
+
 async fn reconcile_initial(
     registry: &ToolRegistry,
     timeline: &Timeline,
@@ -324,9 +469,19 @@ async fn reconcile_initial(
             active: false,
             sequence: 0,
         });
+    let mut core_tools_state = prior_core_tools_state(timeline).await.ok().flatten();
     let snapshot = current_snapshot(registry);
     let call_seq = last_codemode_call_sequence(timeline).await.ok().flatten();
     let mut notice_active = prior_notice.active;
+
+    sync_core_tools(
+        timeline,
+        dispatcher,
+        &mut core_tools_state,
+        &snapshot.core_tools_state,
+        wait_dispatch,
+    )
+    .await;
 
     if !is_child && snapshot.mode == ToolMode::Codemode {
         if let Some(call_seq) = call_seq {
@@ -374,6 +529,7 @@ async fn reconcile_initial(
         fingerprint: snapshot.fingerprint,
         notice_active,
         seen_codemode_call: call_seq.is_some(),
+        core_tools_state,
     }
 }
 
@@ -474,6 +630,19 @@ pub(crate) fn install(ctx: &Ctx, deps: WatcherDeps) -> rutis::Result<()> {
         };
         loop {
             let snapshot = current_snapshot(&registry);
+            if state.core_tools_state != snapshot.core_tools_state {
+                if watch_cancel.is_cancelled() || watch_phase.phase() >= BranchPhase::Closing {
+                    return;
+                }
+                sync_core_tools(
+                    &timeline,
+                    &dispatcher,
+                    &mut state.core_tools_state,
+                    &snapshot.core_tools_state,
+                    false,
+                )
+                .await;
+            }
             if snapshot.mode == ToolMode::Codemode {
                 if state.mode != ToolMode::Codemode {
                     state.mode = ToolMode::Codemode;
