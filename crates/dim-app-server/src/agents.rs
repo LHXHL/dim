@@ -213,6 +213,34 @@ pub(crate) fn local_project_cwd(config: &SessionConfig) -> Option<String> {
     }
 }
 
+fn effective_attach_cwd<'a>(
+    config: &'a SessionConfig,
+    inherited: Option<&'a Result<crate::session_environments::InheritedEnvironments, String>>,
+) -> Result<&'a str, &'a str> {
+    match inherited {
+        Some(Ok(inherited)) => Ok(inherited.cwd()),
+        Some(Err(message)) => Err(message.as_str()),
+        None => Ok(config.cwd.as_str()),
+    }
+}
+
+async fn check_expected_cwd(
+    effective_cwd: Result<&str, &str>,
+    expected: &Path,
+) -> dim_agent_runtime::Result<()> {
+    let cwd = effective_cwd.map_err(|message| AgentError::InvalidInput(message.to_owned()))?;
+    if Path::new(cwd) != expected
+        && !tokio::fs::canonicalize(cwd)
+            .await
+            .is_ok_and(|actual| actual == expected)
+    {
+        return Err(AgentError::InvalidInput(
+            "Session cwd does not match expectedCwd".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn session_config(profile: &AgentProfile, defaults: &SessionConfig) -> SessionConfig {
     let mut config = defaults.clone();
     config.system_prompt = profile.system_prompt.clone();
@@ -1994,15 +2022,19 @@ impl AgentIndex {
         }
         let (session, _gate, activity) = match host.agent.get_session(id) {
             Some(session) => {
-                if let Some(expected) = expected_cwd
-                    && std::path::Path::new(&session.config().cwd) != expected
-                    && !tokio::fs::canonicalize(&session.config().cwd)
-                        .await
-                        .is_ok_and(|actual| actual == expected)
-                {
-                    return Err(AgentError::InvalidInput(
-                        "Session cwd does not match expectedCwd".into(),
-                    ));
+                if let Some(expected) = expected_cwd {
+                    let member = self.member_environment(id, session.config()).await?;
+                    let inherited = member.as_ref().map(|member| {
+                        crate::session_environments::inherited_from_state(
+                            session.config(),
+                            &member.state,
+                        )
+                    });
+                    check_expected_cwd(
+                        effective_attach_cwd(session.config(), inherited.as_ref()),
+                        expected,
+                    )
+                    .await?;
                 }
                 (session, gate, activity)
             }
@@ -2018,25 +2050,27 @@ impl AgentIndex {
                     .await?
                     .ok_or_else(|| AgentError::Storage(format!("unknown session {id}")))?;
                 let member = self.member_environment(id, &config).await?;
+                let inherited = member.as_ref().map(|member| {
+                    crate::session_environments::inherited_from_state(&config, &member.state)
+                });
+                if let Some(expected) = expected_cwd {
+                    check_expected_cwd(effective_attach_cwd(&config, inherited.as_ref()), expected)
+                        .await?;
+                }
                 let (effective_cwd, effective_environments, effective_on_demand, local_cwd) =
-                    match &member {
-                        Some(member) => match crate::session_environments::inherited_from_state(
-                            &config,
-                            &member.state,
-                        ) {
-                            Ok(inherited) => (
-                                inherited.cwd().to_owned(),
-                                inherited.stored(),
-                                inherited.on_demand_envs(),
-                                inherited.local_cwd().map(str::to_owned),
-                            ),
-                            Err(_) => (
-                                config.cwd.clone(),
-                                config.environments.clone(),
-                                config.on_demand_envs.clone(),
-                                None,
-                            ),
-                        },
+                    match inherited {
+                        Some(Ok(inherited)) => (
+                            inherited.cwd().to_owned(),
+                            inherited.stored(),
+                            inherited.on_demand_envs(),
+                            inherited.local_cwd().map(str::to_owned),
+                        ),
+                        Some(Err(_)) => (
+                            config.cwd.clone(),
+                            config.environments.clone(),
+                            config.on_demand_envs.clone(),
+                            None,
+                        ),
                         None => (
                             config.cwd.clone(),
                             config.environments.clone(),
@@ -2044,16 +2078,6 @@ impl AgentIndex {
                             local_project_cwd(&config),
                         ),
                     };
-                if let Some(expected) = expected_cwd
-                    && std::path::Path::new(&effective_cwd) != expected
-                    && !tokio::fs::canonicalize(&effective_cwd)
-                        .await
-                        .is_ok_and(|actual| actual == expected)
-                {
-                    return Err(AgentError::InvalidInput(
-                        "Session cwd does not match expectedCwd".into(),
-                    ));
-                }
                 let mut ownership = None;
                 if let Some(settings) = &self.settings
                     && let Some(local_cwd) = local_cwd

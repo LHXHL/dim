@@ -12493,3 +12493,233 @@ async fn fixed_and_empty_prompt_sources_omit_non_member_environments_while_membe
         server.join().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_attach_expected_cwd_matches_parent_default_across_residency_and_invalid_parent() {
+    let home = Home::new();
+    let dir_a = home.local_dir();
+    let dir_b = home.0.join("local-b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "attach expectedCwd fixture",
+                    "systemPrompt": "attach expectedCwd fixture",
+                    "tools": []
+                },
+                "prompt": "prepare member"
+            }),
+        )]],
+        vec![vec![]],
+    );
+
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": dir_a,
+                "tools": ["agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    run_turn(&mut client, &lead, "create member").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let results = tool_results(&session_events(&server, &lead).await);
+    let (_, member) = delivered_member(results.last().unwrap());
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+
+    let moved = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "local", "cwd": dir_b}),
+        )
+        .await;
+    assert!(moved.get("error").is_none(), "{moved}");
+    assert!(
+        server.has_session_slot(&member),
+        "member must still be loaded for the hot attach check"
+    );
+
+    let mut probe = Client::connect(&server).await;
+    let hot_a = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_a}),
+        )
+        .await;
+    assert!(
+        hot_a.get("error").is_some(),
+        "loaded member attach with stale cwd A must fail: {hot_a}"
+    );
+    let hot_b = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_b}),
+        )
+        .await;
+    assert!(
+        hot_b.get("error").is_none(),
+        "loaded member attach with parent default cwd B must succeed: {hot_b}"
+    );
+    let idle = probe
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+    let detached = probe
+        .rpc("session.detach", json!({"sessionId": member}))
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    drop(probe);
+
+    wait_until_unloaded(&server, &member).await;
+    assert!(
+        !server.has_session_slot(&member),
+        "member must unload before the idle-unloaded attach check"
+    );
+
+    let mut probe = Client::connect(&server).await;
+    let cold_a = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_a}),
+        )
+        .await;
+    assert!(
+        cold_a.get("error").is_some(),
+        "idle-unloaded member attach with stale cwd A must fail: {cold_a}"
+    );
+    assert_eq!(
+        hot_a["error"], cold_a["error"],
+        "hot and idle-unloaded attach errors must match for stale cwd A"
+    );
+    let cold_b = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_b}),
+        )
+        .await;
+    assert!(
+        cold_b.get("error").is_none(),
+        "idle-unloaded member attach with parent default cwd B must succeed: {cold_b}"
+    );
+    drop(probe);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let mut probe = Client::connect(&server).await;
+    let restart_a = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_a}),
+        )
+        .await;
+    assert!(
+        restart_a.get("error").is_some(),
+        "restarted member attach with stale cwd A must fail: {restart_a}"
+    );
+    let restart_b = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_b}),
+        )
+        .await;
+    assert!(
+        restart_b.get("error").is_none(),
+        "restarted member attach with parent default cwd B must succeed: {restart_b}"
+    );
+    drop(probe);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE agent_sessions SET config = json_set(config, '$.environments', json(?2)) \
+             WHERE session_id = ?1",
+            rusqlite::params![&lead, r#"{"envs":{},"defaultEnv":"worker-a"}"#],
+        )
+        .unwrap();
+
+    let server = launch_stored_server(&home, model, database, None).await;
+    let mut probe = Client::connect(&server).await;
+    let invalid_cold_a = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_a}),
+        )
+        .await;
+    assert!(
+        invalid_cold_a.get("error").is_some(),
+        "cold attach with invalid parent must reject expectedCwd A: {invalid_cold_a}"
+    );
+    let invalid_cold_b = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_b}),
+        )
+        .await;
+    assert!(
+        invalid_cold_b.get("error").is_some(),
+        "cold attach with invalid parent must reject expectedCwd B: {invalid_cold_b}"
+    );
+    let invalid_open = probe
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(
+        invalid_open.get("error").is_none(),
+        "attach without expectedCwd must still open invalid-parent member: {invalid_open}"
+    );
+    assert!(server.has_session_slot(&member));
+    let invalid_hot_a = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_a}),
+        )
+        .await;
+    assert!(
+        invalid_hot_a.get("error").is_some(),
+        "hot attach with invalid parent must reject expectedCwd A: {invalid_hot_a}"
+    );
+    let invalid_hot_b = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_b}),
+        )
+        .await;
+    assert!(
+        invalid_hot_b.get("error").is_some(),
+        "hot attach with invalid parent must reject expectedCwd B: {invalid_hot_b}"
+    );
+    assert_eq!(
+        invalid_hot_a["error"], invalid_cold_a["error"],
+        "hot and cold attach errors must match for invalid parent"
+    );
+    drop(probe);
+    server.shutdown();
+    server.join().await.unwrap();
+}
