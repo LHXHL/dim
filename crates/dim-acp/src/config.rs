@@ -33,6 +33,15 @@ pub(crate) struct ConfigResponse {
     pub config_options: Vec<acp::SessionConfigOption>,
     pub modes: Option<acp::SessionModeState>,
 }
+pub(crate) struct UpdatedConfig {
+    pub config: Config,
+    pub model_through: Option<u64>,
+}
+struct ModelUpdate {
+    catalog_provider: String,
+    model: ModelId,
+    unchanged: bool,
+}
 #[derive(Default, Clone)]
 pub(crate) struct Config {
     pub methods: HashSet<String>,
@@ -301,8 +310,8 @@ impl Config {
         } else {
             let line = config.set_model(rpc, id, &branch, value, true).await;
             match (root, line) {
-                (Ok(()), Ok(())) => {}
-                (Ok(()), Err(error)) | (Err(error), Ok(()))
+                (Ok(_), Ok(_)) => {}
+                (Ok(_), Err(error)) | (Err(error), Ok(_))
                     if error.data.as_ref().is_some_and(|data| {
                         data["nativeAppError"] == "provider_route_not_expired"
                     }) => {}
@@ -316,13 +325,13 @@ impl Config {
     }
 
     async fn set_model(
-        &mut self,
+        &self,
         rpc: &Rpc,
         id: &str,
         branch: &str,
         value: &str,
         require_expired_route: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<ModelUpdate, Error> {
         #[derive(Deserialize)]
         struct Adopted {
             model: ModelId,
@@ -355,17 +364,11 @@ impl Config {
         if !matches!(result.outcome.as_str(), "adopted" | "unchanged") {
             return Err(Error::internal_error());
         }
-        self.model = Some(Configuration {
-            catalog_provider_id: (model.provider != result.model.provider_id)
-                .then(|| model.provider.clone()),
-            provider_id: result.model.provider_id,
-            model_id: result.model.model_id,
-            capability_snapshot: None,
-            model_preferences: None,
-            auto_compact_window: None,
-            auto_compact_window_explicit: false,
-        });
-        Ok(())
+        Ok(ModelUpdate {
+            catalog_provider: model.provider.clone(),
+            model: result.model,
+            unchanged: result.outcome == "unchanged",
+        })
     }
 
     pub(crate) async fn set(
@@ -375,7 +378,8 @@ impl Config {
         branch: &str,
         key: &str,
         value: &str,
-    ) -> Result<Self, Error> {
+    ) -> Result<UpdatedConfig, Error> {
+        let mut model_through = None;
         match key {
             "mode" if self.policy.is_some() && MODES.contains(&value) => {
                 let current: Policy = rpc
@@ -420,13 +424,66 @@ impl Config {
                 if !matches!(result.outcome.as_str(), "adopted" | "unchanged") {
                     return Err(Error::internal_error());
                 }
+                if result.outcome == "adopted" && rpc.supports("session.model.get") {
+                    let (through, current) = adopted(rpc, id, branch, None).await?;
+                    if let Some(current) = current {
+                        self.model = Some(current);
+                        model_through = Some(through);
+                    }
+                }
             }
             "model" => {
-                self.set_model(rpc, id, branch, value, false).await?;
+                let updated = self.set_model(rpc, id, branch, value, false).await?;
+                let kept = updated.unchanged
+                    && self.model.as_ref().is_some_and(|current| {
+                        current.provider_id == updated.model.provider_id
+                            && current.model_id == updated.model.model_id
+                            && current
+                                .catalog_provider_id
+                                .as_deref()
+                                .unwrap_or(&current.provider_id)
+                                == updated.catalog_provider
+                            && (current.capability_snapshot.is_some()
+                                || !rpc.supports("session.model.get"))
+                    });
+                if !kept {
+                    let current = if rpc.supports("session.model.get") {
+                        let (through, current) = adopted(rpc, id, branch, None).await?;
+                        if current.is_some() {
+                            model_through = Some(through);
+                        }
+                        current
+                    } else {
+                        None
+                    };
+                    if let Some(current) = current {
+                        self.model = Some(current);
+                    } else if !updated.unchanged
+                        || !self.model.as_ref().is_some_and(|current| {
+                            current.provider_id == updated.model.provider_id
+                                && current.model_id == updated.model.model_id
+                        })
+                    {
+                        self.model = Some(Configuration {
+                            catalog_provider_id: (updated.catalog_provider
+                                != updated.model.provider_id)
+                                .then_some(updated.catalog_provider),
+                            provider_id: updated.model.provider_id,
+                            model_id: updated.model.model_id,
+                            capability_snapshot: None,
+                            model_preferences: None,
+                            auto_compact_window: None,
+                            auto_compact_window_explicit: false,
+                        });
+                    }
+                }
                 self.models = models(rpc).await?;
             }
             _ => return Err(Error::invalid_params()),
         }
-        Ok(self)
+        Ok(UpdatedConfig {
+            config: self,
+            model_through,
+        })
     }
 }

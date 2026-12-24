@@ -31,6 +31,11 @@ pub(crate) enum Incoming {
     Work(u64, Box<Work>),
 }
 
+pub(crate) struct ConfigCursor {
+    policy_revision: u64,
+    model_through: u64,
+}
+
 pub(crate) struct Refreshed {
     branch: String,
     model_through: Option<u64>,
@@ -91,8 +96,8 @@ pub(crate) enum Work {
         id: String,
         reply: Responder,
         mode: bool,
-        revision: Option<u64>,
-        result: Result<Config, Error>,
+        cursor: Option<ConfigCursor>,
+        result: Result<crate::config::UpdatedConfig, Error>,
         refreshed: Option<Refreshed>,
     },
     Answer {
@@ -282,7 +287,7 @@ struct Session {
     command: Option<Command>,
     config: Config,
     configuring: bool,
-    config_revision: u64,
+    policy_revision: u64,
     model_through: u64,
     questions: dim_client::question::Pending,
     question_through: HashMap<String, u64>,
@@ -1403,12 +1408,17 @@ impl Gateway {
                     && rpc.supports("session.model.get")
                 {
                     self.spawn(async move {
-                        let result = Config::recover_model(&rpc, &id, &value).await;
+                        let result = Config::recover_model(&rpc, &id, &value)
+                            .await
+                            .map(|config| crate::config::UpdatedConfig {
+                                config,
+                                model_through: None,
+                            });
                         Work::Configured {
                             id,
                             reply,
                             mode: false,
-                            revision: None,
+                            cursor: None,
                             result,
                             refreshed: None,
                         }
@@ -1428,7 +1438,10 @@ impl Gateway {
                 session.configuring = true;
                 let config = session.config.clone();
                 let conversation = session.projection.branch.clone();
-                let revision = session.config_revision;
+                let cursor = ConfigCursor {
+                    policy_revision: session.policy_revision,
+                    model_through: session.model_through,
+                };
                 self.spawn(async move {
                     let result = config
                         .clone()
@@ -1500,7 +1513,7 @@ impl Gateway {
                         id,
                         reply,
                         mode,
-                        revision: Some(revision),
+                        cursor: Some(cursor),
                         result,
                         refreshed,
                     }
@@ -1806,7 +1819,7 @@ impl Gateway {
                             command: None,
                             config: prepared.config,
                             configuring: false,
-                            config_revision: 0,
+                            policy_revision: 0,
                             model_through: prepared.model_through,
                             questions: dim_client::question::Pending::default(),
                             question_through: HashMap::new(),
@@ -2151,13 +2164,15 @@ impl Gateway {
                 id,
                 reply,
                 mode,
-                revision,
+                cursor,
                 result,
                 refreshed,
             } => {
-                let Some(revision) = revision else {
-                    return reply.respond_with_result(result.and_then(|config| {
-                        encode_native(acp::SetSessionConfigOptionResponse::new(config.options()))
+                let Some(cursor) = cursor else {
+                    return reply.respond_with_result(result.and_then(|updated| {
+                        encode_native(acp::SetSessionConfigOptionResponse::new(
+                            updated.config.options(),
+                        ))
                     }));
                 };
                 let Some(Slot::Ready(session)) = self.sessions.get_mut(&id) else {
@@ -2165,14 +2180,25 @@ impl Gateway {
                 };
                 session.configuring = false;
                 match result {
-                    Ok(mut config) => {
-                        if revision != session.config_revision {
-                            config.model.clone_from(&session.config.model);
-                            if let (Some(policy), Some(current)) =
+                    Ok(updated) => {
+                        let mut config = updated.config;
+                        if cursor.policy_revision != session.policy_revision
+                            && let (Some(policy), Some(current)) =
                                 (&mut config.policy, &session.config.policy)
-                            {
-                                policy.policy = current.policy.clone();
+                        {
+                            policy.policy = current.policy.clone();
+                        }
+                        match updated.model_through {
+                            Some(through) if through < session.model_through => {
+                                config.model.clone_from(&session.config.model);
                             }
+                            Some(through) => {
+                                session.model_through = through;
+                            }
+                            None if cursor.model_through != session.model_through => {
+                                config.model.clone_from(&session.config.model);
+                            }
+                            None => {}
                         }
                         session.config = config;
                         let options = session.config.options();
@@ -2204,7 +2230,7 @@ impl Gateway {
                             && refreshed.branch == session.projection.branch
                         {
                             let mut config = refreshed.config;
-                            if revision != session.config_revision
+                            if cursor.policy_revision != session.policy_revision
                                 && let (Some(policy), Some(current)) =
                                     (&mut config.policy, &session.config.policy)
                             {
@@ -3058,7 +3084,6 @@ impl Gateway {
         {
             session.config.event(&notice.event);
             session.model_through = notice.event.sequence;
-            session.config_revision += 1;
         }
         if notice.event.sequence <= session.projection.through {
             return Ok(());
@@ -3112,7 +3137,7 @@ impl Gateway {
         );
         if matches!(&notice.event.content, EventContent::PermissionChanged(_)) {
             session.config.event(&notice.event);
-            session.config_revision += 1;
+            session.policy_revision += 1;
         }
         let config_update = matches!(
             &notice.event.content,
