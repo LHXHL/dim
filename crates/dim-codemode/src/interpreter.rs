@@ -12,7 +12,10 @@ use dim_agent_capabilities::{
 use dim_agent_types::{
     JsonObject, ToolCall, ToolContent, ToolContentBlock, ToolDefinition, ToolEffect, ToolResult,
 };
-use rquickjs::{AsyncContext, AsyncRuntime, Exception, Function, Object, Promise, prelude::*};
+use rquickjs::{
+    AsyncContext, AsyncRuntime, CaughtError, Coerced, Exception, Function, Object, Promise,
+    Value as JsValue, context::EvalOptions, prelude::*,
+};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::{
@@ -32,11 +35,17 @@ use tokio_util::sync::CancellationToken;
 
 const EFFECTS_WARNING: &str =
     "Some child calls may have completed; check their effects before retrying.";
+const HOST_FILENAME: &str = "<codemode-host>";
+const PROGRAM_FILENAME: &str = "program.js";
+const PROGRAM_PREFIX: &str = "(function(tools) { return (async () => {";
+const PROGRAM_SUFFIX: &str = "\n})(); })";
+const MAX_EXCERPT_CHARS: usize = 160;
 
 const RUN_PROGRAM: &str = r#"
-(async function (__host, program) {
+(async function (__host, program, toolNames) {
   const results = new WeakMap();
   const stringify = JSON.stringify;
+  const knownTools = new Set(toolNames);
   const resultText = (content) => {
     if (typeof content === "string") return content;
     if (Array.isArray(content)) {
@@ -46,7 +55,7 @@ const RUN_PROGRAM: &str = r#"
     }
     return "";
   };
-  const tools = {
+  const toolsBase = {
     list: (options) => JSON.parse(__host.list(stringify(options ?? {}))),
     search: (query, options) =>
       JSON.parse(__host.search(query === undefined || query === null ? "" : String(query), stringify(options ?? {}))),
@@ -59,6 +68,7 @@ const RUN_PROGRAM: &str = r#"
       return JSON.parse(__host.schema(stringify(requested)));
     },
     call: async (name, args) => {
+      const callSite = new Error();
       const json = await __host.call(String(name), JSON.stringify(args ?? {}));
       const invalidate = (operation) => (...args) => {
         const changed = operation(...args);
@@ -81,12 +91,28 @@ const RUN_PROGRAM: &str = r#"
         error.name = "ToolCallError";
         error.code = value.error || "tool_error";
         if (value.structuredContent !== undefined) error.data = value.structuredContent;
+        if (callSite.stack) error.stack = callSite.stack;
         throw error;
       }
       results.set(value, handler);
       return value;
     },
   };
+  const tools = new Proxy(toolsBase, {
+    get(target, prop, receiver) {
+      if (typeof prop !== "string" || prop in target || prop === "then" || prop === "toJSON") {
+        return Reflect.get(target, prop, receiver);
+      }
+      if (knownTools.has(prop)) {
+        return () => {
+          throw new TypeError(
+            `tools.${prop}() is not a function; use tools.call(${stringify(prop)}, args) instead.`
+          );
+        };
+      }
+      return undefined;
+    },
+  });
   const output = await program(tools);
   return stringify(output === undefined ? null : output, (_, item) =>
     results.get(item)?.modified === false ? {content: item.content} : item
@@ -163,6 +189,8 @@ pub(crate) async fn run_program(
     let calls_after = calls.clone();
     let gate_after = gate.clone();
     let child_cancel_after = child_cancel.clone();
+    let source = Arc::new(code);
+    let run_source = source.clone();
     let run = context_handle.async_with(async move |ctx| {
         let host_tools = Object::new(ctx.clone()).map_err(js_error)?;
 
@@ -232,16 +260,22 @@ pub(crate) async fn run_program(
         .map_err(js_error)?;
         host_tools.set("call", call).map_err(js_error)?;
 
-        let runner: Function = ctx.eval(RUN_PROGRAM).map_err(js_error)?;
+        let tool_names: Vec<String> = definitions.iter().map(|tool| tool.name.clone()).collect();
+        let runner: Function = ctx
+            .eval_with_options(RUN_PROGRAM, eval_options(HOST_FILENAME))
+            .map_err(js_error)?;
         let program: Function = ctx
-            .eval(format!(
-                "(function(tools) {{ return (async () => {{\n{code}\n}})(); }})"
-            ))
-            .map_err(|error| rquickjs::CaughtError::from_error(&ctx, error).to_string())?;
-        let promise: Promise = runner.call((host_tools, program)).map_err(js_error)?;
+            .eval_with_options(
+                format!("{PROGRAM_PREFIX}{run_source}{PROGRAM_SUFFIX}"),
+                eval_options(PROGRAM_FILENAME),
+            )
+            .map_err(|error| format_js_error(&ctx, error, &run_source))?;
+        let promise: Promise = runner
+            .call((host_tools, program, tool_names))
+            .map_err(|error| format_js_error(&ctx, error, &run_source))?;
         match promise.into_future::<String>().await {
             Ok(output) => Ok(output),
-            Err(error) => Err(rquickjs::CaughtError::from_error(&ctx, error).to_string()),
+            Err(error) => Err(format_js_error(&ctx, error, &run_source)),
         }
     });
     let result = tokio::select! {
@@ -256,7 +290,7 @@ pub(crate) async fn run_program(
     let result = match result {
         Some(Ok(outcome)) => Some(outcome),
         Some(Err(_)) if cancel_after.is_cancelled() || instant_passed(deadline) => None,
-        Some(Err(error)) => Some(Err(job_error(&context_handle, &error).await)),
+        Some(Err(error)) => Some(Err(job_error(&context_handle, &error, &source).await)),
         None => None,
     };
 
@@ -898,22 +932,509 @@ fn parse_options(
     })
 }
 
+fn eval_options(filename: &str) -> EvalOptions {
+    let mut options = EvalOptions::default();
+    options.filename = Some(filename.to_owned());
+    options
+}
+
 fn js_error(error: rquickjs::Error) -> String {
     error.to_string()
 }
 
-async fn job_error(context: &AsyncContext, error: &rquickjs::JobError) -> String {
+async fn job_error(context: &AsyncContext, error: &rquickjs::JobError, code: &str) -> String {
     context
         .with(|ctx| match error.into_value(&ctx) {
-            Ok(value) => value
-                .as_object()
-                .and_then(|object| Exception::from_object(object.clone()))
-                .map(rquickjs::CaughtError::Exception)
-                .unwrap_or(rquickjs::CaughtError::Value(value))
-                .to_string(),
+            Ok(value) => {
+                let caught = value
+                    .as_object()
+                    .and_then(|object| Exception::from_object(object.clone()))
+                    .map(CaughtError::Exception)
+                    .unwrap_or(CaughtError::Value(value));
+                format_caught_error(caught, code)
+            }
             Err(_) => error.to_string(),
         })
         .await
+}
+
+fn format_js_error(ctx: &rquickjs::Ctx<'_>, error: rquickjs::Error, code: &str) -> String {
+    format_caught_error(CaughtError::from_error(ctx, error), code)
+}
+
+fn format_caught_error(caught: CaughtError<'_>, code: &str) -> String {
+    match caught {
+        CaughtError::Exception(exception) => format_exception(&exception, code),
+        CaughtError::Value(value) => format_thrown_value(&value),
+        CaughtError::Error(error) => error.to_string(),
+    }
+}
+
+fn format_thrown_value(value: &JsValue<'_>) -> String {
+    if let Some(text) = value.as_string().and_then(|text| text.to_string().ok()) {
+        text
+    } else if let Some(number) = value.as_int() {
+        number.to_string()
+    } else if let Some(number) = value.as_float() {
+        number.to_string()
+    } else if let Some(flag) = value.as_bool() {
+        flag.to_string()
+    } else if value.is_null() {
+        "null".into()
+    } else if value.is_undefined() {
+        "undefined".into()
+    } else {
+        format!("{value:?}")
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UserLocation {
+    line: usize,
+    col: Option<usize>,
+}
+
+enum FrameLocation {
+    File {
+        filename: String,
+        line: Option<usize>,
+        col: Option<usize>,
+    },
+    Native,
+}
+
+impl FrameLocation {
+    fn is_host(&self) -> bool {
+        matches!(self, Self::File { filename, .. } if filename == HOST_FILENAME)
+    }
+
+    fn is_native(&self) -> bool {
+        matches!(self, Self::Native)
+    }
+
+    fn user_location(&self) -> Option<UserLocation> {
+        match self {
+            Self::File {
+                filename,
+                line: Some(line),
+                col,
+            } if filename == PROGRAM_FILENAME => Some(UserLocation {
+                line: *line,
+                col: *col,
+            }),
+            _ => None,
+        }
+    }
+
+    fn render(&self) -> String {
+        match self {
+            Self::File {
+                filename,
+                line: Some(line),
+                col: Some(col),
+            } => format!("{filename}:{line}:{col}"),
+            Self::File {
+                filename,
+                line: Some(line),
+                col: None,
+            } => format!("{filename}:{line}"),
+            Self::File {
+                filename,
+                line: None,
+                ..
+            } => filename.clone(),
+            Self::Native => "native".into(),
+        }
+    }
+}
+
+enum StackFrame {
+    Bare {
+        location: FrameLocation,
+    },
+    Call {
+        func: String,
+        location: FrameLocation,
+    },
+    Raw(String),
+}
+
+impl StackFrame {
+    fn location(&self) -> Option<&FrameLocation> {
+        match self {
+            Self::Bare { location } | Self::Call { location, .. } => Some(location),
+            Self::Raw(_) => None,
+        }
+    }
+
+    fn user_location(&self) -> Option<UserLocation> {
+        self.location().and_then(FrameLocation::user_location)
+    }
+
+    fn render(&self) -> String {
+        match self {
+            Self::Bare { location } => format!("    at {}", location.render()),
+            Self::Call { func, location } => format!("    at {func} ({})", location.render()),
+            Self::Raw(raw) => raw.clone(),
+        }
+    }
+}
+
+fn format_exception(exception: &Exception<'_>, code: &str) -> String {
+    let name = exception
+        .as_object()
+        .get::<_, Option<Coerced<String>>>("name")
+        .ok()
+        .flatten()
+        .map(|value| value.0)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "Error".into());
+    let mut message = exception.message().unwrap_or_default();
+    let lines = split_source_lines(code);
+    let raw_stack = exception.stack().unwrap_or_default();
+    let frames = normalize_stack(&raw_stack, &lines);
+    let primary = frames.iter().find_map(StackFrame::user_location);
+
+    if name == "TypeError"
+        && message == "not a function"
+        && let Some(location) = primary
+        && let Some(source_line) = lines.get(location.line.saturating_sub(1))
+        && let Some(tool_name) = direct_tools_call_name(source_line, location.col)
+    {
+        let quoted = serde_json::to_string(&tool_name).expect("string serializes");
+        message = format!(
+            "tools.{tool_name}() is not a function; use tools.call({quoted}, args) instead."
+        );
+    }
+
+    let mut out = if message.is_empty() {
+        name
+    } else {
+        format!("{name}: {message}")
+    };
+
+    if let Some(location) = primary {
+        out.push_str(&format!(" ({PROGRAM_FILENAME}:{}", location.line));
+        if let Some(col) = location.col {
+            out.push_str(&format!(":{col}"));
+        }
+        out.push(')');
+        if let Some(source_line) = lines.get(location.line.saturating_sub(1)) {
+            let excerpt = excerpt_line(source_line, location.col, MAX_EXCERPT_CHARS);
+            out.push_str(&format!("\n  {} | {excerpt}", location.line));
+        }
+    }
+
+    let show_stack = match frames.as_slice() {
+        [] => false,
+        [StackFrame::Bare { location }] if location.user_location().is_some() => false,
+        _ => true,
+    };
+    if show_stack {
+        for frame in &frames {
+            out.push('\n');
+            out.push_str(&frame.render());
+        }
+    }
+
+    out
+}
+
+fn split_source_lines(code: &str) -> Vec<&str> {
+    let bytes = code.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\n' => {
+                lines.push(&code[start..index]);
+                index += 1;
+                start = index;
+            }
+            b'\r' => {
+                lines.push(&code[start..index]);
+                index += 1;
+                if bytes.get(index) == Some(&b'\n') {
+                    index += 1;
+                }
+                start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    lines.push(&code[start..]);
+    lines
+}
+
+fn last_non_empty_line_number(lines: &[&str]) -> usize {
+    lines
+        .iter()
+        .rposition(|line| !line.trim().is_empty())
+        .map(|index| index + 1)
+        .unwrap_or_else(|| lines.len().max(1))
+}
+
+fn normalize_stack(raw_stack: &str, lines: &[&str]) -> Vec<StackFrame> {
+    let parsed: Vec<StackFrame> = raw_stack
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(parse_stack_line)
+        .collect();
+    let host_flags: Vec<bool> = parsed
+        .iter()
+        .map(|frame| frame.location().is_some_and(FrameLocation::is_host))
+        .collect();
+    let mut filtered = Vec::with_capacity(parsed.len());
+    for (index, mut frame) in parsed.into_iter().enumerate() {
+        if host_flags[index] {
+            continue;
+        }
+        if frame.location().is_some_and(FrameLocation::is_native)
+            && host_flags.get(index + 1).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        if let StackFrame::Raw(ref raw) = frame
+            && raw.contains(HOST_FILENAME)
+        {
+            continue;
+        }
+        if is_outer_wrapper_call(&frame, lines.len()) {
+            continue;
+        }
+        normalize_frame_location(&mut frame, lines);
+        filtered.push(frame);
+    }
+    filtered
+}
+
+fn is_outer_wrapper_call(frame: &StackFrame, line_count: usize) -> bool {
+    matches!(
+        frame,
+        StackFrame::Call {
+            location: FrameLocation::File {
+                filename,
+                line: Some(line),
+                ..
+            },
+            ..
+        } if filename == PROGRAM_FILENAME && *line > line_count
+    )
+}
+
+fn normalize_frame_location(frame: &mut StackFrame, lines: &[&str]) {
+    let location = match frame {
+        StackFrame::Bare { location } | StackFrame::Call { location, .. } => location,
+        StackFrame::Raw(_) => return,
+    };
+    let FrameLocation::File {
+        filename,
+        line: Some(line),
+        col,
+    } = location
+    else {
+        return;
+    };
+    if filename != PROGRAM_FILENAME {
+        return;
+    }
+    if *line == 1 {
+        if let Some(column) = col.as_mut() {
+            *column = column.saturating_sub(PROGRAM_PREFIX.len()).max(1);
+        }
+    } else if *line > lines.len() {
+        *line = last_non_empty_line_number(lines);
+        *col = None;
+    }
+}
+
+fn parse_stack_line(raw: &str) -> StackFrame {
+    let Some(rest) = raw.strip_prefix("    at ") else {
+        return StackFrame::Raw(raw.to_owned());
+    };
+    if let Some(without_close) = rest.strip_suffix(')')
+        && let Some((func, location)) = without_close.rsplit_once(" (")
+    {
+        return StackFrame::Call {
+            func: func.to_owned(),
+            location: parse_frame_location(location),
+        };
+    }
+    StackFrame::Bare {
+        location: parse_frame_location(rest),
+    }
+}
+
+fn parse_frame_location(raw: &str) -> FrameLocation {
+    if raw == "native" {
+        return FrameLocation::Native;
+    }
+    if let Some((prefix, col_str)) = raw.rsplit_once(':')
+        && let Ok(col) = col_str.parse::<usize>()
+        && let Some((filename, line_str)) = prefix.rsplit_once(':')
+        && let Ok(line) = line_str.parse::<usize>()
+    {
+        return FrameLocation::File {
+            filename: filename.to_owned(),
+            line: Some(line),
+            col: Some(col),
+        };
+    }
+    if let Some((filename, line_str)) = raw.rsplit_once(':')
+        && let Ok(line) = line_str.parse::<usize>()
+    {
+        return FrameLocation::File {
+            filename: filename.to_owned(),
+            line: Some(line),
+            col: None,
+        };
+    }
+    FrameLocation::File {
+        filename: raw.to_owned(),
+        line: None,
+        col: None,
+    }
+}
+
+fn excerpt_line(line: &str, col: Option<usize>, max_chars: usize) -> String {
+    let char_offsets: Vec<usize> = line.char_indices().map(|(index, _)| index).collect();
+    let total = char_offsets.len();
+    if total <= max_chars {
+        return line.to_owned();
+    }
+    let focus = match col {
+        Some(column) => {
+            let target_byte = column.saturating_sub(1);
+            char_offsets
+                .iter()
+                .position(|byte_index| *byte_index >= target_byte)
+                .unwrap_or(total)
+        }
+        None => 0,
+    };
+    let half = max_chars / 2;
+    let mut start = focus.saturating_sub(half);
+    if start + max_chars > total {
+        start = total.saturating_sub(max_chars);
+    }
+    let mut end = (start + max_chars).min(total);
+    let prefix = if start > 0 {
+        start = (start + 3).min(end);
+        "..."
+    } else {
+        ""
+    };
+    let suffix = if end < total {
+        end = end.saturating_sub(3).max(start);
+        "..."
+    } else {
+        ""
+    };
+    let slice_start = char_offsets.get(start).copied().unwrap_or(line.len());
+    let slice_end = char_offsets.get(end).copied().unwrap_or(line.len());
+    format!("{prefix}{}{suffix}", &line[slice_start..slice_end])
+}
+
+fn direct_tools_call_name(line: &str, col: Option<usize>) -> Option<String> {
+    let bytes = line.as_bytes();
+    let mut search_from = 0;
+    while let Some(offset) = line[search_from..].find("tools") {
+        let start = search_from + offset;
+        search_from = start + 5;
+        if start > 0 {
+            let prev = bytes[start - 1];
+            if is_js_ident_continue(prev) || prev == b'.' {
+                continue;
+            }
+        }
+        let mut cursor = start + 5;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        let (name, after_prop) = match bytes.get(cursor) {
+            Some(&b'.') => {
+                cursor += 1;
+                while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                    cursor += 1;
+                }
+                let name_start = cursor;
+                if !bytes.get(cursor).is_some_and(|b| is_js_ident_start(*b)) {
+                    continue;
+                }
+                cursor += 1;
+                while bytes.get(cursor).is_some_and(|b| is_js_ident_continue(*b)) {
+                    cursor += 1;
+                }
+                (&line[name_start..cursor], cursor)
+            }
+            Some(&b'[') => {
+                cursor += 1;
+                while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                    cursor += 1;
+                }
+                let Some(&quote @ (b'"' | b'\'')) = bytes.get(cursor) else {
+                    continue;
+                };
+                cursor += 1;
+                let name_start = cursor;
+                while let Some(&byte) = bytes.get(cursor) {
+                    if byte == quote || byte == b'\\' {
+                        break;
+                    }
+                    cursor += 1;
+                }
+                if bytes.get(cursor) != Some(&quote) {
+                    continue;
+                }
+                let name = &line[name_start..cursor];
+                cursor += 1;
+                while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                    cursor += 1;
+                }
+                if bytes.get(cursor) != Some(&b']') {
+                    continue;
+                }
+                (name, cursor + 1)
+            }
+            _ => continue,
+        };
+        if name.is_empty()
+            || matches!(
+                name,
+                "list" | "search" | "schema" | "call" | "then" | "toJSON"
+            )
+        {
+            continue;
+        }
+        let mut paren = after_prop;
+        while bytes.get(paren).is_some_and(u8::is_ascii_whitespace) {
+            paren += 1;
+        }
+        if bytes.get(paren) != Some(&b'(') {
+            continue;
+        }
+        if let Some(column) = col {
+            let leading = line[..start]
+                .trim_end_matches(|ch: char| ch.is_ascii_whitespace())
+                .len();
+            let start_col = leading + 1;
+            let end_col = paren + 1;
+            if column < start_col || column > end_col {
+                continue;
+            }
+        }
+        return Some(name.to_owned());
+    }
+    None
+}
+
+fn is_js_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
+}
+
+fn is_js_ident_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
 }
 
 fn append_schema_reminder(result: &mut ToolResult, tool_name: &str) {
