@@ -12749,6 +12749,23 @@ async fn member_attach_expected_cwd_matches_parent_default_across_residency_and_
         hot_b.get("error").is_none(),
         "loaded member attach with parent default cwd B must succeed: {hot_b}"
     );
+    assert_eq!(
+        hot_b["result"]["cwd"],
+        json!(dir_b),
+        "loaded member attach reply must report parent default cwd B: {hot_b}"
+    );
+    let hot_unchecked = probe
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(
+        hot_unchecked.get("error").is_none(),
+        "loaded member attach without expectedCwd must succeed: {hot_unchecked}"
+    );
+    assert_eq!(
+        hot_unchecked["result"]["cwd"],
+        json!(dir_b),
+        "loaded member attach without expectedCwd must report parent default cwd B: {hot_unchecked}"
+    );
     let idle = probe
         .rpc(
             "session.idle",
@@ -12793,6 +12810,15 @@ async fn member_attach_expected_cwd_matches_parent_default_across_residency_and_
         cold_b.get("error").is_none(),
         "idle-unloaded member attach with parent default cwd B must succeed: {cold_b}"
     );
+    assert_eq!(
+        cold_b["result"]["cwd"],
+        json!(dir_b),
+        "idle-unloaded member attach reply must report parent default cwd B: {cold_b}"
+    );
+    assert_eq!(
+        hot_b["result"]["cwd"], cold_b["result"]["cwd"],
+        "loaded and idle-unloaded attach replies must report the same cwd"
+    );
     drop(probe);
     drop(client);
     server.shutdown();
@@ -12819,6 +12845,15 @@ async fn member_attach_expected_cwd_matches_parent_default_across_residency_and_
     assert!(
         restart_b.get("error").is_none(),
         "restarted member attach with parent default cwd B must succeed: {restart_b}"
+    );
+    assert_eq!(
+        restart_b["result"]["cwd"],
+        json!(dir_b),
+        "restarted member attach reply must report parent default cwd B: {restart_b}"
+    );
+    assert_eq!(
+        hot_b["result"]["cwd"], restart_b["result"]["cwd"],
+        "loaded and restarted attach replies must report the same cwd"
     );
     drop(probe);
     server.shutdown();

@@ -387,6 +387,7 @@ pub(crate) struct SummaryCutoff {
 pub(crate) struct SessionUse {
     pub host: Arc<AgentHost>,
     pub session: Session,
+    pub(crate) effective_cwd: String,
     slot: Arc<SessionSlot>,
     _activity: Arc<tokio_util::sync::DropGuard>,
 }
@@ -405,6 +406,7 @@ impl Clone for SessionUse {
         Self {
             host: self.host.clone(),
             session: self.session.clone(),
+            effective_cwd: self.effective_cwd.clone(),
             slot: self.slot.clone(),
             _activity: self._activity.clone(),
         }
@@ -2020,23 +2022,27 @@ impl AgentIndex {
         if self.stopping.is_cancelled() {
             return Err(AgentError::Reloading("process admission".into()));
         }
-        let (session, _gate, activity) = match host.agent.get_session(id) {
+        let (session, _gate, activity, effective_cwd) = match host.agent.get_session(id) {
             Some(session) => {
+                let member = self.member_environment(id, session.config()).await?;
+                let inherited = member.as_ref().map(|member| {
+                    crate::session_environments::inherited_from_state(
+                        session.config(),
+                        &member.state,
+                    )
+                });
                 if let Some(expected) = expected_cwd {
-                    let member = self.member_environment(id, session.config()).await?;
-                    let inherited = member.as_ref().map(|member| {
-                        crate::session_environments::inherited_from_state(
-                            session.config(),
-                            &member.state,
-                        )
-                    });
                     check_expected_cwd(
                         effective_attach_cwd(session.config(), inherited.as_ref()),
                         expected,
                     )
                     .await?;
                 }
-                (session, gate, activity)
+                let effective_cwd = match inherited {
+                    Some(Ok(inherited)) => inherited.cwd().to_owned(),
+                    Some(Err(_)) | None => session.config().cwd.clone(),
+                };
+                (session, gate, activity, effective_cwd)
             }
             None if self.session_store.is_some() => {
                 if slot.closing.load(Ordering::Acquire) {
@@ -2101,7 +2107,7 @@ impl AgentIndex {
                 let mut options = RestoreSessionOptions::default().protocol_version(version);
                 if member.is_some() {
                     options = options.environments(
-                        effective_cwd,
+                        effective_cwd.clone(),
                         effective_environments,
                         effective_on_demand,
                     );
@@ -2147,7 +2153,7 @@ impl AgentIndex {
                         session_id: restoring,
                     })
                     .await?;
-                    Ok::<_, AgentError>((session, gate, activity))
+                    Ok::<_, AgentError>((session, gate, activity, effective_cwd))
                 })
                 .await
                 .map_err(|error| AgentError::fault("Session restoration", error.to_string()))
@@ -2160,6 +2166,7 @@ impl AgentIndex {
         Ok(SessionUse {
             host,
             session,
+            effective_cwd,
             slot: slot.clone(),
             _activity: activity,
         })
@@ -3060,6 +3067,7 @@ impl AgentIndex {
             let held = SessionUse {
                 host: host.clone(),
                 session: session.clone(),
+                effective_cwd: session.config().cwd.clone(),
                 slot: slot.clone(),
                 _activity: activity,
             };
