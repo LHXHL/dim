@@ -36,17 +36,25 @@ async fn daemon_migrate_upgrades_a_v62_store_in_place() {
         content_encoding::without_content_encoding(&connection);
         connection
             .execute_batch(
-                "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+                "PRAGMA foreign_keys=OFF;
+                 DROP INDEX IF EXISTS timeline_member_nodes_by_session;
                  DROP TABLE IF EXISTS workspace_grants;
                  PRAGMA legacy_alter_table=ON;
                  ALTER TABLE session_grants RENAME TO session_grants_v66;
                  CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
                  INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
                  DROP TABLE session_grants_v66;
+                 DROP INDEX IF EXISTS agent_sessions_by_leader;
+                 ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+                 CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+                 INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+                 DROP TABLE agent_sessions_v68;
+                 CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
                  PRAGMA legacy_alter_table=OFF;
                  DROP TABLE agent_store_format;
                  CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62));
-                 INSERT INTO agent_store_format VALUES (62);",
+                 INSERT INTO agent_store_format VALUES (62);
+                 PRAGMA foreign_keys=ON;",
             )
             .unwrap();
         connection

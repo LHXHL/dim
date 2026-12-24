@@ -18,10 +18,11 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 68;
+pub const FORMAT: u32 = 69;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 const FORMAT_MEMBER_INDEX: u32 = 64;
 const FORMAT_WORKSPACE_GRANTS: u32 = 67;
+const FORMAT_SESSION_ARCHIVE: u32 = 69;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
@@ -101,7 +102,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 68))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 69))",
     ),
     (
         "settings_documents",
@@ -161,7 +162,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "agent_sessions",
-        "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')))",
+        "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')), archived_at_ms INTEGER CHECK (archived_at_ms IS NULL OR archived_at_ms >= 0))",
     ),
     (
         "agent_sessions_by_leader",
@@ -310,6 +311,7 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
 ];
 
 const LEGACY_V61_OVERRIDES: &[(&str, &str)] = &[
+    ("agent_sessions", AGENT_SESSIONS_BEFORE_V69),
     ("session_grants", SESSION_GRANTS_BEFORE_V67),
     (
         "timeline_content",
@@ -521,6 +523,9 @@ pub(super) const WORKSPACE_GRANTS_SCHEMA: &[(&str, &str)] = &[
     ),
 ];
 
+const AGENT_SESSIONS_BEFORE_V69: &str = "CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')))";
+const V69_COLUMNS: &str = "ALTER TABLE agent_sessions ADD COLUMN archived_at_ms INTEGER CHECK (archived_at_ms IS NULL OR archived_at_ms >= 0);";
+
 const SESSION_GRANTS_BEFORE_V67: &str = "CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path))";
 const V67_SESSION_GRANTS: &str = "PRAGMA legacy_alter_table=ON;
 ALTER TABLE session_grants RENAME TO session_grants_v66;
@@ -545,6 +550,12 @@ pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u3
         connection
             .execute_batch(V67_SESSION_GRANTS)
             .map_err(storage)?;
+    }
+    if actual
+        .iter()
+        .any(|(name, sql)| name == "agent_sessions" && sql == AGENT_SESSIONS_BEFORE_V69)
+    {
+        connection.execute_batch(V69_COLUMNS).map_err(storage)?;
     }
     for (name, sql) in super::members::INDEXES
         .iter()
@@ -607,6 +618,9 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
                     }
                     "session_grants" if version < FORMAT_WORKSPACE_GRANTS => {
                         SESSION_GRANTS_BEFORE_V67.to_owned()
+                    }
+                    "agent_sessions" if version < FORMAT_SESSION_ARCHIVE => {
+                        AGENT_SESSIONS_BEFORE_V69.to_owned()
                     }
                     _ => (*sql).to_owned(),
                 };
@@ -2060,26 +2074,6 @@ impl SqliteStorage {
             migrated,
         ))
     }
-    pub fn stored_format(path: &Path) -> Result<Option<u32>> {
-        if !path.try_exists().map_err(storage)? {
-            return Ok(None);
-        }
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(storage)?;
-        connection.execute_batch("BEGIN").map_err(storage)?;
-        if schema(&connection)?.is_empty() {
-            return Ok(None);
-        }
-        let format = single_marker(&markers(&connection)?)
-            .and_then(|marker| u32::try_from(marker).ok())
-            .filter(|format| *format > 0)
-            .ok_or_else(|| storage(format!("Invalid native store format at {}", path.display())))?;
-        Ok(Some(format))
-    }
-
     pub fn open_read_only(path: PathBuf) -> Result<(Arc<Self>, u32)> {
         if super::migrate::has_pending_cutover(&path)
             || path

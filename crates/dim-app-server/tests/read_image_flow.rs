@@ -575,3 +575,589 @@ async fn an_offloaded_read_result_registers_its_output_path() {
     agent.close().await.unwrap();
     std::fs::remove_dir_all(&home).unwrap();
 }
+
+fn png_crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&png_crc32(chunk_type, data).to_be_bytes());
+}
+
+fn solid_rgb_png(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+    use flate2::{Compression, write::ZlibEncoder};
+    use std::io::Write;
+
+    let mut out = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_chunk(&mut out, b"IHDR", &ihdr);
+
+    let mut row = Vec::with_capacity(1 + width as usize * 3);
+    row.push(0);
+    for _ in 0..width {
+        row.extend_from_slice(&rgb);
+    }
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    for _ in 0..height {
+        encoder.write_all(&row).unwrap();
+    }
+    let compressed = encoder.finish().unwrap();
+    png_chunk(&mut out, b"IDAT", &compressed);
+    png_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn animated_small_gif() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"GIF89a");
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&4u16.to_le_bytes());
+    bytes.extend_from_slice(&[0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff]);
+    for _ in 0..2 {
+        bytes.extend_from_slice(&[0x21, 0xf9, 0x04, 0x00, 0x05, 0x00, 0x00, 0x00]);
+        bytes.extend_from_slice(&[
+            0x2c, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00, 0x02, 0x05, 0x84, 0x8f,
+            0xa9, 0xcb, 0x05, 0x00,
+        ]);
+    }
+    bytes.push(0x3b);
+    bytes
+}
+
+async fn rpc_call(unix_path: &std::path::Path, method: &str, params: Value) -> Value {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let stream = tokio::net::UnixStream::connect(unix_path).await.unwrap();
+    let mut stream = tokio::io::BufReader::new(stream);
+    let mut next_id = 0u64;
+    let mut send = async |method: &str, params: Value| {
+        next_id += 1;
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": next_id,
+            "method": method,
+            "params": params,
+        });
+        stream
+            .get_mut()
+            .write_all(format!("{payload}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message.get("id") == Some(&json!(next_id)) {
+                return message;
+            }
+        }
+    };
+    let hello = send(
+        "hello",
+        json!({"protocolVersion": 3, "clientKind": "other"}),
+    )
+    .await;
+    assert_eq!(hello["result"]["protocolVersion"], 3, "{hello}");
+    send(method, params).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn all_three_image_decode_paths_share_process_decode_budget() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
+    use dim_agent_capabilities::images::{ImageDecodeBudget, MAX_EDGE, estimated_decode_bytes};
+    use dim_app_server::{ServerConfig, serve};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use std::os::unix::fs::PermissionsExt;
+    let home = PathBuf::from("/tmp").join(format!("dim-read-budget-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(home.join("work")).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = home.canonicalize().unwrap();
+    let work = home.join("work");
+    let large_bytes = solid_rgb_png(2100, 2100, [30, 140, 220]);
+    let large_path = work.join("large.png");
+    std::fs::write(&large_path, &large_bytes).unwrap();
+    let small_bytes = animated_small_gif();
+    let small_path = work.join("small.gif");
+    std::fs::write(&small_path, &small_bytes).unwrap();
+    let large_base64 = STANDARD.encode(&large_bytes);
+    let small_base64 = STANDARD.encode(&small_bytes);
+
+    let budget = Arc::new(ImageDecodeBudget::new(44_000_000, 4_000_000));
+    assert!(
+        estimated_decode_bytes(dim_agent_capabilities::images::ImageSize {
+            width: 2100,
+            height: 2100,
+        }) <= budget.large_capacity_bytes()
+    );
+    assert!(
+        estimated_decode_bytes(dim_agent_capabilities::images::ImageSize {
+            width: 2100,
+            height: 2100,
+        }) * 2
+            > budget.large_capacity_bytes()
+    );
+
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    workspace_tools::install(
+        &mut builder,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: home.join("command-output"),
+        },
+    );
+    let model = json!({
+        "id": "scripted",
+        "contextWindow": 128000,
+        "maxOutputTokens": 4096,
+        "config": {"maxTokens": 64}
+    });
+    let models = AimuxModels::from_config(
+        serde_json::from_value::<ModelConfigFile>(json!({
+            "defaultModel": {"providerId": "local", "modelId": "scripted"},
+            "providers": [{
+                "id": "local",
+                "kind": "openai-compatible",
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "models": [model]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let unix_path = home.join("server.sock");
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(unix_path.clone()),
+            websocket_address: None,
+            target_home: Some(home.clone()),
+            model_catalog: Some(Arc::new(models)),
+            image_decode_budget: Some(budget.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let server_budget = server
+        .service::<ImageDecodeBudget>()
+        .expect("App Server provides process ImageDecodeBudget");
+    assert!(Arc::ptr_eq(&server_budget, &budget));
+    let session_files = server
+        .service::<SessionFiles>()
+        .expect("App Server provides SessionFiles");
+
+    let create_session = || {
+        let unix_path = unix_path.clone();
+        let cwd = work.to_string_lossy().into_owned();
+        async move {
+            let created = rpc_call(
+                &unix_path,
+                "session.create",
+                json!({
+                    "cwd": cwd,
+                    "tools": ["read"],
+                }),
+            )
+            .await;
+            created["result"]["sessionId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{created}"))
+                .to_owned()
+        }
+    };
+    let session_a_id = create_session().await;
+    let session_b_id = create_session().await;
+    let session_c_id = create_session().await;
+
+    let held = budget
+        .reserve(budget.large_capacity_bytes(), &CancellationToken::new())
+        .unwrap();
+
+    let import_large = tokio::spawn({
+        let unix_path = unix_path.clone();
+        let session_a_id = session_a_id.clone();
+        let large_path = large_path.clone();
+        async move {
+            rpc_call(
+                &unix_path,
+                "attachment.import",
+                json!({
+                    "sessionId": session_a_id,
+                    "path": large_path.to_string_lossy(),
+                    "image": true,
+                }),
+            )
+            .await
+        }
+    });
+    let read_large = tokio::spawn({
+        let unix_path = unix_path.clone();
+        let session_b_id = session_b_id.clone();
+        async move {
+            let submitted = rpc_call(
+                &unix_path,
+                "session.submit",
+                json!({
+                    "sessionId": session_b_id,
+                    "text": format!("tool:read {}", json!({ "path": "large.png" })),
+                }),
+            )
+            .await;
+            assert!(submitted.get("error").is_none(), "{submitted}");
+            let idle = rpc_call(
+                &unix_path,
+                "session.idle",
+                json!({"sessionId": session_b_id, "branchId": "main"}),
+            )
+            .await;
+            assert!(idle.get("error").is_none(), "{idle}");
+        }
+    });
+    let store_large = tokio::spawn({
+        let files = session_files.clone();
+        let budget = server_budget.clone();
+        let session_a_id = session_a_id.clone();
+        let data = large_base64.clone();
+        async move {
+            let mut result = ToolResult {
+                content: ToolContent::Blocks(vec![ToolContentBlock::Image {
+                    source: ImageSource {
+                        source_type: ImageSourceType::Base64,
+                        media_type: "image/png".into(),
+                        data: Some(data),
+                        url: None,
+                        file_id: None,
+                    },
+                }]),
+                ..Default::default()
+            };
+            dim_agent_capabilities::session_files::store_result(
+                &files,
+                &session_a_id,
+                &mut result,
+                &budget,
+                &CancellationToken::new(),
+            )
+            .await?;
+            Ok::<_, HostError>(result)
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !import_large.is_finished(),
+        "attachment.import waits when the shared process large decode budget is occupied"
+    );
+    assert!(
+        !read_large.is_finished(),
+        "read tool waits when the shared process large decode budget is occupied"
+    );
+    assert!(
+        !store_large.is_finished(),
+        "session_files::store_result waits when the shared process large decode budget is occupied"
+    );
+
+    let small_import = tokio::time::timeout(
+        Duration::from_secs(3),
+        rpc_call(
+            &unix_path,
+            "attachment.import",
+            json!({
+                "sessionId": session_a_id,
+                "path": small_path.to_string_lossy(),
+                "image": true,
+            }),
+        ),
+    )
+    .await
+    .expect("small attachment.import does not wait behind large images");
+    assert!(
+        small_import["result"]["attachmentId"].is_string(),
+        "{small_import}"
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let submitted = rpc_call(
+            &unix_path,
+            "session.submit",
+            json!({
+                "sessionId": session_c_id,
+                "text": format!("tool:read {}", json!({ "path": "small.gif" })),
+            }),
+        )
+        .await;
+        assert!(submitted.get("error").is_none(), "{submitted}");
+        let idle = rpc_call(
+            &unix_path,
+            "session.idle",
+            json!({"sessionId": session_c_id, "branchId": "main"}),
+        )
+        .await;
+        assert!(idle.get("error").is_none(), "{idle}");
+    })
+    .await
+    .expect("small read image does not wait behind large images");
+
+    let mut small_tool_result = ToolResult {
+        content: ToolContent::Blocks(vec![ToolContentBlock::Image {
+            source: ImageSource {
+                source_type: ImageSourceType::Base64,
+                media_type: "image/gif".into(),
+                data: Some(small_base64),
+                url: None,
+                file_id: None,
+            },
+        }]),
+        ..Default::default()
+    };
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        dim_agent_capabilities::session_files::store_result(
+            &session_files,
+            &session_a_id,
+            &mut small_tool_result,
+            &server_budget,
+            &CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect("small store_result does not wait behind large images")
+    .unwrap();
+
+    drop(held);
+
+    let import_reply = tokio::time::timeout(Duration::from_secs(10), import_large)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        import_reply["result"]["attachmentId"].is_string(),
+        "{import_reply}"
+    );
+    tokio::time::timeout(Duration::from_secs(10), read_large)
+        .await
+        .unwrap()
+        .unwrap();
+    let read_history = server
+        .agent()
+        .unwrap()
+        .routed_session(&session_b_id)
+        .unwrap()
+        .line("main")
+        .unwrap()
+        .query(TimelineQuery {
+            scope: TimelineQueryScope::Chain,
+            from: None,
+            through: None,
+            include_publishing: false,
+            query: QuerySpec {
+                filter: None,
+                select: QuerySelect::Events,
+                group_by: Vec::new(),
+                pick: None,
+                order_by: Vec::new(),
+            },
+            page: Some(QueryPage {
+                limit: std::num::NonZeroU64::new(256).unwrap(),
+                after: None,
+            }),
+        })
+        .await
+        .unwrap();
+    let QueryOutput::Events { events } = read_history.result else {
+        panic!("expected events");
+    };
+    let sent_width = events.iter().find_map(|row| match &row.event.kind {
+        EventKind::ToolResult(data) => data.results[0]
+            .result
+            .structured_content
+            .as_ref()?
+            .get("sentWidth")
+            .cloned(),
+        _ => None,
+    });
+    assert_eq!(sent_width, Some(json!(MAX_EDGE)));
+    let store_reply = tokio::time::timeout(Duration::from_secs(10), store_large)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        store_reply.content,
+        ToolContent::Blocks(ref blocks)
+            if matches!(
+                blocks.as_slice(),
+                [ToolContentBlock::Image { source }]
+                    if source.source_type == ImageSourceType::File && source.file_id.is_some()
+            )
+    ));
+    assert_eq!(budget.used_bytes(), 0);
+
+    let monitoring_done = Arc::new(AtomicBool::new(false));
+    let monitor_budget = budget.clone();
+    let monitor_done = monitoring_done.clone();
+    let monitor = std::thread::spawn(move || {
+        while !monitor_done.load(Ordering::Relaxed) {
+            assert!(monitor_budget.used_bytes() <= monitor_budget.capacity_bytes());
+            assert!(monitor_budget.large_used_bytes() <= monitor_budget.large_capacity_bytes());
+            std::thread::yield_now();
+        }
+    });
+
+    let mut burst = tokio::task::JoinSet::new();
+    for index in 0..2 {
+        let unix_path = unix_path.clone();
+        let session_id = if index == 0 {
+            session_a_id.clone()
+        } else {
+            session_b_id.clone()
+        };
+        let large_path = large_path.clone();
+        burst.spawn(async move {
+            let reply = rpc_call(
+                &unix_path,
+                "attachment.import",
+                json!({
+                    "sessionId": session_id,
+                    "path": large_path.to_string_lossy(),
+                    "image": true,
+                }),
+            )
+            .await;
+            assert!(reply["result"]["attachmentId"].is_string(), "{reply}");
+        });
+    }
+    for session_id in [session_b_id.clone(), session_c_id.clone()] {
+        let unix_path = unix_path.clone();
+        burst.spawn(async move {
+            let submitted = rpc_call(
+                &unix_path,
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "text": format!("tool:read {}", json!({ "path": "large.png" })),
+                }),
+            )
+            .await;
+            assert!(submitted.get("error").is_none(), "{submitted}");
+            let idle = rpc_call(
+                &unix_path,
+                "session.idle",
+                json!({"sessionId": session_id, "branchId": "main"}),
+            )
+            .await;
+            assert!(idle.get("error").is_none(), "{idle}");
+        });
+    }
+    for index in 0..2 {
+        let files = session_files.clone();
+        let budget = server_budget.clone();
+        let session_id = if index == 0 {
+            session_a_id.clone()
+        } else {
+            session_b_id.clone()
+        };
+        let data = large_base64.clone();
+        burst.spawn(async move {
+            let mut result = ToolResult {
+                content: ToolContent::Blocks(vec![ToolContentBlock::Image {
+                    source: ImageSource {
+                        source_type: ImageSourceType::Base64,
+                        media_type: "image/png".into(),
+                        data: Some(data),
+                        url: None,
+                        file_id: None,
+                    },
+                }]),
+                ..Default::default()
+            };
+            dim_agent_capabilities::session_files::store_result(
+                &files,
+                &session_id,
+                &mut result,
+                &budget,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        });
+    }
+    while let Some(joined) = tokio::time::timeout(Duration::from_secs(20), burst.join_next())
+        .await
+        .unwrap()
+    {
+        joined.unwrap();
+    }
+    monitoring_done.store(true, Ordering::Relaxed);
+    monitor.join().unwrap();
+    assert_eq!(budget.used_bytes(), 0);
+
+    let held_again = budget
+        .reserve(budget.large_capacity_bytes(), &CancellationToken::new())
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let cancelled_store = tokio::spawn({
+        let files = session_files.clone();
+        let budget = server_budget.clone();
+        let session_a_id = session_a_id.clone();
+        let cancel = cancel.clone();
+        async move {
+            let mut result = ToolResult {
+                content: ToolContent::Blocks(vec![ToolContentBlock::Image {
+                    source: ImageSource {
+                        source_type: ImageSourceType::Base64,
+                        media_type: "image/png".into(),
+                        data: Some(large_base64),
+                        url: None,
+                        file_id: None,
+                    },
+                }]),
+                ..Default::default()
+            };
+            dim_agent_capabilities::session_files::store_result(
+                &files,
+                &session_a_id,
+                &mut result,
+                &budget,
+                &cancel,
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(3), cancelled_store)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(outcome, Err(HostError::Cancelled(_))),
+        "{outcome:?}"
+    );
+    drop(held_again);
+    assert_eq!(budget.used_bytes(), 0);
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+}

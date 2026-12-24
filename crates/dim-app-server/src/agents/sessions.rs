@@ -562,7 +562,7 @@ impl AgentIndex {
             .ok_or_else(|| SessionsError::reloading("model selection"))?;
         let typed_errors = validating || request.reasoning_effort.is_some();
         let request = ResolveRequest {
-            explicit: request.explicit.or_else(|| host.profile.model.clone()),
+            explicit: request.explicit.or_else(|| host.profile().model),
             ..request
         };
         selection
@@ -686,7 +686,7 @@ impl AgentIndex {
                             "tool {name} is disallowed by the Session's policy"
                         )));
                     }
-                    let mut config = super::session_config(&host.profile, &self.session_defaults);
+                    let mut config = super::session_config(&host.profile(), &self.session_defaults);
                     config.cwd = cwd;
                     config.permission_policy = policy.clone();
                     config.interactive = false;

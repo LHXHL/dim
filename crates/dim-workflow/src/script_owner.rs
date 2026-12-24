@@ -154,14 +154,6 @@ impl RunRequest {
                 rejected.join(", ")
             )));
         }
-        if matches!(self.action, RunAction::Status)
-            && self.run_id.is_none()
-            && self.cursor.is_some()
-        {
-            return Err(WorkflowError::invalid_params(
-                "status without a run id does not accept a cursor",
-            ));
-        }
         Ok(())
     }
 }
@@ -406,6 +398,7 @@ impl WorkflowRuns {
                     let value = script_run::recent(
                         &shared.archive,
                         &shared.events,
+                        request.cursor.as_deref(),
                         request.limit,
                         Some(&caller.session_id),
                     )?;
@@ -526,6 +519,9 @@ fn recent_reply(value: &Value) -> RunReply {
             run["state"].as_str().unwrap_or_default(),
             run["run_id"].as_str().unwrap_or_default()
         ));
+    }
+    if let Some(next_cursor) = value["next_cursor"].as_str() {
+        content.push_str(&format!("\nnext_cursor: {next_cursor}"));
     }
     RunReply::with_structured(content, value.clone())
 }
@@ -1055,14 +1051,19 @@ async fn dispatch_inner(
                     Some(session_id) => script_run::recent(
                         &shared.archive,
                         &shared.events,
+                        request.cursor.as_deref(),
                         request.limit,
                         Some(session_id),
                     )
                     .map_err(rpc)?,
-                    None => {
-                        script_run::recent(&shared.archive, &shared.events, request.limit, None)
-                            .map_err(rpc)?
-                    }
+                    None => script_run::recent(
+                        &shared.archive,
+                        &shared.events,
+                        request.cursor.as_deref(),
+                        request.limit,
+                        None,
+                    )
+                    .map_err(rpc)?,
                 },
             }
         }
@@ -1248,13 +1249,10 @@ mod tests {
     }
 
     #[test]
-    fn status_without_a_run_rejects_a_cursor_and_other_actions_reject_foreign_fields() {
+    fn status_without_a_run_accepts_a_cursor_and_other_actions_reject_foreign_fields() {
         let mut recent = request(RunAction::Status);
-        recent.cursor = Some("0:0".into());
-        assert_eq!(
-            recent.validate_action_fields().unwrap_err().code,
-            "invalid_params"
-        );
+        recent.cursor = Some("2026-10-29T02:00:00.000Z|run-1".into());
+        recent.validate_action_fields().unwrap();
 
         let mut submit = request(RunAction::Submit);
         submit.script = Some("script".into());

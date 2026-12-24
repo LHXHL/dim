@@ -37,7 +37,7 @@ echo-plugin/
 
 ```json
 { "name": "echo-plugin", "private": true, "type": "module",
-  "dependencies": { "@arcships/rutis": "0.25.0" } }
+  "dependencies": { "@arcships/rutis": "0.26.0" } }
 ```
 
 Run `npm install` in the directory before installing the plugin.

@@ -11,6 +11,7 @@ const MARKERS: &[&str] = &[
     "dim-agent-approval-ended",
     "dim-agent-message",
     "dim-agent-report",
+    "dim-branch-activity",
     "dim-branch-ended",
     "dim-branch-idle",
     "dim-branch-line",
@@ -98,6 +99,10 @@ mod tests {
             (
                 r#"<dim-branch-message from="C" to="main">hello</dim-branch-message>"#,
                 "dim-branch-message",
+            ),
+            (
+                r#"<dim-branch-activity branch="C">- exec (status=ok): commandRun (exitCode=0) cargo test</dim-branch-activity>"#,
+                "dim-branch-activity",
             ),
             (
                 r#"<dim-branch-line branch="C" parent="main">purpose</dim-branch-line>"#,

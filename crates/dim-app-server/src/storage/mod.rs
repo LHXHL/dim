@@ -8,6 +8,8 @@ mod export;
 mod face;
 mod files;
 pub(crate) use files::MAX_BYTES as MAX_SESSION_FILE_BYTES;
+#[cfg(any(test, feature = "testing"))]
+pub use files::ReadGapGuard;
 mod identities;
 mod image_upgrade;
 mod members;
@@ -72,7 +74,10 @@ pub use timeline::testing as timeline_testing;
 pub fn rebuild_text_index(connection: &rusqlite::Connection) -> dim_agent_runtime::Result<()> {
     text::backfill(connection, None)
 }
-pub(crate) use timeline::RemovalError;
+pub(crate) use timeline::{
+    ArchiveStoreOutcome, RemovalError, UnarchiveStoreOutcome, archive_session, session_archived_at,
+    session_protocol_version, unarchive_session,
+};
 pub use timeline::{
     PreparedWorktree, SessionStore, SessionStorePlugin, SqliteTimelineStore, TurnWindow,
     WorktreeDirectoryRecord, WorktreeOrigin, WorktreeUsage, insert_imported_event,

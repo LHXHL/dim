@@ -324,6 +324,7 @@ pub struct FileStorage {
     workspace_boundary: Mutex<Option<PinnedBoundary>>,
     workspace: Mutex<Option<Arc<WorkspaceFs>>>,
     write_locks: Arc<crate::workspace_tools::files::FileWriteCoordinator>,
+    image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
     resolution_home: PathBuf,
     resolution_home_explicit: bool,
     mentions: Arc<MentionIndex>,
@@ -376,6 +377,7 @@ impl FileStorage {
             workspace_boundary: Mutex::new(None),
             workspace: Mutex::new(None),
             write_locks: Arc::default(),
+            image_decode_budget: Arc::default(),
             resolution_home,
             resolution_home_explicit,
             mentions: Arc::default(),
@@ -1416,6 +1418,10 @@ impl FileStoragePlugin {
 
 fn default_resolution_home() -> PathBuf {
     crate::host_platform::process_home()
+}
+
+pub(crate) fn has_pinned_boundary(storage: &FileStorage) -> bool {
+    storage.workspace_boundary.lock().unwrap().is_some()
 }
 
 pub(crate) fn verify_pinned_boundary(

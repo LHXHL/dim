@@ -164,6 +164,7 @@ pub fn refusal(error: ImageRefusal) -> crate::Error {
         ImageRefusal::Invalid { kind, reason } => {
             format!("Invalid or truncated {} image: {reason}", kind.name()).into()
         }
+        ImageRefusal::Cancelled => "Image processing was cancelled".into(),
     }
 }
 

@@ -1,6 +1,6 @@
 use super::{PostgresStorage, db_error};
 use crate::{
-    agent_records::{AgentRecord, SessionOwner, UnfinishedOwned},
+    agent_records::{AgentDeleteOutcome, AgentRecord, SessionOwner, UnfinishedOwned},
     protocol::PROTOCOL_VERSION,
     storage::{
         LaunchKeyInput, LaunchKeyLookup, LaunchKeyRecord, SessionStore, timeline::SessionBackend,
@@ -523,4 +523,471 @@ pub(crate) async fn record_launch_key(
         return Err(AgentError::Reloading("launch creation".into()));
     }
     Ok(())
+}
+
+pub(crate) async fn agent_record(store: &SessionStore, id: &str) -> Result<Option<AgentRecord>> {
+    let db = match &store.backend {
+        SessionBackend::Sqlite(store) => return store.db.agent(id).await,
+        SessionBackend::Postgres(store) => &store.db,
+    };
+    let row = db
+        .client()
+        .await?
+        .query_opt(
+            "SELECT agent_id, profile, is_default, owner_session_id \
+             FROM agents WHERE agent_id=$1",
+            &[&id],
+        )
+        .await
+        .map_err(db_error)?;
+    Ok(row.map(|row| AgentRecord {
+        id: row.get(0),
+        profile: serde_json::from_str(row.get(1)).map_err(|error| error.to_string()),
+        default: row.get(2),
+        owner: row.get(3),
+    }))
+}
+
+pub(crate) async fn update_agent_profile(
+    store: &SessionStore,
+    id: &str,
+    profile: &AgentProfile,
+) -> Result<bool> {
+    let db = match &store.backend {
+        SessionBackend::Sqlite(store) => return store.db.update_profile(id, profile).await,
+        SessionBackend::Postgres(store) => &store.db,
+    };
+    update_profile_postgres(db, id, profile).await
+}
+
+pub(crate) async fn delete_agent_if_unused(
+    store: &SessionStore,
+    id: &str,
+) -> Result<AgentDeleteOutcome> {
+    let db = match &store.backend {
+        SessionBackend::Sqlite(store) => return store.db.delete_if_unused(id).await,
+        SessionBackend::Postgres(store) => &store.db,
+    };
+    delete_if_unused_postgres(db, id).await
+}
+
+async fn update_profile_postgres(
+    db: &PostgresStorage,
+    id: &str,
+    profile: &AgentProfile,
+) -> Result<bool> {
+    let text =
+        serde_json::to_string(profile).map_err(|error| AgentError::Storage(error.to_string()))?;
+    let changed = db
+        .client()
+        .await?
+        .execute(
+            "UPDATE agents SET profile=$2 \
+             WHERE agent_id=$1 AND NOT is_default AND owner_session_id IS NULL",
+            &[&id, &text],
+        )
+        .await
+        .map_err(db_error)?;
+    Ok(changed == 1)
+}
+
+async fn delete_if_unused_postgres(db: &PostgresStorage, id: &str) -> Result<AgentDeleteOutcome> {
+    let mut client = db.client().await?;
+    let tx = client.transaction().await.map_err(db_error)?;
+    let Some(row) = tx
+        .query_opt(
+            "SELECT is_default, owner_session_id FROM agents WHERE agent_id=$1 FOR UPDATE",
+            &[&id],
+        )
+        .await
+        .map_err(db_error)?
+    else {
+        tx.commit().await.map_err(db_error)?;
+        return Ok(AgentDeleteOutcome::Missing);
+    };
+    if row.get::<_, bool>(0) || row.get::<_, Option<&str>>(1).is_some() {
+        tx.commit().await.map_err(db_error)?;
+        return Ok(AgentDeleteOutcome::Missing);
+    }
+    let in_use: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM session_owners WHERE agent_id=$1)",
+            &[&id],
+        )
+        .await
+        .map_err(db_error)?
+        .get(0);
+    if in_use {
+        tx.commit().await.map_err(db_error)?;
+        return Ok(AgentDeleteOutcome::InUse);
+    }
+    let deleted = match tx
+        .execute(
+            "DELETE FROM agents \
+             WHERE agent_id=$1 AND NOT is_default AND owner_session_id IS NULL",
+            &[&id],
+        )
+        .await
+    {
+        Ok(deleted) => deleted,
+        Err(error)
+            if error.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION) =>
+        {
+            return Ok(AgentDeleteOutcome::InUse);
+        }
+        Err(error) => return Err(db_error(error)),
+    };
+    tx.commit().await.map_err(db_error)?;
+    Ok(if deleted == 1 {
+        AgentDeleteOutcome::Deleted
+    } else {
+        AgentDeleteOutcome::Missing
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deadpool_postgres::{Manager, Pool};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_postgres::config::SslMode;
+    use tokio_postgres_rustls::MakeRustlsConnect;
+
+    fn frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(tag);
+        out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn row_description(columns: &[(&str, i32, i16)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(columns.len() as i16).to_be_bytes());
+        for (name, oid, size) in columns {
+            body.extend_from_slice(name.as_bytes());
+            body.push(0);
+            body.extend_from_slice(&0i32.to_be_bytes());
+            body.extend_from_slice(&0i16.to_be_bytes());
+            body.extend_from_slice(&oid.to_be_bytes());
+            body.extend_from_slice(&size.to_be_bytes());
+            body.extend_from_slice(&(-1i32).to_be_bytes());
+            body.extend_from_slice(&0i16.to_be_bytes());
+        }
+        frame(b'T', &body)
+    }
+
+    fn data_row(values: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(values.len() as i16).to_be_bytes());
+        for value in values {
+            match value {
+                Some(bytes) => {
+                    body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                    body.extend_from_slice(bytes);
+                }
+                None => body.extend_from_slice(&(-1i32).to_be_bytes()),
+            }
+        }
+        frame(b'D', &body)
+    }
+
+    fn parse_bind(body: &[u8]) -> (String, Vec<Vec<u8>>) {
+        let mut cursor = 0;
+        while cursor < body.len() && body[cursor] != 0 {
+            cursor += 1;
+        }
+        cursor += 1;
+        let stmt_start = cursor;
+        while cursor < body.len() && body[cursor] != 0 {
+            cursor += 1;
+        }
+        let stmt = std::str::from_utf8(&body[stmt_start..cursor])
+            .unwrap_or("")
+            .to_owned();
+        cursor += 1;
+        let format_count = u16::from_be_bytes([body[cursor], body[cursor + 1]]) as usize;
+        cursor += 2 + format_count * 2;
+        let param_count = u16::from_be_bytes([body[cursor], body[cursor + 1]]) as usize;
+        cursor += 2;
+        let mut params = Vec::with_capacity(param_count);
+        for _ in 0..param_count {
+            let len = i32::from_be_bytes([
+                body[cursor],
+                body[cursor + 1],
+                body[cursor + 2],
+                body[cursor + 3],
+            ]) as usize;
+            cursor += 4;
+            params.push(body[cursor..cursor + len].to_vec());
+            cursor += len;
+        }
+        (stmt, params)
+    }
+
+    #[tokio::test]
+    async fn postgres_agent_update_and_delete_if_unused_wire_parity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured_sql = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sql_log = captured_sql.clone();
+
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut hdr = [0u8; 8];
+            if socket.read_exact(&mut hdr).await.is_err() {
+                return;
+            }
+            let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let mut startup = vec![0u8; len.saturating_sub(8)];
+            if socket.read_exact(&mut startup).await.is_err() {
+                return;
+            }
+            let mut ready = Vec::new();
+            ready.extend_from_slice(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]);
+            ready.extend_from_slice(&[b'K', 0, 0, 0, 12, 0, 0, 0, 7, 0, 0, 0, 9]);
+            ready.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+            if socket.write_all(&ready).await.is_err() {
+                return;
+            }
+
+            let mut statements: HashMap<String, String> = HashMap::new();
+            let mut last_stmt = String::new();
+            let mut last_params: Vec<Vec<u8>> = Vec::new();
+            let mut in_tx = false;
+            loop {
+                let mut msg = [0u8; 5];
+                if socket.read_exact(&mut msg).await.is_err() {
+                    break;
+                }
+                let tag = msg[0];
+                let body_len = u32::from_be_bytes([msg[1], msg[2], msg[3], msg[4]]) as usize - 4;
+                let mut body = vec![0u8; body_len];
+                if socket.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                match tag {
+                    b'Q' => {
+                        let query = std::str::from_utf8(&body)
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        let mut out = Vec::new();
+                        if query.starts_with("BEGIN") {
+                            in_tx = true;
+                            out.extend_from_slice(&frame(b'C', b"BEGIN\0"));
+                        } else if query.starts_with("COMMIT") {
+                            in_tx = false;
+                            out.extend_from_slice(&frame(b'C', b"COMMIT\0"));
+                        } else if query.starts_with("ROLLBACK") {
+                            in_tx = false;
+                            out.extend_from_slice(&frame(b'C', b"ROLLBACK\0"));
+                        } else {
+                            out.extend_from_slice(&frame(b'C', b"OK\0"));
+                        }
+                        out.extend_from_slice(&frame(b'Z', &[if in_tx { b'T' } else { b'I' }]));
+                        if socket.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                    b'P' => {
+                        let mut parts = body.split(|&b| b == 0);
+                        let name = std::str::from_utf8(parts.next().unwrap_or(&[]))
+                            .unwrap_or("")
+                            .to_owned();
+                        let query = std::str::from_utf8(parts.next().unwrap_or(&[]))
+                            .unwrap_or("")
+                            .to_owned();
+                        sql_log.lock().unwrap().push(query.clone());
+                        statements.insert(name.clone(), query);
+                        last_stmt = name;
+                    }
+                    b'D' => {
+                        let kind = body[0];
+                        let name = std::str::from_utf8(&body[1..])
+                            .unwrap_or("")
+                            .trim_end_matches('\0');
+                        let sql = statements.get(name).map(String::as_str).unwrap_or("");
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&frame(b'1', &[]));
+                        if kind == b'S' {
+                            let param_oids: &[i32] = if sql.starts_with("UPDATE agents") {
+                                &[25, 25]
+                            } else {
+                                &[25]
+                            };
+                            let mut pd = Vec::new();
+                            pd.extend_from_slice(&(param_oids.len() as i16).to_be_bytes());
+                            for oid in param_oids {
+                                pd.extend_from_slice(&oid.to_be_bytes());
+                            }
+                            out.extend_from_slice(&frame(b't', &pd));
+                            if sql.starts_with("SELECT is_default") {
+                                out.extend_from_slice(&row_description(&[
+                                    ("is_default", 16, 1),
+                                    ("owner_session_id", 25, -1),
+                                ]));
+                            } else if sql.starts_with("SELECT EXISTS") {
+                                out.extend_from_slice(&row_description(&[("exists", 16, 1)]));
+                            } else {
+                                out.extend_from_slice(&frame(b'n', &[]));
+                            }
+                        }
+                        if socket.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                    b'B' => {
+                        let (stmt, params) = parse_bind(&body);
+                        last_stmt = stmt;
+                        last_params = params;
+                    }
+                    b'E' => {
+                        let sql = statements.get(&last_stmt).map(String::as_str).unwrap_or("");
+                        let id = last_params
+                            .first()
+                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                            .unwrap_or("");
+                        let mut out = Vec::new();
+                        out.extend_from_slice(&frame(b'2', &[]));
+                        if sql.starts_with("UPDATE agents") {
+                            let tag = if id == "custom-1" {
+                                b"UPDATE 1\0".as_slice()
+                            } else {
+                                b"UPDATE 0\0".as_slice()
+                            };
+                            out.extend_from_slice(&frame(b'C', tag));
+                        } else if sql.starts_with("SELECT is_default") {
+                            match id {
+                                "custom-free" | "custom-busy" => {
+                                    out.extend_from_slice(&data_row(&[Some(&[0u8]), None]));
+                                    out.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+                                }
+                                "default-agent" => {
+                                    out.extend_from_slice(&data_row(&[Some(&[1u8]), None]));
+                                    out.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+                                }
+                                _ => {
+                                    out.extend_from_slice(&frame(b'C', b"SELECT 0\0"));
+                                }
+                            }
+                        } else if sql.starts_with("SELECT EXISTS") {
+                            let flag: &[u8] = if id == "custom-busy" { &[1u8] } else { &[0u8] };
+                            out.extend_from_slice(&data_row(&[Some(flag)]));
+                            out.extend_from_slice(&frame(b'C', b"SELECT 1\0"));
+                        } else if sql.starts_with("DELETE FROM agents") {
+                            out.extend_from_slice(&frame(b'C', b"DELETE 1\0"));
+                        } else {
+                            out.extend_from_slice(&frame(b'C', b"OK\0"));
+                        }
+                        if socket.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                    b'S' => {
+                        let out = frame(b'Z', &[if in_tx { b'T' } else { b'I' }]);
+                        if socket.write_all(&out).await.is_err() {
+                            break;
+                        }
+                    }
+                    b'X' => break,
+                    _ => {}
+                }
+            }
+        });
+
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host("127.0.0.1")
+            .port(port)
+            .user("dim")
+            .dbname("dim")
+            .ssl_mode(SslMode::Disable);
+        let tls = MakeRustlsConnect::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        let pool = Pool::builder(Manager::new(config, tls.clone()))
+            .build()
+            .unwrap();
+        let storage = Arc::new(PostgresStorage {
+            pool,
+            tls,
+            store_id: "test-store".into(),
+            initialized: OnceLock::new(),
+            round_trip: Duration::from_millis(1),
+            output_root: OnceLock::new(),
+            launch_flights: Default::default(),
+        });
+        let profile = AgentProfile {
+            name: "Updated".into(),
+            description: "Desc".into(),
+            system_prompt: "Prompt".into(),
+            tools: Some(vec!["read".into()]),
+            model: None,
+        };
+        assert!(
+            update_profile_postgres(&storage, "custom-1", &profile)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !update_profile_postgres(&storage, "missing", &profile)
+                .await
+                .unwrap()
+        );
+
+        assert_eq!(
+            delete_if_unused_postgres(&storage, "custom-free")
+                .await
+                .unwrap(),
+            AgentDeleteOutcome::Deleted
+        );
+        assert_eq!(
+            delete_if_unused_postgres(&storage, "custom-busy")
+                .await
+                .unwrap(),
+            AgentDeleteOutcome::InUse
+        );
+        assert_eq!(
+            delete_if_unused_postgres(&storage, "default-agent")
+                .await
+                .unwrap(),
+            AgentDeleteOutcome::Missing
+        );
+        assert_eq!(
+            delete_if_unused_postgres(&storage, "absent").await.unwrap(),
+            AgentDeleteOutcome::Missing
+        );
+
+        let sql = captured_sql.lock().unwrap().clone();
+        assert!(
+            sql.iter().any(|query| query.starts_with(
+                "UPDATE agents SET profile=$2 WHERE agent_id=$1 AND NOT is_default AND owner_session_id IS NULL"
+            )),
+            "{sql:?}"
+        );
+        assert!(
+            sql.iter().any(|query| query
+                .starts_with("SELECT EXISTS(SELECT 1 FROM session_owners WHERE agent_id=$1)")),
+            "{sql:?}"
+        );
+        assert!(
+            sql.iter().any(|query| query.starts_with(
+                "DELETE FROM agents WHERE agent_id=$1 AND NOT is_default AND owner_session_id IS NULL"
+            )),
+            "{sql:?}"
+        );
+
+        server.abort();
+    }
 }

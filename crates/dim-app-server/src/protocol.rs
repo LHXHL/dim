@@ -72,6 +72,22 @@ impl From<crate::agents::AgentOpError> for RpcError {
     fn from(error: crate::agents::AgentOpError) -> Self {
         match error {
             crate::agents::AgentOpError::Unknown(_) => agent_unknown(),
+            crate::agents::AgentOpError::Default => Self::app(
+                -32000,
+                "agent_default",
+                "The default Agent cannot be modified or deleted",
+            ),
+            crate::agents::AgentOpError::DriverManaged => Self::app(
+                -32000,
+                "agent_driver_managed",
+                "External driver agents are managed by their plugin",
+            ),
+            crate::agents::AgentOpError::InUse(_) => Self::app(
+                -32000,
+                "agent_in_use",
+                "Agent is still referenced by one or more sessions",
+            ),
+            crate::agents::AgentOpError::InvalidProfile(message) => Self::invalid(message),
             crate::agents::AgentOpError::Build(_) => {
                 Self::app(-32000, "agent_build_failed", "Agent initialization failed")
             }
@@ -131,6 +147,7 @@ impl BoundAccess {
             | "session.catalog.workspaces"
             | "session.catalog.sessionIds"
             | "session.catalog.includeClosed"
+            | "session.catalog.archived"
             | "session.attach.expectedCwd"
             | "session.history.latestTurn"
             | "session.submit.authorization.binding"
@@ -176,6 +193,8 @@ pub enum Call {
     Idle(Idle),
     Close(SessionId),
     Delete(Delete),
+    Archive(SessionArchive),
+    Unarchive(SessionUnarchive),
     Fork(Fork),
     ForkPoint(ForkPoint),
     Export(SessionExport),
@@ -189,6 +208,9 @@ pub enum Call {
     BranchRename(BranchRename),
     AgentCreate(AgentCreate),
     AgentList,
+    AgentGet(AgentGet),
+    AgentUpdate(AgentUpdate),
+    AgentDelete(AgentDelete),
     AgentClose(AgentClose),
     AgentDriverProbe(AgentDriverProbe),
     AgentDriverConfigList(AgentDriverConfigList),
@@ -767,6 +789,22 @@ pub struct AgentCreate {
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentGet {
+    pub agent_id: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentUpdate {
+    pub agent_id: String,
+    pub profile: crate::agents::AgentProfile,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDelete {
+    pub agent_id: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentClose {
     pub agent_id: String,
 }
@@ -794,6 +832,15 @@ pub struct AgentDriverConfigPatch {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub expected_revision: Option<String>,
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ArchivedFilter {
+    #[default]
+    Exclude,
+    Include,
+    Only,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Summaries {
@@ -801,6 +848,8 @@ pub struct Summaries {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub include_closed: bool,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub archived: Option<ArchivedFilter>,
 }
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -827,6 +876,8 @@ pub struct Catalog {
     pub with_automation_sessions: bool,
     #[serde(default)]
     pub include_closed: bool,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub archived: Option<ArchivedFilter>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -982,6 +1033,18 @@ pub struct Delete {
     pub session_id: String,
     #[serde(default)]
     pub require_inactive: bool,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionArchive {
+    pub session_id: String,
+    #[serde(default)]
+    pub require_inactive: bool,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionUnarchive {
+    pub session_id: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1283,7 +1346,7 @@ pub struct BranchCreate {
     pub creation_key: Option<String>,
 }
 
-const BUILTIN_METHODS: [&str; 54] = [
+const BUILTIN_METHODS: [&str; 59] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1320,6 +1383,8 @@ const BUILTIN_METHODS: [&str; 54] = [
     "session.idle",
     "session.close",
     "session.delete",
+    "session.archive",
+    "session.unarchive",
     "session.fork",
     "session.fork.resolve",
     "session.export",
@@ -1333,6 +1398,9 @@ const BUILTIN_METHODS: [&str; 54] = [
     "session.branch.rename",
     "agent.create",
     "agent.list",
+    "agent.get",
+    "agent.update",
+    "agent.delete",
     "agent.close",
     "agent.driver.probe",
     "agent.driver.config.list",
@@ -1455,6 +1523,8 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.idle" => Call::Idle(params(raw_params)?),
             "session.close" => Call::Close(params(raw_params)?),
             "session.delete" => Call::Delete(params(raw_params)?),
+            "session.archive" => Call::Archive(params(raw_params)?),
+            "session.unarchive" => Call::Unarchive(params(raw_params)?),
             "session.fork" => Call::Fork(params(raw_params)?),
             "session.fork.resolve" => Call::ForkPoint(params(raw_params)?),
             "session.export" => Call::Export(params(raw_params)?),
@@ -1471,6 +1541,9 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                 let _: Empty = params(raw_params)?;
                 Call::AgentList
             }
+            "agent.get" => Call::AgentGet(params(raw_params)?),
+            "agent.update" => Call::AgentUpdate(params(raw_params)?),
+            "agent.delete" => Call::AgentDelete(params(raw_params)?),
             "agent.close" => Call::AgentClose(params(raw_params)?),
             "agent.driver.probe" => Call::AgentDriverProbe(params(raw_params)?),
             "agent.driver.config.list" => Call::AgentDriverConfigList(params(raw_params)?),
@@ -1784,8 +1857,28 @@ pub struct SessionInfo {
     pub origin: Option<SessionOrigin>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
     #[serde(flatten)]
     pub title: Option<crate::storage::TitleFields>,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveResult {
+    pub session_id: String,
+    pub archived_at: u64,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUnarchiveResult {
+    pub session_id: String,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionArchiveChanged {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1941,6 +2034,18 @@ pub struct AgentInfo {
     pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
 }
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDetail {
+    pub agent_id: String,
+    pub default: bool,
+    pub name: String,
+    pub description: String,
+    pub sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    pub profile: crate::agents::AgentProfile,
+}
+#[derive(Debug, Serialize)]
 pub struct SubmitResult {
     pub event: crate::tree_protocol::ProductEvent,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1973,6 +2078,8 @@ pub enum Reply {
     Export(SessionExportResult),
     Import(SessionImportResult),
     Deleted(DeleteResult),
+    Archived(SessionArchiveResult),
+    Unarchived(SessionUnarchiveResult),
     Attach(AttachResult),
     Summaries(Vec<SessionSummary>),
     ActiveSessions(Vec<ActiveSession>),
@@ -1993,6 +2100,7 @@ pub enum Reply {
     Barrier(crate::tree_protocol::BarrierResult),
     AgentCreated(AgentCreated),
     Agents(Vec<AgentInfo>),
+    AgentDetail(AgentDetail),
     AgentDriverProbe(dim_agent_capabilities::external_agent::ProbeReply),
     AgentDriverConfigList(dim_agent_capabilities::external_agent::ConfigListReply),
     AgentDriverConfigPatch(dim_agent_capabilities::external_agent::ConfigPatchReply),
@@ -2092,6 +2200,7 @@ macro_rules! notifications {
 notifications! {
     AttentionChanged(AttentionNotice) = "session.attention.changed",
     AttentionReset(Empty) = "session.attention.reset",
+    ArchiveChanged(SessionArchiveChanged) = "session.archive.changed",
     UiExtensionsChanged { revision: u64 } = "ui.extensions.changed",
     McpState(McpStateResult) = "session.mcp.state",
     UiShutdown(UiShutdownNotice) = "ui.shutdown",

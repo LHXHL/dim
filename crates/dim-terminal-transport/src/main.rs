@@ -7,7 +7,7 @@ use rutis::{
 };
 use rutis_bridge::{
     Close, LocalId, PeerId, Session,
-    channel::{ChannelError, Closer, Sender},
+    channel::{ChannelError, Closer, Receiver, Sender},
     pipe,
 };
 use std::{
@@ -58,6 +58,16 @@ impl Sender for LinkSender {
 
     fn max_message(&self) -> Option<usize> {
         Some(self.max_message)
+    }
+}
+
+struct LineReceiver {
+    pipe: Box<dyn Receiver>,
+}
+
+impl Receiver for LineReceiver {
+    fn recv(&mut self) -> Result<Option<Vec<u8>>, ChannelError> {
+        self.pipe.recv()
     }
 }
 
@@ -121,6 +131,9 @@ async fn run() -> Result<(), Error> {
             max_message: limit.get().min(pipe::MAX_MESSAGE),
         });
     }
+    channel.receiver = Box::new(LineReceiver {
+        pipe: channel.receiver,
+    });
     let greeted = Session::handshake(&root, channel).await?;
     if greeted.id()
         != if serving {

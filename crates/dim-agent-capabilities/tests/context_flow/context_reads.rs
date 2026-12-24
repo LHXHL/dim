@@ -3285,7 +3285,7 @@ impl ContextModel for ObservedCounter {
         64.
     }
     fn threshold_tokens(&self) -> f64 {
-        10_000.
+        24_000.
     }
     fn count_tokens(&self, request: &ModelRequest) -> f64 {
         self.full.fetch_add(1, Ordering::SeqCst);

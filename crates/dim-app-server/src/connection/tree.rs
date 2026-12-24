@@ -2,7 +2,7 @@ use super::*;
 use crate::mcp_identity::ToolIdentities;
 use crate::session_tree::ended_head;
 use crate::tree_protocol as wire;
-use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles, cancelled_on};
+use dim_agent_capabilities::host::{InputFileError, SessionFiles, cancelled_on};
 use dim_agent_capabilities::images::RequestImageBudget;
 use dim_agent_capabilities::input_queue::{
     SubmitCheckAnswer, SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
@@ -175,51 +175,29 @@ impl Connection {
             )
             .await
             .map_err(|error| match error {
-                AgentError::Cancelled(_) => interrupted(),
+                InputFileError::Cancelled(_) => interrupted(),
                 error => RpcError::from(error),
             })?;
-            let mut images = Vec::with_capacity(count);
-            for block in &user.content {
-                if let ContentBlock::Image { source } = block {
-                    if source.source_type != dim_agent_types::ImageSourceType::File {
-                        return Err(RpcError::invalid(
-                            "Import images before submitting their file references",
-                        ));
-                    }
-                    let file_id = source
-                        .file_id
-                        .clone()
-                        .ok_or_else(|| RpcError::invalid("Image file id is missing"))?;
-                    if source.data.is_some() || source.url.is_some() {
-                        return Err(RpcError::invalid(
-                            "A file image carries only a file reference",
-                        ));
-                    }
-                    let files = rpc
-                        .ctx
-                        .get::<SessionFiles>()
-                        .ok_or_else(|| RpcError::invalid("Session file service is unavailable"))?;
-                    let bytes = files
-                        .0
-                        .size(
-                            params.session_id.clone(),
-                            file_id,
-                            rpc.unloading.child_token(),
-                        )
-                        .await
-                        .map_err(|error| match error.code {
-                            SessionFileErrorCode::Cancelled => interrupted(),
-                            SessionFileErrorCode::Storage
-                            | SessionFileErrorCode::NodeUnavailable => {
-                                RpcError::from(AgentError::Storage(error.to_string()))
-                            }
-                            _ => RpcError::invalid(error.to_string()),
-                        })?;
-                    if vision {
-                        images.push((source.media_type.as_str(), bytes));
-                    }
-                }
-            }
+            let image_sizes = SessionFiles::image_sizes(
+                rpc.ctx.get::<SessionFiles>().as_deref(),
+                &params.session_id,
+                &user.content,
+                &rpc.unloading,
+            )
+            .await
+            .map_err(|error| match error {
+                InputFileError::Cancelled(_) => interrupted(),
+                InputFileError::Invalid(message) => RpcError::invalid(message),
+                error => RpcError::from(error),
+            })?;
+            let images: Vec<(&str, u64)> = if vision {
+                image_sizes
+                    .iter()
+                    .map(|(media_type, bytes)| (media_type.as_str(), *bytes))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let check_budget = |destination| {
                 RequestImageBudget::new(limits).check_submission(&images, destination)
             };

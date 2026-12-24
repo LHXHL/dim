@@ -31,7 +31,8 @@ macro_rules! table {
 const TABLES: &[Table] = &[
     table!(agent_sessions, "session_id",
         session_id: String, config: String, created_at_ms: i64,
-        leader_session_id: Option<String>, origin: String, is_member: bool),
+        leader_session_id: Option<String>, origin: String, is_member: bool,
+        archived_at_ms: Option<i64>),
     table!(agents, "agent_id",
         agent_id: String, profile: String, is_default: bool, owner_session_id: Option<String>),
     table!(session_owners, "session_id",
@@ -67,6 +68,19 @@ fn sqlite_table_exists(connection: &Connection, table: &str) -> Result<bool> {
         )
         .map(|exists| exists != 0)
         .map_err(error)
+}
+
+fn sqlite_column_exists(connection: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut statement = connection
+        .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+        .map_err(error)?;
+    let mut rows = statement.query([]).map_err(error)?;
+    while let Some(row) = rows.next().map_err(error)? {
+        if row.get::<_, String>(1).map_err(error)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn fingerprint(connection: &mut Connection) -> Result<String> {
@@ -134,7 +148,16 @@ async fn copy_table(
     }
     let columns = table.columns.join(",");
     let derived = if table.name == "agent_sessions" {
-        ", coalesce(CASE WHEN json_valid(config) THEN json_extract(config,'$.collaborationRole')='member' END,0) AS is_member"
+        let has_archived_at = db
+            .run_read(|connection| {
+                sqlite_column_exists(connection, "agent_sessions", "archived_at_ms")
+            })
+            .await?;
+        if has_archived_at {
+            ", coalesce(CASE WHEN json_valid(config) THEN json_extract(config,'$.collaborationRole')='member' END,0) AS is_member"
+        } else {
+            ", coalesce(CASE WHEN json_valid(config) THEN json_extract(config,'$.collaborationRole')='member' END,0) AS is_member, NULL AS archived_at_ms"
+        }
     } else {
         ""
     };
@@ -473,16 +496,24 @@ mod tests {
              VALUES ('s1', '{}', 1, 'client');
              INSERT INTO session_grants(session_id, path, kind, mode)
              VALUES ('s1', '/tmp/a', 'dir', 'read');
+             PRAGMA foreign_keys=OFF;
              DROP TABLE workspace_grants;
              PRAGMA legacy_alter_table=ON;
              ALTER TABLE session_grants RENAME TO session_grants_v66;
              CREATE TABLE session_grants (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), path TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('file', 'dir')), mode TEXT NOT NULL CHECK (mode IN ('read', 'write')), PRIMARY KEY (session_id, path));
              INSERT INTO session_grants SELECT session_id, path, kind, mode FROM session_grants_v66;
              DROP TABLE session_grants_v66;
+             DROP INDEX IF EXISTS agent_sessions_by_leader;
+             ALTER TABLE agent_sessions RENAME TO agent_sessions_v68;
+             CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+             INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v68;
+             DROP TABLE agent_sessions_v68;
+             CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
              PRAGMA legacy_alter_table=OFF;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 65));
-             INSERT INTO agent_store_format VALUES (65);",
+             INSERT INTO agent_store_format VALUES (65);
+             PRAGMA foreign_keys=ON;",
         )
         .unwrap();
         let expected_v65 = pre_v66_fingerprint(&mut conn);
