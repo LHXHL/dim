@@ -18,7 +18,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 68;
+pub const FORMAT: u32 = 69;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 const FORMAT_MEMBER_INDEX: u32 = 64;
 const FORMAT_WORKSPACE_GRANTS: u32 = 67;
@@ -101,7 +101,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 68))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 69))",
     ),
     (
         "settings_documents",
