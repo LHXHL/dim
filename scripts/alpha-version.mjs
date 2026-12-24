@@ -150,11 +150,11 @@ export function nextReleaseVersion(channel, {
     return version;
   }
   if (channel === 'stable') {
-    const stables = released.filter((value) => isChannelVersion(value, 'stable')).sort(compareCore);
+    const stables = published.filter((value) => isChannelVersion(value, 'stable')).sort(compareCore);
     let version = requested;
     if (!version) {
-      const betas = released.filter((value) => isChannelVersion(value, 'beta')).sort(comparePrerelease);
-      assert(betas.length > 0, 'No dimcode beta line to promote; stamp the stable version explicitly.');
+      const betas = published.filter((value) => isChannelVersion(value, 'beta')).sort(comparePrerelease);
+      assert(betas.length > 0, 'No published dimcode beta line to promote; stamp the stable version explicitly.');
       version = coreOf(betas.at(-1));
     }
     assert(stablePattern.test(version), `Expected X.Y.Z, got ${version}`);

@@ -124,12 +124,13 @@ jobs:
           fi
           source_sha=$(git rev-parse HEAD)
           [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$source_sha" ]]
-          if git merge-base --is-ancestor "$source_sha" origin/main; then
-            :
-          else
-            [[ "$channel" == stable ]] || { echo 'Only stable release tags may point at a commit outside origin/main.' >&2; exit 1; }
+          if [[ "$channel" == stable ]]; then
             git branch -r --contains "$source_sha" | grep -q ' origin/release/' \
               || { echo "Stable tag $RELEASE_TAG must point at a commit on an origin/release/* branch." >&2; exit 1; }
+          elif git merge-base --is-ancestor "$source_sha" origin/main; then
+            :
+          else
+            { echo 'Only stable release tags may point at a commit outside origin/main.' >&2; exit 1; }
           fi
           {
             echo "tag=$RELEASE_TAG"
@@ -137,7 +138,7 @@ jobs:
             echo "version=${RELEASE_TAG#v}"
             echo "channel=$channel"
           } >> "$GITHUB_OUTPUT"
-          if [[ "$(git for-each-ref --format='%(objecttype) %(contents:subject)' "refs/tags/$RELEASE_TAG")" == "tag Dim CI $channel $RELEASE_TAG" ]]; then
+          if [[ "$channel" != stable && "$(git for-each-ref --format='%(objecttype) %(contents:subject)' "refs/tags/$RELEASE_TAG")" == "tag Dim CI $channel $RELEASE_TAG" ]]; then
             echo 'stamp=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi

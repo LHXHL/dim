@@ -289,6 +289,11 @@ test('allocates stable versions by promoting the newest dimcode beta core and ad
     '0.6.0',
     'stable promotes the newest beta core',
   );
+  assert.equal(
+    nextReleaseVersion('stable', { reserved: ['0.7.0-beta.0'], lookup, baseVersion: '0.1.0-alpha.40' }),
+    '0.6.0',
+    'a reserved but unpublished beta line is not a promotion candidate',
+  );
   assert.throws(
     () => nextReleaseVersion('stable', {
       lookup: (name) => (name === 'dimcode' ? [...registry.dimcode, '0.6.0'] : lookup(name)),
@@ -321,7 +326,7 @@ test('allocates stable versions by promoting the newest dimcode beta core and ad
       lookup: (name) => (name === 'dimcode' ? ['0.1.0-alpha.7', '0.5.38'] : []),
       baseVersion: '0.1.0-alpha.40',
     }),
-    /No dimcode beta line to promote/,
+    /No published dimcode beta line to promote/,
   );
 });
 
