@@ -984,6 +984,24 @@ async fn a_replacement_under_compaction_keeps_the_replaced_turn_out() {
             "sessionId":sid, "parentBranchId":"main", "at":old["result"]["event"]["sequence"],
             "submissionId":uuid::Uuid::new_v4().to_string(), "text":"edited-message-15f2"
         })).await;
+        if reply.get("error").is_some() {
+            let tail = history(&mut client, &sid).await;
+            let kinds: Vec<String> = tail
+                .iter()
+                .rev()
+                .take(12)
+                .rev()
+                .map(|event| {
+                    format!(
+                        "{} {}/{}",
+                        event["sequence"].as_u64().unwrap_or(0),
+                        event["type"].as_str().unwrap_or("?"),
+                        event["name"].as_str().unwrap_or("?")
+                    )
+                })
+                .collect();
+            eprintln!("REPLACE REFUSED reply={reply} tail={kinds:?}");
+        }
         assert_ok(&reply);
         let child = reply["result"]["branch"]["branchId"].as_str().unwrap();
         let on_line = json!({"sessionId":sid, "branchId":child});

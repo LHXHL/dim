@@ -14,6 +14,11 @@ use dim_agent_types::{
 };
 
 const GOAL_SERVICE: &str = "goalLine";
+const REPLACE_ATTEMPTS: usize = 3;
+
+fn line_changed(message: &str) -> RpcError {
+    RpcError::app(-32000, "branch_replace_changed", message)
+}
 
 impl Connection {
     pub(super) async fn branch_replace(
@@ -43,7 +48,7 @@ impl Connection {
             .await
             .map_err(RpcError::from)?
             .map_err(RpcError::invalid)?;
-        unsettled_message(&parent, checked).await?;
+        unsettled_message(&parent, checked, checked).await?;
         unfinished_work(&parent, params.at, checked).await?;
         let adopted = tree
             .adopted_configuration(params.parent_branch_id.clone(), Some(cut))
@@ -92,25 +97,45 @@ impl Connection {
                 ));
             }
         };
-        let outcome = dim_agent_capabilities::timeline_tree::replace(
-            &tree,
-            ReplaceLine {
-                parent: params.parent_branch_id.clone(),
-                at: cut,
-                checked_at: checked,
-                from: default_before,
-                options: BranchOptions {
-                    prompt,
-                    source: BranchSource::User {
-                        operation_id: params.submission_id.clone(),
+        let mut checked_at = checked;
+        let mut input = data;
+        let mut attempt = 0;
+        let outcome = loop {
+            let outcome = dim_agent_capabilities::timeline_tree::replace(
+                &tree,
+                ReplaceLine {
+                    parent: params.parent_branch_id.clone(),
+                    at: cut,
+                    checked_at,
+                    from: default_before.clone(),
+                    options: BranchOptions {
+                        prompt: prompt.clone(),
+                        source: BranchSource::User {
+                            operation_id: params.submission_id.clone(),
+                        },
+                        title: None,
                     },
-                    title: None,
+                    creation_key: params.submission_id.clone(),
+                    input,
                 },
-                creation_key: params.submission_id,
-                input: data,
-            },
-        )
-        .await?;
+            )
+            .await?;
+            let ReplaceOutcome::Moved { input: returned } = outcome else {
+                break outcome;
+            };
+            attempt += 1;
+            if attempt >= REPLACE_ATTEMPTS {
+                return Err(line_changed(
+                    "The line changed while the message was checked; send the replacement again",
+                ));
+            }
+            input = returned;
+            checked_at = parent.timeline().committed();
+            published(&parent, checked_at).await?;
+            replaced_message(&parent, params.at, checked_at).await?;
+            unsettled_message(&parent, checked, checked_at).await?;
+            unfinished_work(&parent, params.at, checked_at).await?;
+        };
         let (branch, event, warnings) = match outcome {
             ReplaceOutcome::Created { branch, event } => {
                 self.pause_replaced_goal(rpc, &session, &params.parent_branch_id)
@@ -118,13 +143,7 @@ impl Connection {
                 (branch, event, warnings)
             }
             ReplaceOutcome::Repeated { branch, event } => (branch, event, Vec::new()),
-            ReplaceOutcome::Moved => {
-                return Err(RpcError::app(
-                    -32000,
-                    "branch_replace_changed",
-                    "The line changed while the message was checked; send the replacement again",
-                ));
-            }
+            ReplaceOutcome::Moved { .. } => unreachable!("a moved creation is retried above"),
         };
         self.replaced_reply(&tree, branch, event, warnings)
     }
@@ -252,7 +271,55 @@ async fn replaced_message(line: &Line, at: u64, through: u64) -> Result<(), RpcE
     }
 }
 
-async fn unsettled_message(line: &Line, through: u64) -> Result<(), RpcError> {
+async fn unsettled_message(line: &Line, from: u64, through: u64) -> Result<(), RpcError> {
+    let arrived = from < through
+        && read_one(
+            line,
+            TimelineQueryScope::Branch,
+            through,
+            QueryFilter::And {
+                conditions: vec![
+                    QueryFilter::Compare {
+                        left: QueryOperand::Field {
+                            path: "position.sequence".into(),
+                        },
+                        comparison: QueryComparison::Gt,
+                        right: QueryOperand::Value { value: from.into() },
+                    },
+                    in_field("kind", &["input/message"]),
+                    QueryFilter::Or {
+                        conditions: vec![
+                            in_field("data.mode", &["queue", "steer"]),
+                            QueryFilter::And {
+                                conditions: vec![
+                                    QueryFilter::Present {
+                                        value: QueryOperand::Field {
+                                            path: "data.user".into(),
+                                        },
+                                    },
+                                    QueryFilter::Not {
+                                        condition: Box::new(QueryFilter::In {
+                                            value: QueryOperand::Field {
+                                                path: "data.user".into(),
+                                            },
+                                            values: vec![serde_json::Value::Null],
+                                        }),
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            },
+            QueryPick::First,
+        )
+        .await?
+        .is_some();
+    if arrived {
+        return Err(line_changed(
+            "A new message arrived on the line while the replacement was checked. Read it before sending the replacement again.",
+        ));
+    }
     let open_turn = read_one(
         line,
         TimelineQueryScope::Branch,

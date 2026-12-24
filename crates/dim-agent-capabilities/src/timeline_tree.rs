@@ -677,7 +677,9 @@ impl TimelineTree {
         cancel_on_drop.disarm();
         Ok(match created? {
             Creation::Created(branch) | Creation::Reused(branch) => branch,
-            Creation::Moved => unreachable!("a creation without a fixed position is never moved"),
+            Creation::Moved(_) => {
+                unreachable!("a creation without a fixed position is never moved")
+            }
         })
     }
     pub async fn display(
@@ -723,13 +725,15 @@ pub enum ReplaceOutcome {
         branch: String,
         event: Arc<AgentEvent>,
     },
-    Moved,
+    Moved {
+        input: InputMessageData,
+    },
 }
 
 enum Creation {
     Created(String),
     Reused(String),
-    Moved,
+    Moved(Option<InputMessageData>),
 }
 
 struct Admit {
@@ -803,7 +807,14 @@ impl TimelineTree {
         {
             Creation::Created(_) => true,
             Creation::Reused(_) => false,
-            Creation::Moved => return Ok(ReplaceOutcome::Moved),
+            Creation::Moved(input) => {
+                let Some(input) = input else {
+                    return Err(AgentError::Storage(
+                        "a replacement branch carries no message".into(),
+                    ));
+                };
+                return Ok(ReplaceOutcome::Moved { input });
+            }
         };
         let key = line.creation_key.clone();
         let Some(replacement) = self.replacement(&key).await? else {
@@ -3489,7 +3500,7 @@ impl TimelineTree {
                     Ok(Some(_)) => break ready,
                     Ok(None) if expected_head.is_some() => {
                         state.nodes.remove(&original.branch);
-                        return Ok(Creation::Moved);
+                        return Ok(Creation::Moved(first));
                     }
                     Ok(None) => {
                         state.nodes.remove(&original.branch);

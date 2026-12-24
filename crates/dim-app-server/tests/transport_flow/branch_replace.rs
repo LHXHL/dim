@@ -989,6 +989,7 @@ struct CheckGate {
     entered: tokio::sync::watch::Sender<bool>,
     release: tokio::sync::watch::Sender<bool>,
     armed: Arc<std::sync::atomic::AtomicBool>,
+    runs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl CheckGate {
@@ -997,6 +998,7 @@ impl CheckGate {
             entered: tokio::sync::watch::channel(false).0,
             release: tokio::sync::watch::channel(false).0,
             armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
     fn arm(&self) {
@@ -1004,6 +1006,12 @@ impl CheckGate {
     }
     fn holds(&self) -> bool {
         self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+    fn runs(&self) -> usize {
+        self.runs.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn ran(&self) {
+        self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     async fn wait_entered(&self) {
         let mut entered = self.entered.subscribe();
@@ -1047,6 +1055,7 @@ impl rutis::host::DynPlugin for GatedCheck {
             SubmitChecks::register(&checks, ctx, "gated".into(), move |_, _| {
                 let gate = gate.clone();
                 Box::pin(async move {
+                    gate.ran();
                     if gate.holds() {
                         gate.held().await;
                     }
@@ -1063,6 +1072,7 @@ impl rutis::host::DynPlugin for GatedCheck {
 
 #[derive(Default)]
 struct RecordingStore {
+    held_cuts: std::sync::Mutex<std::collections::VecDeque<(u64, CheckGate)>>,
     opening_written: std::sync::atomic::AtomicBool,
     opening_lookup: std::sync::Mutex<Option<(String, bool, CheckGate)>>,
     fail_retirement: std::sync::atomic::AtomicBool,
@@ -1226,6 +1236,17 @@ impl dim_agent_runtime::TimelineStore for RecordingStore {
         key: &'a dim_agent_runtime::TimelineKey,
         sequence: u64,
     ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        if key.branch_id == "main" {
+            let mut cuts = self.held_cuts.lock().unwrap();
+            if cuts.front().is_some_and(|(cut, _)| *cut == sequence) {
+                let (_, gate) = cuts.pop_front().unwrap();
+                return Box::pin(async move {
+                    self.inner.batch_end(key, sequence).await?;
+                    gate.held().await;
+                    Ok(())
+                });
+            }
+        }
         self.inner.batch_end(key, sequence)
     }
     fn trace<'a>(
@@ -1417,6 +1438,84 @@ async fn a_retried_replacement_returns_its_own_line_and_never_moves_the_default_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_line_that_moves_after_the_checks_is_checked_again_and_replaced() {
+    let gate = CheckGate::new();
+    let (server, agent) = launch_with(Arc::new(MockTools), ServerConfig::default(), {
+        let gate = gate.clone();
+        move |builder| {
+            builder.require_feature(Feature::new("GatedCheck").session("GatedCheck", {
+                let gate = gate.clone();
+                move |names| {
+                    Ok(Box::new(GatedCheck {
+                        checks: names.key()?,
+                        gate: gate.clone(),
+                    }))
+                }
+            }));
+        }
+    })
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    let first = submit(&mut client, &id, "main", "first question").await;
+    session.idle("main").await.unwrap();
+    let before = branch_ids(&mut client, &id).await;
+    let checked_before = gate.runs();
+    gate.arm();
+    let mut handler = Client::new_version(&server, false, 3).await;
+    let request = json!({
+        "sessionId": id, "parentBranchId": "main", "at": first,
+        "submissionId": uuid::Uuid::new_v4().to_string(), "text": "edited question"
+    });
+    let replacing =
+        tokio::spawn(async move { handler.rpc("session.branch_replace", request).await });
+    gate.wait_entered().await;
+    let extension = dim_agent_types::ExtensionEvent::new(
+        "test",
+        "noise",
+        json!({"written": "while the checks run"}),
+    )
+    .unwrap();
+    let noticed = session
+        .line("main")
+        .unwrap()
+        .timeline()
+        .append(dim_agent_types::EventKind::Extension(extension).into())
+        .unwrap();
+    published(&session, "main", noticed.sequence).await;
+    gate.release();
+    let reply = settled("the replacement is checked again", replacing)
+        .await
+        .unwrap();
+    assert_ok(&reply);
+    let line = reply["result"]["branch"]["branchId"].as_str().unwrap();
+    assert_eq!(reply["result"]["defaultBranchId"], line);
+    assert_eq!(
+        reply["result"]["event"]["data"]["user"]["content"][0]["text"],
+        "edited question"
+    );
+    assert_eq!(
+        branch_ids(&mut client, &id).await.len(),
+        before.len() + 1,
+        "the retry opens one line"
+    );
+    assert_eq!(
+        gate.runs() - checked_before,
+        1,
+        "the submit checks run once, not once per attempt"
+    );
+    session.idle(line).await.unwrap();
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_line_that_changes_during_the_submit_checks_is_not_replaced() {
     let gate = CheckGate::new();
     let (server, agent) = launch_with(Arc::new(MockTools), ServerConfig::default(), {
@@ -1468,7 +1567,7 @@ async fn a_line_that_changes_during_the_submit_checks_is_not_replaced() {
     let refused = replacing.await.unwrap();
     assert_eq!(
         refused["error"]["data"]["appError"], "branch_replace_changed",
-        "{refused}"
+        "a new input during the checks still stops the replacement: {refused}"
     );
     replacement_is_unchanged(&mut client, &id, &before).await;
     session.stop("main", "stopped".into()).await.unwrap();
@@ -3113,6 +3212,227 @@ async fn a_retry_after_the_user_ends_the_replacement() {
         "main",
         "a retry never moves the default"
     );
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn gated_launch(
+    store: Arc<RecordingStore>,
+    gate: CheckGate,
+) -> (RunningServer, dim_agent_runtime::Agent) {
+    launch_with_store(store, move |builder| {
+        builder.require_feature(Feature::new("GatedCheck").session("GatedCheck", {
+            let gate = gate.clone();
+            move |names| {
+                Ok(Box::new(GatedCheck {
+                    checks: names.key()?,
+                    gate: gate.clone(),
+                }))
+            }
+        }));
+    })
+    .await
+}
+
+async fn move_at_cut(session: &dim_agent_runtime::Session, gate: &CheckGate) {
+    gate.wait_entered().await;
+    let event = dim_agent_types::ExtensionEvent::new("test", "noise", json!({})).unwrap();
+    let appended = session
+        .line("main")
+        .unwrap()
+        .timeline()
+        .append(EventKind::Extension(event).into())
+        .unwrap();
+    published(session, "main", appended.sequence).await;
+    gate.release();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_followup_answered_during_the_checks_still_refuses_the_replacement() {
+    let gate = CheckGate::new();
+    let (server, agent) = gated_launch(Arc::new(RecordingStore::default()), gate.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    let first = submit(&mut client, &id, "main", "first question").await;
+    session.idle("main").await.unwrap();
+    let before = branch_ids(&mut client, &id).await;
+    let mut editor = Client::new_version(&server, false, 3).await;
+    let request = json!({
+        "sessionId": id, "parentBranchId": "main", "at": first,
+        "submissionId": uuid::Uuid::new_v4().to_string(), "text": "edited question"
+    });
+    gate.arm();
+    let pending = tokio::spawn(async move { editor.rpc("session.branch_replace", request).await });
+    gate.wait_entered().await;
+    let followup = submit(&mut client, &id, "main", "meanwhile").await;
+    settled("the other turn finishes", session.idle("main"))
+        .await
+        .unwrap();
+    let events = branch_events(&session, "main", followup..).await.unwrap();
+    let input = events
+        .iter()
+        .find(|event| event.sequence == followup)
+        .unwrap();
+    assert!(events.iter().any(|event| {
+        matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == input.id)
+    }));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::TurnEnd(_)))
+    );
+    gate.release();
+    let reply = settled("edit after a completed follow-up", pending)
+        .await
+        .unwrap();
+    let current = directory(&mut client, &id).await;
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        reply["error"]["data"]["appError"], "branch_replace_changed",
+        "the intervening input was consumed before rechecking: {reply}, directory: {current}"
+    );
+    assert_eq!(current["defaultBranchId"], "main");
+    assert_eq!(current["branches"].as_array().unwrap().len(), before.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_moves_leave_the_creation_key_free() {
+    let gate = CheckGate::new();
+    let store = Arc::new(RecordingStore::default());
+    let (server, agent) = gated_launch(store.clone(), gate.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    let first = submit(&mut client, &id, "main", "first question").await;
+    session.idle("main").await.unwrap();
+    let before = branch_ids(&mut client, &id).await;
+    let checked = gate.runs();
+    let mut editor = Client::new_version(&server, false, 3).await;
+    let request = json!({
+        "sessionId": id, "parentBranchId": "main", "at": first,
+        "submissionId": uuid::Uuid::new_v4().to_string(), "text": "edited question"
+    });
+    gate.arm();
+    let attempt = request.clone();
+    let pending = tokio::spawn(async move { editor.rpc("session.branch_replace", attempt).await });
+    gate.wait_entered().await;
+    store.clear();
+    let cuts = [CheckGate::new(), CheckGate::new(), CheckGate::new()];
+    store
+        .held_cuts
+        .lock()
+        .unwrap()
+        .extend(cuts.iter().cloned().map(|g| (first - 1, g)));
+    gate.release();
+    for cut in &cuts {
+        move_at_cut(&session, cut).await;
+    }
+    let refused = settled("the third miss is final", pending).await.unwrap();
+    assert_eq!(
+        refused["error"]["data"]["appError"], "branch_replace_changed",
+        "{refused}"
+    );
+    assert_eq!(gate.runs() - checked, 1);
+    let writes = store.writes();
+    assert_eq!(
+        writes.len(),
+        3,
+        "only the three noise batches are expected: {writes:?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .all(|(line, kinds)| line == "main" && kinds.len() == 1 && kinds[0].contains("noise")),
+        "{writes:?}"
+    );
+    replacement_is_unchanged(&mut client, &id, &before).await;
+    let retry = client.rpc("session.branch_replace", request.clone()).await;
+    assert_ok(&retry);
+    let again = client.rpc("session.branch_replace", request).await;
+    assert_ok(&again);
+    assert_eq!(retry["result"]["event"], again["result"]["event"]);
+    assert_eq!(
+        retry["result"]["defaultBranchId"],
+        retry["result"]["branch"]["branchId"]
+    );
+    assert_eq!(branch_ids(&mut client, &id).await.len(), before.len() + 1);
+    session
+        .idle(retry["result"]["defaultBranchId"].as_str().unwrap())
+        .await
+        .unwrap();
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_same_key_call_that_wins_the_second_attempt_is_reused() {
+    let gate = CheckGate::new();
+    let store = Arc::new(RecordingStore::default());
+    let (server, agent) = gated_launch(store.clone(), gate.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    let first = submit(&mut client, &id, "main", "first question").await;
+    session.idle("main").await.unwrap();
+    let mut editor = Client::new_version(&server, false, 3).await;
+    let mut request = json!({
+        "sessionId": id, "parentBranchId": "main", "at": first,
+        "submissionId": uuid::Uuid::new_v4().to_string(), "text": "slower request"
+    });
+    gate.arm();
+    let attempt = request.clone();
+    let pending = tokio::spawn(async move { editor.rpc("session.branch_replace", attempt).await });
+    gate.wait_entered().await;
+    let one = CheckGate::new();
+    let two = CheckGate::new();
+    store
+        .held_cuts
+        .lock()
+        .unwrap()
+        .extend([(first - 1, one.clone()), (first - 1, two.clone())]);
+    gate.release();
+    move_at_cut(&session, &one).await;
+    two.wait_entered().await;
+    request["text"] = json!("winner");
+    let winner = client.rpc("session.branch_replace", request).await;
+    two.release();
+    let delayed = settled("the second attempt reuses the winner", pending)
+        .await
+        .unwrap();
+    assert_ok(&winner);
+    assert_ok(&delayed);
+    assert_eq!(delayed["result"]["event"], winner["result"]["event"]);
+    assert_eq!(
+        delayed["result"]["branch"]["branchId"],
+        winner["result"]["branch"]["branchId"]
+    );
+    assert_eq!(
+        delayed["result"]["defaultBranchId"],
+        winner["result"]["defaultBranchId"]
+    );
+    assert!(delayed["result"].get("warnings").is_none());
+    assert_eq!(branch_ids(&mut client, &id).await.len(), 2);
+    session
+        .idle(winner["result"]["defaultBranchId"].as_str().unwrap())
+        .await
+        .unwrap();
     drop(client);
     drop(session);
     drop(agent);
