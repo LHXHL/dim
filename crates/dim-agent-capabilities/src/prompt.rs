@@ -464,6 +464,12 @@ impl Prompt {
         }
     }
 
+    #[cfg(feature = "testing")]
+    pub(crate) async fn test_pause(&self, name: &str) {
+        let tag = format!("{name}:{}", self.timeline.branch_id());
+        testing::read_checked(&self.branch_phase.identity().session_id, &tag).await;
+    }
+
     async fn load(
         &self,
         update: &ConfigureUpdate,
@@ -478,6 +484,10 @@ impl Prompt {
             if let Some(value) = given.remove(&(target.source.clone(), target.scope.clone())) {
                 loaded.push((target.clone(), value));
                 continue;
+            }
+            #[cfg(feature = "testing")]
+            if target.source == crate::prompt_sources::USER_INSTRUCTIONS {
+                self.test_pause("load-user").await;
             }
             let span = tracing::info_span!(
                 "prompt.load",
@@ -1906,6 +1916,8 @@ pub(crate) async fn configure_periodic(
     prompt: &Prompt,
     changed: LoadedPrompts,
 ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
+    #[cfg(feature = "testing")]
+    prompt.test_pause("periodic-ready").await;
     let mut targets = Vec::with_capacity(changed.len());
     let mut given = BTreeMap::new();
     {
@@ -1916,11 +1928,7 @@ pub(crate) async fn configure_periodic(
             let entry = match &value {
                 LoadedValue::Plain(entry) => entry.as_ref(),
                 LoadedValue::Instruction(Some(loaded)) => {
-                    if !Prompt::validate_instruction_stamp_locked(&state, &loaded.stamp, true)
-                        || (state.owners.contains_key(&key)
-                            && state.instructions[loaded.stamp.source.index()].next_seq
-                                > loaded.stamp.start_seq)
-                    {
+                    if !Prompt::validate_instruction_stamp_locked(&state, &loaded.stamp, true) {
                         continue;
                     }
                     loaded.entry.as_ref()
@@ -1934,19 +1942,23 @@ pub(crate) async fn configure_periodic(
             targets.push(target);
         }
     }
-    if targets.is_empty() {
-        return Ok(ConfigureOutcome::Unchanged);
-    }
-    prompt
-        .submit(
-            ConfigureUpdate {
-                sources: targets,
-                model: None,
-            },
-            given,
-            BTreeMap::new(),
-        )
-        .await
+    let outcome = if targets.is_empty() {
+        Ok(ConfigureOutcome::Unchanged)
+    } else {
+        prompt
+            .submit(
+                ConfigureUpdate {
+                    sources: targets,
+                    model: None,
+                },
+                given,
+                BTreeMap::new(),
+            )
+            .await
+    };
+    #[cfg(feature = "testing")]
+    prompt.test_pause("periodic-done").await;
+    outcome
 }
 
 pub(crate) fn adopt_tools<'a>(

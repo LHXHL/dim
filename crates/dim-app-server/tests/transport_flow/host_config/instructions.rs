@@ -1716,6 +1716,19 @@ fn active_instruction_body(server: &RunningServer, id: &str, source: &str) -> Op
 }
 
 async fn product_with_poll(home: &Path, every: Duration) -> (RunningServer, Client, Arc<Recorder>) {
+    product_with_poll_and_clock(
+        home,
+        every,
+        Arc::new(dim_agent_capabilities::prompt_sources::local_today),
+    )
+    .await
+}
+
+async fn product_with_poll_and_clock(
+    home: &Path,
+    every: Duration,
+    today: dim_agent_capabilities::prompt_sources::Today,
+) -> (RunningServer, Client, Arc<Recorder>) {
     let native = home.join("native");
     std::fs::create_dir_all(home.join("user")).unwrap();
     std::fs::create_dir_all(home.join("work")).unwrap();
@@ -1730,11 +1743,7 @@ async fn product_with_poll(home: &Path, every: Duration) -> (RunningServer, Clie
         },
         Default::default(),
     );
-    dim_agent_capabilities::prompt_sources::install_with_clock(
-        &mut builder,
-        Arc::new(dim_agent_capabilities::prompt_sources::local_today),
-        every,
-    );
+    dim_agent_capabilities::prompt_sources::install_with_clock(&mut builder, today, every);
     dim_app_server::permission_rules::install(&mut builder);
     dim_codemode::install(&mut builder);
     dim_agent_questions::install(&mut builder);
@@ -4949,4 +4958,259 @@ async fn postgres_sequential_disables_and_fork_cuts_preserve_modes_and_reads() {
             .into(),
     ))
     .await;
+}
+
+async fn child_switch_during_periodic_check(open_user_fifo: bool) {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    use std::io::Write;
+    let home = private_temp_dir("di-poll-child-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (project, user) = files(&root);
+    let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    turn_messages(&mut client, &model, &id, "main", "first").await;
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": session.line("main").unwrap().sequence(),
+                "prompt": "child"
+            }),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    let active = |line: &str, name: &str| {
+        session
+            .line(line)
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .into_values()
+            .find(|entry| entry.source == name)
+            .map(|entry| entry.body)
+    };
+    assert!(
+        active(&child, PROJECT_INSTRUCTIONS)
+            .unwrap()
+            .contains("PROJECT_RULE_2986")
+    );
+    let mut parent_ready = hold_read_after_check(&id, "periodic-ready:main");
+    let mut child_ready = hold_read_after_check(&id, &format!("periodic-ready:{child}"));
+    let mut between = hold_read_after_check(&id, &format!("load-user:{child}"));
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("AGENTS.md"), "").unwrap();
+    std::fs::write(&project, "").unwrap();
+    std::fs::write(&user, "CHILD_SWITCH_USER_EDIT").unwrap();
+    settled("parent periodic check ready", parent_ready.arrived()).await;
+    settled("child periodic check ready", child_ready.arrived()).await;
+    let switch = client
+        .send(
+            "session.env.attach",
+            json!({"sessionId": id, "target": "local", "cwd": other, "makeDefault": true}),
+        )
+        .await;
+    let mut switch_reply = tokio::spawn(async move {
+        let reply = client.response(switch).await;
+        (client, reply)
+    });
+    tokio::select! {
+        _ = settled("child switch paused between files", between.arrived()) => {}
+        reply = &mut switch_reply => {
+            let (_, reply) = reply.unwrap();
+            panic!("env attach finished before child paused between files: {reply}");
+        }
+    }
+    let user_writer = if open_user_fifo {
+        replace_with_fifo(&user);
+        between.release();
+        let writer = tokio::select! {
+            writer = r3_writer(&user) => writer,
+            reply = &mut switch_reply => {
+                let (_, reply) = reply.unwrap();
+                panic!("env attach finished before child opened user FIFO: {reply}");
+            }
+        };
+        std::fs::remove_file(&user).unwrap();
+        std::fs::write(&user, "CHILD_SWITCH_USER_EDIT").unwrap();
+        Some(writer)
+    } else {
+        None
+    };
+    let mut reconciled = hold_read_after_check(&id, &format!("periodic-reconciled:{child}"));
+    child_ready.release();
+    settled("child periodic check reconciled", reconciled.arrived()).await;
+    if let Some(mut writer) = user_writer {
+        let _ = writer.write_all(b"CHILD_SWITCH_USER_EDIT");
+    } else {
+        between.release();
+    }
+    let (mut client, result) = settled("env attach completes", switch_reply).await.unwrap();
+    assert_ok(&result);
+    assert_eq!(result["result"]["outcome"], "adopted", "{result}");
+    let parent_project = active("main", PROJECT_INSTRUCTIONS);
+    let child_project = active(&child, PROJECT_INSTRUCTIONS);
+    let child_user = active(&child, USER_INSTRUCTIONS);
+    let next = turn_messages(&mut client, &model, &id, &child, "after switch").await;
+    reconciled.release();
+    parent_ready.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(parent_project, None);
+    assert_eq!(
+        child_project, None,
+        "stale project rule must be cleared after switching to empty project rules"
+    );
+    assert!(
+        child_user
+            .as_deref()
+            .is_some_and(|v| v.contains("CHILD_SWITCH_USER_EDIT")),
+        "{child_user:?}"
+    );
+    assert!(rule_revoked(&next, PROJECT_INSTRUCTIONS), "{next}");
+    assert_eq!(next.matches("CHILD_SWITCH_USER_EDIT").count(), 1, "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_check_during_child_env_switch_between_files_applies_revoke_and_user_update() {
+    child_switch_during_periodic_check(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_check_during_child_env_switch_user_read_applies_revoke_and_user_update() {
+    child_switch_during_periodic_check(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_check_applies_user_revoke_and_date_when_single_source_project_read_fails() {
+    use dim_agent_capabilities::{
+        prompt::{Prompt, PromptConfigure, testing::hold_read_after_check},
+        prompt_sources::DATE,
+    };
+    use dim_agent_runtime::PromptSourceTarget;
+    use dim_agent_types::PromptScope;
+    use std::io::Write;
+    let home = private_temp_dir("di-poll-bad-");
+    let root = home.path().canonicalize().unwrap();
+    let clock_file = root.join("clock");
+    let today_path = clock_file.clone();
+    let (server, mut client, model) = product_with_poll_and_clock(
+        &root,
+        Duration::from_secs(2),
+        Arc::new(move || {
+            std::fs::read_to_string(&today_path).unwrap_or_else(|_| "2026-12-24".to_owned())
+        }),
+    )
+    .await;
+    let (project, user) = files(&root);
+    let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    turn_messages(&mut client, &model, &id, "main", "first").await;
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": id,
+                "parentBranchId": "main",
+                "at": session.line("main").unwrap().sequence(),
+                "prompt": "child"
+            }),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    let active = |line: &str, name: &str| {
+        session
+            .line(line)
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .into_values()
+            .find(|entry| entry.source == name)
+            .map(|entry| entry.body)
+    };
+    assert!(
+        active(&child, PROJECT_INSTRUCTIONS)
+            .unwrap()
+            .contains("PROJECT_RULE_2986")
+    );
+    let mut parent_ready = hold_read_after_check(&id, "periodic-ready:main");
+    let mut child_ready = hold_read_after_check(&id, &format!("periodic-ready:{child}"));
+    let mut child_done = hold_read_after_check(&id, &format!("periodic-done:{child}"));
+    std::fs::write(&project, "VALID_POLL_PROJECT").unwrap();
+    std::fs::write(&user, "").unwrap();
+    std::fs::write(&clock_file, "2026-12-25").unwrap();
+    settled("parent periodic check ready", parent_ready.arrived()).await;
+    settled("child periodic check ready", child_ready.arrived()).await;
+    replace_with_fifo(&project);
+    let prompt = session.line(&child).unwrap().service::<Prompt>().unwrap();
+    let mut single = tokio::spawn(async move {
+        prompt
+            .configure(PromptConfigure {
+                reload: vec![PromptSourceTarget {
+                    source: PROJECT_INSTRUCTIONS.into(),
+                    scope: PromptScope::Branch {
+                        timeline: "main".into(),
+                    },
+                }],
+                ..Default::default()
+            })
+            .await
+    });
+    let mut writer = tokio::select! {
+        writer = r3_writer(&project) => writer,
+        outcome = &mut single => {
+            panic!(
+                "single-source refresh finished before opening project FIFO: {:?}",
+                outcome.unwrap()
+            );
+        }
+    };
+    std::fs::remove_file(&project).unwrap();
+    std::fs::write(&project, "VALID_POLL_PROJECT").unwrap();
+    child_ready.release();
+    settled("child periodic check finished", child_done.arrived()).await;
+    let _ = writer.write_all(&[0xff]);
+    drop(writer);
+    let _ = settled("single-source refresh completes", single)
+        .await
+        .unwrap();
+    let child_project = active(&child, PROJECT_INSTRUCTIONS);
+    let child_user = active(&child, USER_INSTRUCTIONS);
+    let child_date = active(&child, DATE);
+    let next = turn_messages(&mut client, &model, &id, &child, "after failed read").await;
+    child_done.release();
+    parent_ready.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        child_project
+            .as_deref()
+            .is_some_and(|v| v.contains("VALID_POLL_PROJECT")),
+        "{child_project:?}"
+    );
+    assert_eq!(child_user, None);
+    assert!(
+        child_date
+            .as_deref()
+            .is_some_and(|v| v.contains("2026-12-25")),
+        "{child_date:?}"
+    );
+    assert!(rule_revoked(&next, USER_INSTRUCTIONS), "{next}");
+    assert!(next.contains("2026-12-25"), "{next}");
+    assert!(next.contains("VALID_POLL_PROJECT"), "{next}");
 }

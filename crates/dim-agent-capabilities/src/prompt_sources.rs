@@ -1795,6 +1795,8 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     {
                         return;
                     }
+                    #[cfg(feature = "testing")]
+                    configure.test_pause("periodic-reconciled").await;
                     tokio::select! {
                         _ = lifecycle.cancelled() => return,
                         _ = branch.closing() => return,
