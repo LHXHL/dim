@@ -1,9 +1,15 @@
-use super::secrets::{ProviderSecret, ProviderSecretHost, ResolveProviderSecret};
+use super::secrets::{
+    MANAGED_SECRET_PREFIX, ProviderSecret, ProviderSecretHost, ResolveProviderSecret,
+};
+use crate::{methods::ManagementMethods, protocol::Empty};
 use base64::Engine;
-use dim_agent_capabilities::host::{HostError, HostFuture};
+use dim_agent_capabilities::{
+    host::{HostError, HostFuture},
+    methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
+};
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use rutis::Ctx;
-use rutis::host::{BoxFuture, DynPlugin, Effect, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -111,12 +117,15 @@ impl EncryptedSecretStore {
             key_path,
             lock_path,
         };
-        if store.key_path.exists() {
-            let mut key = store.load_key()?;
-            key.fill(0);
-        }
-        if store.store_path.exists() {
-            let _ = store.read_document()?;
+        if store.key_path.exists() || store.store_path.exists() {
+            let _lock = store.acquire_lock(false)?;
+            if store.key_path.exists() {
+                let mut key = store.load_key()?;
+                key.fill(0);
+            }
+            if store.store_path.exists() {
+                let _ = store.read_document()?;
+            }
         }
         Ok(store)
     }
@@ -222,13 +231,6 @@ impl EncryptedSecretStore {
         Ok(deleted)
     }
 
-    pub fn contains_sync(&self, reference: &str) -> Result<bool, SecretStoreError> {
-        Self::validate_reference(reference)?;
-        let _lock = self.acquire_lock(false)?;
-        let document = self.read_document()?;
-        Ok(document.entries.contains_key(reference))
-    }
-
     pub async fn put(
         self: &Arc<Self>,
         reference: String,
@@ -276,23 +278,6 @@ impl EncryptedSecretStore {
         }
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.delete_sync(&reference))
-            .await
-            .map_err(|error| SecretStoreError::Io(std::io::Error::other(error.to_string())))?
-    }
-
-    pub async fn contains(
-        self: &Arc<Self>,
-        reference: String,
-        cancel: &CancellationToken,
-    ) -> Result<bool, SecretStoreError> {
-        if cancel.is_cancelled() {
-            return Err(SecretStoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "secret store operation cancelled",
-            )));
-        }
-        let store = self.clone();
-        tokio::task::spawn_blocking(move || store.contains_sync(&reference))
             .await
             .map_err(|error| SecretStoreError::Io(std::io::Error::other(error.to_string())))?
     }
@@ -464,21 +449,124 @@ impl ResolveProviderSecret for EncryptedSecretStore {
                 key_path,
                 lock_path,
             };
+            let lookup_ref = reference.clone();
             tokio::task::spawn_blocking(move || handle.resolve_sync(&reference))
                 .await
                 .map_err(|_| HostError::failed("Secret lookup worker failed"))?
+                .map_err(|error| {
+                    tracing::warn!(%error, reference = %lookup_ref, "Encrypted secret lookup failed");
+                    HostError::failed(error.to_string())
+                })
+        })
+    }
+
+    fn supports_write(&self) -> bool {
+        true
+    }
+
+    fn put(
+        &self,
+        reference: String,
+        secret: ProviderSecret,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, SecretSummary> {
+        let store_path = self.store_path.clone();
+        let key_path = self.key_path.clone();
+        let lock_path = self.lock_path.clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(HostError::Cancelled("Secret write cancelled".into()));
+            }
+            let handle = EncryptedSecretStore {
+                store_path,
+                key_path,
+                lock_path,
+            };
+            tokio::task::spawn_blocking(move || handle.put_sync(&reference, &secret))
+                .await
+                .map_err(|_| HostError::failed("Secret write worker failed"))?
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+
+    fn delete(&self, reference: String, cancel: CancellationToken) -> HostFuture<'_, bool> {
+        let store_path = self.store_path.clone();
+        let key_path = self.key_path.clone();
+        let lock_path = self.lock_path.clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(HostError::Cancelled("Secret delete cancelled".into()));
+            }
+            let handle = EncryptedSecretStore {
+                store_path,
+                key_path,
+                lock_path,
+            };
+            tokio::task::spawn_blocking(move || handle.delete_sync(&reference))
+                .await
+                .map_err(|_| HostError::failed("Secret delete worker failed"))?
                 .map_err(|error| HostError::failed(error.to_string()))
         })
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PutSecret {
+    reference: String,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    aws: Option<dim_agent_capabilities::host::AwsCredentials>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteSecret {
+    reference: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SecretList {
+    secrets: Vec<SecretSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteSecretReply {
+    deleted: bool,
+}
+
+fn secret_error(error: SecretStoreError) -> RpcError {
+    let code = match &error {
+        SecretStoreError::InvalidReference(_) | SecretStoreError::InvalidPath(_) => {
+            return RpcError::invalid(error.to_string());
+        }
+        SecretStoreError::NotFound => "secret_not_found",
+        SecretStoreError::InsecurePermissions(_) => "secret_store_insecure",
+        SecretStoreError::CorruptKey(_) | SecretStoreError::CorruptStore(_) => {
+            "secret_store_corrupt"
+        }
+        SecretStoreError::Crypto | SecretStoreError::Io(_) => "secret_store_failed",
+    };
+    RpcError::app(-32000, code, error.to_string())
+}
+
 pub struct ProviderSecretHostPlugin {
+    methods: Key<ManagementMethods>,
     store: Arc<EncryptedSecretStore>,
 }
 
 impl ProviderSecretHostPlugin {
-    pub fn new(store: Arc<EncryptedSecretStore>) -> Self {
-        Self { store }
+    pub fn new(
+        names: &dim_agent_runtime::Names<'_>,
+        store: Arc<EncryptedSecretStore>,
+    ) -> rutis::Result<Self> {
+        Ok(Self {
+            methods: names.key()?,
+            store,
+        })
     }
 }
 
@@ -488,12 +576,90 @@ impl DynPlugin for ProviderSecretHostPlugin {
     }
 
     fn injects(&self) -> Vec<TypeKey> {
-        Vec::new()
+        vec![self.methods.erase()]
     }
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         let store = self.store.clone();
         Box::pin(async move {
+            let methods = ctx.require_at(&self.methods)?;
+            let rpc_store = store.clone();
+            ManagementMethods::register_handler(
+                &methods,
+                ctx,
+                "secrets",
+                [
+                    MethodDecl::new("secrets.put", true, Interruption::Drain),
+                    MethodDecl::new("secrets.list", false, Interruption::Drain),
+                    MethodDecl::new("secrets.delete", true, Interruption::Drain),
+                ]
+                .into_iter()
+                .collect(),
+                Arc::new(move |call, stopping, _| {
+                    let MethodCall {
+                        method,
+                        params: value,
+                        ..
+                    } = call;
+                    let store = rpc_store.clone();
+                    Box::pin(async move {
+                        let cancel = &stopping;
+                        match method.as_str() {
+                            "secrets.put" => {
+                                let p: PutSecret = params(value)?;
+                                if p.reference.starts_with(MANAGED_SECRET_PREFIX) {
+                                    return Err(RpcError::invalid(
+                                        "Secret references starting with 'managed:' are reserved",
+                                    ));
+                                }
+                                let secret = match (p.value, p.aws) {
+                                    (Some(token), None) => {
+                                        let secret = ProviderSecret::Token(token);
+                                        secret.validate(&super::StaticAuth::Bearer).map_err(
+                                            |error| RpcError::invalid(error.to_string()),
+                                        )?;
+                                        secret
+                                    }
+                                    (None, Some(aws)) => {
+                                        let secret = ProviderSecret::Aws(aws);
+                                        secret.validate(&super::StaticAuth::AwsBedrock).map_err(
+                                            |error| RpcError::invalid(error.to_string()),
+                                        )?;
+                                        secret
+                                    }
+                                    _ => {
+                                        return Err(RpcError::invalid(
+                                            "secrets.put requires exactly one of value or aws",
+                                        ));
+                                    }
+                                };
+                                reply(
+                                    store
+                                        .put(p.reference, secret, cancel)
+                                        .await
+                                        .map_err(secret_error)?,
+                                )
+                            }
+                            "secrets.list" => {
+                                let _: Empty = params(value)?;
+                                reply(SecretList {
+                                    secrets: store.list(cancel).await.map_err(secret_error)?,
+                                })
+                            }
+                            "secrets.delete" => {
+                                let p: DeleteSecret = params(value)?;
+                                reply(DeleteSecretReply {
+                                    deleted: store
+                                        .delete(p.reference, cancel)
+                                        .await
+                                        .map_err(secret_error)?,
+                                })
+                            }
+                            _ => unreachable!("registered secrets method"),
+                        }
+                    })
+                }),
+            )?;
             ctx.provide(ProviderSecretHost(store))?;
             Ok(Effect::Done)
         })

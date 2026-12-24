@@ -204,6 +204,22 @@ async fn secrets_methods_are_local_only_and_absent_without_secrets_store() {
         .await;
     assert!(bad.get("error").is_some(), "{bad}");
 
+    let reserved = local
+        .rpc(
+            "secrets.put",
+            json!({"reference": "managed:spoofed", "value": "sk-nope"}),
+        )
+        .await;
+    assert!(reserved.get("error").is_some(), "{reserved}");
+
+    let bad_header = local
+        .rpc(
+            "secrets.put",
+            json!({"reference": "bad-header", "value": "sk-bad\r\nheader"}),
+        )
+        .await;
+    assert!(bad_header.get("error").is_some(), "{bad_header}");
+
     let put_token = local
         .rpc(
             "secrets.put",
@@ -257,6 +273,15 @@ async fn secrets_methods_are_local_only_and_absent_without_secrets_store() {
         );
     }
 
+    server.restart("Rpc").await.unwrap();
+    let mut local = Client::new_version(&server, false, 3).await;
+    let after_restart = local.rpc("secrets.list", json!({})).await;
+    assert_ok(&after_restart);
+    assert_eq!(
+        after_restart["result"]["secrets"].as_array().unwrap().len(),
+        2
+    );
+
     let deleted = local
         .rpc("secrets.delete", json!({"reference": "team-openai"}))
         .await;
@@ -273,6 +298,37 @@ async fn secrets_methods_are_local_only_and_absent_without_secrets_store() {
     drop(local);
     server.shutdown();
     server.join().await.unwrap();
+
+    let workspace = home.join("bounded-workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let boundary = dim_agent_capabilities::workspace_tools::FileToolBoundary {
+        workspace: workspace.clone(),
+        home: workspace.clone(),
+        write_roots: Vec::new(),
+        read_only_roots: Vec::new(),
+    };
+    let rejected_socket = private_temp_dir("dm-sb-");
+    let rejected = launch_server::try_launch_server_with(
+        launch_server::socket_dir_in(rejected_socket.path()),
+        ServerConfig {
+            product_home: Some(home.join("bounded-product")),
+            target_home: Some(home.join("bounded-state")),
+            secrets_store: Some(workspace.join("secrets.enc")),
+            workspace_boundary: Some(boundary),
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .await;
+    let err = rejected
+        .err()
+        .expect("vault inside workspace root must fail");
+    assert!(
+        err.to_string()
+            .contains("--secrets-store paths must lie outside configured workspace roots"),
+        "{err}"
+    );
+
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -438,11 +494,11 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
     };
 
     let (mut child_a, mut client_a, state_a) = spawn_profile("profile-a").await;
-    let (mut child_b, mut client_b, _state_b) = spawn_profile("profile-b").await;
+    let (mut child_b, mut client_b, state_b) = spawn_profile("profile-b").await;
 
     let provider_a = "00000000-0000-4000-8000-000000000101";
     let provider_b = "00000000-0000-4000-8000-000000000102";
-    let expected_ref = format!("provider:{provider_a}");
+    let explicit_ref = "shared-openai";
     let model_entry = json!({
         "modelId": "test-model",
         "displayName": "Test Model",
@@ -465,7 +521,7 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
             "provider.create",
             json!({
                 "providerId": provider_a,
-                "displayName": "Shared Upstream",
+                "displayName": "Auto Managed Upstream",
                 "connection": {
                     "driverKind": "openai-compatible",
                     "auth": {"type": "bearer"},
@@ -484,7 +540,7 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
     );
     let created_a_str = created_a.to_string();
     assert!(!created_a_str.contains("sk-vault-initial-123"));
-    assert!(!created_a_str.contains(&expected_ref));
+    assert!(!created_a_str.contains("managed:"));
 
     let read_provider_body = |state_home: &std::path::Path, id: &str| -> String {
         let db = rusqlite::Connection::open(state_home.join("dimcode.sqlite")).unwrap();
@@ -495,15 +551,20 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
         )
         .unwrap()
     };
+    let extract_secret_ref = |body: &str| -> String {
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        parsed["credential"]["secretRef"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing secretRef in {body}"))
+            .to_owned()
+    };
     let body_initial = read_provider_body(&state_a, provider_a);
     assert!(
         !body_initial.contains("sk-vault-initial-123"),
         "{body_initial}"
     );
-    assert!(
-        body_initial.contains(&format!("\"secretRef\":\"{expected_ref}\"")),
-        "{body_initial}"
-    );
+    let managed_ref_1 = extract_secret_ref(&body_initial);
+    assert!(managed_ref_1.starts_with("managed:"), "{managed_ref_1}");
     let vault_raw = std::fs::read_to_string(&vault_path).unwrap();
     assert!(!vault_raw.contains("sk-vault-initial-123"));
     assert_eq!(
@@ -517,13 +578,40 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
     assert_ok(&mgmt_a);
     let mgmt_a_str = mgmt_a.to_string();
     assert!(!mgmt_a_str.contains("sk-vault-initial-123"));
-    assert!(!mgmt_a_str.contains(&expected_ref));
+    assert!(!mgmt_a_str.contains(&managed_ref_1));
 
     let listed_a = client_a.rpc("secrets.list", json!({})).await;
     assert_ok(&listed_a);
     assert_eq!(listed_a["result"]["secrets"].as_array().unwrap().len(), 1);
-    assert_eq!(listed_a["result"]["secrets"][0]["reference"], expected_ref);
+    assert_eq!(listed_a["result"]["secrets"][0]["reference"], managed_ref_1);
     assert_eq!(listed_a["result"]["secrets"][0]["kind"], "token");
+
+    let conflict_update = client_a
+        .rpc(
+            "provider.update",
+            json!({
+                "providerId": provider_a,
+                "expectedVersion": 99,
+                "patch": {
+                    "credential": {"action": "set", "value": "sk-conflict-should-rollback"}
+                }
+            }),
+        )
+        .await;
+    assert!(conflict_update.get("error").is_some(), "{conflict_update}");
+    let listed_after_conflict = client_a.rpc("secrets.list", json!({})).await;
+    assert_ok(&listed_after_conflict);
+    assert_eq!(
+        listed_after_conflict["result"]["secrets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        listed_after_conflict["result"]["secrets"][0]["reference"],
+        managed_ref_1
+    );
 
     let updated_a = client_a
         .rpc(
@@ -543,9 +631,84 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
         !body_updated.contains("sk-vault-updated-234"),
         "{body_updated}"
     );
-    assert!(
-        body_updated.contains(&format!("\"secretRef\":\"{expected_ref}\"")),
-        "{body_updated}"
+    let managed_ref_2 = extract_secret_ref(&body_updated);
+    assert!(managed_ref_2.starts_with("managed:"), "{managed_ref_2}");
+    assert_ne!(managed_ref_2, managed_ref_1);
+    let listed_after_rotate = client_a.rpc("secrets.list", json!({})).await;
+    assert_ok(&listed_after_rotate);
+    assert_eq!(
+        listed_after_rotate["result"]["secrets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        listed_after_rotate["result"]["secrets"][0]["reference"],
+        managed_ref_2
+    );
+
+    assert_ok(
+        &client_a
+            .rpc(
+                "provider.update",
+                json!({
+                    "providerId": "deepseek",
+                    "expectedVersion": 1,
+                    "patch": {
+                        "enabled": true,
+                        "credential": {"action": "set", "value": "sk-deepseek-profile-a"}
+                    }
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client_b
+            .rpc(
+                "provider.update",
+                json!({
+                    "providerId": "deepseek",
+                    "expectedVersion": 1,
+                    "patch": {
+                        "enabled": true,
+                        "credential": {"action": "set", "value": "sk-deepseek-profile-b"}
+                    }
+                }),
+            )
+            .await,
+    );
+    let deepseek_ref_a = extract_secret_ref(&read_provider_body(&state_a, "deepseek"));
+    let deepseek_ref_b = extract_secret_ref(&read_provider_body(&state_b, "deepseek"));
+    assert_ne!(deepseek_ref_a, deepseek_ref_b);
+
+    assert_ok(
+        &client_a
+            .rpc(
+                "provider.delete",
+                json!({"providerId": provider_a, "expectedVersion": 2}),
+            )
+            .await,
+    );
+    let listed_after_delete = client_a.rpc("secrets.list", json!({})).await;
+    assert_ok(&listed_after_delete);
+    let remaining_refs: Vec<&str> = listed_after_delete["result"]["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["reference"].as_str().unwrap())
+        .collect();
+    assert!(!remaining_refs.contains(&managed_ref_2.as_str()));
+    assert!(remaining_refs.contains(&deepseek_ref_a.as_str()));
+    assert!(remaining_refs.contains(&deepseek_ref_b.as_str()));
+
+    assert_ok(
+        &client_a
+            .rpc(
+                "secrets.put",
+                json!({"reference": explicit_ref, "value": "sk-explicit-initial-234"}),
+            )
+            .await,
     );
 
     let created_b = client_b
@@ -553,12 +716,12 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
             "provider.create",
             json!({
                 "providerId": provider_b,
-                "displayName": "Shared Upstream Consumer",
+                "displayName": "Explicit Ref Consumer",
                 "connection": {
                     "driverKind": "openai-compatible",
                     "auth": {"type": "bearer"},
                     "baseUrl": endpoint,
-                    "credential": {"action": "set_ref", "reference": expected_ref}
+                    "credential": {"action": "set_ref", "reference": explicit_ref}
                 },
                 "models": [model_entry],
                 "enabled": true
@@ -599,16 +762,21 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
             )
             .await,
     );
-    assert_eq!(
-        captured_auth.lock().unwrap().as_slice(),
-        ["Bearer sk-vault-updated-234"]
+    let before_rotation = captured_auth.lock().unwrap().clone();
+    assert!(!before_rotation.is_empty());
+    assert!(
+        before_rotation
+            .iter()
+            .all(|header| header == "Bearer sk-explicit-initial-234"),
+        "{before_rotation:?}"
     );
+    let before_count = before_rotation.len();
 
     assert_ok(
         &client_a
             .rpc(
                 "secrets.put",
-                json!({"reference": expected_ref, "value": "sk-vault-rotated-789"}),
+                json!({"reference": explicit_ref, "value": "sk-explicit-rotated-789"}),
             )
             .await,
     );
@@ -628,19 +796,47 @@ async fn secrets_store_cli_validation_and_multi_profile_shared_resolution() {
             )
             .await,
     );
-    assert_eq!(
-        captured_auth.lock().unwrap().as_slice(),
-        ["Bearer sk-vault-updated-234", "Bearer sk-vault-rotated-789",]
+    let after_rotation = captured_auth.lock().unwrap()[before_count..].to_vec();
+    assert!(!after_rotation.is_empty());
+    assert!(
+        after_rotation
+            .iter()
+            .all(|header| header == "Bearer sk-explicit-rotated-789"),
+        "{after_rotation:?}"
+    );
+
+    assert_ok(
+        &client_b
+            .rpc(
+                "provider.delete",
+                json!({"providerId": provider_b, "expectedVersion": 1}),
+            )
+            .await,
+    );
+    let listed_still_has_explicit = client_b.rpc("secrets.list", json!({})).await;
+    assert_ok(&listed_still_has_explicit);
+    assert!(
+        listed_still_has_explicit["result"]["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["reference"] == explicit_ref)
     );
 
     let deleted = client_a
-        .rpc("secrets.delete", json!({"reference": expected_ref}))
+        .rpc("secrets.delete", json!({"reference": explicit_ref}))
         .await;
     assert_ok(&deleted);
     assert_eq!(deleted["result"]["deleted"], true);
     let listed_b = client_b.rpc("secrets.list", json!({})).await;
     assert_ok(&listed_b);
-    assert_eq!(listed_b["result"]["secrets"], json!([]));
+    assert!(
+        !listed_b["result"]["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["reference"] == explicit_ref)
+    );
 
     drop(client_a);
     drop(client_b);

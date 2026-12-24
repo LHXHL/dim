@@ -421,21 +421,13 @@ impl ProviderService {
             return Err(ProviderError::Conflict("Provider ID already exists".into()));
         }
         let mut created_secret_ref = None;
-        if let (Some(store), Some(StaticCredential::Inline(secret))) =
-            (&self.secret_store, &record.credential)
+        if self.writable_secret_host().is_some()
+            && let Some(StaticCredential::Inline(secret)) = &record.credential
         {
-            let reference = format!("provider:{provider_id}");
-            let existed = store
-                .contains(reference.clone(), cancel)
-                .await
-                .map_err(|_| ProviderError::Failed)?;
-            store
-                .put(reference.clone(), secret.clone(), cancel)
-                .await
-                .map_err(|_| ProviderError::Failed)?;
-            if !existed {
-                created_secret_ref = Some(reference.clone());
-            }
+            let reference = new_managed_secret_ref();
+            self.store_managed_secret(reference.clone(), secret.clone(), cancel)
+                .await?;
+            created_secret_ref = Some(reference.clone());
             record.credential = Some(StaticCredential::Reference { reference });
         }
         let id = provider_id.clone();
@@ -476,8 +468,8 @@ impl ProviderService {
         let record = match write_result {
             Ok(record) => record,
             Err(error) => {
-                if let (Some(store), Some(reference)) = (&self.secret_store, created_secret_ref) {
-                    let _ = store.delete(reference, &CancellationToken::new()).await;
+                if let Some(reference) = created_secret_ref {
+                    self.delete_managed_secret(reference).await;
                 }
                 return Err(error);
             }
@@ -570,9 +562,16 @@ impl ProviderService {
             || (!header.enabled && listable && (load_empty_bundle || empty_endpoint_listing));
         let uses_connection_update =
             refresh && !(patch.glued_prefix.is_none() && (bundled_models || !listable));
+        let previous_managed_ref = match &header.credential {
+            Some(StaticCredential::Reference { reference }) if is_managed_secret_ref(reference) => {
+                Some(reference.clone())
+            }
+            _ => None,
+        };
         let mut patch = patch;
+        let mut created_secret_ref = None;
         if !uses_connection_update
-            && let Some(store) = &self.secret_store
+            && self.writable_secret_host().is_some()
             && let Some(inline_secret) = match &patch.credential {
                 Some(CredentialUpdate::Set { value }) => {
                     if value.is_empty() {
@@ -600,31 +599,25 @@ impl ProviderService {
             patch.clone().apply(&mut preview)?;
             validate_static_record(&provider_id, &mut preview)
                 .map_err(|error| ProviderError::InvalidConfig(error.to_string()))?;
-            let reference = match &header.credential {
-                Some(StaticCredential::Reference { reference }) => reference.clone(),
-                _ => format!("provider:{provider_id}"),
-            };
-            store
-                .put(reference.clone(), inline_secret, cancel)
-                .await
-                .map_err(|_| ProviderError::Failed)?;
+            let reference = new_managed_secret_ref();
+            self.store_managed_secret(reference.clone(), inline_secret, cancel)
+                .await?;
+            created_secret_ref = Some(reference.clone());
             patch.credential = Some(CredentialUpdate::SetRef { reference });
         }
-        let (record, models_listed) = if patch.glued_prefix.is_none()
-            && (!refresh || bundled_models || !listable)
-        {
-            let listed = refresh.then_some(if !enabled {
-                ModelsListed::Disabled
-            } else if bundled_models {
-                ModelsListed::Bundled
-            } else {
-                ModelsListed::Unsupported
-            });
-            let db = self.db.clone();
-            let id = provider_id.clone();
-            let bundled = self.bundled.clone();
-            let record = self
-                .owned(cancel, move |cancel| {
+        let update_result: Result<(StaticProviderRecord, Option<ModelsListed>), ProviderError> =
+            if patch.glued_prefix.is_none() && (!refresh || bundled_models || !listable) {
+                let listed = refresh.then_some(if !enabled {
+                    ModelsListed::Disabled
+                } else if bundled_models {
+                    ModelsListed::Bundled
+                } else {
+                    ModelsListed::Unsupported
+                });
+                let db = self.db.clone();
+                let id = provider_id.clone();
+                let bundled = self.bundled.clone();
+                self.owned(cancel, move |cancel| {
                     Box::pin(async move {
                         db.run(move |connection| {
                             Ok((|| -> Result<_, ProviderError> {
@@ -675,29 +668,45 @@ impl ProviderService {
                         .await?
                     })
                 })
-                .await?;
-            (record, listed)
-        } else if refresh {
-            self.update_connection(
-                provider_id.clone(),
-                expected_version,
-                patch,
-                bundled_models,
-                cancel,
-            )
-            .await?
-        } else {
-            (
+                .await
+                .map(|record| (record, listed))
+            } else if refresh {
+                self.update_connection(
+                    provider_id.clone(),
+                    expected_version,
+                    patch,
+                    bundled_models,
+                    cancel,
+                )
+                .await
+            } else {
                 self.mutate_static(
                     provider_id.clone(),
                     expected_version,
                     move |record, _| patch.apply(record),
                     cancel,
                 )
-                .await?,
-                None,
-            )
+                .await
+                .map(|record| (record, None))
+            };
+        let (record, models_listed) = match update_result {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(reference) = created_secret_ref {
+                    self.delete_managed_secret(reference).await;
+                }
+                return Err(error);
+            }
         };
+        if !uses_connection_update
+            && let Some(old_ref) = previous_managed_ref
+            && !matches!(
+                &record.credential,
+                Some(StaticCredential::Reference { reference }) if reference == &old_ref
+            )
+        {
+            self.delete_managed_secret(old_ref).await;
+        }
         match reply {
             UpdateReplyKind::Full => {
                 let mut provider = self.static_management(provider_id, record, cancel).await?;
@@ -739,8 +748,12 @@ impl ProviderService {
                     ));
                 }
                 let expected = serde_json::to_value(&record).map_err(ProviderError::from)?;
-                let existing_ref = match &record.credential {
-                    Some(StaticCredential::Reference { reference }) => Some(reference.clone()),
+                let previous_managed_ref = match &record.credential {
+                    Some(StaticCredential::Reference { reference })
+                        if is_managed_secret_ref(reference) =>
+                    {
+                        Some(reference.clone())
+                    }
                     _ => None,
                 };
                 let mut admitted = record.clone();
@@ -779,24 +792,31 @@ impl ProviderService {
                         &admitted,
                     );
                 }
-                if let (Some(store), Some(StaticCredential::Inline(secret))) =
-                    (&owner.secret_store, &admitted.credential)
+                let mut created_secret_ref = None;
+                if owner.writable_secret_host().is_some()
+                    && let Some(StaticCredential::Inline(secret)) = &admitted.credential
                 {
-                    let reference =
-                        existing_ref.unwrap_or_else(|| format!("provider:{provider_id}"));
-                    store
-                        .put(reference.clone(), secret.clone(), &cancel)
-                        .await
-                        .map_err(|_| ProviderError::Failed)?;
+                    let reference = new_managed_secret_ref();
+                    owner
+                        .store_managed_secret(reference.clone(), secret.clone(), &cancel)
+                        .await?;
+                    created_secret_ref = Some(reference.clone());
                     admitted.credential = Some(StaticCredential::Reference { reference });
                 }
                 admitted.version = admitted
                     .version
                     .checked_add(1)
                     .ok_or_else(|| failure("Provider version overflow"))?;
-                validate_static_record(&provider_id, &mut admitted)?;
-                owner.check(&cancel)?;
-                owner
+                if let Err(error) = validate_static_record(&provider_id, &mut admitted)
+                    .map_err(ProviderError::from)
+                    .and_then(|()| owner.check(&cancel).map_err(ProviderError::from))
+                {
+                    if let Some(reference) = created_secret_ref {
+                        owner.delete_managed_secret(reference).await;
+                    }
+                    return Err(error);
+                }
+                let commit_result = owner
                     .db
                     .run(move |db| {
                         Ok((|| -> Result<_, ProviderError> {
@@ -819,7 +839,31 @@ impl ProviderService {
                             Ok((admitted, Some(models_listed)))
                         })())
                     })
-                    .await?
+                    .await;
+                let (admitted, listed) = match commit_result {
+                    Ok(Ok(result)) => result,
+                    Ok(Err(error)) => {
+                        if let Some(reference) = created_secret_ref {
+                            owner.delete_managed_secret(reference).await;
+                        }
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        if let Some(reference) = created_secret_ref {
+                            owner.delete_managed_secret(reference).await;
+                        }
+                        return Err(error.into());
+                    }
+                };
+                if let Some(old_ref) = previous_managed_ref
+                    && !matches!(
+                        &admitted.credential,
+                        Some(StaticCredential::Reference { reference }) if reference == &old_ref
+                    )
+                {
+                    owner.delete_managed_secret(old_ref).await;
+                }
+                Ok((admitted, listed))
             })
         })
         .await

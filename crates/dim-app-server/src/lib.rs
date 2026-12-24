@@ -1083,6 +1083,22 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         )),
         None => None,
     };
+    if let (Some(store), Some(boundary)) = (&secret_store, &config.workspace_boundary) {
+        let canonical_boundary = boundary.canonicalize()?;
+        for protected in store.protected_paths() {
+            let canonical_protected =
+                dim_agent_capabilities::workspace_tools::files::canonical_prefix(protected.clone())
+                    .unwrap_or(protected);
+            if canonical_boundary
+                .write_space()
+                .any(|root| canonical_protected.starts_with(root))
+            {
+                return Err(ServerError::Configuration(
+                    "--secrets-store paths must lie outside configured workspace roots".into(),
+                ));
+            }
+        }
+    }
     let protected_secret_files = secret_store
         .as_ref()
         .map(|store| store.protected_paths())
@@ -1439,16 +1455,17 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             rows.push(register_part(
                 &mut builtins,
                 builder.catalog(),
-                move |_| {
+                move |names| {
                     Ok(Box::new(provider::ProviderSecretHostPlugin::new(
+                        names,
                         store.clone(),
-                    )))
+                    )?))
                 },
             )?);
         }
         let routes = config.provider_routes.clone();
         let adoption = config.provider_adoption.clone();
-        let provider_secret_store = secret_store.clone();
+        let has_secret_host = secret_store.is_some();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1457,7 +1474,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     names,
                     routes.clone(),
                     adoption.clone(),
-                    provider_secret_store.clone(),
+                    has_secret_host,
                 )?))
             },
         )?);

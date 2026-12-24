@@ -37,8 +37,8 @@ pub use models::{ModelUpdateReply, PreferencesPatch, PreferencesUpdateReply, Ver
 pub use secret_store::{
     EncryptedSecretStore, ProviderSecretHostPlugin, SecretKind, SecretStoreError, SecretSummary,
 };
-use secrets::StaticCredential;
 pub use secrets::{ProviderSecret, ProviderSecretHost, ResolveProviderSecret};
+use secrets::{StaticCredential, is_managed_secret_ref, new_managed_secret_ref};
 pub use startup::StartupSelection;
 pub use view::{
     ManagementInfo, ManagementModelPage, ManagementPage, ManagementPageRequest, ManagementProvider,
@@ -1579,7 +1579,6 @@ pub struct ProviderService {
     codex: Arc<OpenAICodexOAuthService>,
     grok: Arc<GrokOAuthService>,
     secret_host: Option<Arc<ProviderSecretHost>>,
-    secret_store: Option<Arc<EncryptedSecretStore>>,
     host: Arc<ModelHost>,
     bundled: Arc<BundledCatalog>,
     client: OnceCell<Client>,
@@ -2340,25 +2339,109 @@ impl ProviderService {
         }
         let db = self.db.clone();
         let bundled = self.bundled.clone();
-        self.owned(cancel, move |_| {
-            Box::pin(async move {
-                db.run(move |connection| {
-                    Ok((|| -> Result<_, ProviderError> {
-                        let tx = connection.transaction()?;
-                        let mut record = persistence::static_read(
-                            &tx,
-                            &provider_id,
-                            persistence::Models::Header,
-                        )?
-                        .ok_or(ProviderError::NotFound)?;
-                        if record.version != expected_version {
-                            return Err(ProviderError::Conflict("Provider version changed".into()));
-                        }
-                        if record.kind == StaticRecordKind::Builtin
-                            && record.credential_authority == CredentialAuthority::Static
-                        {
-                            let Some(mut restored) = bundled_seed_for(&bundled, &provider_id)?
-                            else {
+        let removed_secret_ref = self
+            .owned(cancel, move |_| {
+                Box::pin(async move {
+                    db.run(move |connection| {
+                        Ok((|| -> Result<_, ProviderError> {
+                            let tx = connection.transaction()?;
+                            let mut record = persistence::static_read(
+                                &tx,
+                                &provider_id,
+                                persistence::Models::Header,
+                            )?
+                            .ok_or(ProviderError::NotFound)?;
+                            if record.version != expected_version {
+                                return Err(ProviderError::Conflict(
+                                    "Provider version changed".into(),
+                                ));
+                            }
+                            let old_managed_ref = match &record.credential {
+                                Some(StaticCredential::Reference { reference })
+                                    if is_managed_secret_ref(reference) =>
+                                {
+                                    Some(reference.clone())
+                                }
+                                _ => None,
+                            };
+                            let removed_secret_ref = if record.kind == StaticRecordKind::Builtin
+                                && record.credential_authority == CredentialAuthority::Static
+                            {
+                                let Some(mut restored) = bundled_seed_for(&bundled, &provider_id)?
+                                else {
+                                    tx.execute(
+                                        "DELETE FROM provider_selections WHERE provider_id=?1",
+                                        [&provider_id],
+                                    )?;
+                                    tx.execute(
+                                        "DELETE FROM provider_bundle WHERE provider_id=?1",
+                                        [&provider_id],
+                                    )?;
+                                    tx.execute(
+                                        "DELETE FROM providers WHERE provider_id=?1",
+                                        [&provider_id],
+                                    )?;
+                                    tx.commit()?;
+                                    return Ok(old_managed_ref);
+                                };
+                                if !record.remote_models
+                                    && record.definition_fingerprint.as_deref()
+                                        == bundled.fingerprint(&provider_id)
+                                    && let Some(current) = persistence::static_read(
+                                        &tx,
+                                        &provider_id,
+                                        persistence::Models::All,
+                                    )?
+                                {
+                                    restored.models = current.models;
+                                }
+                                restored.version = record
+                                    .version
+                                    .checked_add(1)
+                                    .ok_or(ProviderError::Failed)?;
+                                let restored_models = serde_json::to_string(
+                                    &restored
+                                        .models
+                                        .iter()
+                                        .map(|model| model.model_id.as_str())
+                                        .collect::<Vec<_>>(),
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM provider_selections WHERE provider_id=?1 AND model_id NOT IN (SELECT value FROM json_each(?2))",
+                                    params![provider_id, restored_models],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM provider_bases WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                tx.execute(
+                                    "DELETE FROM provider_bundle WHERE provider_id=?1",
+                                    [&provider_id],
+                                )?;
+                                persistence::write(
+                                    &tx,
+                                    &provider_id,
+                                    restored.version,
+                                    &serde_json::to_string(&restored)?,
+                                )?;
+                                old_managed_ref
+                            } else if record.kind == StaticRecordKind::Builtin {
+                                record.enabled = false;
+                                record.version = record
+                                    .version
+                                    .checked_add(1)
+                                    .ok_or(ProviderError::Failed)?;
+                                let first_configuration = persistence::write_header(
+                                    &tx,
+                                    &provider_id,
+                                    record.version,
+                                    &serde_json::to_string(&record)?,
+                                )?;
+                                if first_configuration {
+                                    persistence::admit_base(&tx, &provider_id, &record, &bundled)?;
+                                }
+                                None
+                            } else {
                                 tx.execute(
                                     "DELETE FROM provider_selections WHERE provider_id=?1",
                                     [&provider_id],
@@ -2371,86 +2454,20 @@ impl ProviderService {
                                     "DELETE FROM providers WHERE provider_id=?1",
                                     [&provider_id],
                                 )?;
-                                tx.commit()?;
-                                return Ok(());
+                                old_managed_ref
                             };
-                            if !record.remote_models
-                                && record.definition_fingerprint.as_deref()
-                                    == bundled.fingerprint(&provider_id)
-                                && let Some(current) = persistence::static_read(
-                                    &tx,
-                                    &provider_id,
-                                    persistence::Models::All,
-                                )?
-                            {
-                                restored.models = current.models;
-                            }
-                            restored.version = record
-                                .version
-                                .checked_add(1)
-                                .ok_or(ProviderError::Failed)?;
-                            let restored_models = serde_json::to_string(
-                                &restored
-                                    .models
-                                    .iter()
-                                    .map(|model| model.model_id.as_str())
-                                    .collect::<Vec<_>>(),
-                            )?;
-                            tx.execute(
-                                "DELETE FROM provider_selections WHERE provider_id=?1 AND model_id NOT IN (SELECT value FROM json_each(?2))",
-                                params![provider_id, restored_models],
-                            )?;
-                            tx.execute(
-                                "DELETE FROM provider_bases WHERE provider_id=?1",
-                                [&provider_id],
-                            )?;
-                            tx.execute(
-                                "DELETE FROM provider_bundle WHERE provider_id=?1",
-                                [&provider_id],
-                            )?;
-                            persistence::write(
-                                &tx,
-                                &provider_id,
-                                restored.version,
-                                &serde_json::to_string(&restored)?,
-                            )?;
-                        } else if record.kind == StaticRecordKind::Builtin {
-                            record.enabled = false;
-                            record.version = record
-                                .version
-                                .checked_add(1)
-                                .ok_or(ProviderError::Failed)?;
-                            let first_configuration = persistence::write_header(
-                                &tx,
-                                &provider_id,
-                                record.version,
-                                &serde_json::to_string(&record)?,
-                            )?;
-                            if first_configuration {
-                                persistence::admit_base(&tx, &provider_id, &record, &bundled)?;
-                            }
-                        } else {
-                            tx.execute(
-                                "DELETE FROM provider_selections WHERE provider_id=?1",
-                                [&provider_id],
-                            )?;
-                            tx.execute(
-                                "DELETE FROM provider_bundle WHERE provider_id=?1",
-                                [&provider_id],
-                            )?;
-                            tx.execute(
-                                "DELETE FROM providers WHERE provider_id=?1",
-                                [&provider_id],
-                            )?;
-                        }
-                        tx.commit()?;
-                        Ok(())
-                    })())
+                            tx.commit()?;
+                            Ok(removed_secret_ref)
+                        })())
+                    })
+                    .await?
                 })
-                .await?
             })
-        })
-        .await
+            .await?;
+        if let Some(reference) = removed_secret_ref {
+            self.delete_managed_secret(reference).await;
+        }
+        Ok(())
     }
 
     fn check(&self, cancel: &CancellationToken) -> Result<(), HostError> {
@@ -4212,7 +4229,6 @@ pub struct ProviderPlugin {
     codex: Key<OpenAICodexOAuthService>,
     grok: Key<GrokOAuthService>,
     secret_host: Option<Key<ProviderSecretHost>>,
-    secret_store: Option<Arc<EncryptedSecretStore>>,
     host: Key<ModelHost>,
     methods: Key<crate::methods::ManagementMethods>,
     routes: ProviderRouteCell,
@@ -4229,12 +4245,11 @@ impl ProviderPlugin {
         names: &Names<'_>,
         routes: ProviderRouteCell,
         adoption: CatalogAdoption,
-        secret_store: Option<Arc<EncryptedSecretStore>>,
+        has_secret_host: bool,
     ) -> rutis::Result<Self> {
-        let mut plugin = Self::keyed(names, secret_store.is_some(), true)?;
+        let mut plugin = Self::keyed(names, has_secret_host, true)?;
         plugin.routes = routes;
         plugin.adoption = adoption;
-        plugin.secret_store = secret_store;
         Ok(plugin)
     }
     fn keyed(names: &Names<'_>, secret_host: bool, lifecycle: bool) -> rutis::Result<Self> {
@@ -4246,7 +4261,6 @@ impl ProviderPlugin {
             codex: names.key()?,
             grok: names.key()?,
             secret_host: secret_host.then(|| names.key()).transpose()?,
-            secret_store: None,
             host: names.key()?,
             methods: names.key()?,
             routes: ProviderRouteCell::default(),
@@ -4303,7 +4317,6 @@ impl DynPlugin for ProviderPlugin {
                     codex,
                     grok,
                     secret_host,
-                    secret_store: self.secret_store.clone(),
                     host: host.clone(),
                     bundled: Arc::new(BundledCatalog::load().map_err(|error| {
                         rutis::Error::from(ErrorKind::PluginFailed(error.into()))
