@@ -1689,8 +1689,8 @@ impl ToolHandler for CallbackTool {
 
 fn visible_under(mode: ToolMode, name: &str) -> bool {
     match mode {
-        ToolMode::Normal => !matches!(name, "codemode" | "execute"),
-        ToolMode::Codemode => matches!(name, "codemode" | "skill"),
+        ToolMode::Normal => !matches!(name, "run_js" | "execute"),
+        ToolMode::Codemode => matches!(name, "run_js" | "skill"),
         ToolMode::Shell => matches!(
             name,
             "execute"
@@ -1719,7 +1719,7 @@ pub(crate) fn project(
     let delegated = if mode == ToolMode::Codemode {
         declared
             .iter()
-            .filter(|tool| !matches!(tool.name.as_str(), "codemode" | "execute"))
+            .filter(|tool| !matches!(tool.name.as_str(), "run_js" | "execute"))
             .cloned()
             .collect()
     } else {
@@ -1927,7 +1927,7 @@ mod tests {
         });
         ToolRegistry {
             host: vec![Arc::new(ToolContribution {
-                definition: definition("codemode", "code", json!({"type": "object"})),
+                definition: definition("run_js", "code", json!({"type": "object"})),
                 handler: Arc::new(Noop),
             })],
             host_config: Mutex::default(),
@@ -2005,7 +2005,7 @@ mod tests {
             "ask_user",
             "goal_update",
             "recall",
-            "codemode",
+            "run_js",
             "execute",
         ];
         assert_eq!(
@@ -2021,7 +2021,7 @@ mod tests {
         assert_eq!(
             projected(ToolMode::Codemode, &names),
             (
-                vec!["skill", "codemode"]
+                vec!["skill", "run_js"]
                     .into_iter()
                     .map(String::from)
                     .collect(),
@@ -2060,14 +2060,14 @@ mod tests {
 
     #[test]
     fn an_excluded_tool_is_absent_from_the_all_tools_mount() {
-        let registry = registry(None, vec!["codemode".into()]);
+        let registry = registry(None, vec!["run_js".into()]);
         assert!(registry.declarations().tools.is_empty());
-        assert!(registry.fixed_tool("codemode").is_none());
+        assert!(registry.fixed_tool("run_js").is_none());
     }
 
     #[test]
     fn an_excluded_tool_is_absent_from_an_explicit_mount() {
-        let registry = registry(Some(vec!["codemode".into()]), vec!["codemode".into()]);
+        let registry = registry(Some(vec!["run_js".into()]), vec!["run_js".into()]);
         assert!(registry.declarations().tools.is_empty());
     }
 
@@ -2075,7 +2075,7 @@ mod tests {
     fn a_handler_that_says_nothing_is_exclusive() {
         let call = ToolCall {
             id: "call".into(),
-            name: "codemode".into(),
+            name: "run_js".into(),
             input: JsonObject::new(),
         };
         assert_eq!(Noop.concurrency(&call), ToolConcurrency::Exclusive);
@@ -2181,7 +2181,7 @@ mod tests {
     #[tokio::test]
     async fn tool_adoptions_keep_independent_mounts_across_registration() {
         let ctx = Ctx::root().unwrap();
-        let registry = registry(Some(vec!["codemode".into()]), vec!["blocked".into()]);
+        let registry = registry(Some(vec!["run_js".into()]), vec!["blocked".into()]);
         let names = ["late".to_owned(), "blocked".to_owned()];
         let selection = Some(names.as_slice());
         let original = registry.declarations();
@@ -2210,10 +2210,10 @@ mod tests {
                 },
             )
         };
-        assert!(ordering(&active, "codemode").is_ok());
+        assert!(ordering(&active, "run_js").is_ok());
         assert!(ordering(&active, "late").is_err());
         assert!(ordering(&next, "late").is_ok());
-        assert!(ordering(&next, "codemode").is_err());
+        assert!(ordering(&next, "run_js").is_err());
         assert!(ordering(&next, "blocked").is_err());
         assert!(registry.declarations_for(Some(&[])).tools.is_empty());
 
@@ -2302,7 +2302,7 @@ mod tests {
     fn read_thread_is_visible_in_normal_and_shell_and_delegated_in_codemode() {
         let declared = vec![
             definition("execute", "", json!({})),
-            definition("codemode", "", json!({})),
+            definition("run_js", "", json!({})),
             definition("read_file", "", json!({})),
             definition("read_thread", "", json!({})),
         ];

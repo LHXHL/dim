@@ -2411,7 +2411,7 @@ async fn read_thread_tool_modes_and_bounded_cancellation() {
     );
     model.push(ModelAction::CallTool {
         id: "cm-1".into(),
-        name: "codemode".into(),
+        name: "run_js".into(),
         input: json!({"code": code}),
     });
     model.push(ModelAction::EndTurn("codemode read done".into()));

@@ -874,7 +874,12 @@ fn append_summary(lines: &mut Vec<Line>, item: &Item<'_>, headline: Option<&str>
         }
         _ => {
             let detail = label.unwrap_or_else(|| summary_detail(item));
-            let mut spans = vec![span(normalize(&call.name), Tone::Text)];
+            let lead = if matches!(item, Item::Program { .. }) {
+                t("Code").to_owned()
+            } else {
+                normalize(&call.name)
+            };
+            let mut spans = vec![span(lead, Tone::Text)];
             if !detail.is_empty() {
                 spans.push(span(
                     format!(" · {}", first_line(Some(&detail))),
@@ -931,7 +936,7 @@ fn classify(call: Call<'_>) -> Item<'_> {
         detail,
     };
     match call.name.as_str() {
-        "codemode" => Item::Program { call },
+        "run_js" | "codemode" => Item::Program { call },
         "read" => {
             let detail = base_name(call.path()).to_owned();
             explore(call, ExploreKind::File, "Read", detail)

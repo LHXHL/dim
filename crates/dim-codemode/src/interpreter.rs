@@ -1,5 +1,5 @@
 use crate::{
-    CODEMODE_TOOL,
+    RUN_JS_TOOL,
     branch::CodeModeError,
     config::CodeModeConfig,
     discovery::{DiscoveryOptions, list_tools, schema_entries, search_tools, should_remind_schema},
@@ -110,7 +110,7 @@ pub(crate) async fn run_program(
     let definitions = match executor.definitions(&context.request_id) {
         Ok(definitions) => definitions
             .into_iter()
-            .filter(|tool| tool.name != CODEMODE_TOOL)
+            .filter(|tool| tool.name != RUN_JS_TOOL)
             .collect::<Vec<_>>(),
         Err(message) => return Ok(ToolResult::error(message)),
     };

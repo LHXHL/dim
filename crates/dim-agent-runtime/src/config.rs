@@ -195,8 +195,8 @@ pub enum CollaborationRole {
 }
 impl SessionConfig {
     pub fn exclude_codemode_below(&mut self, protocol_version: u32) {
-        if protocol_version < 4 && !self.excluded_tools.iter().any(|name| name == "codemode") {
-            self.excluded_tools.push("codemode".into());
+        if protocol_version < 4 && !self.excluded_tools.iter().any(|name| name == "run_js") {
+            self.excluded_tools.push("run_js".into());
         }
     }
 }

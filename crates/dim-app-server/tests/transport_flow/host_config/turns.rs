@@ -94,7 +94,7 @@ async fn host_tools_preserve_permissions_interactivity_and_mode_projections() {
             .rpc(
                 UPDATE,
                 json!({
-                    "sessionId":id,"expectedVersion":0,"tools":["read","codemode"]
+                    "sessionId":id,"expectedVersion":0,"tools":["read","run_js"]
                 }),
             )
             .await,
@@ -113,7 +113,7 @@ async fn host_tools_preserve_permissions_interactivity_and_mode_projections() {
     }
 
     let mut client = Client::new_version(&server, false, 4).await;
-    for (mode, entry) in [("codemode", "codemode"), ("shell", "execute")] {
+    for (mode, entry) in [("codemode", "run_js"), ("shell", "execute")] {
         let created = client
             .rpc(
                 "session.create",

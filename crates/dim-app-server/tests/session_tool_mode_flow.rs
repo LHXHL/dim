@@ -237,9 +237,9 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
                 let call = if mode == ToolMode::Normal {
                     ("read".into(), read.clone())
                 } else if composite {
-                    ("codemode".into(), json!({"code": composite_code}))
+                    ("run_js".into(), json!({"code": composite_code}))
                 } else {
-                    ("codemode".into(), json!({"code": direct_code}))
+                    ("run_js".into(), json!({"code": direct_code}))
                 };
                 [vec![call], vec![]]
             })
@@ -262,7 +262,7 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
     for (vision, mode, composite) in cases {
         let mut config = SessionConfig {
             cwd: home.work().to_str().unwrap().into(),
-            tools: Some(vec!["codemode".into(), "read".into()]),
+            tools: Some(vec!["run_js".into(), "read".into()]),
             tool_mode: mode,
             ..Default::default()
         };
@@ -785,7 +785,7 @@ async fn a_chosen_mode_without_its_entry_tool_declares_the_normal_surface() {
         "the normal surface is not empty: {names:?}"
     );
     assert!(
-        !names.iter().any(|name| name == "codemode"),
+        !names.iter().any(|name| name == "run_js"),
         "normal hides the entry tool: {names:?}"
     );
 }
@@ -798,7 +798,7 @@ async fn codemode_declares_only_its_entry_and_skill() {
     let created = client
         .rpc(
             "session.create",
-            json!({"cwd": home.work(), "toolMode": "codemode", "tools": ["codemode", "skill"]}),
+            json!({"cwd": home.work(), "toolMode": "codemode", "tools": ["run_js", "skill"]}),
         )
         .await;
     let session = created["result"]["sessionId"]
@@ -830,7 +830,7 @@ async fn codemode_declares_only_its_entry_and_skill() {
         .map(|tool| tool.name.clone())
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names, ["codemode"], "{names:?}");
+    assert_eq!(names, ["run_js"], "{names:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -841,7 +841,7 @@ async fn codemode_description_names_the_only_top_level_entry_and_computed_aggreg
     let session = client
         .create(
             &home,
-            json!({"toolMode": "codemode", "tools": ["codemode", "echo", "write"]}),
+            json!({"toolMode": "codemode", "tools": ["run_js", "echo", "write"]}),
         )
         .await;
     let submitted = client
@@ -862,7 +862,7 @@ async fn codemode_description_names_the_only_top_level_entry_and_computed_aggreg
     let tools = request
         .tools
         .as_ref()
-        .expect("a codemode request declares tools");
+        .expect("a Code Mode request declares tools");
     let mut names = tools
         .iter()
         .map(|tool| tool.name.clone())
@@ -870,14 +870,16 @@ async fn codemode_description_names_the_only_top_level_entry_and_computed_aggreg
     names.sort();
     assert_eq!(
         names,
-        ["codemode"],
+        ["run_js"],
         "the top level offers only the entry tool: {names:?}"
     );
     let system = serde_json::to_string(request.system.as_ref().unwrap()).unwrap();
     assert!(system.contains("`recall`, if available"));
     let description = &tools[0].description;
     for rule in [
-        "All tools are discovered and called through `codemode`.",
+        "All tools are discovered and called through `run_js`.",
+        "Write `code` as a JSON string value",
+        "is read again by JavaScript string or template literal",
         "search may miss tools whose wording differs",
         "inspect parameters with `tools.schema`, then call them with `tools.call`",
         "tools.search(query, { type?, cursor? })",
@@ -912,7 +914,7 @@ async fn a_top_level_call_outside_the_mode_is_refused() {
     let created = client
         .rpc(
             "session.create",
-            json!({"cwd": home.work(), "toolMode": "codemode", "tools": ["codemode", "echo"]}),
+            json!({"cwd": home.work(), "toolMode": "codemode", "tools": ["run_js", "echo"]}),
         )
         .await;
     let session = created["result"]["sessionId"]

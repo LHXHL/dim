@@ -6589,7 +6589,7 @@ impl App {
                 if let Some(group) = &group {
                     let node = if single_root
                         && call.parent_call_id.is_none()
-                        && call.tool_name.as_deref() == Some("codemode")
+                        && matches!(call.tool_name.as_deref(), Some("run_js" | "codemode"))
                     {
                         group.id.clone()
                     } else {
@@ -20390,10 +20390,10 @@ mod tests {
 
         drawn.app.tool_detail = Detail::Summary;
         let tree = vec![
-            call("tree", "parent-a", None, "codemode", ""),
-            call("tree", "parent-b", None, "codemode", ""),
+            call("tree", "parent-a", None, "run_js", ""),
+            call("tree", "parent-b", None, "run_js", ""),
             call("tree", "one", Some("parent-a"), "exec", "first child"),
-            call("tree", "nested", Some("parent-a"), "codemode", ""),
+            call("tree", "nested", Some("parent-a"), "run_js", ""),
             call("tree", "deep", Some("nested"), "exec", "deep output"),
             call("tree", "two", Some("parent-b"), "exec", "second child"),
         ];
@@ -20674,8 +20674,8 @@ mod tests {
         assert!(visible.contains("sib-body"), "{visible}");
 
         let tree = vec![
-            call("tree", "prog-a", None, "codemode", "", None),
-            call("tree", "prog-b", None, "codemode", "", None),
+            call("tree", "prog-a", None, "run_js", "", None),
+            call("tree", "prog-b", None, "run_js", "", None),
             call("tree", "plain", Some("prog-a"), "exec", "true", Some("")),
             call(
                 "tree",
@@ -21071,7 +21071,7 @@ mod tests {
         for state in ["done", "running", "failed"] {
             let mut drawn = attached();
             drawn.app.set_fullscreen(true);
-            show(&mut drawn, vec![call("program-a", None, "codemode", state)]);
+            show(&mut drawn, vec![call("program-a", None, "run_js", state)]);
             let rows = visible_rows(&mut drawn.app);
             let (block, row) = rows
                 .iter()
@@ -21110,8 +21110,8 @@ mod tests {
                 drawn.app.set_fullscreen(true);
                 drawn.app.tool_detail = Detail::Expanded;
                 let mut rows = vec![
-                    call("program-a", None, "codemode", state),
-                    call("program-b", None, "codemode", "done"),
+                    call("program-a", None, "run_js", state),
+                    call("program-b", None, "run_js", "done"),
                 ];
                 for child in 0..children {
                     rows.push(call(

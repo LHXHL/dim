@@ -2803,10 +2803,9 @@ impl Connection {
         if let Some(skills) = params.skills {
             config.skills = Some(skills);
         }
-        if self.protocol_version() < 4
-            && !config.excluded_tools.iter().any(|name| name == "codemode")
+        if self.protocol_version() < 4 && !config.excluded_tools.iter().any(|name| name == "run_js")
         {
-            config.excluded_tools.push("codemode".into());
+            config.excluded_tools.push("run_js".into());
         }
         if let Some(policy) = params.permission_policy {
             config.permission_policy = policy;

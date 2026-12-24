@@ -1263,7 +1263,7 @@ mod tests {
     #[test]
     fn a_program_groups_its_child_calls_without_drawing_the_code() {
         let mut program = call(
-            "codemode",
+            "run_js",
             json!({"code": "const value = await tools.call(\"read\", {path: \"a.rs\"}); return value;"}),
             Some("ok"),
         );
@@ -1283,7 +1283,7 @@ mod tests {
     #[test]
     fn a_program_title_stands_for_the_group_and_keeps_its_child_count() {
         let mut program = call(
-            "codemode",
+            "run_js",
             json!({"code": "return 1", "title": "Read the manifest"}),
             Some("ok"),
         );
@@ -1315,7 +1315,7 @@ mod tests {
     #[test]
     fn a_blank_program_title_keeps_the_phrase_in_the_header_and_the_summary() {
         let mut program = call(
-            "codemode",
+            "run_js",
             json!({"code": "return 1", "title": "   "}),
             Some("ok"),
         );
@@ -1338,7 +1338,7 @@ mod tests {
     #[test]
     fn a_mixed_batch_keeps_its_header_when_a_program_has_a_title() {
         let rows = [
-            call("codemode", json!({"code": "return 1"}), Some("ok")),
+            call("run_js", json!({"code": "return 1"}), Some("ok")),
             call("exec", json!({"command": "cargo check"}), Some("ok")),
         ];
         let mut titled = rows.clone();
@@ -1353,7 +1353,7 @@ mod tests {
 
     fn program(title: &str) -> (ViewRow, ViewRow) {
         let mut program = call(
-            "codemode",
+            "run_js",
             json!({"code": "return 1", "title": title}),
             Some("ok"),
         );
@@ -1383,7 +1383,7 @@ mod tests {
             [
                 "✓ Ran 1 command, Ran code · 1 tool call",
                 "  ✓ Exec · Check the CLI",
-                "  ✓ Codemode · Read the manifest",
+                "  ✓ Code · Read the manifest",
                 "  ✓ Read · Cargo.toml",
             ]
         );

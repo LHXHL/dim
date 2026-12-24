@@ -134,6 +134,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "changed" => "変更",
         "changing" => "変更中",
         "Ran code" => "コードを実行",
+        "Code" => "コード",
         "Running code" => "コードを実行中",
         "checked on" => "確認",
         "checking on" => "確認中",

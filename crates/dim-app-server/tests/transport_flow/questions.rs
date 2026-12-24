@@ -668,7 +668,7 @@ async fn child_questions_replay_and_settle_on_the_original_batch() {
     })
     .await;
     let mut desktop = Client::new_version(&server, false, 4).await;
-    let mut params = create(json!(["codemode", "ask_user"]));
+    let mut params = create(json!(["run_js", "ask_user"]));
     params["toolMode"] = json!("codemode");
     params["interactive"] = json!(true);
     let created = desktop.rpc("session.create", params).await;
@@ -681,7 +681,7 @@ async fn child_questions_replay_and_settle_on_the_original_batch() {
     submit(
         &mut desktop,
         sid,
-        &format!("tool:codemode {}", json!({"code":code})),
+        &format!("tool:run_js {}", json!({"code":code})),
     )
     .await;
 

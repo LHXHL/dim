@@ -342,7 +342,7 @@ describe('TimelineToolCallItem header', () => {
   it('shows the child count and keeps child rows collapsed until expanded', async () => {
     const parentBlock = block({
       id: 'parent',
-      toolName: 'codemode',
+      toolName: 'run_js',
       childCalls: [
         block({ id: 'child-1', toolName: 'read', toolCallId: 'child-1' }),
         block({ id: 'child-2', toolName: 'grep', status: 'running' }),
@@ -359,7 +359,7 @@ describe('TimelineToolCallItem header', () => {
   it('renders the child call list when expanded', async () => {
     const { host } = mount(block({
       id: 'parent',
-      toolName: 'codemode',
+      toolName: 'run_js',
       childCalls: [
         block({ id: 'child-1', toolName: 'read', toolCallId: 'child-1' }),
         block({ id: 'child-2', toolName: 'grep', status: 'running' }),

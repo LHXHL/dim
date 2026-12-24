@@ -1459,7 +1459,7 @@ async fn codemode_member_keeps_entry_tool_without_expanding_profile_delegated_to
         names
     }
     fn codemode_call(code: &str) -> String {
-        format!("tool:codemode {}", json!({"code": code}))
+        format!("tool:run_js {}", json!({"code": code}))
     }
     fn first_model_tools(events: &[Arc<AgentEvent>]) -> Vec<String> {
         events
@@ -1539,7 +1539,7 @@ async fn codemode_member_keeps_entry_tool_without_expanding_profile_delegated_to
                 "session.create",
                 json!({
                     "cwd": std::env::temp_dir(),
-                    "tools": ["codemode", "echo", "wait", "agent"],
+                    "tools": ["run_js", "echo", "wait", "agent"],
                     "toolMode": "codemode",
                     "permissionPolicy": allowed()
                 }),
@@ -1554,7 +1554,7 @@ async fn codemode_member_keeps_entry_tool_without_expanding_profile_delegated_to
                let echoErr = null;
                try { await tools.call("echo", {text: "x"}); } catch (e) { echoErr = e.code; }
                let selfErr = null;
-               try { await tools.call("codemode", {code: "return 1;"}); } catch (e) { selfErr = e.code; }
+               try { await tools.call("run_js", {code: "return 1;"}); } catch (e) { selfErr = e.code; }
                return {names, echoErr, selfErr};"#,
         );
         let req_registered = json!({
@@ -1582,7 +1582,7 @@ async fn codemode_member_keeps_entry_tool_without_expanding_profile_delegated_to
             "restricted agent-only profile keeps codemode active: {first_mode}"
         );
         let first_events = captured.events(&first_member).await;
-        assert_eq!(first_model_tools(&first_events), ["codemode"]);
+        assert_eq!(first_model_tools(&first_events), ["run_js"]);
         assert_eq!(captured.delegated(&first_member), ["agent"]);
         assert_eq!(
             member_codemode_result(&first_events),
@@ -1633,7 +1633,7 @@ async fn codemode_member_keeps_entry_tool_without_expanding_profile_delegated_to
             "temporary restricted profile keeps codemode active: {second_mode}"
         );
         let second_events = captured.events(&second_member).await;
-        assert_eq!(first_model_tools(&second_events), ["codemode"]);
+        assert_eq!(first_model_tools(&second_events), ["run_js"]);
         assert_eq!(captured.delegated(&second_member), ["agent", "echo"]);
         let second_output = member_codemode_result(&second_events);
         assert_eq!(second_output["names"], json!(["agent", "echo"]));
@@ -1680,7 +1680,7 @@ async fn codemode_member_respects_excluded_tools_and_protocol_version_fallbacks(
         names
     }
     tokio::time::timeout(FLOW_GUARD, async {
-        for (protocol_version, excluded_tools) in [(3, vec![]), (4, vec!["codemode".into()])] {
+        for (protocol_version, excluded_tools) in [(3, vec![]), (4, vec!["run_js".into()])] {
             let home = tempfile::tempdir().unwrap();
             let mut config = ServerConfig {
                 target_home: Some(home.path().to_path_buf()),
@@ -1710,7 +1710,7 @@ async fn codemode_member_respects_excluded_tools_and_protocol_version_fallbacks(
             let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
             let lead_session = agent.get_session(&lead).unwrap();
 
-            for (idx, profile_tools) in [vec!["agent"], vec!["agent", "codemode"]]
+            for (idx, profile_tools) in [vec!["agent"], vec!["agent", "run_js"]]
                 .into_iter()
                 .enumerate()
             {
@@ -1768,7 +1768,7 @@ async fn codemode_member_respects_excluded_tools_and_protocol_version_fallbacks(
                 "session.create",
                 json!({
                     "cwd": std::env::temp_dir(),
-                    "tools": ["codemode", "echo", "wait", "agent"],
+                    "tools": ["run_js", "echo", "wait", "agent"],
                     "toolMode": "codemode",
                     "permissionPolicy": allowed()
                 }),
@@ -1791,7 +1791,7 @@ async fn codemode_member_respects_excluded_tools_and_protocol_version_fallbacks(
             &mut client,
             &lead,
             format!(
-                "tool:codemode {}",
+                "tool:run_js {}",
                 json!({"code": format!(
                     "return JSON.parse((await tools.call(\"agent\", {request})).content).sessionId;"
                 )})
@@ -1807,7 +1807,7 @@ async fn codemode_member_respects_excluded_tools_and_protocol_version_fallbacks(
         assert_eq!(mode["result"]["mode"], "codemode", "{mode}");
         assert_eq!(mode["result"]["effective"], "codemode", "{mode}");
         let member_events = captured.events(&member).await;
-        assert_eq!(first_model_tools(&member_events), ["codemode"]);
+        assert_eq!(first_model_tools(&member_events), ["run_js"]);
         assert_eq!(captured.delegated(&member), ["agent", "echo"]);
         drop(client);
         server.shutdown();
@@ -11330,7 +11330,7 @@ async fn non_interactive_leaders_omit_member_approvals_and_partial_or_denied_all
         let explicit_tools = json!([
             "agent",
             "echo",
-            "codemode",
+            "run_js",
             "member_approval_allow",
             "member_approval_reject"
         ]);
@@ -11343,7 +11343,7 @@ async fn non_interactive_leaders_omit_member_approvals_and_partial_or_denied_all
                 "interactive": false,
                 "permissionPolicy": {
                     "preset": "workspace-write",
-                    "allowedTools": ["agent", "echo", "codemode"]
+                    "allowedTools": ["agent", "echo", "run_js"]
                 }
             });
             if let Some(tools) = tools_spec {
@@ -11390,7 +11390,7 @@ async fn non_interactive_leaders_omit_member_approvals_and_partial_or_denied_all
                 "toolMode": "codemode",
                 "permissionPolicy": {
                     "preset": "workspace-write",
-                    "allowedTools": ["agent", "echo", "codemode"]
+                    "allowedTools": ["agent", "echo", "run_js"]
                 }
             });
             if let Some(tools) = tools_spec {
@@ -11423,7 +11423,7 @@ async fn non_interactive_leaders_omit_member_approvals_and_partial_or_denied_all
                     return { listed, allow, reject };
                 "#
             });
-            say(&mut client, &id, format!("tool:codemode {probe}"), "queue").await;
+            say(&mut client, &id, format!("tool:run_js {probe}"), "queue").await;
             idle(&mut client, &id).await;
             let timeline = events(&session).await;
             assert!(

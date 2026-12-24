@@ -2654,7 +2654,7 @@ fn scope_rule_matches_native_recovery_and_retains_nested_tool_histories() {
                 request_id: "r1".into(),
                 calls: vec![ToolCall {
                     id: "outer-1".into(),
-                    name: "codemode".into(),
+                    name: "run_js".into(),
                     input: Map::new(),
                 }],
             }),
@@ -2744,7 +2744,7 @@ fn scope_rule_matches_native_recovery_and_retains_nested_tool_histories() {
                 turn_id: "t1".into(),
                 request_id: "r1".into(),
                 call_id: "outer-1".into(),
-                name: "codemode".into(),
+                name: "run_js".into(),
             }),
         ),
         scoped(
@@ -2756,7 +2756,7 @@ fn scope_rule_matches_native_recovery_and_retains_nested_tool_histories() {
                 request_id: "r1".into(),
                 call: ToolCall {
                     id: "outer-1".into(),
-                    name: "codemode".into(),
+                    name: "run_js".into(),
                     input: Map::new(),
                 },
             }),
@@ -2782,7 +2782,7 @@ fn scope_rule_matches_native_recovery_and_retains_nested_tool_histories() {
                 request_id: "r1".into(),
                 calls: vec![ToolCall {
                     id: "outer-1".into(),
-                    name: "codemode".into(),
+                    name: "run_js".into(),
                     input: Map::new(),
                 }],
             }),
