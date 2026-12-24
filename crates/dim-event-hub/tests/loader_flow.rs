@@ -1,9 +1,9 @@
 use crate::support;
 
 use dim_agent_types::InputMode;
-use dim_event_hub::{DeclareRequest, PublishRequest, ToTarget, TypeDeclaration};
+use dim_event_hub::{DeclareRequest, PublishRequest, TypeDeclaration};
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use support::fixture::{CountingSessionFiles, FailingSessionFiles, LoaderFixture};
 use support::wait_for;
 
@@ -27,21 +27,7 @@ fn event(id: &str) -> PublishRequest {
         title: None,
         body: "body".into(),
         attributes: Default::default(),
-        to: Vec::new(),
     }
-}
-
-fn event_to(id: &str, sessions: &[String]) -> PublishRequest {
-    let mut request = event(id);
-    request.to = sessions
-        .iter()
-        .map(|session| ToTarget {
-            session_id: session.clone(),
-            branch_id: None,
-            mode: None,
-        })
-        .collect();
-    request
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -454,12 +440,7 @@ async fn a_guide_is_written_from_the_declaration_current_at_the_write() {
             gate.release();
         }
     };
-    let waiting = async {
-        fixture
-            .producer
-            .publish(event_to("shared", &["branch".to_owned()]))
-            .await
-    };
+    let waiting = async { fixture.producer.publish(event("shared")).await };
     let (receipt, ()) = tokio::join!(waiting, redeclaring);
     receipt.unwrap();
     holding.await.unwrap().unwrap();
@@ -480,11 +461,7 @@ async fn a_guide_is_written_from_the_declaration_current_at_the_write() {
     );
 
     fixture.sessions.clear();
-    fixture
-        .producer
-        .publish(event_to("later", &["branch".to_owned()]))
-        .await
-        .unwrap();
+    fixture.producer.publish(event("later")).await.unwrap();
     let calls = fixture.sessions.calls();
     assert_eq!(calls.len(), 1, "no second guide write: {calls:?}");
     assert!(
@@ -497,11 +474,23 @@ async fn a_guide_is_written_from_the_declaration_current_at_the_write() {
 async fn two_publishes_share_the_install_delivery_budget() {
     let fixture = LoaderFixture::mount().await;
     fixture.producer.declare(im_declaration()).await.unwrap();
+    for group in ["a", "b"] {
+        for index in 0..8 {
+            fixture
+                .subscribe_with_matches(
+                    &format!("{group}-{index}"),
+                    &["im.*"],
+                    Some(BTreeMap::from([("group".to_owned(), group.to_owned())])),
+                )
+                .await
+                .unwrap();
+        }
+    }
     let gate = fixture.sessions.gate();
-    let targets =
-        |prefix: &str| -> Vec<String> { Vec::from_fn(8, |index| format!("{prefix}-{index}")) };
-    let first = event_to("one", &targets("a"));
-    let second = event_to("two", &targets("b"));
+    let mut first = event("one");
+    first.attributes = BTreeMap::from([("group".to_owned(), "a".to_owned())]);
+    let mut second = event("two");
+    second.attributes = BTreeMap::from([("group".to_owned(), "b".to_owned())]);
     let one = {
         let producer = fixture.producer.clone();
         tokio::spawn(async move { producer.publish(first).await })

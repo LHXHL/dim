@@ -347,7 +347,7 @@ void sessions.exists({ sessionId: at.sessionId, branchId: at.branchId });
 const declaration: EventHubDeclaration = { source: 'example', guide: 'Events.', types: [{ type: 'example.ping', description: 'A ping', mode: 'queue' }] };
 const declared: Promise<void> = hub.declare(declaration);
 void declared;
-const pingReply: Promise<EventHubPublishReply> = hub.publish({ source: 'example', type: 'example.ping', id: 'ping-1', body: 'hello', to: [{ sessionId: at.sessionId, branchId: 'main', mode: 'steer' }] });
+const pingReply: Promise<EventHubPublishReply> = hub.publish({ source: 'example', type: 'example.ping', id: 'ping-1', body: 'hello' });
 const hubSources: Promise<EventHubSourcesReply> = hub.sources();
 const hubSubscribed: Promise<EventHubSubscribeReply> = hub.subscribe({ origin: 'client', types: ['example.*'], match: { channel: 'ops' }, target: { sessionId: at.sessionId, branchId: 'main' }, mode: 'queue' });
 const hubListed: Promise<EventHubSubscriptionsReply> = hub.list({ sessionId: at.sessionId });
@@ -364,6 +364,7 @@ void hub.subscribe({ types: ['example.*'], target: { sessionId: at.sessionId } }
 void hub.unsubscribe({ subscriptionId: 'sub_1' });
 void [syncHubSources, syncHubList];
 const delivery: EventHubDelivery = { status: 'failed', sessionId: at.sessionId, branchId: 'main', subscriptionIds: [], code: 'transport', message: 'unknown' };
+// @ts-expect-error failed deliveries always target a concrete branch.
 const unresolvedDelivery: EventHubDelivery = { status: 'failed', sessionId: at.sessionId, subscriptionIds: [], code: 'branch_missing', message: 'unresolved' };
 declare const gone: Extract<EventHubDelivery, { status: 'gone' }>;
 declare const failedDelivery: Extract<EventHubDelivery, { status: 'failed' }>;
@@ -376,8 +377,8 @@ void [delivery, unresolvedDelivery, goneCode, failedDeliveryCode, deliveredSeque
 const lossyDeliveredSequence: number = deliveredDelivery.sequence;
 // @ts-expect-error a gone receipt carries no inputId.
 void gone.inputId;
-// @ts-expect-error the mode is one of the three input modes.
-void hub.publish({ source: 'example', type: 'example.ping', id: 'ping-2', body: 'hello', to: [{ sessionId: at.sessionId, mode: 'replace' }] });
+// @ts-expect-error PublishRequest no longer accepts direct target lists.
+void hub.publish({ source: 'example', type: 'example.ping', id: 'ping-2', body: 'hello', to: [{ sessionId: at.sessionId }] });
 // @ts-expect-error a publish carries a body; only id is optional.
 void hub.publish({ source: 'example', type: 'example.ping', id: 'ping-3' });
 declare const hubError: EventHubErrorThrown;

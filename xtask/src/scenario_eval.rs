@@ -7020,7 +7020,6 @@ impl ProducerState {
             title: event.title.clone(),
             body: event.body.clone(),
             attributes: event.attributes.clone(),
-            to: Vec::new(),
         };
         let receipt = hub.publish(&self.ctx()?, request).await.map_err(|error| {
             format!("event {}: {}: {}", event.id, error.code(), error.message())

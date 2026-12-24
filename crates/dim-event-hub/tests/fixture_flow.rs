@@ -2,8 +2,7 @@ use crate::support;
 
 use dim_agent_types::InputMode;
 use dim_event_hub::{
-    DeclareRequest, EventHub, PublishRequest, SubscribeRequest, SubscribeTarget, ToTarget,
-    TypeDeclaration,
+    DeclareRequest, EventHub, PublishRequest, SubscribeRequest, SubscribeTarget, TypeDeclaration,
 };
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -30,21 +29,7 @@ fn event(id: &str) -> PublishRequest {
         title: Some("Event".into()),
         body: "body".into(),
         attributes: Default::default(),
-        to: Vec::new(),
     }
-}
-
-fn event_to(id: &str, sessions: &[&str]) -> PublishRequest {
-    let mut request = event(id);
-    request.to = sessions
-        .iter()
-        .map(|session| ToTarget {
-            session_id: (*session).to_owned(),
-            branch_id: None,
-            mode: None,
-        })
-        .collect();
-    request
 }
 
 fn app_code(error: &dim_event_hub::EventHubError) -> String {
@@ -73,11 +58,16 @@ async fn mounted() -> (tempfile::TempDir, Fixture) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ten_targets_never_run_more_than_eight_inputs() {
     let (_directory, fixture) = mounted().await;
-    let sessions: Vec<String> = Vec::from_fn(10, |index| format!("session-{index}"));
+    for index in 0..10 {
+        fixture
+            .subscribe(&format!("session-{index}"), &["im.*"], None)
+            .await
+            .unwrap();
+    }
+    fixture.sessions.clear();
     let gate = fixture.sessions.gate();
     let producer = fixture.producer.clone();
-    let targets: Vec<&str> = sessions.iter().map(String::as_str).collect();
-    let many = event_to("many", &targets);
+    let many = event("many");
     let task = tokio::spawn(async move { producer.publish(many).await });
     let mut max = gate.max_watch();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -598,7 +588,9 @@ async fn a_refused_partial_creation_retires_the_guides_it_wrote() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_host_without_session_files_truncates() {
     let (_directory, fixture) = mounted().await;
-    let mut request = event_to("huge", &["cold"]);
+    fixture.subscribe("cold", &["im.*"], None).await.unwrap();
+    fixture.sessions.clear();
+    let mut request = event("huge");
     request.body = format!("{}\n{}", "x".repeat(6000), "tail");
     let receipt = fixture.producer.publish(request).await.unwrap();
     let delivery = &receipt["deliveries"][0];
@@ -765,6 +757,18 @@ async fn the_face_answers_the_same_in_process_and_across_the_wire() {
         .expect_err("extra arguments are refused");
     assert_eq!(extra_arg.code(), Some("bad-argument"), "{extra_arg:?}");
 
+    let direct_target = serde_json::from_value::<PublishRequest>(json!({
+        "source": "im",
+        "type": "im.message",
+        "body": "hello",
+        "to": [{"sessionId": "session"}],
+    }))
+    .expect_err("retired direct `to` targets are refused");
+    assert!(
+        direct_target.to_string().contains("unknown field `to`"),
+        "{direct_target}"
+    );
+
     let list = ListSubscriptionsRequest {
         session_id: Some("session".into()),
     };
@@ -801,9 +805,15 @@ async fn the_face_answers_the_same_in_process_and_across_the_wire() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_refused_publish_reads_no_target_default() {
+async fn a_refused_publish_performs_no_deliveries() {
     let (_directory, fixture) = mounted().await;
-    let mut unknown_source = event_to("refused-source", &["cold-a"]);
+    fixture
+        .subscribe("subscriber", &["im.*"], None)
+        .await
+        .unwrap();
+    fixture.sessions.clear();
+
+    let mut unknown_source = event("refused-source");
     unknown_source.source = "ci".into();
     unknown_source.r#type = "ci.build".into();
     let error = fixture
@@ -812,13 +822,9 @@ async fn a_refused_publish_reads_no_target_default() {
         .await
         .expect_err("the source is refused");
     assert_eq!(error.code(), "unknown_source", "{error:?}");
-    assert_eq!(
-        fixture.sessions.default_reads(),
-        0,
-        "no target branch was resolved"
-    );
+    assert!(fixture.sessions.calls().is_empty(), "no delivery ran");
 
-    let mut unknown_type = event_to("refused-type", &["cold-b"]);
+    let mut unknown_type = event("refused-type");
     unknown_type.r#type = "im.other".into();
     let error = fixture
         .producer
@@ -826,123 +832,7 @@ async fn a_refused_publish_reads_no_target_default() {
         .await
         .expect_err("the type is refused");
     assert_eq!(error.code(), "unknown_type", "{error:?}");
-    assert_eq!(
-        fixture.sessions.default_reads(),
-        0,
-        "no target branch was resolved"
-    );
-
-    let receipt = fixture
-        .producer
-        .publish(event_to("admitted", &["cold-c", "cold-c"]))
-        .await
-        .unwrap();
-    assert_eq!(
-        receipt["deliveries"].as_array().unwrap().len(),
-        1,
-        "{receipt}"
-    );
-    assert_eq!(
-        fixture.sessions.default_reads(),
-        1,
-        "one read for a Session named twice: {receipt}"
-    );
-}
-
-fn delivery_for<'a>(receipt: &'a Value, session: &str) -> &'a Value {
-    receipt["deliveries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|delivery| delivery["sessionId"] == json!(session))
-        .unwrap_or_else(|| panic!("a delivery for {session}: {receipt}"))
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn one_unresolvable_target_keeps_the_rest_of_the_publish() {
-    let (_directory, fixture) = mounted().await;
-    fixture
-        .subscribe("subscriber", &["im.*"], None)
-        .await
-        .unwrap();
-    fixture.sessions.deleted("gone");
-    fixture.sessions.fail_default("reloading", "reloading");
-    let mut request = event("partial");
-    request.to = vec![
-        ToTarget {
-            session_id: "valid".into(),
-            branch_id: Some("main".into()),
-            mode: None,
-        },
-        ToTarget {
-            session_id: "gone".into(),
-            branch_id: None,
-            mode: None,
-        },
-        ToTarget {
-            session_id: "reloading".into(),
-            branch_id: None,
-            mode: None,
-        },
-    ];
-    let receipt = fixture.producer.publish(request).await.unwrap();
-    assert_eq!(
-        delivery_for(&receipt, "valid")["status"],
-        json!("delivered"),
-        "{receipt}"
-    );
-    let gone = delivery_for(&receipt, "gone");
-    assert_eq!(gone["status"], json!("failed"), "{receipt}");
-    assert_eq!(gone["code"], json!("session_closed"), "{receipt}");
-    assert!(
-        gone.get("branchId").is_none(),
-        "a target with no resolved branch names none: {receipt}"
-    );
-    let reloading = delivery_for(&receipt, "reloading");
-    assert_eq!(reloading["status"], json!("failed"), "{receipt}");
-    assert_eq!(
-        reloading["code"],
-        json!("reloading"),
-        "the link's own code is the target's receipt entry: {receipt}"
-    );
-    assert!(
-        reloading.get("branchId").is_none(),
-        "a target with no resolved branch names none: {receipt}"
-    );
-    assert_eq!(
-        delivery_for(&receipt, "subscriber")["status"],
-        json!("delivered"),
-        "{receipt}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn duplicate_omitted_targets_read_the_default_once_after_a_failure() {
-    let (_directory, fixture) = mounted().await;
-    fixture.sessions.fail_default_once("flaky", "reloading");
-    let receipt = fixture
-        .producer
-        .publish(event_to("flaky-targets", &["flaky", "flaky"]))
-        .await
-        .unwrap();
-    assert_eq!(
-        fixture.sessions.default_reads(),
-        1,
-        "one read for a Session named twice: {receipt}"
-    );
-    let deliveries = receipt["deliveries"].as_array().unwrap();
-    assert_eq!(deliveries.len(), 1, "{receipt}");
-    let failed = &deliveries[0];
-    assert_eq!(failed["status"], json!("failed"), "{receipt}");
-    assert_eq!(failed["code"], json!("reloading"), "{receipt}");
-    assert!(
-        failed.get("branchId").is_none(),
-        "a target with no resolved branch names none: {receipt}"
-    );
-    assert!(
-        fixture.sessions.calls().is_empty(),
-        "the omitted targets deliver nothing: {receipt}"
-    );
+    assert!(fixture.sessions.calls().is_empty(), "no delivery ran");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

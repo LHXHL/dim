@@ -37,18 +37,6 @@ pub struct PublishRequest {
     pub body: String,
     #[serde(default)]
     pub attributes: BTreeMap<String, String>,
-    #[serde(default)]
-    pub to: Vec<ToTarget>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ToTarget {
-    pub session_id: String,
-    #[serde(default)]
-    pub branch_id: Option<String>,
-    #[serde(default)]
-    pub mode: Option<InputMode>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -257,17 +245,6 @@ pub fn validate_publish(request: &PublishRequest) -> Result<(), EventHubError> {
             return Err(EventHubError::invalid_event(format!(
                 "attribute {name} must be one line of at most 256 bytes"
             )));
-        }
-    }
-    if request.to.len() > 16 {
-        return Err(EventHubError::invalid_event("to holds at most 16 targets"));
-    }
-    for target in &request.to {
-        if target.session_id.is_empty() {
-            return Err(EventHubError::invalid_event("a target needs a sessionId"));
-        }
-        if target.branch_id.as_deref() == Some("") {
-            return Err(EventHubError::invalid_event("a target branchId is empty"));
         }
     }
     Ok(())

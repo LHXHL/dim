@@ -104,6 +104,11 @@
     { "old": "EventSubscriptions", "new": "EventHub" },
     { "old": "EventSubscriptionCall", "new": "EventHubSubscribeRequest" },
     { "old": "EventUnsubscribeCall", "new": "EventHubUnsubscribeRequest" },
+    {
+      "old": "ToTarget",
+      "new": "SubscribeTarget",
+      "note": "EventHub publish routes strictly through matching subscriptions"
+    },
     { "old": "LoopsFace", "new": "Loops" },
     { "old": "ScheduleJobsFace", "new": "ScheduleJobs" },
     { "old": "scheduleJobs.call", "new": "ScheduleJobs" },
