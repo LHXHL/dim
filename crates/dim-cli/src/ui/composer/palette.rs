@@ -251,6 +251,7 @@ pub fn rows_for(query: &str, context: Context, skills: &[Skill]) -> Vec<Row> {
 pub struct PaletteState {
     pub query: String,
     pub selected: usize,
+    navigated: bool,
     window: std::cell::Cell<usize>,
 }
 
@@ -259,8 +260,14 @@ impl PaletteState {
         if self.query != query {
             self.query = query.to_owned();
             self.selected = 0;
+            self.navigated = false;
             self.window.set(0);
         }
+    }
+
+    /// Whether the selection has been moved for the current query.
+    pub fn navigated(&self) -> bool {
+        self.navigated
     }
 
     fn selectable(rows: &[Row], index: usize, direction: isize) -> usize {
@@ -285,6 +292,7 @@ impl PaletteState {
     }
 
     pub fn step(&mut self, delta: isize, rows: &[Row]) {
+        self.navigated = true;
         if rows.is_empty() {
             self.selected = 0;
             return;

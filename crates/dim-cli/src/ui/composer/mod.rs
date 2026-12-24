@@ -870,7 +870,7 @@ impl Composer {
                 {
                     return None;
                 }
-                let navigated = self.palette.current(&rows) != 0;
+                let navigated = self.palette.navigated();
                 let available_prefix = trigger == "/"
                     && crate::ui::commands::COMMANDS.iter().any(|command| {
                         command.slash
@@ -886,25 +886,24 @@ impl Composer {
                 // an explicitly navigated selection always does. At the
                 // untouched top row the typed prefix otherwise resolves to the
                 // best context-hidden command.
-                let dispatchable = if trigger == "/" && (available_prefix || navigated) {
-                    row.and_then(|row| Self::row_command(row, filter))
-                } else if trigger == "/" && !navigated {
+                let hidden = if trigger == "/" && !navigated && !available_prefix {
                     palette::ranked_commands(filter)
                         .first()
                         .copied()
                         .filter(|command| !command.available(self.context))
-                        .filter(|command| {
-                            let row = crate::ui::rows::Row {
-                                kind: crate::ui::rows::Kind::Command(command),
-                                label: String::new(),
-                                detail: String::new(),
-                                key: None,
-                                active: false,
-                            };
-                            Self::row_command(&row, filter).is_some()
-                        })
                 } else {
                     None
+                };
+                let hidden_row = hidden.map(|command| crate::ui::rows::Row {
+                    kind: crate::ui::rows::Kind::Command(command),
+                    label: String::new(),
+                    detail: String::new(),
+                    key: None,
+                    active: false,
+                });
+                let dispatchable = match &hidden_row {
+                    Some(hidden) => Self::row_command(hidden, filter),
+                    None => row.and_then(|row| Self::row_command(row, filter)),
                 };
                 if let Some(command) = dispatchable {
                     let name = command.name.to_owned();
@@ -916,25 +915,7 @@ impl Composer {
                         args: String::new(),
                     });
                 }
-                if let Some(command) = (!available_prefix && trigger == "/" && !navigated)
-                    .then(|| {
-                        palette::ranked_commands(filter)
-                            .first()
-                            .copied()
-                            .filter(|command| !command.available(self.context))
-                    })
-                    .flatten()
-                {
-                    let row = crate::ui::rows::Row {
-                        kind: crate::ui::rows::Kind::Command(command),
-                        label: String::new(),
-                        detail: String::new(),
-                        key: None,
-                        active: false,
-                    };
-                    return Some(self.complete_row(&row));
-                }
-                if let Some(row) = row {
+                if let Some(row) = hidden_row.as_ref().or(row) {
                     return Some(self.complete_row(row));
                 }
                 (trigger == "$" && !newline_key(&key)).then_some(Outcome::Handled)
@@ -1173,7 +1154,7 @@ impl Composer {
             self.palette.set_query(&query);
             let rows = self.palette_rows();
             let row = rows.get(self.palette.current(&rows));
-            let navigated = self.palette.current(&rows) != 0;
+            let navigated = self.palette.navigated();
             let available_prefix = trigger == "/"
                 && crate::ui::commands::COMMANDS.iter().any(|command| {
                     command.slash
@@ -1184,48 +1165,32 @@ impl Composer {
                                 .iter()
                                 .any(|alias| alias.starts_with(filter)))
                 });
-            let dispatchable = if trigger == "/" && (available_prefix || navigated) {
-                row.and_then(|row| Self::row_command(row, filter))
-            } else if trigger == "/" && !navigated {
+            let hidden = if trigger == "/" && !navigated && !available_prefix {
                 palette::ranked_commands(filter)
                     .first()
                     .copied()
                     .filter(|command| !command.available(self.context))
-                    .filter(|command| {
-                        let hidden = crate::ui::rows::Row {
-                            kind: crate::ui::rows::Kind::Command(command),
-                            label: String::new(),
-                            detail: String::new(),
-                            key: None,
-                            active: false,
-                        };
-                        Self::row_command(&hidden, filter).is_some()
-                    })
             } else {
                 None
             };
-            if let Some(command) = dispatchable {
+            let hidden_row = hidden.map(|command| crate::ui::rows::Row {
+                kind: crate::ui::rows::Kind::Command(command),
+                label: String::new(),
+                detail: String::new(),
+                key: None,
+                active: false,
+            });
+            let dispatchable = match &hidden_row {
+                Some(hidden) => Self::row_command(hidden, filter),
+                None => row.and_then(|row| Self::row_command(row, filter)),
+            };
+            if dispatchable.is_some() {
                 return true;
             }
-            if let Some(command) = (!available_prefix && trigger == "/" && !navigated)
-                .then(|| {
-                    palette::ranked_commands(filter)
-                        .first()
-                        .copied()
-                        .filter(|command| !command.available(self.context))
-                })
-                .flatten()
-            {
-                let hidden = crate::ui::rows::Row {
-                    kind: crate::ui::rows::Kind::Command(command),
-                    label: String::new(),
-                    detail: String::new(),
-                    key: None,
-                    active: false,
-                };
-                return Self::row_command(&hidden, filter).is_some();
+            if hidden_row.is_some() || row.is_some() {
+                return false;
             }
-            return row.is_none() && trigger == "/" && !newline_key(key);
+            return trigger == "/" && !newline_key(key);
         }
         if self.mention_open()
             && key.mods.0 == 0
@@ -2889,6 +2854,34 @@ mod tests {
             c.handle_key(key(KeyCode::Enter)),
             Outcome::Command {
                 name: "compact".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_runs_the_highlighted_row_after_navigation_returns_to_the_top() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/comp");
+        c.handle_key(key(KeyCode::Down));
+        c.handle_key(key(KeyCode::Up));
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "devices".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_runs_a_description_match_in_one_enter() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/computer");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "devices".into(),
                 args: String::new()
             }
         );
