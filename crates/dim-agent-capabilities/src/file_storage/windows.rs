@@ -22,7 +22,7 @@ use windows_sys::{
     },
     Win32::{
         Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL,
+            ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL,
             ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, FILETIME, LocalFree,
             RtlNtStatusToDosError, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
@@ -249,23 +249,15 @@ fn open_dir_step(
     } else {
         access
     };
-    let file = match create(
+    let file = create(
         parent,
         name,
         request_access,
         disposition,
         FILE_DIRECTORY_FILE,
         null_mut(),
-    ) {
-        Ok(file) => file,
-        Err(error)
-            if error.raw_os_error() == Some(ERROR_DIRECTORY as i32)
-                || error.kind() == io::ErrorKind::NotADirectory =>
-        {
-            return Err(WorkspaceOpenError::Refused);
-        }
-        Err(error) => return Err(WorkspaceOpenError::Io(error)),
-    };
+    )
+    .map_err(WorkspaceOpenError::Io)?;
     let metadata = match file.metadata() {
         Ok(metadata) => metadata,
         Err(error) => {

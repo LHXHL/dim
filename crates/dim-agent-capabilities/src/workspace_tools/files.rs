@@ -1391,14 +1391,7 @@ pub(crate) fn resolve_bounded_path(
                                 }
                             }
                         } else {
-                            #[cfg(windows)]
-                            {
-                                current = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                current = candidate;
-                            }
+                            current = std::fs::canonicalize(&candidate).unwrap_or(candidate);
                             last_is_file = !metadata.is_dir();
                             if inside(boundary, &current, access) {
                                 entered_root = true;

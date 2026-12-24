@@ -6756,3 +6756,175 @@ async fn bounded_file_tools_reject_children_of_in_root_files_without_outside_ref
 
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_file_tools_allow_case_variant_in_root_paths_and_refuse_outside_ones() {
+    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+
+    fn flip_ascii_case(path: &Path) -> PathBuf {
+        let text = path.to_string_lossy();
+        let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        let flipped: String = stripped
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else if ch.is_ascii_uppercase() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        PathBuf::from(flipped)
+    }
+
+    let root = std::env::temp_dir().join(format!("dim-bounded-case-{}", uuid::Uuid::new_v4()));
+    for dir in ["WorkSpace/SrcDir", "HomeDir", "OutSide"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("WorkSpace/SrcDir/NoteFile.txt"), "needle\n").unwrap();
+    fs::write(root.join("OutSide/SecretFile.txt"), "secret\n").unwrap();
+    let root = root.canonicalize().unwrap();
+    let workspace = root.join("WorkSpace");
+    let home = root.join("HomeDir");
+    let outside = root.join("OutSide");
+    let flipped_workspace = flip_ascii_case(&workspace);
+    if fs::symlink_metadata(&flipped_workspace).is_err() {
+        fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    assert_ne!(
+        flipped_workspace, workspace,
+        "test fixture path must contain ASCII letters so case flipping changes spelling"
+    );
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside.join("SecretFile.txt"),
+        workspace.join("EscapeLink.txt"),
+    )
+    .unwrap();
+
+    let boundary = FileToolBoundary {
+        workspace: workspace.clone(),
+        home: home.clone(),
+        write_roots: Vec::new(),
+        read_only_roots: Vec::new(),
+    };
+    let tools = FileTools::with_boundary(workspace.clone(), workspace.join("out"), boundary);
+    let reads = branch();
+    let exec = |name: &str, input: Value| {
+        let tools = &tools;
+        let reads = &reads;
+        let name = name.to_owned();
+        async move {
+            tools
+                .execute(
+                    &ToolCall {
+                        id: "bounded-case".into(),
+                        name,
+                        input: input.as_object().unwrap().clone(),
+                    },
+                    reads,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let flipped_dir = flip_ascii_case(&workspace.join("SrcDir"));
+    let flipped_file = flip_ascii_case(&workspace.join("SrcDir/NoteFile.txt"));
+    let flipped_new_file = flipped_dir.join("NewSub/CreatedFile.txt");
+    let flipped_outside_file = flip_ascii_case(&outside.join("SecretFile.txt"));
+    let flipped_outside_dir = flip_ascii_case(&outside);
+
+    let read_res = exec("read", json!({ "path": flipped_file })).await;
+    assert_ne!(read_res.is_error, Some(true), "read: {read_res:?}");
+    assert!(text(&read_res).contains("needle"), "read: {read_res:?}");
+
+    let grep_res = exec("grep", json!({ "pattern": "needle", "path": flipped_dir })).await;
+    assert_ne!(grep_res.is_error, Some(true), "grep: {grep_res:?}");
+    assert!(
+        text(&grep_res).contains("NoteFile.txt"),
+        "grep: {grep_res:?}"
+    );
+
+    let glob_res = exec("glob", json!({ "pattern": "*.txt", "path": flipped_dir })).await;
+    assert_ne!(glob_res.is_error, Some(true), "glob: {glob_res:?}");
+    assert!(
+        text(&glob_res).contains("NoteFile.txt"),
+        "glob: {glob_res:?}"
+    );
+
+    let write_res = exec(
+        "write",
+        json!({ "path": flipped_new_file, "content": "created\n" }),
+    )
+    .await;
+    assert_ne!(write_res.is_error, Some(true), "write: {write_res:?}");
+    assert_eq!(
+        fs::read_to_string(workspace.join("SrcDir/NewSub/CreatedFile.txt")).unwrap(),
+        "created\n"
+    );
+
+    let edit_res = exec(
+        "edit",
+        json!({
+            "path": flipped_file,
+            "oldText": "needle",
+            "newText": "updated"
+        }),
+    )
+    .await;
+    assert_ne!(edit_res.is_error, Some(true), "edit: {edit_res:?}");
+    assert_eq!(
+        fs::read_to_string(workspace.join("SrcDir/NoteFile.txt")).unwrap(),
+        "updated\n"
+    );
+
+    for (tool, input) in [
+        ("read", json!({ "path": flipped_outside_file })),
+        (
+            "grep",
+            json!({ "pattern": "secret", "path": flipped_outside_dir }),
+        ),
+        (
+            "glob",
+            json!({ "pattern": "*.txt", "path": flipped_outside_dir }),
+        ),
+        (
+            "write",
+            json!({ "path": flipped_outside_dir.join("new.txt"), "content": "nope\n" }),
+        ),
+        (
+            "edit",
+            json!({
+                "path": flipped_outside_file,
+                "oldText": "secret",
+                "newText": "nope"
+            }),
+        ),
+    ] {
+        let result = exec(tool, input).await;
+        assert_eq!(
+            code(&result),
+            "outside_file_roots",
+            "outside {tool}: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let flipped_escape = flip_ascii_case(&workspace.join("EscapeLink.txt"));
+        let escape_res = exec("read", json!({ "path": flipped_escape })).await;
+        assert_eq!(
+            code(&escape_res),
+            "outside_file_roots",
+            "escape symlink: {escape_res:?}"
+        );
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+}
