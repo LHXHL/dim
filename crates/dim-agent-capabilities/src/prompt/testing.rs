@@ -8,6 +8,8 @@ enum Stage {
     Rebuild,
     HostRestore,
     Preparation,
+    MemberSeed,
+    MemberOrder,
 }
 
 type Hold = (
@@ -97,12 +99,45 @@ pub fn hold_first_preparation(session_id: &str, branch_id: &str) -> HeldRebuild 
     hold_stage(session_id, branch_id, Stage::Preparation)
 }
 
+const MEMBER_BRANCH: &str = dim_agent_types::ROOT_BRANCH_ID;
+
+pub fn hold_member_seed(session_id: &str) -> HeldRebuild {
+    hold_stage(session_id, MEMBER_BRANCH, Stage::MemberSeed)
+}
+
 pub(crate) async fn host_restore(session_id: &str, branch_id: &str) {
     stop(session_id, branch_id, Stage::HostRestore).await;
 }
 
 pub(crate) async fn preparing(session_id: &str, branch_id: &str) {
     stop(session_id, branch_id, Stage::Preparation).await;
+}
+
+pub async fn member_seeded(session_id: &str) {
+    stop(session_id, MEMBER_BRANCH, Stage::MemberSeed).await;
+}
+
+pub fn hold_member_order(session_id: &str) -> HeldRebuild {
+    hold_stage(session_id, MEMBER_BRANCH, Stage::MemberOrder)
+}
+
+pub(crate) fn member_order_held(session_id: &str) {
+    if stopped(session_id, MEMBER_BRANCH, Stage::MemberOrder).is_none() {
+        return;
+    }
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(stop(
+            session_id,
+            MEMBER_BRANCH,
+            Stage::MemberOrder,
+        ));
+    });
+}
+
+pub(crate) fn member_order_blocked(session_id: &str) {
+    if let Some((arrived, _, _, _)) = armed(session_id, MEMBER_BRANCH) {
+        let _ = arrived.send(());
+    }
 }
 
 fn hold_stage(session_id: &str, branch_id: &str, stage: Stage) -> HeldRebuild {
@@ -213,6 +248,10 @@ pub(super) async fn read_captured(session_id: &str, branch_id: &str) {
 
 pub(crate) async fn read_checked(session_id: &str, branch_id: &str) {
     stop(session_id, branch_id, Stage::Checked).await;
+}
+
+pub(crate) fn read_stage(key: &str, stage: &str) {
+    tokio::runtime::Handle::current().block_on(stop(key, stage, Stage::Checked));
 }
 
 pub(super) async fn rebuild_stopped(session_id: &str, branch_id: &str) {

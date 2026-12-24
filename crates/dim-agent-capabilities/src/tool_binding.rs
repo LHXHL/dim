@@ -9,9 +9,9 @@ use crate::{
     },
 };
 use dim_agent_runtime::{
-    AgentError, BRANCH_GROUP, BranchLifecycle, BranchOpening, Dispatcher, Names, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Timeline,
-    TimelineQuery, TimelineQueryScope,
+    AgentError, BRANCH_GROUP, BranchLifecycle, BranchOpening, Dispatcher, InstructionMode, Names,
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
+    QueryValue, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -39,6 +39,7 @@ struct State {
     pins: Vec<(u64, AdoptionId)>,
     adopted: Option<ToolSetAdoption>,
     declares_tools: bool,
+    instructions: Option<[InstructionMode; 2]>,
     snapshots: HashMap<String, Snapshot>,
 }
 
@@ -147,11 +148,13 @@ impl ToolBinding {
         on_pin: impl FnOnce(crate::host_config::TurnPin),
         write: impl FnOnce() -> dim_agent_runtime::Result<T>,
     ) -> dim_agent_runtime::Result<(T, Option<HostAdoption>)> {
+        let settled = self.state.lock().unwrap().instructions;
         crate::host_config::at_turn_start(
             &self.registry,
             self.branch_id == dim_agent_types::ROOT_BRANCH_ID,
             &self.mount(),
             || crate::prompt::snapshot(prompt),
+            settled,
             on_pin,
             write,
         )
@@ -762,12 +765,15 @@ impl ToolBinding {
         delivery: crate::prompt::TurnDelivery,
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
+        let instructions_settled = snapshot.instructions.is_none()
+            || self.state.lock().unwrap().instructions == snapshot.instructions;
         if crate::host_config::branch_adopted(
             &self.registry,
             &self.mount(),
             snapshot.snapshot.as_ref(),
             || crate::prompt::snapshot(prompt),
-        ) {
+        ) && instructions_settled
+        {
             return Ok(());
         }
         self.adopt(prompt, timeline, cancel, Some(snapshot), Some(delivery))
@@ -783,6 +789,7 @@ impl ToolBinding {
         delivery: Option<crate::prompt::TurnDelivery>,
     ) -> dim_agent_runtime::Result<()> {
         let _admission = self.adoption.lock().await;
+        let instructions = host.as_ref().map(|host| host.pin.modes);
         let mount = match &host {
             Some(host) => host.mount.clone(),
             None => self.mount(),
@@ -811,6 +818,9 @@ impl ToolBinding {
                     state.pins.push((sequence, pin.keep()));
                     state.declares_tools = true;
                     state.adopted = None;
+                    if let Some(instructions) = instructions {
+                        state.instructions = Some(instructions);
+                    }
                 }
                 #[cfg(feature = "testing")]
                 if host_mounted {
@@ -823,6 +833,9 @@ impl ToolBinding {
                 {
                     let mut state = self.state.lock().unwrap();
                     state.pins.push((0, pin.keep()));
+                    if let Some(instructions) = instructions {
+                        state.instructions = Some(instructions);
+                    }
                 }
                 self.restore_origins(timeline).await?;
                 self.state.lock().unwrap().adopted = Some(adoption);

@@ -83,8 +83,9 @@ async fn read(
     session: &Session,
     previous: Option<&str>,
     expected: Option<u64>,
-) -> Result<Snapshot, RpcError> {
-    let mut state = host_config::get(session).map_err(runtime_error)?;
+) -> Result<host_config::HostConfigView, RpcError> {
+    let mut view = host_config::get_view(session).map_err(runtime_error)?;
+    let state = &mut view.0;
     if expected.is_some_and(|version| version != state.version) {
         return Err(conflict(state.version));
     }
@@ -118,7 +119,7 @@ async fn read(
             "previousAppendSystemPrompt does not match",
         ));
     }
-    Ok(state)
+    Ok(view)
 }
 
 fn reply(
@@ -142,11 +143,11 @@ pub(super) async fn get(
     instructions: bool,
     skills: bool,
 ) -> Result<HostConfigResult, RpcError> {
-    let snapshot = read(index, session, None, None).await?;
+    let view = read(index, session, None, None).await?;
     let config = session.config();
-    let effective = instructions.then(|| snapshot.effective_instructions(config));
+    let effective = instructions.then_some(view.1);
     let selected = if skills { config.skills.clone() } else { None };
-    Ok(reply(snapshot, effective, selected))
+    Ok(reply(view.0, effective, selected))
 }
 
 pub(super) async fn update(
@@ -176,10 +177,9 @@ pub(super) async fn update(
         Some(params.expected_version),
     )
     .await?;
-    let config = session.config();
-    host_config::update(
+    let (snapshot, instructions) = host_config::update_view(
         session,
-        current,
+        current.0,
         params.expected_version,
         host_config::Patch {
             tools: params.tools,
@@ -189,14 +189,12 @@ pub(super) async fn update(
         },
     )
     .await
-    .map(|snapshot| {
-        let instructions = negotiated.then(|| snapshot.effective_instructions(config));
-        reply(snapshot, instructions, None)
-    })
     .map_err(|error| match error {
         UpdateError::Conflict { current } => conflict(current),
         UpdateError::Runtime(error) => runtime_error(error),
-    })
+    })?;
+    let instructions = negotiated.then_some(instructions);
+    Ok(reply(snapshot, instructions, None))
 }
 
 fn base_prompt_text(text: host_config::BasePromptText) -> BasePromptTextVersion {

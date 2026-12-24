@@ -1484,8 +1484,21 @@ impl Sources {
                         PathBuf::from(&info.home),
                         off_token.clone(),
                     );
+                    #[cfg(feature = "testing")]
+                    let read_key = format!("{:?}:{:?}", self.config.collaboration_role, cwd);
                     let outcome = tokio::task::spawn_blocking(move || {
-                        read_instructions_checked(&cwd, &home, source, dedupe_with_project, &token)
+                        #[cfg(feature = "testing")]
+                        crate::prompt::testing::read_stage(&read_key, "review-before-open");
+                        let result = read_instructions_checked(
+                            &cwd,
+                            &home,
+                            source,
+                            dedupe_with_project,
+                            &token,
+                        );
+                        #[cfg(feature = "testing")]
+                        crate::prompt::testing::read_stage(&read_key, "review-worker-done");
+                        result
                     })
                     .await
                     .map_err(|_| load_failed("AGENTS.md read task failed"))?;

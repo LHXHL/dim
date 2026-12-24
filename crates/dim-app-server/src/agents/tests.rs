@@ -670,11 +670,16 @@ async fn agent_creation_timeout_shuts_down_late_instance_under_original_admissio
     );
 }
 
-#[tokio::test]
-async fn settlements_end_only_the_ownership_they_name() {
-    let directory = Arc::new(AgentDirectory {
+fn test_directory() -> Arc<AgentDirectory> {
+    let family_environments =
+        dim_agent_capabilities::environment::SessionEnvironmentResolver::new();
+    Arc::new(AgentDirectory {
         attention_changes: tokio::sync::broadcast::channel(1).0,
-        family_environments: dim_agent_capabilities::environment::SessionEnvironmentResolver::new(),
+        session_instructions:
+            dim_agent_capabilities::host_config::SessionInstructionInheritance::new(
+                family_environments.clone(),
+            ),
+        family_environments,
         lineage: Mutex::new(std::collections::HashMap::new()),
         inner: Mutex::new(Inner::default()),
         paused: Mutex::new(Vec::new()),
@@ -684,7 +689,12 @@ async fn settlements_end_only_the_ownership_they_name() {
         default_agent_id: std::sync::OnceLock::new(),
         server_instance_id: "test".to_owned(),
         ctx: rutis::Ctx::root().unwrap(),
-    });
+    })
+}
+
+#[tokio::test]
+async fn settlements_end_only_the_ownership_they_name() {
+    let directory = test_directory();
     let first = directory.own("first", "agent-a", "/project");
     let _second = directory.own("second", "agent-a", "/project");
     let _member = directory.own("member", "agent-b", "/project");
@@ -721,19 +731,7 @@ async fn settlements_end_only_the_ownership_they_name() {
 
 #[tokio::test]
 async fn a_guard_dropped_after_a_later_load_keeps_that_loads_ownership() {
-    let directory = Arc::new(AgentDirectory {
-        attention_changes: tokio::sync::broadcast::channel(1).0,
-        family_environments: dim_agent_capabilities::environment::SessionEnvironmentResolver::new(),
-        lineage: Mutex::new(std::collections::HashMap::new()),
-        inner: Mutex::new(Inner::default()),
-        paused: Mutex::new(Vec::new()),
-        settings: Mutex::new(std::sync::Weak::new()),
-        finished: std::sync::atomic::AtomicBool::new(false),
-        draining: std::sync::atomic::AtomicBool::new(false),
-        default_agent_id: std::sync::OnceLock::new(),
-        server_instance_id: "test".to_owned(),
-        ctx: rutis::Ctx::root().unwrap(),
-    });
+    let directory = test_directory();
     let first = directory.own("session", "agent-a", "/project");
     let _second = directory.own("session", "agent-a", "/project");
     drop(first);

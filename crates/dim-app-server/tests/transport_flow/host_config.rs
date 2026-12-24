@@ -202,6 +202,8 @@ async fn host_config_is_adopted_once_per_version_by_each_branch() {
 mod base_prompt;
 #[path = "host_config/instructions.rs"]
 mod instructions;
+#[path = "host_config/members.rs"]
+mod members;
 #[path = "host_config/ordering.rs"]
 mod ordering;
 #[path = "host_config/recovery.rs"]

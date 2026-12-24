@@ -718,14 +718,20 @@ impl Prompt {
         }
         let through = self.timeline.sequence();
         self.advance(through).await?;
-        let (changes, model) = if let Some(host) = &host {
+        let (changes, model, tools) = if let Some(host) = &host {
             let config = &host.config;
-            let split_root = host.split_creation
+            let split_root = host.apply
+                && host.split_creation
                 && recovery::root_uses_creation_profile(&self.timeline, through, config).await?;
             let current = self.projection.lock().unwrap();
-            let mut changes = host
-                .snapshot
-                .changes(config, &current.snapshot, split_root)?;
+            let mut changes = if host.apply {
+                host.snapshot
+                    .changes(config, &current.snapshot, split_root)?
+            } else {
+                Vec::new()
+            };
+            let model =
+                (host.apply && current.configuration.is_none()).then(|| config.model.clone());
             if crate::prompt_sources::has_builtin_instructions(&self.sources) {
                 for source in InstructionSource::ALL {
                     if host.pin.mode(source) == InstructionMode::Off {
@@ -733,25 +739,22 @@ impl Prompt {
                     }
                 }
             }
-            (
-                changes,
-                current
-                    .configuration
-                    .is_none()
-                    .then(|| config.model.clone()),
-            )
+            let tools = host.apply.then_some(tools);
+            (changes, model, tools)
         } else {
-            (Vec::new(), None)
+            (Vec::new(), None, Some(tools))
         };
         let published = self
             .adopt(
                 changes,
                 model,
-                Some(tools),
+                tools,
                 delivery.as_ref(),
                 context_rules,
                 |mut drafts| {
-                    if let Some(host) = &host {
+                    if let Some(host) = &host
+                        && host.apply
+                    {
                         drafts.push(host.mount.draft());
                     }
                     if cancel.is_cancelled() {
