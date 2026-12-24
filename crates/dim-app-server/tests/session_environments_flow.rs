@@ -12077,8 +12077,12 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
         tokio::time::timeout(WAIT_TIMEOUT, async { tokio::join!(switch, undo) })
             .await
             .expect("both parent switches must complete once parent hold is released");
-    assert_environments(&attached, &["local", "worker-a"], "worker-a");
+    assert_environments(&attached, &["local", "worker-a"], "local");
     assert_environments(&switched_back, &["local", "worker-a"], "local");
+    assert_eq!(
+        attached["result"]["version"], switched_back["result"]["version"],
+        "late first reply must reflect the current shared version: {attached} vs {switched_back}"
+    );
 
     let mut switch_remote = Box::pin(other.rpc(
         "session.env.set_default",
@@ -12095,6 +12099,21 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
         .expect("parent switch must return within the bounded member refresh deadline");
     assert_environments(&bounded_reply, &["local", "worker-a"], "worker-a");
 
+    let pending_operation = session_events(&server, member)
+        .await
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::PromptConfigureRequest(data) => Some(data.operation_id.clone()),
+            _ => None,
+        })
+        .expect("member configure request was recorded before detach");
+    std::fs::write(
+        home.local_dir().join("AGENTS.md"),
+        "LOCAL_RULE_AFTER_DETACH",
+    )
+    .unwrap();
+
     let detached = tokio::time::timeout(
         WAIT_TIMEOUT,
         other.rpc(
@@ -12107,6 +12126,30 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
     assert_environments(&detached, &["local"], "local");
 
     gate.release();
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            let events = session_events(&server, member).await;
+            if let Some(event) = events.iter().find(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::PromptConfigureResult(data) if data.operation_id == pending_operation
+                )
+            }) {
+                live_session(&server, member)
+                    .line("main")
+                    .unwrap()
+                    .context()
+                    .wait_dispatched(event.sequence)
+                    .await
+                    .unwrap();
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("superseded remote configure must settle after release");
+
     let member_env = other
         .rpc("session.env.get", json!({"sessionId": member}))
         .await;
@@ -12121,14 +12164,122 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
             .is_some_and(|result| !result.1 && result.2.contains("LOCAL_MARKER")),
         "member must execute on current local target: {tools:?}"
     );
+    let active_entry = |source: &str| {
+        live_session(&server, member)
+            .line("main")
+            .unwrap()
+            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+            .unwrap()
+            .entries
+            .into_values()
+            .find(|entry| entry.source == source)
+            .map(|entry| entry.body)
+    };
+    let active_env = active_entry(dim_agent_capabilities::prompt_sources::ENVIRONMENT)
+        .expect("active environment entry");
+    let active_rule = active_entry(dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS)
+        .expect("active project instructions entry");
     let request = &model.member_requests()[before];
     assert!(
-        last_environments_block(request).contains(r#"<execution_environments default=\"local\">"#)
-            && request.contains("CURRENT_LOCAL_RULE")
+        !active_env.contains("worker-a")
+            && active_env.contains(&home.local_dir().display().to_string()),
+        "active environment must be local-only after detach: {active_env}"
+    );
+    assert!(
+        active_rule.contains("LOCAL_RULE_AFTER_DETACH")
+            && request.contains("LOCAL_RULE_AFTER_DETACH")
             && !request.contains("STALLED_REMOTE_RULE"),
-        "member must converge to current local target without stale remote rule: {request}"
+        "member must converge to rewritten local rule without stale remote rule: {request}"
     );
 
+    backing.dispose().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_parent_switch_reply_returns_current_state_not_older_than_notice() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    std::fs::write(home.local_dir().join("AGENTS.md"), "LATE_REPLY_LOCAL").unwrap();
+    std::fs::write(home.worker_a().join("AGENTS.md"), "LATE_REPLY_REMOTE").unwrap();
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 0).await;
+    let mut first = Client::connect(&server).await;
+    let mut other = Client::connect(&server).await;
+    let reply = first
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    for id in [&lead, member] {
+        let reply = other.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let update = first
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId": lead,
+                "expectedVersion": 0,
+                "projectInstructions": "off",
+                "userInstructions": "off"
+            }),
+        )
+        .await;
+    assert!(update.get("error").is_none(), "{update}");
+
+    let mut attach = Box::pin(first.rpc(
+        "session.env.attach",
+        json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+    ));
+    tokio::select! {
+        reply = &mut attach => panic!("no blocked read before reply: {reply}"),
+        arrived = tokio::time::timeout(WAIT_TIMEOUT, gate.arrived()) => arrived.unwrap(),
+    }
+    let mut held = dim_app_server::storage::timeline_testing::hold_publication(
+        member,
+        "main",
+        "prompt/configure-request",
+    );
+    let mut undo = Box::pin(other.rpc(
+        "session.env.set_default",
+        json!({"sessionId": lead, "target": "local"}),
+    ));
+    tokio::select! {
+        reply = &mut undo => panic!("no member publication: {reply}"),
+        arrived = tokio::time::timeout(WAIT_TIMEOUT, held.arrived()) => arrived.unwrap(),
+    }
+    let older = tokio::time::timeout(WAIT_TIMEOUT, attach).await.unwrap();
+    held.release();
+    drop(held);
+    let newer = tokio::time::timeout(WAIT_TIMEOUT, undo).await.unwrap();
+
+    assert_environments(&newer, &["local", "worker-a"], "local");
+    assert_environments(&older, &["local", "worker-a"], "local");
+    assert_eq!(older["result"]["outcome"], "adopted", "{older}");
+    let seen = first
+        .notices
+        .iter()
+        .find(|msg| {
+            msg["method"] == "session.notice"
+                && msg["params"]["sessionId"] == lead
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["data"]["version"] == newer["result"]["version"]
+                && msg["params"]["data"]["defaultEnv"] == "local"
+        })
+        .expect(
+            "first socket must have received the newer environment notice before its own reply",
+        );
+    let observed = seen["params"]["data"]["version"].as_u64().unwrap();
+    let returned = older["result"]["version"].as_u64().unwrap();
+    assert!(
+        returned >= observed,
+        "late parent reply v{returned} must not be older than notice v{observed}: {older}"
+    );
+
+    gate.release();
     backing.dispose().await;
     server.shutdown();
     server.join().await.unwrap();

@@ -250,13 +250,20 @@ impl EnvHandler {
             Ok(outcome) => {
                 let reply = self.render_snapshot(updated, Some(outcome), None);
                 self.broadcast(session_id, &reply);
-                Ok(reply)
+                Ok((outcome, reply))
             }
             Err(error) => Err(error),
         };
         drop(guard);
         self.adopt_members(version, cancel).await?;
-        result.and_then(|reply| serialize_reply(&reply))
+        result.and_then(|(outcome, reply)| {
+            let reply = self
+                .ctx
+                .get_at(&self.key)
+                .map(|cell| self.render_snapshot(cell.get(), Some(outcome), None))
+                .unwrap_or(reply);
+            serialize_reply(&reply)
+        })
     }
 
     async fn adopt_members(
