@@ -1187,6 +1187,7 @@ async fn a_request_carried_boundary_governs_workspace_operations() {
             boundary: Some(dim_agent_capabilities::file_storage::WorkspaceBoundary {
                 workspace: "/etc".to_owned(),
                 home: text(&home),
+                write_roots: Vec::new(),
                 read_only_roots: vec![],
             }),
         })
@@ -1219,6 +1220,7 @@ async fn a_carried_boundary_is_clamped_to_the_host_boundary() {
     let wider = WorkspaceBoundary {
         workspace: served.to_string_lossy().into_owned(),
         home: served.to_string_lossy().into_owned(),
+        write_roots: Vec::new(),
         read_only_roots: Vec::new(),
     };
     let carried_escape = storage
@@ -1258,6 +1260,7 @@ async fn an_uncovered_boundary_home_is_refused_instead_of_remapped() {
     let boundary = WorkspaceBoundary {
         workspace: workspace.to_string_lossy().into_owned(),
         home: alien_home.to_string_lossy().into_owned(),
+        write_roots: Vec::new(),
         read_only_roots: Vec::new(),
     };
     let write = storage
@@ -1294,6 +1297,7 @@ async fn concurrent_writes_to_one_path_are_serialized_across_requests() {
     let boundary = WorkspaceBoundary {
         workspace: workspace.to_string_lossy().into_owned(),
         home: workspace.to_string_lossy().into_owned(),
+        write_roots: Vec::new(),
         read_only_roots: Vec::new(),
     };
     let binding_for = |binding: &TextFileBinding| WriteBindingInput::Text {

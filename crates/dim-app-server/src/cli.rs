@@ -16,7 +16,11 @@ use dim_agent_capabilities::{
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 pub fn run(args: impl IntoIterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
     run_with(args, None, |_| {})
@@ -369,6 +373,7 @@ pub fn run_with(
     let mut js_runtime = None;
     let mut session_rows = None;
     let mut python = None;
+    let mut roots = Vec::new();
     let mut args = argv.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -488,9 +493,16 @@ pub fn run_with(
                     .ok_or("--secrets-key-file requires a file path")?;
                 config.secrets_key_file = Some(PathBuf::from(value));
             }
+            "--root" => {
+                let value = args.next().ok_or("--root requires a directory")?;
+                if value.is_empty() {
+                    return Err("--root requires a directory".into());
+                }
+                roots.push(PathBuf::from(value));
+            }
             "--help" => {
                 println!(
-                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--go-plugins DIR] [--links FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
+                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--root DIR] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--go-plugins DIR] [--links FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
                      dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
@@ -588,6 +600,25 @@ pub fn run_with(
     if config.product_home.is_none() && config.plugin_files.is_none() {
         config.plugin_files = config.target_home.clone();
     }
+    if !roots.is_empty() {
+        if mock_model {
+            return Err("--root requires --product-home or --model-config".into());
+        }
+        let (canonical_roots, boundary) =
+            workspace_boundary_from_roots(&roots, config.platform_home.as_deref())?;
+        let default_cwd = boundary
+            .workspace
+            .to_str()
+            .ok_or("--root path must be valid UTF-8")?
+            .to_owned();
+        config.session_defaults.cwd = default_cwd;
+        for root in canonical_roots {
+            if !config.file_roots.contains(&root) {
+                config.file_roots.push(root);
+            }
+        }
+        config.workspace_boundary = Some(boundary);
+    }
     if config.product_home.is_some() || model_config.is_some() {
         product_session_defaults(&mut config.session_defaults);
     } else {
@@ -651,7 +682,7 @@ pub fn run_with(
                 &mut builder,
                 ModelProviderPlugin::process,
                 WorkspaceToolsConfig {
-                    boundary: None,
+                    boundary: config.workspace_boundary.clone(),
                     output_root,
                 },
                 dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
@@ -764,6 +795,44 @@ pub fn run_with(
         std::process::exit(0);
     }
     Ok(())
+}
+
+fn workspace_boundary_from_roots(
+    roots: &[PathBuf],
+    platform_home: Option<&Path>,
+) -> Result<
+    (
+        Vec<PathBuf>,
+        dim_agent_capabilities::workspace_tools::FileToolBoundary,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let mut canonical = Vec::with_capacity(roots.len());
+    for root in roots {
+        let resolved = std::fs::canonicalize(root)
+            .map_err(|error| format!("Cannot resolve --root {}: {error}", root.display()))?;
+        if !resolved.is_dir() {
+            return Err(format!("--root {} is not a directory", root.display()).into());
+        }
+        if !canonical.contains(&resolved) {
+            canonical.push(resolved);
+        }
+    }
+    let workspace = canonical[0].clone();
+    let write_roots = canonical[1..].to_vec();
+    let home = platform_home
+        .filter(|home| canonical.iter().any(|root| home.starts_with(root)))
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| workspace.clone());
+    Ok((
+        canonical,
+        dim_agent_capabilities::workspace_tools::FileToolBoundary {
+            workspace,
+            home,
+            write_roots,
+            read_only_roots: Vec::new(),
+        },
+    ))
 }
 
 async fn supervise_sharing(

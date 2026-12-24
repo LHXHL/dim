@@ -1930,3 +1930,329 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         .await;
     let _ = tokio::time::timeout(Duration::from_secs(10), homeless_child.wait()).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_root_flag_enforces_workspace_boundary() {
+    use axum::{Json, Router, extract::State, routing::post};
+    use std::process::Stdio;
+
+    let temp = private_temp_dir("dim-cli-root-");
+    let root_a = temp.path().join("root-a");
+    let root_b = temp.path().join("root-b");
+    let outside = temp.path().join("outside");
+    let not_a_dir = temp.path().join("not-a-dir.txt");
+    let product_home = temp.path().join("product-home");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&product_home).unwrap();
+    std::fs::write(&not_a_dir, "plain file\n").unwrap();
+    let root_a = root_a.canonicalize().unwrap();
+    let root_b = root_b.canonicalize().unwrap();
+    let outside = outside.canonicalize().unwrap();
+    std::fs::write(root_a.join("seed.txt"), "SEED_OK\n").unwrap();
+    std::fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET\n").unwrap();
+
+    let missing_output = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--no-ws",
+            "--product-home",
+            product_home.to_str().unwrap(),
+            "--root",
+            temp.path().join("does-not-exist").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_output.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing_output.stderr);
+    assert!(
+        missing_stderr.contains("--root"),
+        "expected missing --root error, got: {missing_stderr}"
+    );
+
+    let file_output = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--no-ws",
+            "--product-home",
+            product_home.to_str().unwrap(),
+            "--root",
+            not_a_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!file_output.status.success());
+    let file_stderr = String::from_utf8_lossy(&file_output.stderr);
+    assert!(
+        file_stderr.contains("is not a directory"),
+        "expected non-directory --root error, got: {file_stderr}"
+    );
+
+    let mock_output = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--no-ws",
+            "--mock-model",
+            "--root",
+            root_a.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!mock_output.status.success());
+    let mock_stderr = String::from_utf8_lossy(&mock_output.stderr);
+    assert!(
+        mock_stderr.contains("--root requires --product-home or --model-config"),
+        "expected mock-model --root error, got: {mock_stderr}"
+    );
+
+    struct FixtureModel {
+        calls: std::sync::Mutex<Vec<Value>>,
+        root_a_seed: String,
+        root_b_target: String,
+        outside_secret: String,
+        outside_escape: String,
+    }
+
+    async fn completion(State(state): State<Arc<FixtureModel>>, Json(body): Json<Value>) -> String {
+        let has_tools = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty());
+        if !has_tools {
+            return format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "fixture-aux",
+                    "choices": [{"index": 0, "delta": {"content": "title"}, "finish_reason": "stop"}]
+                }),
+            );
+        }
+        let step = {
+            let mut calls = state.calls.lock().unwrap();
+            calls.push(body);
+            calls.len()
+        };
+        if step == 1 {
+            let calls = json!([
+                {
+                    "index": 0,
+                    "id": "call-read-a",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": json!({"path": state.root_a_seed}).to_string()
+                    }
+                },
+                {
+                    "index": 1,
+                    "id": "call-write-b",
+                    "type": "function",
+                    "function": {
+                        "name": "write",
+                        "arguments": json!({
+                            "path": state.root_b_target,
+                            "content": "ALLOWED_WRITE\n"
+                        }).to_string()
+                    }
+                },
+                {
+                    "index": 2,
+                    "id": "call-read-outside",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": json!({"path": state.outside_secret}).to_string()
+                    }
+                },
+                {
+                    "index": 3,
+                    "id": "call-write-outside",
+                    "type": "function",
+                    "function": {
+                        "name": "write",
+                        "arguments": json!({
+                            "path": state.outside_escape,
+                            "content": "ESCAPED\n"
+                        }).to_string()
+                    }
+                }
+            ]);
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "fixture-1",
+                    "choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]
+                }),
+            )
+        } else {
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "fixture-2",
+                    "choices": [{"index": 0, "delta": {"content": "done"}, "finish_reason": "stop"}]
+                }),
+            )
+        }
+    }
+
+    let model_state = Arc::new(FixtureModel {
+        calls: std::sync::Mutex::new(Vec::new()),
+        root_a_seed: root_a.join("seed.txt").to_string_lossy().into_owned(),
+        root_b_target: root_b.join("allowed.txt").to_string_lossy().into_owned(),
+        outside_secret: outside.join("secret.txt").to_string_lossy().into_owned(),
+        outside_escape: outside.join("escaped.txt").to_string_lossy().into_owned(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(completion))
+        .with_state(model_state.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let model_config = temp.path().join("model.json");
+    std::fs::write(
+        &model_config,
+        json!({
+            "defaultModel": { "providerId": "fixture", "modelId": "fixture-model" },
+            "providers": [{
+                "id": "fixture",
+                "kind": "openai-compatible",
+                "baseUrl": format!("http://{endpoint}/v1"),
+                "models": [{
+                    "id": "fixture-model",
+                    "contextWindow": 32768,
+                    "maxOutputTokens": 4096,
+                    "config": { "maxTokens": 4096 }
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let socket = temp.path().join("ipc/server.sock");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--unix",
+            socket.to_str().unwrap(),
+            "--no-ws",
+            "--home",
+            temp.path().join("state").to_str().unwrap(),
+            "--model-config",
+            model_config.to_str().unwrap(),
+            "--root",
+            root_a.to_str().unwrap(),
+            "--root",
+            root_b.to_str().unwrap(),
+        ])
+        .env("HOME", temp.path())
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    stdout.read_line(&mut ready).await.unwrap();
+    assert!(!ready.is_empty(), "server failed to report readiness");
+
+    let mut client = Client {
+        transport: Transport::Unix(BufReader::new(UnixStream::connect(&socket).await.unwrap())),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
+
+    let rejected = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": outside,
+                "permissionPolicy": { "preset": "full-access" }
+            }),
+        )
+        .await;
+    assert_eq!(
+        rejected["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "session.create outside --root must be refused, got: {rejected}"
+    );
+
+    let created_b = client.rpc("session.create", json!({"cwd": root_b})).await;
+    assert_ok(&created_b);
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": root_a,
+                "permissionPolicy": { "preset": "full-access" }
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": session, "branchId": "main", "text": "run boundary check"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    {
+        let recorded = model_state.calls.lock().unwrap();
+        assert!(
+            recorded.len() >= 2,
+            "expected model to receive tool results on the second request, got {} calls: {recorded:?}",
+            recorded.len()
+        );
+        let follow_up = recorded[1].to_string();
+        assert!(
+            follow_up.contains("SEED_OK"),
+            "read inside the first --root must succeed, got: {follow_up}"
+        );
+        assert!(
+            !follow_up.contains("OUTSIDE_SECRET"),
+            "read outside configured --root directories must not expose file contents, got: {follow_up}"
+        );
+        assert!(
+            follow_up.contains("outside the configured file roots"),
+            "outside reads/writes must report boundary refusal, got: {follow_up}"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(root_b.join("allowed.txt")).unwrap(),
+        "ALLOWED_WRITE\n",
+        "write inside the second --root must succeed"
+    );
+    assert!(
+        !outside.join("escaped.txt").exists(),
+        "write outside configured --root directories must be blocked even under full-access"
+    );
+
+    let _ = client.rpc("daemon.shutdown", json!({"force": false})).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+    server_task.abort();
+}

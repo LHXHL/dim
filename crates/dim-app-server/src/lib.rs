@@ -234,6 +234,22 @@ impl ServerConfig {
     pub(crate) fn protected_profile(&self) -> bool {
         self.product_home.is_some() || self.model_catalog.is_some()
     }
+
+    pub(crate) fn check_local_cwd(
+        &self,
+        cwd: &Path,
+    ) -> std::result::Result<(), dim_agent_capabilities::methods::RpcError> {
+        let Some(boundary) = &self.workspace_boundary else {
+            return Ok(());
+        };
+        if boundary.write_space().any(|root| cwd.starts_with(root)) {
+            Ok(())
+        } else {
+            Err(dim_agent_capabilities::methods::RpcError::invalid(
+                "cwd is outside the configured workspace roots",
+            ))
+        }
+    }
 }
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -1066,6 +1082,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         config.platform_home = Some(canonical);
     }
+    if let Some(boundary) = &config.workspace_boundary {
+        config.workspace_boundary = Some(boundary.canonicalize()?);
+    }
     if config.secrets_key_file.is_some() && config.secrets_store.is_none() {
         return Err(ServerError::Configuration(
             "--secrets-key-file requires --secrets-store".into(),
@@ -1084,12 +1103,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         None => None,
     };
     if let (Some(store), Some(boundary)) = (&secret_store, &config.workspace_boundary) {
-        let canonical_boundary = boundary.canonicalize()?;
         for protected in store.protected_paths() {
             let canonical_protected =
                 dim_agent_capabilities::workspace_tools::files::canonical_prefix(protected.clone())
                     .unwrap_or(protected);
-            if canonical_boundary
+            if boundary
                 .write_space()
                 .any(|root| canonical_protected.starts_with(root))
             {
