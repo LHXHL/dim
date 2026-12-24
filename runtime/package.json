@@ -1,7 +1,7 @@
 {
   "name": "dimcode-plugin-runtime",
   "private": true,
-  "version": "0.6.0-beta.0",
+  "version": "0.1.0-alpha.40",
   "type": "module",
   "dependencies": {
     "@arcships/rutis-runtime": "0.26.0"
