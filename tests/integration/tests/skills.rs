@@ -8,6 +8,7 @@ use dim_agent_capabilities::{
     skills::{
         CatalogChanged, MemorySkillSettings, RefreshTarget, Replace, SelectedSkill, SkillIssue,
         SkillPreview, SkillStatus, SkillsBranch, SkillsError, SkillsFaceError, catalog_changes,
+        testing::{ContentStart, arm_content_start, clear_content_start, view_changes},
     },
 };
 use dim_agent_runtime::*;
@@ -2564,4 +2565,57 @@ async fn an_explicit_refresh_still_lists_and_loads_a_later_skill() {
     );
     assert!(result_text(&load(&env, &first, "y").await).contains("BODY-Y"));
     env.agent.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "reproduces #3155"]
+async fn a_skill_that_cannot_start_keeps_the_others_and_recovers() {
+    for start in [ContentStart::Fail, ContentStart::Withhold] {
+        let dirs = Dirs::new();
+        let layout = layout(&dirs);
+        let name = format!("start-fault-{}", uuid::Uuid::new_v4());
+        dirs.write(
+            &layout.project.join(&name).join("SKILL.md"),
+            &skill_file(&name, "a Skill that cannot start", "BODY-START-FAULT"),
+        );
+        let mut replaced = view_changes();
+        arm_content_start(&name, start);
+
+        let env = env(&dirs, Options::default()).await;
+        let session = env.session(&layout.cwd, "").await.unwrap();
+        let list = || {
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<SkillsBranch>())
+                .unwrap()
+                .list()
+        };
+
+        let listed = list().unwrap_or_else(|error| {
+            panic!("{start:?}: one Skill that cannot start took the other Skills away: {error:?}")
+        });
+        assert!(
+            listed.iter().any(|skill| skill.name == "b"),
+            "{start:?}: the other Skills are gone: {listed:?}"
+        );
+        clear_content_start(&name);
+        let recovered = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if list().is_ok_and(|skills| skills.iter().any(|skill| skill.name == name)) {
+                    return;
+                }
+                replaced
+                    .changed()
+                    .await
+                    .expect("the Skills view channel stays open");
+            }
+        })
+        .await;
+        assert!(
+            recovered.is_ok(),
+            "{start:?}: the Session did not recover without a catalog change; list: {:?}",
+            list()
+        );
+        env.agent.close().await.unwrap();
+    }
 }

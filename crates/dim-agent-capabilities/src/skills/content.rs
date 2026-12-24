@@ -40,6 +40,14 @@ impl Plugin for ContentPlugin {
         "SkillContent"
     }
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+        #[cfg(feature = "testing")]
+        match super::testing::content_start(&self.definition.name) {
+            Some(super::testing::ContentStart::Fail) => {
+                return Err(rutis::Error::msg("the test made this Skill content fail"));
+            }
+            Some(super::testing::ContentStart::Withhold) => return Ok(()),
+            None => {}
+        }
         ctx.provide_at(
             self.key.clone(),
             Arc::new(Contribution(self.definition.clone())),

@@ -114,6 +114,8 @@ impl SessionSkills {
             *current = view;
             drop(current);
             self.changed.send_replace(());
+            #[cfg(feature = "testing")]
+            super::testing::view_replaced();
         }
     }
 }
