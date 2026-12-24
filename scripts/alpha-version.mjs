@@ -6,7 +6,9 @@ import path from 'node:path';
 const repo = path.resolve(import.meta.dirname, '..');
 export const MIN_BETA_CORE = '0.6.0';
 const prereleasePattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(alpha|beta)\.(0|[1-9]\d*)$/;
-const embeddedPrereleasePattern = /(?:^|[^0-9A-Za-z.-])v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)-(?:alpha|beta)\.(?:0|[1-9]\d*))(?=$|[^0-9A-Za-z.-])/g;
+const stablePattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const versionPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(alpha|beta)\.(0|[1-9]\d*))?$/;
+const embeddedVersionPattern = /(?:^|[^0-9A-Za-z.-])v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-(?:alpha|beta)\.(?:0|[1-9]\d*))?)(?=$|[^0-9A-Za-z.-])/g;
 
 export function readProductVersion(root = repo) {
   return readFileSync(path.join(root, 'Cargo.toml'), 'utf8')
@@ -16,12 +18,13 @@ export function readProductVersion(root = repo) {
 export const currentVersion = readProductVersion(repo);
 
 export function releaseChannel(version) {
+  if (stablePattern.test(version)) return 'stable';
   const match = prereleasePattern.exec(version);
-  assert(match, `Expected X.Y.Z-alpha.N or X.Y.Z-beta.N, got ${version}`);
+  assert(match, `Expected X.Y.Z, X.Y.Z-alpha.N or X.Y.Z-beta.N, got ${version}`);
   return match[4];
 }
 
-const isChannelVersion = (version, channel) => prereleasePattern.test(version) && releaseChannel(version) === channel;
+const isChannelVersion = (version, channel) => versionPattern.test(version) && releaseChannel(version) === channel;
 const coreOf = (version) => version.split('-')[0];
 const parseCore = (core) => core.split('.').map(Number);
 
@@ -47,9 +50,11 @@ export function comparePrerelease(left, right) {
 
 const incrementPrerelease = (version) => version.replace(/\d+$/, (number) => String(Number(number) + 1));
 
-const extractPrereleases = (text) => {
+const extractVersions = (text) => {
   const found = [];
-  for (const match of text.matchAll(embeddedPrereleasePattern)) found.push(match[1]);
+  for (const match of text.matchAll(embeddedVersionPattern)) {
+    if (versionPattern.test(match[1])) found.push(match[1]);
+  }
   return found;
 };
 
@@ -77,14 +82,14 @@ const versions = (name) => {
 
 export function collectReservedVersions(root = repo, { includeOpenPrs = true, githubRepo = process.env.GITHUB_REPOSITORY || 'arcships/dim' } = {}) {
   const reserved = new Set();
-  const localTags = execFileSync('git', ['tag', '--list', 'v*-alpha.*', 'v*-beta.*'], { cwd: root, encoding: 'utf8' });
+  const localTags = execFileSync('git', ['tag', '--list', 'v*.*.*'], { cwd: root, encoding: 'utf8' });
   for (const line of localTags.split('\n')) {
     const version = line.trim().replace(/^v/, '');
-    if (prereleasePattern.test(version)) reserved.add(version);
+    if (versionPattern.test(version)) reserved.add(version);
   }
   const hasOrigin = spawnSync('git', ['remote', 'get-url', 'origin'], { cwd: root, stdio: 'ignore' }).status === 0;
   if (hasOrigin) {
-    const remote = runWithRetry('git', ['ls-remote', '--tags', '--refs', 'origin', 'refs/tags/v*-alpha.*', 'refs/tags/v*-beta.*'], {
+    const remote = runWithRetry('git', ['ls-remote', '--tags', '--refs', 'origin', 'refs/tags/v*.*.*'], {
       cwd: root,
       encoding: 'utf8',
     });
@@ -93,7 +98,7 @@ export function collectReservedVersions(root = repo, { includeOpenPrs = true, gi
     for (const line of remote.stdout.split('\n')) {
       const ref = line.trim().split(/\s+/)[1] ?? '';
       const version = ref.replace(/^refs\/tags\/v/, '');
-      if (prereleasePattern.test(version)) reserved.add(version);
+      if (versionPattern.test(version)) reserved.add(version);
     }
   }
   const queryGitHub = (endpoint, jqFilter, label) => {
@@ -103,7 +108,7 @@ export function collectReservedVersions(root = repo, { includeOpenPrs = true, gi
     });
     assert.ifError(response.error);
     assert.equal(response.status, 0, `Cannot read ${label} from GitHub (${githubRepo}): ${response.stderr}`);
-    for (const version of extractPrereleases(response.stdout)) reserved.add(version);
+    for (const version of extractVersions(response.stdout)) reserved.add(version);
   };
   queryGitHub(`repos/${githubRepo}/releases?per_page=100`, '.[] | .tag_name, .name', 'GitHub Releases');
   if (includeOpenPrs) {
@@ -118,7 +123,7 @@ export function nextReleaseVersion(channel, {
   lookup = versions,
   baseVersion = readProductVersion(repo),
 } = {}) {
-  assert(channel === 'alpha' || channel === 'beta', `Expected channel alpha or beta, got ${channel}`);
+  assert(channel === 'alpha' || channel === 'beta' || channel === 'stable', `Expected channel alpha, beta or stable, got ${channel}`);
   const published = lookup('dimcode');
   const { optionalDependencies } = JSON.parse(readFileSync(path.join(repo, 'npm/package.json')));
   const packages = ['dimcode-alpha', ...Object.keys(optionalDependencies)];
@@ -141,6 +146,22 @@ export function nextReleaseVersion(channel, {
     const betas = published.filter((value) => isChannelVersion(value, 'beta')).sort(comparePrerelease);
     assert(betas.length === 0 || compareCore(coreOf(version), coreOf(betas.at(-1))) <= 0,
       `Alpha ${version} must stay below the newest dimcode beta ${betas.at(-1)}`);
+    return version;
+  }
+  if (channel === 'stable') {
+    const stables = released.filter((value) => isChannelVersion(value, 'stable')).sort(compareCore);
+    let version = requested;
+    if (!version) {
+      const betas = released.filter((value) => isChannelVersion(value, 'beta')).sort(comparePrerelease);
+      assert(betas.length > 0, 'No dimcode beta line to promote; stamp the stable version explicitly.');
+      version = coreOf(betas.at(-1));
+    }
+    assert(stablePattern.test(version), `Expected X.Y.Z, got ${version}`);
+    assert(compareCore(version, MIN_BETA_CORE) >= 0, `Stable ${version} must be at least ${MIN_BETA_CORE}`);
+    assert(!released.includes(version), `${version} is already on npm or reserved`);
+    if (stables.length > 0) {
+      assert(compareCore(version, stables.at(-1)) > 0, `Stable ${version} must advance past ${stables.at(-1)}`);
+    }
     return version;
   }
   const betas = released.filter((value) => isChannelVersion(value, 'beta')).sort(comparePrerelease);
@@ -235,7 +256,7 @@ export function stampBuildVersion(version) {
 
 if (import.meta.main) {
   const args = process.argv.slice(2);
-  const usage = 'Usage: node scripts/alpha-version.mjs [--verify VERSION | --print-channel | [--channel alpha|beta] [--no-open-prs] | VERSION]';
+  const usage = 'Usage: node scripts/alpha-version.mjs [--verify VERSION | --print-channel | [--channel alpha|beta|stable] [--no-open-prs] | VERSION]';
   if (args[0] === '--verify') {
     assert(args.length === 2 && args[1], 'Usage: node scripts/alpha-version.mjs --verify VERSION');
     try {
@@ -255,7 +276,7 @@ if (import.meta.main) {
     for (let index = 0; index < args.length; index += 1) {
       if (args[index] === '--channel') {
         channel = args[++index];
-        assert(channel === 'alpha' || channel === 'beta', usage);
+        assert(channel === 'alpha' || channel === 'beta' || channel === 'stable', usage);
       } else if (args[index] === '--no-open-prs') {
         includeOpenPrs = false;
       } else {

@@ -251,6 +251,56 @@ test('allocates beta versions from 0.6.0-beta.0 past legacy v2 betas while prese
   );
 });
 
+test('allocates stable versions by promoting the newest dimcode beta core and advancing past published stables', async () => {
+  const { nextReleaseVersion, releaseChannel } = await guard();
+  assert.equal(releaseChannel('0.6.0'), 'stable');
+  const registry = {
+    dimcode: ['0.1.0-alpha.7', '0.5.38', '0.6.0-beta.0', '0.6.0-beta.3'],
+    'dimcode-alpha': ['0.1.0-alpha.40'],
+    'dimcode-darwin-arm64': ['0.6.0-beta.3'],
+  };
+  const lookup = (name) => registry[name] ?? [];
+  assert.equal(
+    nextReleaseVersion('stable', { lookup, baseVersion: '0.1.0-alpha.40' }),
+    '0.6.0',
+    'stable promotes the newest beta core',
+  );
+  assert.throws(
+    () => nextReleaseVersion('stable', {
+      lookup: (name) => (name === 'dimcode' ? [...registry.dimcode, '0.6.0'] : lookup(name)),
+      baseVersion: '0.1.0-alpha.40',
+    }),
+    /0\.6\.0 is already on npm or reserved/,
+    'the promoted core refuses to republish an existing stable',
+  );
+  assert.throws(
+    () => nextReleaseVersion('stable', { requested: '0.6.0-beta.4', lookup }),
+    /Expected X\.Y\.Z, got 0\.6\.0-beta\.4/,
+  );
+  assert.throws(
+    () => nextReleaseVersion('stable', { requested: '0.5.0', lookup }),
+    /Stable 0\.5\.0 must be at least 0\.6\.0/,
+  );
+  const promoted = (name) => (name === 'dimcode' ? [...registry.dimcode, '0.6.0'] : lookup(name));
+  const nextLine = (name) => (name === 'dimcode' ? [...registry.dimcode, '0.6.0', '0.7.0-beta.0'] : lookup(name));
+  assert.equal(
+    nextReleaseVersion('stable', { lookup: nextLine, baseVersion: '0.1.0-alpha.40' }),
+    '0.7.0',
+    'a newer beta line promotes past the published stable',
+  );
+  assert.equal(
+    nextReleaseVersion('stable', { requested: '0.7.0', lookup: promoted }),
+    '0.7.0',
+  );
+  assert.throws(
+    () => nextReleaseVersion('stable', {
+      lookup: (name) => (name === 'dimcode' ? ['0.1.0-alpha.7', '0.5.38'] : []),
+      baseVersion: '0.1.0-alpha.40',
+    }),
+    /No dimcode beta line to promote/,
+  );
+});
+
 test('collectReservedVersions scans local and remote tags, draft GitHub Releases, and optional open PRs, failing closed on API errors', { skip: process.platform === 'win32' }, async (t) => {
   const temporary = fixture(t);
   const remote = path.join(temporary, 'origin.git');
@@ -269,6 +319,8 @@ test('collectReservedVersions scans local and remote tags, draft GitHub Releases
   assert.equal(spawnSync('git', ['-C', local, 'push', 'origin', 'HEAD', '--tags']).status, 0);
   assert.equal(spawnSync('git', ['-C', local, 'tag', '-d', 'v0.6.0-beta.0']).status, 0);
   assert.equal(spawnSync('git', ['-C', local, 'tag', 'v0.1.0-alpha.34']).status, 0);
+  assert.equal(spawnSync('git', ['-C', local, 'tag', 'v0.5.38-rc.1']).status, 0);
+  assert.equal(spawnSync('git', ['-C', local, 'tag', 'v0.6.0']).status, 0);
 
   const bin = path.join(temporary, 'bin');
   mkdirSync(bin);
@@ -298,12 +350,12 @@ esac
   const withPrs = collectReservedVersions(local, { includeOpenPrs: true, githubRepo: 'arcships/dim' });
   assert.deepEqual(
     withPrs.sort(),
-    ['0.1.0-alpha.34', '0.1.0-alpha.35', '0.6.0-beta.0', '0.6.0-beta.1', '0.6.0-beta.2'],
+    ['0.1.0-alpha.34', '0.1.0-alpha.35', '0.6.0', '0.6.0-beta.0', '0.6.0-beta.1', '0.6.0-beta.2'],
   );
   const withoutPrs = collectReservedVersions(local, { includeOpenPrs: false, githubRepo: 'arcships/dim' });
   assert.deepEqual(
     withoutPrs.sort(),
-    ['0.1.0-alpha.34', '0.1.0-alpha.35', '0.6.0-beta.0', '0.6.0-beta.1'],
+    ['0.1.0-alpha.34', '0.1.0-alpha.35', '0.6.0', '0.6.0-beta.0', '0.6.0-beta.1'],
   );
   assert.equal(
     nextReleaseVersion('beta', { reserved: withPrs, lookup: () => ['0.5.37-beta.0', '0.5.38'], baseVersion: '0.1.0-alpha.34' }),
