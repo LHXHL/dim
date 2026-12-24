@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import {readStoreFormats} from '../store-formats.mjs';
 import {rpc} from './native-rpc.mjs';
 import {draftDelivery} from './draft-delivery.mjs';
 import {waitUntil} from './harness.mjs';
@@ -20,9 +19,7 @@ function quote(value) {
 function installUpdateFixture(tui) {
   const prefix = path.join(tui.root, 'prefix');
   const pkg = 'lib/node_modules/dimcode-alpha';
-  const platform = `${process.platform}-${process.arch}`;
-  const platformDir = `${pkg}/node_modules/dimcode-${platform}`;
-  const payload = `${platformDir}/bin/dimcode`;
+  const payload = `${pkg}/node_modules/dimcode-${process.platform}-${process.arch}/bin/dimcode`;
   const binary = path.join(prefix, payload);
   fs.mkdirSync(path.dirname(binary), {recursive: true});
   fs.copyFileSync(tui.binary, binary, fs.constants.COPYFILE_FICLONE);
@@ -41,10 +38,6 @@ ln -s ../${pkg}/launcher "$2/bin/dima"
     const candidate = path.join(tui.root, 'candidate');
     fs.mkdirSync(path.dirname(path.join(candidate, payload)), {recursive: true});
     fs.copyFileSync(binary, path.join(candidate, payload), fs.constants.COPYFILE_FICLONE);
-    const storage = new URL('../../crates/dim-app-server/src/storage/sqlite.rs', import.meta.url);
-    fs.writeFileSync(path.join(candidate, platformDir, 'release-manifest.json'), JSON.stringify({
-      schemaVersion: 1, platform, version: next, storeFormats: readStoreFormats(fs.readFileSync(storage, 'utf8')),
-    }));
     const manifest = (version) => JSON.stringify({name: 'dimcode-alpha', version, bin: {dima: 'launcher'}});
     const live = path.join(prefix, pkg, 'package.json');
     fs.writeFileSync(live, manifest(current));

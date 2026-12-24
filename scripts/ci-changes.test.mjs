@@ -95,12 +95,18 @@ test('Windows-native flows follow their storage, host and named pipe paths',()=>
     'crates/dim-agent-capabilities/src/file_storage/windows.rs',
     'crates/dim-agent-capabilities/src/workspace_tools/files.rs',
     'crates/dim-agent-capabilities/src/workspace_tools/files/edit.rs',
+    'crates/dim-agent-capabilities/src/workspace_tools/files/read.rs',
+    'crates/dim-agent-capabilities/src/workspace_tools/files/search.rs',
     'crates/dim-agent-capabilities/src/workspace_tools/files/write.rs',
     'crates/dim-agent-capabilities/src/host_platform/confined.rs',
     'crates/dim-agent-capabilities/tests/capabilities_flow.rs',
     'crates/dim-agent-capabilities/tests/file_storage_flow.rs',
     'crates/dim-agent-capabilities/tests/host_platform_windows_flow.rs',
     'crates/dim-agent-capabilities/tests/workspace_files.rs',
+    'crates/dim-agent-capabilities/src/permission.rs',
+    'crates/dim-agent-capabilities/src/session_grants.rs',
+    'crates/dim-agent-capabilities/src/workspace_tools/mod.rs',
+    'crates/dim-agent-capabilities/src/workspace_tools/resource_request.rs',
     'crates/dim-app-server/src/lib.rs',
     'crates/dim-app-server/src/transport.rs',
     'crates/dim-app-server/src/pipe_client.rs',
@@ -126,7 +132,7 @@ test('Windows-native flows follow their storage, host and named pipe paths',()=>
 
 test('native macOS CI follows its runner, packaging and Mach-O layout sources',()=>{
   assert.deepEqual(classify(['scripts/test-macos-native.mjs']),only('rust','scripts'));
-  for (const name of ['release.test.mjs','stage-release.mjs','pack-release.mjs','native-binary.mjs','store-formats.mjs',
+  for (const name of ['release.test.mjs','stage-release.mjs','pack-release.mjs','native-binary.mjs',
     'code-layout-darwin.test.mjs','code-layout/macho.py','code-layout/link_capture.rs']) {
     assert.deepEqual(classify([`scripts/${name}`]),only('scripts','macos_scripts'),name);
   }

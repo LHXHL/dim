@@ -249,8 +249,7 @@ async fn adopt_profile(
     let profile = index
         .host(Some(&agent_id))
         .ok_or_else(crate::protocol::agent_unknown)?
-        .profile
-        .clone();
+        .profile();
     let model = match profile.model {
         Some(target) if index.selects_models() => Some(
             index

@@ -93,6 +93,7 @@ pub enum HostErrorKind {
     Transport,
     OwnerClosed,
     UnknownSource,
+    FileMissing,
 }
 impl HostError {
     pub fn failed(message: impl Into<String>) -> Self {
@@ -1147,6 +1148,8 @@ pub struct StoredSessionFile {
 #[serde(rename_all = "snake_case")]
 pub enum SessionFileErrorCode {
     NotFound,
+    Missing,
+    Disappeared,
     Invalid,
     TooLarge,
     NodeUnavailable,
@@ -1254,7 +1257,10 @@ impl From<SessionFileError> for SessionFileFailure {
     fn from(error: SessionFileError) -> Self {
         let message = error.message;
         match error.code {
-            SessionFileErrorCode::NotFound => Self::NotFound { message },
+            SessionFileErrorCode::NotFound | SessionFileErrorCode::Disappeared => {
+                Self::NotFound { message }
+            }
+            SessionFileErrorCode::Missing => Self::Storage { message },
             SessionFileErrorCode::Invalid => Self::Invalid { message },
             SessionFileErrorCode::TooLarge => Self::TooLarge { message },
             SessionFileErrorCode::NodeUnavailable => Self::NodeUnavailable { message },
@@ -1330,13 +1336,77 @@ pub struct SessionFilePaths {
 
 pub struct SessionFiles(pub Arc<dyn SessionFilesService>);
 
+#[derive(Debug, Clone)]
+pub enum InputFileError {
+    Missing { file_id: String, image: bool },
+    Storage(String),
+    Invalid(String),
+    Cancelled(String),
+}
+
 impl SessionFiles {
+    async fn file_size(
+        files: Option<&Self>,
+        session: &str,
+        file_id: &str,
+        image: bool,
+        cancel: &CancellationToken,
+    ) -> Result<u64, InputFileError> {
+        let files = files
+            .ok_or_else(|| InputFileError::Invalid("Session file service is unavailable".into()))?;
+        files
+            .0
+            .size(session.into(), file_id.to_owned(), cancel.clone())
+            .await
+            .map_err(|error| match error.code {
+                SessionFileErrorCode::Cancelled => InputFileError::Cancelled(error.message),
+                SessionFileErrorCode::NodeUnavailable | SessionFileErrorCode::Storage => {
+                    InputFileError::Storage(error.message)
+                }
+                SessionFileErrorCode::Missing => InputFileError::Missing {
+                    file_id: file_id.to_owned(),
+                    image,
+                },
+                _ => InputFileError::Invalid(error.message),
+            })
+    }
+
+    pub async fn image_sizes(
+        files: Option<&Self>,
+        session: &str,
+        blocks: &[ContentBlock],
+        cancel: &CancellationToken,
+    ) -> Result<Vec<(String, u64)>, InputFileError> {
+        let mut images = Vec::new();
+        for block in blocks {
+            let ContentBlock::Image { source } = block else {
+                continue;
+            };
+            if source.source_type != ImageSourceType::File {
+                return Err(InputFileError::Invalid(
+                    "Import images before submitting their file references".into(),
+                ));
+            }
+            let file_id = source
+                .file_id
+                .clone()
+                .ok_or_else(|| InputFileError::Invalid("Image file id is missing".into()))?;
+            if source.data.is_some() || source.url.is_some() {
+                return Err(InputFileError::Invalid(
+                    "A file image carries only a file reference".into(),
+                ));
+            }
+            let bytes = Self::file_size(files, session, &file_id, true, cancel).await?;
+            images.push((source.media_type.clone(), bytes));
+        }
+        Ok(images)
+    }
     pub async fn validate_uploads(
         files: Option<&Self>,
         session: &str,
         blocks: &[ContentBlock],
         cancel: &CancellationToken,
-    ) -> Result<(), AgentError> {
+    ) -> Result<(), InputFileError> {
         for block in blocks {
             let ContentBlock::Attachment {
                 text,
@@ -1355,26 +1425,13 @@ impl SessionFiles {
                 || text.is_empty()
                 || media_type.as_ref().is_some_and(|mime| mime.len() > 255)
             {
-                return Err(AgentError::InvalidInput(
+                return Err(InputFileError::Invalid(
                     "Invalid attachment display fields".into(),
                 ));
             }
-            let files = files.ok_or_else(|| {
-                AgentError::InvalidInput("Session file service is unavailable".into())
-            })?;
-            let size = files
-                .0
-                .size(session.into(), file_id.clone(), cancel.clone())
-                .await
-                .map_err(|error| match error.code {
-                    SessionFileErrorCode::Cancelled => AgentError::Cancelled(error.message),
-                    SessionFileErrorCode::NodeUnavailable | SessionFileErrorCode::Storage => {
-                        AgentError::Storage(error.message)
-                    }
-                    _ => AgentError::InvalidInput(error.message),
-                })?;
+            let size = Self::file_size(files, session, file_id, false, cancel).await?;
             if *bytes != size {
-                return Err(AgentError::InvalidInput(
+                return Err(InputFileError::Invalid(
                     "Attachment byte count differs from the Session file".into(),
                 ));
             }
@@ -1387,53 +1444,29 @@ impl SessionFiles {
         session: &str,
         blocks: &[ContentBlock],
         cancel: &CancellationToken,
-    ) -> Result<(), AgentError> {
+    ) -> Result<(), InputFileError> {
         const MAX_IMAGES: usize = 20;
         let count = blocks
             .iter()
             .filter(|block| matches!(block, ContentBlock::Image { .. }))
             .count();
         if count > MAX_IMAGES {
-            return Err(AgentError::InvalidInput(
+            return Err(InputFileError::Invalid(
                 "At most 20 images may be submitted".into(),
             ));
         }
-        let mut images = Vec::with_capacity(count);
         for block in blocks {
-            let ContentBlock::Image { source } = block else {
-                continue;
-            };
-            if source.source_type != ImageSourceType::File {
-                return Err(AgentError::InvalidInput(
-                    "Import images before submitting their file references".into(),
-                ));
+            if let ContentBlock::Image { source } = block
+                && source.file_id.as_deref() == Some("")
+            {
+                return Err(InputFileError::Invalid("Image file id is missing".into()));
             }
-            let file_id = source
-                .file_id
-                .clone()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| AgentError::InvalidInput("Image file id is missing".into()))?;
-            if source.data.is_some() || source.url.is_some() {
-                return Err(AgentError::InvalidInput(
-                    "A file image carries only a file reference".into(),
-                ));
-            }
-            let files = files.ok_or_else(|| {
-                AgentError::InvalidInput("Session file service is unavailable".into())
-            })?;
-            let bytes = files
-                .0
-                .size(session.into(), file_id, cancel.clone())
-                .await
-                .map_err(|error| match error.code {
-                    SessionFileErrorCode::Cancelled => AgentError::Cancelled(error.message),
-                    SessionFileErrorCode::NodeUnavailable | SessionFileErrorCode::Storage => {
-                        AgentError::Storage(error.message)
-                    }
-                    _ => AgentError::InvalidInput(error.message),
-                })?;
-            images.push((source.media_type.as_str(), bytes));
         }
+        let images = Self::image_sizes(files, session, blocks, cancel).await?;
+        let images: Vec<(&str, u64)> = images
+            .iter()
+            .map(|(media_type, bytes)| (media_type.as_str(), *bytes))
+            .collect();
         crate::images::RequestImageBudget::new(None)
             .check_submission(
                 &images,
@@ -1442,7 +1475,7 @@ impl SessionFiles {
                     preset: None,
                 },
             )
-            .map_err(|error| AgentError::InvalidInput(error.to_string()))?;
+            .map_err(|error| InputFileError::Invalid(error.to_string()))?;
         Ok(())
     }
 }
@@ -1462,5 +1495,36 @@ impl PrepareContext for IdentityContext {
                 Ok(request)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lost_and_foreign_files_keep_their_public_codes_on_the_plugin_face() {
+        use serde_json::json;
+        let lost = SessionFileFailure::from(SessionFileError {
+            code: SessionFileErrorCode::Missing,
+            message: "Session file is missing".into(),
+        });
+        assert_eq!(
+            serde_json::to_value(lost).unwrap(),
+            json!({"code": "storage", "message": "Session file is missing"})
+        );
+        for code in [
+            SessionFileErrorCode::NotFound,
+            SessionFileErrorCode::Disappeared,
+        ] {
+            let failure = SessionFileFailure::from(SessionFileError {
+                code,
+                message: "Session file not found".into(),
+            });
+            assert_eq!(
+                serde_json::to_value(failure).unwrap(),
+                json!({"code": "not_found", "message": "Session file not found"})
+            );
+        }
     }
 }

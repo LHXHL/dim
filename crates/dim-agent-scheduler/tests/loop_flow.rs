@@ -1709,3 +1709,515 @@ async fn loop_state_changes_emit_scheduler_session_notices() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_list_discovers_feature_and_returns_all_sessions_states_and_wire_fields() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = home();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut client = connect(&server).await;
+    assert!(
+        client.offers("loop.list"),
+        "loop.list is advertised in hello.features"
+    );
+
+    let stream = tokio::net::UnixStream::connect(server.unix_path.as_ref().unwrap())
+        .await
+        .unwrap();
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    write
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\",\"params\":{\"protocolVersion\":4,\"clientKind\":\"cli\"}}\n",
+        )
+        .await
+        .unwrap();
+    let hello: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert!(
+        hello["result"]["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("loop.list")),
+        "{hello}"
+    );
+    write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"loop.list\"}\n")
+        .await
+        .unwrap();
+    let omitted: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(omitted["result"]["loops"], json!([]), "{omitted}");
+    assert!(
+        omitted["result"].get("nextCursor").is_none(),
+        "empty reply omits nextCursor: {omitted}"
+    );
+    drop(write);
+    drop(lines);
+
+    let empty: Value = client.rpc("loop.list", json!({})).await.unwrap();
+    assert_eq!(empty["loops"], json!([]), "{empty}");
+    assert!(
+        empty.get("nextCursor").is_none(),
+        "empty reply omits nextCursor: {empty}"
+    );
+
+    let session_a = create_session(&mut client, home.path(), &["branch"], true).await;
+    let session_b = create_session(&mut client, home.path(), &[], true).await;
+    let agent = server.agent().expect("the default Agent");
+    let at = agent
+        .get_session(&session_a)
+        .unwrap()
+        .sequence("main")
+        .unwrap();
+    let child_branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": session_a, "parentBranchId": "main", "at": at, "prompt": "Child work."}),
+        )
+        .await
+        .unwrap()["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let clock = dim_agent_scheduler::testing::clock(home.path());
+
+    let started_waiting: Value = client
+        .rpc(
+            "session.loop.start",
+            json!({"sessionId": session_a, "branchId": "main", "prompt": "wait-loop"}),
+        )
+        .await
+        .unwrap();
+    let waiting_id = started_waiting["loop"]["loopId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(started_waiting["loop"]["sessionId"], json!(session_a));
+    assert!(started_waiting["loop"]["createdAt"].is_string());
+    wait_for("waiting loop to settle round 1", || {
+        stored_loops(home.path()).iter().any(|record| {
+            record["loop_id"] == json!(waiting_id) && record["state"] == json!("waiting")
+        })
+    })
+    .await;
+
+    clock.advance(jiff::SignedDuration::from_secs(10));
+    let started_stopped: Value = client
+        .rpc(
+            "session.loop.start",
+            json!({"sessionId": session_a, "branchId": child_branch, "prompt": "stop-loop"}),
+        )
+        .await
+        .unwrap();
+    let stopped_id = started_stopped["loop"]["loopId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let stopped: Value = client
+        .rpc(
+            "session.loop.stop",
+            json!({"sessionId": session_a, "loopId": stopped_id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped["loop"]["sessionId"], json!(session_a));
+    assert_eq!(
+        stopped["loop"]["createdAt"],
+        started_stopped["loop"]["createdAt"]
+    );
+
+    clock.advance(jiff::SignedDuration::from_secs(10));
+    let started_running: Value = client
+        .rpc(
+            "session.loop.start",
+            json!({"sessionId": session_b, "branchId": "main", "prompt": "run-loop", "everySeconds": 3600}),
+        )
+        .await
+        .unwrap();
+    let running_id = started_running["loop"]["loopId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wait_for("running loop round 1", || {
+        stored_loops(home.path())
+            .iter()
+            .any(|record| record["loop_id"] == json!(running_id) && record["round"] == json!(2))
+    })
+    .await;
+
+    clock.advance(jiff::SignedDuration::from_secs(10));
+    let started_expired: Value = client
+        .rpc(
+            "session.loop.start",
+            json!({"sessionId": session_b, "branchId": "main", "prompt": "expire-loop"}),
+        )
+        .await
+        .unwrap();
+    let expired_id = started_expired["loop"]["loopId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let expire_at = (clock.now() + jiff::SignedDuration::from_secs(300))
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    edit_loops(home.path(), |loops| {
+        let target = loops
+            .iter_mut()
+            .find(|record| record["loop_id"] == json!(expired_id))
+            .unwrap();
+        target["expires_at"] = json!(expire_at);
+    });
+    clock.advance(jiff::SignedDuration::from_secs(310));
+    dim_agent_scheduler::testing::step(home.path(), 1).await;
+    wait_for("expired loop", || {
+        stored_loops(home.path()).iter().any(|record| {
+            record["loop_id"] == json!(expired_id) && record["state"] == json!("expired")
+        })
+    })
+    .await;
+
+    let branch_list: Value = client
+        .rpc(
+            "session.loop.list",
+            json!({"sessionId": session_a, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(branch_list["loops"][0]["sessionId"], json!(session_a));
+    assert_eq!(
+        branch_list["loops"][0]["createdAt"],
+        started_waiting["loop"]["createdAt"]
+    );
+
+    let all: Value = client.rpc("loop.list", json!({})).await.unwrap();
+    assert!(
+        all.get("nextCursor").is_none(),
+        "last page omits nextCursor: {all}"
+    );
+    let rows = all["loops"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["loopId"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            expired_id.as_str(),
+            running_id.as_str(),
+            stopped_id.as_str(),
+            waiting_id.as_str(),
+        ],
+        "loop.list includes all sessions and terminal states ordered createdAt desc: {all}"
+    );
+    assert_eq!(rows[0]["sessionId"], json!(session_b));
+    assert_eq!(rows[0]["state"], json!("expired"));
+    assert_eq!(rows[0]["createdAt"], started_expired["loop"]["createdAt"]);
+    assert_eq!(rows[1]["sessionId"], json!(session_b));
+    assert_eq!(rows[1]["state"], json!("running"));
+    assert_eq!(rows[1]["createdAt"], started_running["loop"]["createdAt"]);
+    assert_eq!(rows[2]["sessionId"], json!(session_a));
+    assert_eq!(rows[2]["branchId"], json!(child_branch));
+    assert_eq!(rows[2]["state"], json!("stopped"));
+    assert_eq!(rows[2]["createdAt"], started_stopped["loop"]["createdAt"]);
+    assert_eq!(rows[3]["sessionId"], json!(session_a));
+    assert_eq!(rows[3]["state"], json!("waiting"));
+    assert_eq!(rows[3]["createdAt"], started_waiting["loop"]["createdAt"]);
+
+    let live: Value = client
+        .rpc("loop.list", json!({"liveOnly": true}))
+        .await
+        .unwrap();
+    assert!(
+        live.get("nextCursor").is_none(),
+        "last page omits nextCursor: {live}"
+    );
+    let live_ids: Vec<&str> = live["loops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["loopId"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        live_ids,
+        vec![running_id.as_str(), waiting_id.as_str()],
+        "liveOnly excludes stopped and expired loops: {live}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_list_keyset_cursor_survives_concurrent_create_and_stop_and_ties() {
+    let home = home();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut client = connect(&server).await;
+    let session_a = create_session(&mut client, home.path(), &[], true).await;
+    let session_b = create_session(&mut client, home.path(), &[], true).await;
+    let clock = dim_agent_scheduler::testing::clock(home.path());
+
+    let mut created = Vec::new();
+    for (index, session) in [&session_a, &session_b, &session_a, &session_b, &session_a]
+        .into_iter()
+        .enumerate()
+    {
+        clock.advance(jiff::SignedDuration::from_secs(10));
+        let started: Value = client
+            .rpc(
+                "session.loop.start",
+                json!({
+                    "sessionId": session,
+                    "branchId": "main",
+                    "prompt": format!("loop-{index}"),
+                    "everySeconds": 3600,
+                }),
+            )
+            .await
+            .unwrap();
+        created.push((
+            session.clone(),
+            started["loop"]["loopId"].as_str().unwrap().to_owned(),
+            started["loop"]["createdAt"].as_str().unwrap().to_owned(),
+        ));
+    }
+
+    let tie_stamp = created[3].2.clone();
+    edit_loops(home.path(), |loops| {
+        for record in loops.iter_mut() {
+            if record["loop_id"] == json!(created[2].1) || record["loop_id"] == json!(created[3].1)
+            {
+                record["created_at"] = json!(tie_stamp);
+            }
+        }
+    });
+
+    let mut expected_initial: Vec<(String, String)> = created
+        .iter()
+        .map(|(_, id, at)| {
+            let stamp = if *id == created[2].1 || *id == created[3].1 {
+                tie_stamp.clone()
+            } else {
+                at.clone()
+            };
+            (stamp, id.clone())
+        })
+        .collect();
+    expected_initial.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let expected_ids: Vec<String> = expected_initial.into_iter().map(|(_, id)| id).collect();
+
+    let exact: Value = client
+        .rpc("loop.list", json!({"limit": expected_ids.len()}))
+        .await
+        .unwrap();
+    assert_eq!(exact["loops"].as_array().unwrap().len(), expected_ids.len());
+    assert!(
+        exact.get("nextCursor").is_none(),
+        "exact boundary omits nextCursor: {exact}"
+    );
+
+    let page1: Value = client.rpc("loop.list", json!({"limit": 2})).await.unwrap();
+    let page1_ids: Vec<String> = page1["loops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["loopId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(page1_ids, expected_ids[..2], "{page1}");
+    let cursor1 = page1["nextCursor"]
+        .as_str()
+        .expect("page 1 carries nextCursor")
+        .to_owned();
+
+    clock.advance(jiff::SignedDuration::from_secs(60));
+    let newer: Value = client
+        .rpc(
+            "session.loop.start",
+            json!({
+                "sessionId": session_b,
+                "branchId": "main",
+                "prompt": "newer-during-paging",
+                "everySeconds": 3600,
+            }),
+        )
+        .await
+        .unwrap();
+    let newer_id = newer["loop"]["loopId"].as_str().unwrap().to_owned();
+
+    let stop_target_session = created
+        .iter()
+        .find(|(_, id, _)| *id == expected_ids[1])
+        .unwrap()
+        .0
+        .clone();
+    client
+        .rpc(
+            "session.loop.stop",
+            json!({"sessionId": stop_target_session, "loopId": expected_ids[1]}),
+        )
+        .await
+        .unwrap();
+
+    let page2: Value = client
+        .rpc("loop.list", json!({"cursor": cursor1, "limit": 2}))
+        .await
+        .unwrap();
+    let page2_ids: Vec<String> = page2["loops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["loopId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        page2_ids,
+        expected_ids[2..4],
+        "page 2 crosses the equal-timestamp tie without skipping or duplicating: {page2}"
+    );
+    let cursor2 = page2["nextCursor"]
+        .as_str()
+        .expect("page 2 carries nextCursor")
+        .to_owned();
+
+    let page3: Value = client
+        .rpc("loop.list", json!({"cursor": cursor2, "limit": 2}))
+        .await
+        .unwrap();
+    let page3_ids: Vec<String> = page3["loops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["loopId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(page3_ids, expected_ids[4..], "{page3}");
+    assert!(
+        page3.get("nextCursor").is_none(),
+        "final page omits nextCursor: {page3}"
+    );
+
+    let live_page1: Value = client
+        .rpc("loop.list", json!({"liveOnly": true, "limit": 2}))
+        .await
+        .unwrap();
+    let live_page1_ids: Vec<String> = live_page1["loops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["loopId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(live_page1_ids, vec![newer_id, expected_ids[0].clone()]);
+    let live_cursor1 = live_page1["nextCursor"]
+        .as_str()
+        .expect("live page 1 carries nextCursor")
+        .to_owned();
+
+    let anchor_session = created
+        .iter()
+        .find(|(_, id, _)| *id == expected_ids[0])
+        .unwrap()
+        .0
+        .clone();
+    client
+        .rpc(
+            "session.loop.stop",
+            json!({"sessionId": anchor_session, "loopId": expected_ids[0]}),
+        )
+        .await
+        .unwrap();
+    clock.advance(jiff::SignedDuration::from_secs(60));
+    client
+        .rpc(
+            "session.loop.start",
+            json!({
+                "sessionId": session_a,
+                "branchId": "main",
+                "prompt": "newest-live-during-paging",
+                "everySeconds": 3600,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut live_rest = Vec::new();
+    let mut cursor = Some(live_cursor1);
+    while let Some(token) = cursor {
+        let page: Value = client
+            .rpc(
+                "loop.list",
+                json!({"liveOnly": true, "cursor": token, "limit": 2}),
+            )
+            .await
+            .unwrap();
+        for row in page["loops"].as_array().unwrap() {
+            live_rest.push(row["loopId"].as_str().unwrap().to_owned());
+        }
+        cursor = page
+            .get("nextCursor")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    assert_eq!(
+        live_rest,
+        expected_ids[2..],
+        "stopping the cursor anchor and creating a newer loop preserves the remaining live tail"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loop_list_rejects_invalid_cursors_and_out_of_range_limits() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let home = home();
+    let server = start(home.path(), Arc::new(Script::default())).await;
+    let mut client = connect(&server).await;
+
+    let bad_cursors = [
+        "".to_owned(),
+        "not!valid!base64".to_owned(),
+        URL_SAFE_NO_PAD.encode(b"not-json"),
+        URL_SAFE_NO_PAD.encode(b"{}"),
+        URL_SAFE_NO_PAD.encode(br#"{"createdAt":"not-a-timestamp","loopId":"l1"}"#),
+        URL_SAFE_NO_PAD.encode(br#"{"createdAt":"2026-01-01T00:00:00.000Z","loopId":""}"#),
+        URL_SAFE_NO_PAD
+            .encode(br#"{"createdAt":"2026-01-01T00:00:00.000Z","loopId":"l1","extra":1}"#),
+    ];
+    for cursor in bad_cursors {
+        let error = client
+            .rpc("loop.list", json!({"cursor": cursor}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            dim_client::app_error(&error),
+            Some("loop_invalid"),
+            "cursor {cursor:?} must fail with loop_invalid: {error}"
+        );
+    }
+
+    for limit in [0u32, 201u32] {
+        let error = client
+            .rpc("loop.list", json!({"limit": limit}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            dim_client::app_error(&error),
+            Some("loop_invalid"),
+            "limit {limit} must fail with loop_invalid: {error}"
+        );
+    }
+
+    let unknown = client
+        .rpc("loop.list", json!({"unknownField": true}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        dim_client::app_error(&unknown),
+        Some("invalid_params"),
+        "{unknown}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

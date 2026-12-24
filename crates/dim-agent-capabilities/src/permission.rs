@@ -9,7 +9,10 @@ use crate::{
     tool_binding::ToolBinding,
     workspace_tools::{
         REQUEST_RESOURCE_ACCESS_TOOL,
-        files::{Access, canonical_prefix, resolve_path},
+        files::{
+            Access, PathFailure, PathSpelling, canonical_prefix, local_path_spelling,
+            resolve_path_failure, scope_failure_text, windows_path,
+        },
         is_human_required_tool, resource_request,
     },
 };
@@ -559,9 +562,10 @@ impl Permission {
                 "Approval call has no grantable path",
             ));
         };
+        let spelling = local_path_spelling(&self.ctx);
         let task = tokio::task::spawn_blocking(move || {
             let workspace = canonical_prefix(local_cwd.clone()).unwrap_or(local_cwd);
-            let resolved = resolve_grant_path(&workspace, &raw_path)?;
+            let resolved = resolve_grant_path(&workspace, spelling, &raw_path)?;
             Ok::<_, String>((workspace, resolved))
         });
         let resolved = tokio::select! {
@@ -665,8 +669,8 @@ impl Permission {
             None
         } else {
             self.resolve_target(
+                call,
                 category,
-                path,
                 home,
                 read_facts.is_some(),
                 local_cwd.as_deref(),
@@ -1209,9 +1213,10 @@ impl Permission {
             })
             .unwrap_or_else(|| self.cwd.clone());
         let raw_path = request.path.clone();
+        let spelling = local_path_spelling(&self.ctx);
         let resolved_task = tokio::task::spawn_blocking(move || {
             let workspace_root = canonical_prefix(cwd.clone()).unwrap_or(cwd);
-            let resolved = resolve_grant_path(&workspace_root, &raw_path)?;
+            let resolved = resolve_grant_path(&workspace_root, spelling, &raw_path)?;
             Ok::<_, String>((workspace_root, resolved))
         });
         let (workspace_root, resolved) = tokio::select! {
@@ -1311,13 +1316,18 @@ impl Permission {
 
     async fn resolve_target(
         &self,
+        call: &ApprovalCallData,
         category: PermissionRisk,
-        path: Option<&str>,
         home: Option<PathBuf>,
         facts: bool,
         cwd_override: Option<&std::path::Path>,
         cancel: &CancellationToken,
     ) -> Result<Option<Result<(PathBuf, PathBuf), String>>, DecisionError> {
+        let path = call
+            .input
+            .get("path")
+            .and_then(|path| path.as_str())
+            .filter(|path| !path.is_empty());
         let resolvable = match category {
             PermissionRisk::WriteFilesystem => {
                 path.is_some_and(|path| home.is_some() || std::path::Path::new(path).is_absolute())
@@ -1341,15 +1351,27 @@ impl Permission {
                 .unwrap_or_else(|| self.cwd.clone()),
             path.to_owned(),
         );
+        let spelling = local_path_spelling(&self.ctx);
+        let search =
+            matches!(call.name.as_str(), "grep" | "glob") && spelling == PathSpelling::Normalized;
         let target = tokio::task::spawn_blocking(move || {
             let workspace = std::fs::canonicalize(&cwd).map_err(|error| {
                 format!("Failed to resolve workspace {}: {error}", cwd.display())
             })?;
-            let target: Result<PathBuf, String> = match home {
+            let target: Result<PathBuf, String> = match &home {
                 Some(home) => {
-                    resolve_path(&cwd, &home, None, Access::Write, &path).map_err(String::from)
+                    match resolve_path_failure(&cwd, home, None, spelling, Access::Write, &path) {
+                        Ok(target) => Ok(target),
+                        Err(PathFailure::Failed { path, error })
+                        | Err(PathFailure::Cannot { path, error })
+                            if search =>
+                        {
+                            Err(scope_failure_text(&error, &path, &cwd))
+                        }
+                        Err(failure) => Err(failure.to_string()),
+                    }
                 }
-                None => canonical_prefix(PathBuf::from(path)),
+                None => windows_path(&path, spelling).and_then(canonical_prefix),
             };
             target.map(|target| (workspace, target))
         });

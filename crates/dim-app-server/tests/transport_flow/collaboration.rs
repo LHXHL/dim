@@ -8956,6 +8956,36 @@ async fn a_restart_restores_a_delegation_and_keeps_it_private() {
         closed["error"]["data"]["appError"], "agent_unknown",
         "{closed}"
     );
+    let inspected = client.rpc("agent.get", json!({"agentId": temporary})).await;
+    assert_eq!(
+        inspected["error"]["data"]["appError"], "agent_unknown",
+        "{inspected}"
+    );
+    let updated = client
+        .rpc(
+            "agent.update",
+            json!({
+                "agentId": temporary,
+                "profile": {
+                    "name": "Mutated",
+                    "description": "",
+                    "systemPrompt": "",
+                    "tools": []
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        updated["error"]["data"]["appError"], "agent_unknown",
+        "{updated}"
+    );
+    let deleted = client
+        .rpc("agent.delete", json!({"agentId": temporary}))
+        .await;
+    assert_eq!(
+        deleted["error"]["data"]["appError"], "agent_unknown",
+        "{deleted}"
+    );
     let forked = client
         .rpc("session.fork", json!({"sessionId": member, "at": 1}))
         .await;

@@ -517,6 +517,24 @@ fn ok(result: &ToolResult) -> &str {
     assert_eq!(result.is_error, None, "{}", text(result));
     text(result)
 }
+
+fn displayed(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        let Some(tail) = text.strip_prefix(r"\\?\") else {
+            return text.into_owned();
+        };
+        let Some(unc) = tail.strip_prefix(r"UNC\") else {
+            return tail.to_owned();
+        };
+        format!(r"\\{unc}")
+    }
+    #[cfg(not(windows))]
+    {
+        path.display().to_string()
+    }
+}
 fn utf16le(text: &str) -> Vec<u8> {
     text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
@@ -3174,6 +3192,587 @@ fn the_mention_index_drops_roots_whose_walk_is_past_its_ttl() {
     let _ = fs::remove_dir_all(&second);
 }
 
+#[tokio::test]
+async fn search_path_failures_are_distinguished_and_name_the_working_directory() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    let missing = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "ghost.txt" }),
+        )
+        .await;
+    assert_eq!(code(&missing), "file_not_found");
+    assert_eq!(
+        text(&missing),
+        format!(
+            "Search path not found: {}\nSearched from: {}",
+            displayed(&workspace.path("ghost.txt")),
+            displayed(&workspace.root),
+        )
+    );
+    let glob_missing = workspace
+        .call(
+            &reads,
+            "glob",
+            json!({ "pattern": "*.txt", "path": "ghost-dir" }),
+        )
+        .await;
+    assert_eq!(code(&glob_missing), "file_not_found");
+    assert_eq!(
+        text(&glob_missing),
+        format!(
+            "Search path not found: {}\nSearched from: {}",
+            displayed(&workspace.path("ghost-dir")),
+            displayed(&workspace.root),
+        )
+    );
+    let malformed = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "bad\0name.txt" }),
+        )
+        .await;
+    assert_eq!(code(&malformed), "invalid_input");
+    assert!(
+        text(&malformed).contains("Search path is not a valid path:")
+            && text(&malformed).contains("Searched from:"),
+        "{}",
+        text(&malformed)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        workspace.put("secret.txt", b"needle\n");
+        fs::set_permissions(
+            workspace.path("secret.txt"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        if fs::read(workspace.path("secret.txt")).is_err() {
+            let denied = workspace
+                .call(
+                    &reads,
+                    "grep",
+                    json!({ "pattern": "needle", "path": "secret.txt" }),
+                )
+                .await;
+            assert_eq!(code(&denied), "permission_denied");
+            assert_eq!(
+                text(&denied),
+                format!(
+                    "Search path permission denied: {}\nSearched from: {}",
+                    displayed(&workspace.path("secret.txt")),
+                    displayed(&workspace.root),
+                )
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_path_spellings_resolve_existing_targets_in_every_file_tool() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    workspace.put("sub/notes.txt", b"needle\n");
+    let root = workspace.root.to_string_lossy();
+    let canonical = root.strip_prefix(r"\\?\").unwrap();
+    assert!(
+        canonical.as_bytes().get(1) == Some(&b':'),
+        "the Windows path fixture needs a drive-backed temp directory, got {root}"
+    );
+    let drive = canonical;
+    let drive_forward = drive.replace('\\', "/");
+    let cygdrive = format!(
+        "/cygdrive/{}{}",
+        drive[..1].to_ascii_lowercase(),
+        &drive_forward[2..]
+    );
+    let file_spellings = [
+        "sub/notes.txt".to_owned(),
+        format!(r"{drive}\sub\notes.txt"),
+        format!("{drive_forward}/sub/notes.txt"),
+        format!(r"{root}\sub\notes.txt"),
+        format!(r"\\?\{drive_forward}\sub\notes.txt"),
+        format!("/{drive_forward}/sub/notes.txt"),
+        format!("{cygdrive}/sub/notes.txt"),
+        format!(r"{drive}\sub/notes.txt"),
+    ];
+    for spelling in &file_spellings {
+        let read = workspace
+            .call(&reads, "read", json!({ "path": spelling }))
+            .await;
+        assert_eq!(read.is_error, None, "{spelling}: {read:?}");
+        assert!(
+            text(&read).contains("needle"),
+            "{spelling}: {}",
+            text(&read)
+        );
+        let edited = workspace
+            .call(
+                &reads,
+                "edit",
+                json!({ "path": spelling, "oldText": "needle", "newText": "needles" }),
+            )
+            .await;
+        assert_eq!(edited.is_error, None, "{spelling}: {edited:?}");
+        let reverted = workspace
+            .call(
+                &reads,
+                "edit",
+                json!({ "path": spelling, "oldText": "needles", "newText": "needle" }),
+            )
+            .await;
+        assert_eq!(reverted.is_error, None, "{spelling}: {reverted:?}");
+        let written = workspace
+            .call(
+                &reads,
+                "write",
+                json!({ "path": spelling, "content": "written\n" }),
+            )
+            .await;
+        assert_eq!(written.is_error, None, "{spelling}: {written:?}");
+        assert_eq!(
+            workspace.bytes("sub/notes.txt"),
+            b"written\n",
+            "{spelling} must have rewritten the fixture file"
+        );
+        let grep = workspace
+            .call(
+                &reads,
+                "grep",
+                json!({ "pattern": "written", "path": spelling }),
+            )
+            .await;
+        assert_eq!(grep.is_error, None, "{spelling}: {grep:?}");
+        assert!(
+            text(&grep).contains("written"),
+            "{spelling}: {}",
+            text(&grep)
+        );
+        let glob = workspace
+            .call(
+                &reads,
+                "glob",
+                json!({ "pattern": "*.txt", "path": spelling }),
+            )
+            .await;
+        assert_eq!(glob.is_error, None, "{spelling}: {glob:?}");
+        assert!(
+            text(&glob).contains("notes.txt"),
+            "{spelling}: {}",
+            text(&glob)
+        );
+        let restored = workspace
+            .call(
+                &reads,
+                "write",
+                json!({ "path": spelling, "content": "needle\n" }),
+            )
+            .await;
+        assert_eq!(restored.is_error, None, "{spelling}: {restored:?}");
+        assert_eq!(
+            workspace.bytes("sub/notes.txt"),
+            b"needle\n",
+            "{spelling} must have restored the fixture file"
+        );
+    }
+    let dir_spellings = [
+        "sub".to_owned(),
+        format!(r"{drive}\sub"),
+        format!(r"{root}\sub"),
+        format!(r"\\?\{drive_forward}\sub"),
+        format!("/{drive_forward}/sub"),
+        format!("{cygdrive}/sub"),
+    ];
+    for spelling in &dir_spellings {
+        let glob = workspace
+            .call(
+                &reads,
+                "glob",
+                json!({ "pattern": "*.txt", "path": spelling }),
+            )
+            .await;
+        assert_eq!(glob.is_error, None, "{spelling}: {glob:?}");
+        assert!(
+            text(&glob).contains("notes.txt"),
+            "{spelling}: {}",
+            text(&glob)
+        );
+        let grep = workspace
+            .call(
+                &reads,
+                "grep",
+                json!({ "pattern": "needle", "path": spelling }),
+            )
+            .await;
+        assert_eq!(grep.is_error, None, "{spelling}: {grep:?}");
+        assert!(
+            text(&grep).contains("needle"),
+            "{spelling}: {}",
+            text(&grep)
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_drive_relative_paths_are_rejected_by_every_file_tool() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    workspace.put("notes.txt", b"needle\n");
+    let root = workspace.root.to_string_lossy();
+    let canonical = root.strip_prefix(r"\\?\").unwrap();
+    assert!(
+        canonical.as_bytes().get(1) == Some(&b':'),
+        "the Windows path fixture needs a drive-backed temp directory, got {root}"
+    );
+    let drive = &canonical[..2];
+    for path in [format!("{drive}relative"), format!(r"\\?\{drive}relative")] {
+        for tool in ["read", "edit", "write", "glob", "grep"] {
+            let input = match tool {
+                "read" => json!({ "path": path }),
+                "edit" => json!({ "path": path, "oldText": "needle", "newText": "needles" }),
+                "write" => json!({ "path": path, "content": "needle\n" }),
+                "glob" => json!({ "pattern": "*.txt", "path": path }),
+                "grep" => json!({ "pattern": "needle", "path": path }),
+                _ => unreachable!(),
+            };
+            let result = workspace.call(&reads, tool, input).await;
+            assert_eq!(code(&result), "invalid_input", "{tool} {path}");
+            assert!(
+                text(&result).contains("Drive-relative path is not supported"),
+                "{tool} {path}: {}",
+                text(&result)
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_search_reports_missing_and_locked_paths_separately() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let workspace = Workspace::new();
+    let reads = branch();
+    workspace.put("locked.txt", b"needle\n");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(workspace.path("locked.txt"))
+        .unwrap();
+    let locked = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "locked.txt" }),
+        )
+        .await;
+    assert_eq!(code(&locked), "read_error");
+    let message = text(&locked);
+    assert!(
+        message.contains("Search path is unreadable:")
+            && message.contains("Searched from:")
+            && !message.contains(r"\\?\"),
+        "{message}"
+    );
+    drop(lock);
+    let missing = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "ghost.txt" }),
+        )
+        .await;
+    assert_eq!(code(&missing), "file_not_found");
+    let message = text(&missing);
+    assert!(!message.contains(r"\\?\"), "{message}");
+    assert!(
+        message.contains(r"Searched from: ") && message.contains(&displayed(&workspace.root)),
+        "{message}"
+    );
+    let root = workspace.root.to_string_lossy();
+    let canonical = root.strip_prefix(r"\\?\").unwrap();
+    assert!(
+        canonical.as_bytes().get(1) == Some(&b':'),
+        "the Windows path fixture needs a drive-backed temp directory, got {root}"
+    );
+    let wildcard = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": format!(r"{canonical}\*.txt") }),
+        )
+        .await;
+    assert_eq!(code(&wildcard), "invalid_input");
+    assert!(
+        text(&wildcard).contains("Search path is not a valid path:")
+            && text(&wildcard).contains("Searched from:"),
+        "{}",
+        text(&wildcard)
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn bounded_paths_keep_the_previous_windows_spelling_rules() {
+    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    let workspace = Workspace::new();
+    let reads = branch();
+    let root = workspace.root.to_string_lossy();
+    let canonical = root.strip_prefix(r"\\?\").unwrap();
+    assert!(
+        canonical.as_bytes().get(1) == Some(&b':'),
+        "the Windows path fixture needs a drive-backed temp directory, got {root}"
+    );
+    let drive = &canonical[..1];
+    let letter = drive.to_ascii_lowercase();
+    let spelling = format!("/cygdrive/{letter}\\work\\notes.txt");
+    let home = workspace.root.parent().unwrap().to_path_buf();
+    let tools = FileTools::with_boundary(
+        workspace.root.clone(),
+        home.join("outputs"),
+        FileToolBoundary {
+            workspace: workspace.root.clone(),
+            home: home.clone(),
+            write_roots: Vec::new(),
+            read_only_roots: Vec::new(),
+        },
+    );
+    let expected = format!(r"\\?\{drive}:\cygdrive\{letter}\work\notes.txt");
+    let read = tools
+        .execute(
+            &ToolCall {
+                id: "bounded".into(),
+                name: "read".into(),
+                input: json!({ "path": spelling }).as_object().unwrap().clone(),
+            },
+            &reads,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(code(&read), "outside_file_roots", "{}", text(&read));
+    assert_eq!(
+        text(&read),
+        format!("Path is outside the configured file roots: {expected}")
+    );
+    assert!(
+        !text(&read).contains(&format!(r"{drive}:\work")),
+        "{}",
+        text(&read)
+    );
+    let grep = tools
+        .execute(
+            &ToolCall {
+                id: "bounded".into(),
+                name: "grep".into(),
+                input: json!({ "pattern": "needle", "path": spelling })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            &reads,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(code(&grep), "invalid_input", "{}", text(&grep));
+    assert_eq!(
+        text(&grep),
+        format!("Search path is missing or unreadable: {expected}")
+    );
+    assert!(
+        !text(&grep).contains(&format!(r"{drive}:\work")),
+        "{}",
+        text(&grep)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unbounded_search_outcomes_follow_the_resolution_table() {
+    use std::os::unix::fs::PermissionsExt;
+    let workspace = Workspace::new();
+    let reads = branch();
+    let outside = workspace.root.parent().unwrap().join("outside");
+    fs::create_dir_all(outside.join("priv")).unwrap();
+    for path in ["sub/leaf.txt", "notes.txt", "priv/a.txt"] {
+        workspace.put(path, b"needle\n");
+    }
+    fs::write(outside.join("secret.txt"), "needle\n").unwrap();
+    fs::write(outside.join("priv/a.txt"), "needle\n").unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(workspace.path("fifo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (from, to) in [
+        ("link_out", "../outside"),
+        ("loop", "loop"),
+        ("link_in_missing", "ghost.txt"),
+        ("dir_link_out", "../outside"),
+    ] {
+        std::os::unix::fs::symlink(to, workspace.path(from)).unwrap();
+    }
+    std::os::unix::fs::symlink("../work/notes.txt", outside.join("back")).unwrap();
+    std::os::unix::fs::symlink("../work/sub", outside.join("back_dir")).unwrap();
+    std::os::unix::fs::symlink("../work/ghost.txt", outside.join("dangling_in")).unwrap();
+    fs::set_permissions(workspace.path("priv"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(outside.join("priv"), fs::Permissions::from_mode(0o000)).unwrap();
+    let cases: &[(&str, Option<&str>)] = &[
+        ("notes.txt", None),
+        ("sub", None),
+        ("gone/mid/leaf.txt", Some("file_not_found")),
+        ("priv/a.txt", Some("permission_denied")),
+        ("notes.txt/child", Some("read_error")),
+        ("fifo", Some("invalid_input")),
+        ("/", Some("invalid_input")),
+        ("~", Some("file_not_found")),
+        ("../outside", None),
+        ("../outside/secret.txt", None),
+        ("../outside/ghost.txt", Some("file_not_found")),
+        ("../outside/priv/a.txt", Some("permission_denied")),
+        ("../outside/secret.txt/child", Some("read_error")),
+        ("link_out/secret.txt", None),
+        ("dir_link_out/../ghost2.txt", Some("file_not_found")),
+        ("../outside/back", None),
+        ("../outside/back_dir/missing.txt", Some("file_not_found")),
+        ("../outside/dangling_in", Some("file_not_found")),
+        ("loop", Some("read_error")),
+        ("link_in_missing", Some("file_not_found")),
+    ];
+    for (path, expected) in cases {
+        let readable = fs::metadata(workspace.path(path))
+            .is_ok_and(|metadata| metadata.is_file() && fs::read(workspace.path(path)).is_ok());
+        let expected = match expected {
+            Some("permission_denied") if readable => None,
+            other => *other,
+        };
+        let mut texts = Vec::new();
+        for tool in ["grep", "glob"] {
+            let input = if tool == "grep" {
+                json!({ "pattern": "needle", "path": path })
+            } else {
+                json!({ "pattern": "*.txt", "path": path })
+            };
+            let result = workspace.call(&reads, tool, input).await;
+            match expected {
+                Some(expected_code) => {
+                    assert_eq!(code(&result), expected_code, "{tool} {path}");
+                    texts.push(text(&result).to_owned());
+                }
+                None => assert_eq!(result.is_error, None, "{tool} {path}: {}", text(&result)),
+            }
+        }
+        if texts.len() == 2 {
+            assert_eq!(texts[0], texts[1], "{path}");
+        }
+    }
+    fs::set_permissions(workspace.path("priv"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(outside.join("priv"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(workspace.root.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bounded_search_failures_keep_the_previous_release_messages() {
+    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("dim-bounded-messages-{}", uuid::Uuid::new_v4()));
+    for dir in ["workspace/priv", "home"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("workspace/notes.txt"), "needle\n").unwrap();
+    fs::write(root.join("workspace/denied.txt"), "needle\n").unwrap();
+    fs::write(root.join("workspace/priv/a.txt"), "needle\n").unwrap();
+    fs::set_permissions(
+        root.join("workspace/denied.txt"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    fs::set_permissions(
+        root.join("workspace/priv"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    let root = root.canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let tools = FileTools::with_boundary(
+        workspace.clone(),
+        workspace.join("out"),
+        FileToolBoundary {
+            workspace: workspace.clone(),
+            home: root.join("home"),
+            write_roots: Vec::new(),
+            read_only_roots: Vec::new(),
+        },
+    );
+    let reads = branch();
+    let unreadable = |path: &str| {
+        format!(
+            "Search path is missing or unreadable: {}",
+            workspace.join(path).display()
+        )
+    };
+    let found = tools
+        .execute(
+            &ToolCall {
+                id: "bounded".into(),
+                name: "grep".into(),
+                input: json!({ "pattern": "needle", "path": "notes.txt" })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            },
+            &reads,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.is_error, None, "{}", text(&found));
+    for (name, path) in [
+        ("grep", "ghost.txt"),
+        ("grep", "gone/mid/leaf.txt"),
+        ("glob", "ghost.txt"),
+        ("glob", "gone/mid/leaf.txt"),
+        ("grep", "denied.txt"),
+        ("glob", "priv/a.txt"),
+    ] {
+        let denied = path == "denied.txt" || path == "priv/a.txt";
+        if denied && fs::read(workspace.join(path)).is_ok() {
+            continue;
+        }
+        let input = if name == "grep" {
+            json!({ "pattern": "needle", "path": path })
+        } else {
+            json!({ "pattern": "*.txt", "path": path })
+        };
+        let result = tools
+            .execute(
+                &ToolCall {
+                    id: "bounded".into(),
+                    name: name.into(),
+                    input: input.as_object().unwrap().clone(),
+                },
+                &reads,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(code(&result), "invalid_input", "{name} {path}");
+        assert_eq!(text(&result), unreadable(path), "{name} {path}");
+        assert!(!text(&result).contains("Searched from:"), "{name} {path}");
+    }
+    fs::set_permissions(workspace.join("priv"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[cfg(unix)]
 mod boundary {
     use super::*;
@@ -3780,7 +4379,7 @@ mod boundary {
                 .structured_content
                 .as_ref()
                 .and_then(|it| it["code"].as_str()),
-            Some("invalid_input"),
+            Some("file_not_found"),
             "{result:?}"
         );
         remove(&fixture);
@@ -4560,4 +5159,671 @@ async fn exec_describes_background_execution_and_command_titles() {
             "A 2-5 word noun phrase naming what the command does, such as \"CLI check\" or \"Diff review\", with a capitalized first word; for other languages use a short single-line label, capitalizing the first word where it applies. Shown in the background task list; separate from the command."
         )
     );
+}
+
+#[cfg(target_os = "windows")]
+use dim_agent_capabilities::approval::{Approval, DecideRequest};
+use dim_agent_capabilities::{
+    defaults,
+    file_storage::FileStoragePlugin,
+    host::{
+        SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService,
+        StoredSessionFile,
+    },
+    host_platform::{
+        ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
+        ShellStatus, testing,
+    },
+    session_grants::{ReadSessionGrants, SessionGrantsHost},
+    workspace_tools::{self, FileToolBoundary, WorkspaceToolsConfig},
+};
+use dim_agent_runtime::{
+    AgentBuilder, AgentConfig, Session, SessionConfig, SessionLines,
+    testing::{MinimalHost, chain_events},
+};
+#[cfg(target_os = "windows")]
+use dim_agent_types::{ApprovalDecision, ApprovalRequestData};
+use dim_agent_types::{EventKind, InputMode, PermissionPolicy, PermissionPreset};
+
+struct EmptyGrants;
+impl ReadSessionGrants for EmptyGrants {
+    fn grants(
+        &self,
+        _: CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<'_, Vec<dim_agent_types::grant::SessionGrant>>
+    {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+#[derive(Default)]
+struct NoFiles;
+impl SessionFilesService for NoFiles {
+    fn put(
+        &self,
+        _: String,
+        _: String,
+        _: Vec<u8>,
+        _: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<StoredSessionFile, SessionFileError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async {
+            Err(SessionFileError {
+                code: SessionFileErrorCode::NodeUnavailable,
+                message: "the test stores no files".into(),
+            })
+        })
+    }
+    fn register(
+        &self,
+        _: String,
+        _: PathBuf,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<(), SessionFileError>> + Send + '_,
+        >,
+    > {
+        Box::pin(async { Ok(()) })
+    }
+    fn owned_paths(
+        &self,
+        _: String,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<Vec<PathBuf>, SessionFileError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn owns(
+        &self,
+        _: String,
+        _: PathBuf,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<bool, SessionFileError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+fn facts(workspace: &Path) -> HostFacts {
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+        executable_path: "/bin/sh".into(),
+        edition: ShellEdition::Sh,
+        source: ShellSource::Fallback,
+        output_encoding: OutputEncoding::Utf8,
+    }))
+    .unwrap();
+    facts.home = workspace.to_owned();
+    let execution =
+        dim_agent_capabilities::execution_settings::ExecutionSettings::fixed(Default::default());
+    facts.execution = Some(Arc::new(execution));
+    facts
+}
+
+fn fixture(name: &str) -> (PathBuf, PathBuf) {
+    let root = std::env::temp_dir().join(format!(
+        "dim-session-search-{name}-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(root.join("workspace/priv")).unwrap();
+    std::fs::write(root.join("workspace/notes.txt"), "needle").unwrap();
+    std::fs::write(root.join("workspace/priv/a.txt"), "needle").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            root.join("workspace/priv"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("loop", root.join("workspace/loop")).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    (root, workspace)
+}
+
+fn cases(workspace: &Path) -> Vec<(&'static str, &'static str)> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut cases = vec![("bad\0name", "a path with a NUL byte")];
+    #[cfg(unix)]
+    {
+        if std::fs::read(workspace.join("priv/a.txt")).is_err() {
+            cases.push(("priv/a.txt", "a directory without permissions"));
+        }
+        cases.push(("loop", "a symlink loop"));
+    }
+    #[cfg(not(unix))]
+    let _ = workspace;
+    cases
+}
+
+async fn agent(
+    root: &Path,
+    workspace: &Path,
+    platform: HostPlatform,
+    tools_boundary: Option<FileToolBoundary>,
+    storage_boundary: Option<FileToolBoundary>,
+) -> MinimalHost {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::mock_model_hosts(&mut builder);
+    builder
+        .session_value(Arc::new(SessionGrantsHost(Arc::new(EmptyGrants))))
+        .process_value(Arc::new(SessionFiles(Arc::new(NoFiles))));
+    defaults::install(&mut builder);
+    dim_agent_capabilities::file_access::install(&mut builder);
+    workspace_tools::install(
+        &mut builder,
+        WorkspaceToolsConfig {
+            boundary: tools_boundary.clone(),
+            output_root: root.join("out"),
+        },
+    );
+    {
+        let home = workspace.to_owned();
+        let storage_root = root.to_owned();
+        let storage_boundary = storage_boundary.clone();
+        builder.plugin(move |_| {
+            let mut plugin =
+                FileStoragePlugin::new(vec![storage_root.clone()]).resolution_home(home.clone());
+            if let Some(boundary) = storage_boundary.clone() {
+                plugin = plugin.workspace_boundary(boundary);
+            }
+            Ok(Box::new(plugin) as Box<dyn rutis::host::DynPlugin>)
+        });
+    }
+    MinimalHost::start_with(&builder, move |ctx, _| {
+        ctx.provide_as::<HostPlatform>(Arc::new(platform))?;
+        Ok(())
+    })
+    .await
+    .unwrap()
+}
+
+async fn results(session: &Session) -> Vec<ToolResult> {
+    chain_events(session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(data.results[0].result.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn open_session<'a>(
+    agent: &'a MinimalHost,
+    workspace: &'a Path,
+    preset: PermissionPreset,
+) -> impl std::future::Future<Output = dim_agent_runtime::Result<Session>> + 'a {
+    agent.create_session(
+        SessionConfig {
+            cwd: workspace.to_string_lossy().into_owned(),
+            tools: Some(vec!["grep".into(), "glob".into()]),
+            permission_policy: PermissionPolicy {
+                preset,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Default::default(),
+    )
+}
+
+fn input(tool: &str, path: &str) -> serde_json::Value {
+    if tool == "grep" {
+        json!({ "pattern": "needle", "path": path })
+    } else {
+        json!({ "pattern": "*.txt", "path": path })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_search_failures_keep_the_tool_diagnostics_across_presets() {
+    let (root, workspace) = fixture("unbounded");
+    let agent = agent(
+        &root,
+        &workspace,
+        testing::platform_with(facts(&workspace)),
+        None,
+        None,
+    )
+    .await;
+    let cases = cases(&workspace);
+    let mut observed: Vec<(String, String)> = Vec::new();
+    for preset in [
+        PermissionPreset::WorkspaceWrite,
+        PermissionPreset::FullAccess,
+    ] {
+        let session = open_session(&agent, &workspace, preset).await.unwrap();
+        for (path, description) in &cases {
+            for tool in ["grep", "glob"] {
+                let input = input(tool, path);
+                let before = results(&session).await.len();
+                session
+                    .submit(format!("tool:{tool} {input}"), InputMode::Queue, "main")
+                    .await
+                    .unwrap();
+                session.idle("main").await.unwrap();
+                let after = results(&session).await;
+                assert_eq!(
+                    after.len(),
+                    before + 1,
+                    "{tool} {path} settles exactly one result"
+                );
+                let result = after.into_iter().last().unwrap();
+                let label = format!("{tool} {path} ({description})");
+                if preset == PermissionPreset::WorkspaceWrite {
+                    assert!(
+                        result.structured_content.is_none(),
+                        "{label}: the permission denial carries no structured code: {result:?}"
+                    );
+                } else {
+                    assert_eq!(result.is_error, Some(true), "{label}: {result:?}");
+                    assert!(
+                        result.structured_content.is_some(),
+                        "{label}: the tool failure carries its code: {result:?}"
+                    );
+                    assert!(
+                        !text(&result).contains("Failed to resolve"),
+                        "{label}: {}",
+                        text(&result)
+                    );
+                }
+                observed.push((label, text(&result).to_owned()));
+            }
+        }
+        session.close().await.unwrap();
+    }
+    let per_preset = cases.len() * 2;
+    assert_eq!(
+        observed.len(),
+        per_preset * 2,
+        "both presets report every case"
+    );
+    for index in 0..per_preset {
+        let (label, default) = &observed[index];
+        let (_, full) = &observed[per_preset + index];
+        assert_eq!(
+            default, full,
+            "{label} must report the same text under both presets"
+        );
+        assert!(default.contains("Searched from:"), "{label}: {default}");
+        assert!(!default.contains("Failed to resolve"), "{label}: {default}");
+        assert!(!default.contains(r"\?\"), "{label}: {default}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            workspace.join("priv"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_sessions_keep_the_previous_permission_failure_text() {
+    let (root, workspace) = fixture("bounded");
+    let boundary = FileToolBoundary {
+        workspace: workspace.clone(),
+        home: workspace.clone(),
+        write_roots: vec![workspace.clone()],
+        read_only_roots: Vec::new(),
+    };
+    let vanish = root.join("vanish");
+    let mut with_vanish = boundary.clone();
+    with_vanish.read_only_roots.push(vanish.clone());
+    let strict = testing::with_strict_boundary(testing::platform_with(facts(&workspace)));
+    for (name, platform, tools, storage) in [
+        (
+            "the App Server assembly",
+            strict,
+            Some(boundary.clone()),
+            Some(boundary.clone()),
+        ),
+        (
+            "a storage-only boundary",
+            testing::platform_with(facts(&workspace)),
+            None,
+            Some(boundary.clone()),
+        ),
+        (
+            "a tools-only boundary",
+            testing::platform_with(facts(&workspace)),
+            Some(boundary.clone()),
+            None,
+        ),
+        (
+            "a storage-only boundary whose pinned root is gone",
+            testing::platform_with(facts(&workspace)),
+            None,
+            Some(with_vanish),
+        ),
+    ] {
+        bounded_keeps_previous_text(&root, &workspace, platform, tools, storage, name).await;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            workspace.join("priv"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+async fn bounded_keeps_previous_text(
+    root: &Path,
+    workspace: &Path,
+    platform: HostPlatform,
+    tools: Option<FileToolBoundary>,
+    storage: Option<FileToolBoundary>,
+    name: &str,
+) {
+    std::fs::create_dir_all(root.join("vanish")).unwrap();
+    let agent = agent(root, workspace, platform, tools.clone(), storage).await;
+    let _ = std::fs::remove_dir_all(root.join("vanish"));
+    let cases = cases(workspace);
+    let session = open_session(&agent, workspace, PermissionPreset::WorkspaceWrite)
+        .await
+        .unwrap();
+    for (path, description) in &cases {
+        for tool in ["grep", "glob"] {
+            let input = input(tool, path);
+            let before = results(&session).await.len();
+            session
+                .submit(format!("tool:{tool} {input}"), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+            let after = results(&session).await;
+            assert_eq!(
+                after.len(),
+                before + 1,
+                "{name}: {tool} {path} settles exactly one result"
+            );
+            let result = after.into_iter().last().unwrap();
+            let label = format!("{name}: {tool} {path} ({description})");
+            assert!(
+                text(&result).starts_with("Failed to resolve "),
+                "{label}: {result:?}"
+            );
+            assert!(
+                !text(&result).contains("Searched from:"),
+                "{label}: {result:?}"
+            );
+            assert!(result.structured_content.is_none(), "{label}: {result:?}");
+        }
+    }
+    session.close().await.unwrap();
+    if tools.is_some() {
+        let full = open_session(&agent, workspace, PermissionPreset::FullAccess)
+            .await
+            .unwrap();
+        for (path, description) in &cases {
+            let input = input("grep", path);
+            let before = results(&full).await.len();
+            full.submit(format!("tool:grep {input}"), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            full.idle("main").await.unwrap();
+            let after = results(&full).await;
+            assert_eq!(
+                after.len(),
+                before + 1,
+                "{name}: grep {path} settles exactly one result"
+            );
+            let result = after.into_iter().last().unwrap();
+            assert_eq!(
+                result.is_error,
+                Some(true),
+                "{name}: grep {path} ({description}) still fails inside the roots: {result:?}"
+            );
+            assert!(
+                !text(&result).contains("Searched from:"),
+                "{name}: grep {path} ({description}) keeps the bounded text: {}",
+                text(&result)
+            );
+        }
+        full.close().await.unwrap();
+    }
+}
+
+#[cfg(target_os = "windows")]
+async fn next_approval(session: &Session, after: usize) -> ApprovalRequestData {
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let events = chain_events(session, "main", ..).await.unwrap();
+            let mut approvals = events.iter().filter_map(|event| match &event.kind {
+                EventKind::ApprovalRequest(data) => Some(data.clone()),
+                _ => None,
+            });
+            if let Some(request) = approvals.nth(after) {
+                return request;
+            }
+            if published.changed().await.is_err() {
+                panic!("the branch closed before approval {after}");
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("approval {after} was never requested"))
+}
+
+#[cfg(target_os = "windows")]
+async fn approvals(session: &Session) -> usize {
+    chain_events(session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::ApprovalRequest(_)))
+        .count()
+}
+
+#[cfg(target_os = "windows")]
+async fn submit_and_approve(
+    session: &Session,
+    approval: &Approval,
+    requested: &mut usize,
+    tool: &str,
+    input: serde_json::Value,
+) -> (ApprovalRequestData, ToolResult) {
+    let before = results(session).await.len();
+    session
+        .submit(format!("tool:{tool} {input}"), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let request = next_approval(session, *requested).await;
+    *requested += 1;
+    approval
+        .decide(DecideRequest::new(
+            request.approval_id.clone(),
+            ApprovalDecision::Allow,
+        ))
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let after = results(session).await;
+    assert_eq!(
+        after.len(),
+        before + 1,
+        "{tool} {input} settles exactly one result"
+    );
+    (request, after.into_iter().last().unwrap())
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bounded_windows_session_resolves_the_same_target_for_approval_and_execution() {
+    let base = std::env::temp_dir().join(format!("dim-windows-bounded-{}", uuid::Uuid::new_v4()));
+    for dir in ["workspace", "readonly", "home", "outside"] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    std::fs::write(base.join("workspace/notes.txt"), "needle").unwrap();
+    std::fs::write(base.join("readonly/facts.txt"), "facts").unwrap();
+    std::fs::write(base.join("outside/stray.txt"), "stray").unwrap();
+    let base = base.canonicalize().unwrap();
+    let workspace = base.join("workspace");
+    let readonly = base.join("readonly");
+    let outside = base.join("outside");
+    let canonical = workspace.to_string_lossy().into_owned();
+    let stripped = canonical
+        .strip_prefix(r"\\?\")
+        .expect("the workspace is a verbatim drive path");
+    let drive = &stripped[..1];
+    let letter = drive.to_ascii_lowercase();
+    let tail = stripped[2..].trim_start_matches('\\');
+    let base_tail = stripped[2..]
+        .trim_start_matches('\\')
+        .strip_suffix("\\workspace")
+        .expect("the workspace sits directly under the fixture root");
+    let mixed_root = PathBuf::from(format!(r"{drive}:\cygdrive\{letter}\{base_tail}"));
+    let boundary = FileToolBoundary {
+        workspace: workspace.clone(),
+        home: base.join("home"),
+        write_roots: Vec::new(),
+        read_only_roots: vec![readonly.clone(), mixed_root],
+    };
+    let platform = testing::with_strict_boundary(testing::platform_with(facts(&workspace)));
+    let agent = agent(&base, &workspace, platform, None, Some(boundary)).await;
+    let session = agent
+        .create_session(
+            SessionConfig {
+                cwd: workspace.to_string_lossy().into_owned(),
+                tools: Some(vec!["glob".into(), "read".into()]),
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let approval = session
+        .line("main")
+        .and_then(|owner| owner.service::<Approval>())
+        .unwrap();
+    let mut requested = 0;
+
+    let readonly_display = readonly.to_string_lossy().into_owned();
+    let (request, result) = submit_and_approve(
+        &session,
+        &approval,
+        &mut requested,
+        "glob",
+        json!({ "pattern": "*.txt", "path": readonly_display }),
+    )
+    .await;
+    assert!(
+        request.reason.contains(&readonly_display),
+        "the read-only root approval names its target: {request:?}"
+    );
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let listing = text(&result);
+    assert!(listing.contains("facts.txt"), "{listing}");
+    assert!(!listing.contains("notes.txt"), "{listing}");
+
+    let outside_display = outside.to_string_lossy().into_owned();
+    let approvals_before = approvals(&session).await;
+    let before = results(&session).await.len();
+    session
+        .submit(
+            format!(
+                "tool:glob {}",
+                json!({ "pattern": "*.txt", "path": outside_display })
+            ),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        approvals(&session).await,
+        approvals_before,
+        "a target outside every root is refused without asking"
+    );
+    let settled = results(&session).await;
+    assert_eq!(
+        settled.len(),
+        before + 1,
+        "the refusal settles exactly once"
+    );
+    let result = settled.into_iter().last().unwrap();
+    assert!(
+        text(&result).contains("File access facts could not be read"),
+        "{}",
+        text(&result)
+    );
+    assert!(
+        text(&result).contains(&outside_display),
+        "{}",
+        text(&result)
+    );
+    assert!(
+        result.structured_content.is_none(),
+        "the refusal carries no structured tool result: {result:?}"
+    );
+
+    let spelling = format!("/cygdrive/{letter}\\{tail}\\notes.txt");
+    let expected = format!(r"\\?\{drive}:\cygdrive\{letter}\{tail}\notes.txt");
+    for tool in ["read", "glob"] {
+        let input = if tool == "read" {
+            json!({ "path": spelling })
+        } else {
+            json!({ "pattern": "*.txt", "path": spelling })
+        };
+        let (request, result) =
+            submit_and_approve(&session, &approval, &mut requested, tool, input).await;
+        assert!(
+            request.reason.contains(&expected),
+            "{tool} approval names the executed target: {request:?}"
+        );
+        assert!(
+            text(&result).contains(&expected),
+            "{tool}: {} (expected the path {expected})",
+            text(&result)
+        );
+        if tool == "read" {
+            assert_eq!(
+                text(&result),
+                format!("Path is outside the configured file roots: {expected}")
+            );
+        } else {
+            assert!(
+                text(&result).starts_with("Search path is missing or unreadable: "),
+                "{tool}: {} (expected the path {expected})",
+                text(&result)
+            );
+        }
+    }
+    session.close().await.unwrap();
+    let _ = std::fs::remove_dir_all(&base);
 }

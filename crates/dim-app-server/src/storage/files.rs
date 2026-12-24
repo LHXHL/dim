@@ -27,6 +27,52 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
+#[cfg(any(test, feature = "testing"))]
+static READ_GAPS: Mutex<Vec<(String, PathBuf)>> = Mutex::new(Vec::new());
+
+#[cfg(any(test, feature = "testing"))]
+pub struct ReadGapGuard {
+    file_id: String,
+    drop_path: Option<PathBuf>,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl ReadGapGuard {
+    pub fn unlink(file_id: impl Into<String>, directory: PathBuf) -> Self {
+        let file_id = file_id.into();
+        READ_GAPS
+            .lock()
+            .unwrap()
+            .push((file_id.clone(), directory.clone()));
+        Self {
+            file_id,
+            drop_path: Some(directory),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Drop for ReadGapGuard {
+    fn drop(&mut self) {
+        READ_GAPS
+            .lock()
+            .unwrap()
+            .retain(|(id, _)| id != &self.file_id);
+        if let Some(path) = self.drop_path.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn read_gap_fire(file_id: &str) {
+    let mut gaps = READ_GAPS.lock().unwrap();
+    if let Some(position) = gaps.iter().position(|(id, _)| id == file_id) {
+        let (_, path) = gaps.remove(position);
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
 #[async_trait::async_trait]
 pub(super) trait FileRecords: Send + Sync {
     async fn reserve_file(
@@ -87,6 +133,9 @@ fn node_unavailable() -> SessionFileError {
         SessionFileErrorCode::NodeUnavailable,
         "the Session's resource node storage is unavailable",
     )
+}
+fn file_missing() -> SessionFileError {
+    file_error(SessionFileErrorCode::Missing, "Session file is missing")
 }
 fn storage_failure(failure: FileError) -> SessionFileError {
     match failure {
@@ -471,13 +520,31 @@ impl Files {
         )
         .join(&self.directory)
         .join(&file_id);
-        let entries = storage
-            .list(PathRequest {
-                path: directory.to_string_lossy().into_owned(),
-            })
-            .await
-            .map_err(storage_failure)?
-            .entries;
+        let directory_request = || PathRequest {
+            path: directory.to_string_lossy().into_owned(),
+        };
+        let entries = match storage.list(directory_request()).await {
+            Ok(listing) => listing.entries,
+            Err(failure) => {
+                if matches!(
+                    failure,
+                    dim_agent_capabilities::file_storage::FileError::Cancelled { .. }
+                        | dim_agent_capabilities::file_storage::FileError::Closed { .. }
+                ) {
+                    return Err(storage_failure(failure));
+                }
+                if matches!(
+                    storage.stat(directory_request()).await,
+                    Ok(stat) if stat.kind == dim_agent_capabilities::file_storage::StatKind::Missing
+                ) {
+                    return Err(file_error(SessionFileErrorCode::Missing, failure));
+                }
+                return Err(storage_failure(failure));
+            }
+        };
+        if entries.is_empty() {
+            return Err(file_missing());
+        }
         let entry = entries
             .into_iter()
             .find(|entry| entry.kind == dim_agent_capabilities::file_storage::EntryKind::File)
@@ -489,11 +556,15 @@ impl Files {
             })
             .await
             .map_err(storage_failure)?;
-        if stat.kind != dim_agent_capabilities::file_storage::StatKind::File {
-            return Err(file_error(
-                SessionFileErrorCode::Storage,
-                "Session file is missing",
-            ));
+        match stat.kind {
+            dim_agent_capabilities::file_storage::StatKind::File => {}
+            dim_agent_capabilities::file_storage::StatKind::Missing => return Err(file_missing()),
+            _ => {
+                return Err(file_error(
+                    SessionFileErrorCode::Storage,
+                    "Session file is missing",
+                ));
+            }
         }
         let _ = cancel;
         Ok((path.to_string_lossy().into_owned(), stat.size))
@@ -572,7 +643,11 @@ impl SessionFilesService for Files {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SessionFileError>> + Send + '_>> {
         Box::pin(async move {
             let storage = self.ctx.get::<FileStorage>().ok_or_else(node_unavailable)?;
-            let (path, _) = self.owned_file(session_id, file_id, &cancel).await?;
+            let (path, _) = self
+                .owned_file(session_id, file_id.clone(), &cancel)
+                .await?;
+            #[cfg(any(test, feature = "testing"))]
+            read_gap_fire(&file_id);
             let reply = storage
                 .read(ReadRequest {
                     path,
@@ -582,7 +657,7 @@ impl SessionFilesService for Files {
                 .await
                 .map_err(storage_failure)?;
             let data = reply.data.ok_or_else(|| {
-                file_error(SessionFileErrorCode::NotFound, "Session file not found")
+                file_error(SessionFileErrorCode::Disappeared, "Session file not found")
             })?;
             data.decode().map_err(storage_failure)
         })

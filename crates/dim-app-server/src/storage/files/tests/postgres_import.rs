@@ -362,7 +362,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        5
+        crate::storage::postgres::FORMAT
     );
     let titled = store_records(round_trip.as_ref(), &main, 1..=132)
         .await
@@ -900,7 +900,7 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        5
+        crate::storage::postgres::FORMAT
     );
     let timeline = PostgresTimelineStore::new(upgraded.clone());
     let history = store_records(timeline.as_ref(), &main, 1..=old_history.len() as u64)

@@ -72,6 +72,22 @@ impl From<crate::agents::AgentOpError> for RpcError {
     fn from(error: crate::agents::AgentOpError) -> Self {
         match error {
             crate::agents::AgentOpError::Unknown(_) => agent_unknown(),
+            crate::agents::AgentOpError::Default => Self::app(
+                -32000,
+                "agent_default",
+                "The default Agent cannot be modified or deleted",
+            ),
+            crate::agents::AgentOpError::DriverManaged => Self::app(
+                -32000,
+                "agent_driver_managed",
+                "External driver agents are managed by their plugin",
+            ),
+            crate::agents::AgentOpError::InUse(_) => Self::app(
+                -32000,
+                "agent_in_use",
+                "Agent is still referenced by one or more sessions",
+            ),
+            crate::agents::AgentOpError::InvalidProfile(message) => Self::invalid(message),
             crate::agents::AgentOpError::Build(_) => {
                 Self::app(-32000, "agent_build_failed", "Agent initialization failed")
             }
@@ -192,6 +208,9 @@ pub enum Call {
     BranchRename(BranchRename),
     AgentCreate(AgentCreate),
     AgentList,
+    AgentGet(AgentGet),
+    AgentUpdate(AgentUpdate),
+    AgentDelete(AgentDelete),
     AgentClose(AgentClose),
     AgentDriverProbe(AgentDriverProbe),
     AgentDriverConfigList(AgentDriverConfigList),
@@ -407,6 +426,9 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "schedule.set_enabled",
     "schedule.run_now",
     "schedule.history",
+    "schedule.subscribe",
+    "schedule.unsubscribe",
+    "loop.list",
     "environments.list",
     "environments.e2b.connect",
     "environments.e2b.disconnect",
@@ -423,6 +445,8 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
 ];
 
 pub const WEB_SETTINGS_SOURCES: &[&str] = &["model-log", "execution", "sandbox"];
+
+pub const HOST_INSTRUCTIONS_FEATURE: &str = "session.host_config.instructions";
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 12] = [
     "session.host_config.get",
@@ -514,6 +538,13 @@ pub struct HostConfigResult {
     pub version: u64,
     #[serde(flatten)]
     pub settings: dim_agent_capabilities::host_config::Settings,
+    #[serde(
+        rename = "projectInstructions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_instructions: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(rename = "userInstructions", skip_serializing_if = "Option::is_none")]
+    pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -724,6 +755,10 @@ pub struct Create {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub append_system_prompt: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
+    pub project_instructions: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(default, deserialize_with = "optional_non_null")]
     pub tools: Option<Vec<String>>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub permission_policy: Option<PermissionPolicy>,
@@ -747,6 +782,22 @@ pub struct Create {
 pub struct AgentCreate {
     #[serde(default, deserialize_with = "optional_non_null")]
     pub profile: Option<crate::agents::AgentProfile>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentGet {
+    pub agent_id: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentUpdate {
+    pub agent_id: String,
+    pub profile: crate::agents::AgentProfile,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDelete {
+    pub agent_id: String,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1291,7 +1342,7 @@ pub struct BranchCreate {
     pub creation_key: Option<String>,
 }
 
-const BUILTIN_METHODS: [&str; 56] = [
+const BUILTIN_METHODS: [&str; 59] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1343,6 +1394,9 @@ const BUILTIN_METHODS: [&str; 56] = [
     "session.branch.rename",
     "agent.create",
     "agent.list",
+    "agent.get",
+    "agent.update",
+    "agent.delete",
     "agent.close",
     "agent.driver.probe",
     "agent.driver.config.list",
@@ -1483,6 +1537,9 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                 let _: Empty = params(raw_params)?;
                 Call::AgentList
             }
+            "agent.get" => Call::AgentGet(params(raw_params)?),
+            "agent.update" => Call::AgentUpdate(params(raw_params)?),
+            "agent.delete" => Call::AgentDelete(params(raw_params)?),
             "agent.close" => Call::AgentClose(params(raw_params)?),
             "agent.driver.probe" => Call::AgentDriverProbe(params(raw_params)?),
             "agent.driver.config.list" => Call::AgentDriverConfigList(params(raw_params)?),
@@ -1973,6 +2030,18 @@ pub struct AgentInfo {
     pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
 }
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDetail {
+    pub agent_id: String,
+    pub default: bool,
+    pub name: String,
+    pub description: String,
+    pub sessions: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<dim_agent_capabilities::external_agent::DescribeReply>,
+    pub profile: crate::agents::AgentProfile,
+}
+#[derive(Debug, Serialize)]
 pub struct SubmitResult {
     pub event: crate::tree_protocol::ProductEvent,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2027,6 +2096,7 @@ pub enum Reply {
     Barrier(crate::tree_protocol::BarrierResult),
     AgentCreated(AgentCreated),
     Agents(Vec<AgentInfo>),
+    AgentDetail(AgentDetail),
     AgentDriverProbe(dim_agent_capabilities::external_agent::ProbeReply),
     AgentDriverConfigList(dim_agent_capabilities::external_agent::ConfigListReply),
     AgentDriverConfigPatch(dim_agent_capabilities::external_agent::ConfigPatchReply),

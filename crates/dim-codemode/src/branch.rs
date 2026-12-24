@@ -11,7 +11,7 @@ use dim_agent_capabilities::{
 };
 use dim_agent_runtime::{
     BRANCH_GROUP, BranchLifecycle, BranchOpening, Dispatcher, Names, PublicService, SESSION_GROUP,
-    Timeline,
+    SessionScope, Timeline,
 };
 use dim_agent_types::ToolResult;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
@@ -52,6 +52,7 @@ impl From<CodeModeSlotsError> for CodeModeError {
 
 #[derive(Clone)]
 pub struct CodeModeLine {
+    session_id: String,
     executor: Arc<ToolExecutor>,
     slots: Arc<CodeModeSlots>,
     config: Arc<CodeModeConfig>,
@@ -92,14 +93,29 @@ impl CodeModeLine {
             .unwrap_or_default();
         let executor = self.executor.clone();
         let config = self.config.clone();
+        let memory = CodeModeSlots::memory_budget(&self.slots);
         let RunProgram {
             outer_call_id,
             code,
             context,
         } = request;
-        CodeModeSlots::run_typed(&self.slots, cancel, move |run_cancel| async move {
-            run_program(executor, config, outer_call_id, code, context, run_cancel).await
-        })
+        CodeModeSlots::run_for_session(
+            &self.slots,
+            &self.session_id,
+            cancel,
+            move |run_cancel| async move {
+                run_program(
+                    executor,
+                    config,
+                    memory,
+                    outer_call_id,
+                    code,
+                    context,
+                    run_cancel,
+                )
+                .await
+            },
+        )
         .await
         .map_err(CodeModeError::from)?
     }
@@ -109,6 +125,7 @@ impl PublicService for CodeModeLine {}
 
 pub struct CodeModeBranchPlugin {
     session: InstanceId,
+    identity: Key<SessionScope>,
     executor: Key<ToolExecutor>,
     slots: Key<CodeModeSlots>,
     registry: Key<ToolRegistry>,
@@ -128,6 +145,7 @@ impl CodeModeBranchPlugin {
     ) -> Result<Self, Error> {
         Ok(Self {
             session: names.instance(SESSION_GROUP)?,
+            identity: names.key()?,
             executor: names.key()?,
             slots: names.key()?,
             registry: names.key()?,
@@ -149,6 +167,7 @@ impl DynPlugin for CodeModeBranchPlugin {
 
     fn injects(&self) -> Vec<TypeKey> {
         vec![
+            self.identity.erase(),
             self.executor.erase(),
             self.slots.erase(),
             self.registry.erase(),
@@ -162,6 +181,7 @@ impl DynPlugin for CodeModeBranchPlugin {
 
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
+            let identity = ctx.require_at(&self.identity)?;
             let executor = ctx.require_at(&self.executor)?;
             let slots = ctx.require_at(&self.slots)?;
             let registry = ctx.require_at(&self.registry)?;
@@ -183,6 +203,7 @@ impl DynPlugin for CodeModeBranchPlugin {
                 },
             )?;
             let line = Arc::new(CodeModeLine {
+                session_id: identity.session_id(),
                 executor,
                 slots,
                 config: self.config.clone(),

@@ -267,18 +267,34 @@ pub(crate) async fn workspace_fs(
         }
         None => {
             let home = effective_resolution_home(storage).await;
+            let spelling = local_spelling(storage);
             let mut slot = storage.workspace.lock().unwrap();
             if let Some(existing) = slot.as_ref()
                 && existing.home() == home
+                && existing.spelling() == spelling
             {
                 existing.clone()
             } else {
-                let created = Arc::new(WorkspaceFs::with_locks(home, locks, None));
+                let created =
+                    Arc::new(WorkspaceFs::with_locks(home, locks, None).with_spelling(spelling));
                 *slot = Some(created.clone());
                 created
             }
         }
     })
+}
+
+fn local_spelling(storage: &FileStorage) -> crate::workspace_tools::files::PathSpelling {
+    if !storage.target.is_local() {
+        return crate::workspace_tools::files::PathSpelling::Normalized;
+    }
+    storage
+        .ctx
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(crate::workspace_tools::files::local_path_spelling)
+        .unwrap_or(crate::workspace_tools::files::PathSpelling::Normalized)
 }
 
 fn canonicalize_boundary(
@@ -397,9 +413,10 @@ pub(crate) async fn workspace_resolve(
             "resolve workspace must be an absolute path",
         ));
     }
-    let (home, boundary, path_input, workspace_input) = (
+    let (home, boundary, spelling, path_input, workspace_input) = (
         fs.home().to_owned(),
         fs.boundary().cloned(),
+        fs.spelling(),
         request.path.clone(),
         workspace.clone(),
     );
@@ -410,6 +427,7 @@ pub(crate) async fn workspace_resolve(
             &cwd_blocking,
             &home,
             boundary_blocking.as_ref(),
+            spelling,
             Access::Read,
             &path_input,
         )

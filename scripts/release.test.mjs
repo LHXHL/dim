@@ -1002,8 +1002,9 @@ test('stages public native payload, packs it and rejects modified content', {ski
   assert.equal(staged.status,0,staged.stderr);
   const manifest=JSON.parse(readFileSync(path.join(stage,'release-manifest.json')));
   assert.equal(manifest.account,false);
-  assert(manifest.storeFormats.includes(13), 'includes the oldest admitted store');
-  assert(!manifest.storeFormats.includes(14), 'omits the removed store format');
+  const current=Number(readFileSync(path.join(root,'crates/dim-app-server/src/storage/sqlite.rs'),'utf8').match(/^pub const FORMAT: u32 = (\d+);/m)[1]);
+  assert.deepEqual(manifest.storeFormats,Array.from({length:current-12},(_,index)=>index+13),
+    'installed alpha.36 and alpha.37 updaters refuse a release that omits their store format');
   assert.equal(existsSync(path.join(stage,'runtime')),false);
   const packed=run('pack-release.mjs',[stage,path.join(temporary,'packed')]);
   assert.equal(packed.status,0,packed.stderr);
@@ -1031,19 +1032,6 @@ test('stages public native payload, packs it and rejects modified content', {ski
   writeFileSync(path.join(stage,'bin/dimcode'),'modified');
   assert.notEqual(run('pack-release.mjs',[stage,path.join(temporary,'tampered')]).status,0);
   assert.equal(existsSync(path.join(temporary,'tampered')),false);
-});
-
-test('reads the native store formats from a CRLF checkout', async ()=>{
-  const {readStoreFormats}=await import(pathToFileURL(path.join(root,'scripts/store-formats.mjs')).href);
-  const source=readFileSync(path.join(root,'crates/dim-app-server/src/storage/sqlite.rs'),'utf8');
-  assert.deepEqual(readStoreFormats(source.replace(/\n/g,'\r\n')),readStoreFormats(source));
-});
-
-test('names a storage source whose upgrade table cannot be read', async ()=>{
-  const {readStoreFormats}=await import(pathToFileURL(path.join(root,'scripts/store-formats.mjs')).href);
-  assert.throws(()=>readStoreFormats('pub const FORMAT: u32 = 1;\n'),/Could not read the native store upgrade table/);
-  assert.throws(()=>readStoreFormats('const UPGRADES: [(u32, &[&str]); 1] = [\n    (1, &[]),\n];\n'),
-    /Could not read the native store format/);
 });
 
 test('stages the default plugins beside bin/ in the native archive and the npm package', {skip:process.platform==='win32'}, (t)=>{

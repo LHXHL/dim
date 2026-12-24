@@ -1471,17 +1471,13 @@ async fn ui_resources_and_ui_extensions_data_faces_match_binding_and_wire_contra
 
     let pctx = process_ctx.get().unwrap().clone();
     let ui = server.service::<UiExtensions>().unwrap();
-    let observed = Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+    let (observed_tx, mut observed_rx) = tokio::sync::watch::channel(Vec::<(u64, u64)>::new());
     let listener = pctx
         .on::<ExtensionsChanged>({
-            let observed = observed.clone();
             let ui = ui.clone();
             move |event, _| {
                 let dir_revision = ui.directory().revision;
-                observed
-                    .lock()
-                    .unwrap()
-                    .push((event.revision, dir_revision));
+                observed_tx.send_modify(|events| events.push((event.revision, dir_revision)));
                 async { Ok(None) }
             }
         })
@@ -1802,13 +1798,28 @@ async fn ui_resources_and_ui_extensions_data_faces_match_binding_and_wire_contra
     .await
     .unwrap();
     assert!(ui.plugins().is_empty());
-    assert!(ui.directory().errors.is_empty());
+    let final_dir = ui.directory();
+    assert!(final_dir.errors.is_empty());
 
-    let events = observed.lock().unwrap().clone();
-    assert!(
-        events.len() >= 5,
-        "each register/refusal/withdraw emits uiExtensions/changed: {events:?}"
-    );
+    let waited = tokio::time::timeout(
+        Duration::from_secs(5),
+        observed_rx.wait_for(|events| {
+            events.len() >= 5
+                && events
+                    .iter()
+                    .any(|(emitted, _)| *emitted == final_dir.revision)
+        }),
+    )
+    .await
+    .ok()
+    .map(|result| result.unwrap().clone());
+    let events = waited.unwrap_or_else(|| {
+        panic!(
+            "each register/refusal/withdraw emits uiExtensions/changed (expected >= 5 events through revision {}): {:?}",
+            final_dir.revision,
+            *observed_rx.borrow()
+        )
+    });
     for (emitted, snapshot_rev) in &events {
         assert!(
             *snapshot_rev >= *emitted,
