@@ -292,14 +292,16 @@ impl PaletteState {
     }
 
     pub fn step(&mut self, delta: isize, rows: &[Row]) {
-        self.navigated = true;
         if rows.is_empty() {
-            self.selected = 0;
             return;
         }
         let from = Self::selectable(rows, self.selected, 1) as isize;
         let target = (from + delta).clamp(0, rows.len() as isize - 1) as usize;
-        self.selected = Self::selectable(rows, target, if delta < 0 { -1 } else { 1 });
+        let moved = Self::selectable(rows, target, if delta < 0 { -1 } else { 1 });
+        if moved as isize != from {
+            self.selected = moved;
+            self.navigated = true;
+        }
     }
 
     pub fn window_start(&self, rows: &[Row], page: usize) -> usize {

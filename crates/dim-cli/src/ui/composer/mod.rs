@@ -2919,6 +2919,26 @@ mod tests {
     }
 
     #[test]
+    fn navigation_that_moves_nothing_keeps_the_hidden_resolution() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/ren");
+        c.handle_key(key(KeyCode::Down));
+        assert_eq!(c.handle_key(key(KeyCode::Enter)), Outcome::Handled);
+        assert_eq!(c.text(), "/rename ");
+
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/compact");
+        c.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "compact".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
     fn a_command_that_declares_an_argument_fills_the_prompt_instead_of_running() {
         for code in [KeyCode::Enter, KeyCode::Tab] {
             let mut c = Composer::new(Vec::new());
