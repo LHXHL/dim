@@ -400,13 +400,6 @@ impl Shared {
             "host-config/updated" => {
                 let mut snapshot: Snapshot = decode(key, data)?;
                 snapshot.version = sequence;
-                for source in InstructionSource::ALL {
-                    if snapshot.instruction_mode(config, source) == InstructionMode::Auto
-                        && self.off_tokens[source.index()].is_cancelled()
-                    {
-                        *snapshot.settings.instruction_mut(source) = Some(InstructionMode::Off);
-                    }
-                }
                 snapshot
             }
             _ => unreachable!(),
@@ -576,35 +569,6 @@ impl Mount {
     }
 }
 
-async fn history_disabled(timeline: &Timeline, through: u64, field: &str) -> Result<bool> {
-    let field_in = |path: String, value: &str| QueryFilter::In {
-        value: QueryOperand::Field { path },
-        values: vec![value.into()],
-    };
-    let reply = timeline
-        .query(TimelineQuery {
-            scope: TimelineQueryScope::Chain,
-            from: None,
-            through: Some(through),
-            include_publishing: true,
-            query: QuerySpec {
-                filter: Some(QueryFilter::And {
-                    conditions: vec![
-                        field_in("kind".into(), "host-config/updated"),
-                        field_in(format!("data.settings.{field}"), "off"),
-                    ],
-                }),
-                select: QuerySelect::Exists,
-                group_by: vec![],
-                pick: None,
-                order_by: vec![],
-            },
-            page: None,
-        })
-        .await?;
-    Ok(matches!(reply.result, QueryOutput::Exists { exists: true }))
-}
-
 async fn rebuild(registry: &ToolRegistry, timeline: &Timeline, through: u64) -> Result<Mount> {
     let root = timeline.branch_id() == ROOT_BRANCH_ID;
     let mut keys = vec!["host-config/adopted".into(), "host-config/created".into()];
@@ -649,7 +613,6 @@ async fn rebuild(registry: &ToolRegistry, timeline: &Timeline, through: u64) -> 
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!()
         };
-        let mut saw_updated = false;
         for row in rows {
             let [QueryValue::Value { value: key }] = row.group.as_slice() else {
                 unreachable!()
@@ -678,38 +641,12 @@ async fn rebuild(registry: &ToolRegistry, timeline: &Timeline, through: u64) -> 
                 if !root {
                     continue;
                 }
-                saw_updated |= key == "host-config/updated";
                 registry.host_config.lock().unwrap().consume(
                     &registry.config,
                     key,
                     sequence,
                     data,
                 )?;
-            }
-        }
-        if root && saw_updated {
-            let mut snapshot = registry
-                .host_config
-                .lock()
-                .unwrap()
-                .published
-                .as_deref()
-                .cloned();
-            if let Some(snapshot) = snapshot.as_mut() {
-                let mut patched = false;
-                for source in InstructionSource::ALL {
-                    if snapshot.instruction_mode(&registry.config, source) == InstructionMode::Auto
-                        && history_disabled(timeline, through, source.field()).await?
-                    {
-                        *snapshot.settings.instruction_mut(source) = Some(InstructionMode::Off);
-                        patched = true;
-                    }
-                }
-                if patched {
-                    let mut state = registry.host_config.lock().unwrap();
-                    state.published = Some(Arc::new(snapshot.clone()));
-                    state.sync_tokens(&registry.config);
-                }
             }
         }
     }

@@ -1564,11 +1564,17 @@ async fn in_place_modes_survive_restart_and_reload(postgres: Option<PathBuf>) {
     server.shutdown();
     server.join().await.unwrap();
 
+    let project_reads_before_restart = instruction_reads(&project);
     let (server, mut client, model) = product(&root, postgres).await;
     let mut queries = negotiated(&server, 3).await;
     assert_eq!(
         queries.rpc(GET, json!({"sessionId":id})).await["result"]["projectInstructions"],
         "off"
+    );
+    assert_eq!(
+        instruction_reads(&project),
+        project_reads_before_restart,
+        "restarting a session with projectInstructions off must not read the project file"
     );
     let reads = (instruction_reads(&project), instruction_reads(&user));
     let unrelated = client
@@ -3810,96 +3816,6 @@ async fn r5_late_link_must_not_reclassify_project_text() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn same_format_snapshot_write_back_preserves_in_place_off() {
-    use dim_agent_capabilities::host_config::Creation;
-    use dim_agent_types::ExtensionEvent;
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-    #[serde(rename_all = "camelCase")]
-    struct Settings {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        tools: Option<Vec<String>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        append_system_prompt: Option<String>,
-    }
-
-    #[derive(Clone, Debug, Serialize, Deserialize)]
-    struct Snapshot {
-        #[serde(skip)]
-        version: u64,
-        settings: Settings,
-        creation: Option<Creation>,
-    }
-
-    let home = private_temp_dir("di-");
-    let root = home.path().canonicalize().unwrap();
-    let (server, mut client, model) = product(&root, None).await;
-    let (project, _) = files(&root);
-    let id = create_host(&mut client, &root).await;
-    turn_messages(&mut client, &model, &id, "main", "prime").await;
-    set_project_mode(&mut client, &id, "off").await;
-    let disabled = turn_messages(&mut client, &model, &id, "main", "off").await;
-    assert!(rule_revoked(&disabled, PROJECT_INSTRUCTIONS));
-    {
-        let session = server.agent().unwrap().get_session(&id).unwrap();
-        let events = chain_events(&session, "main", ..).await.unwrap();
-        let (sequence, data) = events
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                EventKind::Extension(ext) if ext.key() == "host-config/updated" => {
-                    Some((event.sequence, ext.data().clone()))
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(data["settings"]["projectInstructions"], "off");
-        let mut old: Snapshot = serde_json::from_value(data).unwrap();
-        old.version = sequence;
-        old.settings.tools = Some(vec![]);
-        let encoded = serde_json::to_value(old).unwrap();
-        assert!(encoded["settings"].get("projectInstructions").is_none());
-        let line = session.line("main").unwrap();
-        let written = line
-            .timeline()
-            .append(
-                EventKind::Extension(
-                    ExtensionEvent::new("host-config", "updated", encoded).unwrap(),
-                )
-                .into(),
-            )
-            .unwrap();
-        line.reached(written.sequence).await.unwrap();
-    }
-    drop(client);
-    server.shutdown();
-    server.join().await.unwrap();
-    std::fs::write(&project, "PROJECT_AFTER_SAME_FORMAT_WRITE").unwrap();
-    let n = instruction_reads(&project);
-    let (server, mut client, model) = product(&root, None).await;
-    let mut queries = instruction_updates(&server, 4).await;
-    let reply = queries.rpc(GET, json!({"sessionId":id})).await;
-    let after_query = instruction_reads(&project) - n;
-    let next = turn_messages(&mut client, &model, &id, "main", "after").await;
-    let new_text = next.contains("PROJECT_AFTER_SAME_FORMAT_WRITE");
-    let before_refresh = instruction_reads(&project) - n;
-    refresh_main(&mut client, &id).await;
-    let after = turn_messages(&mut client, &model, &id, "main", "after refresh").await;
-    let after_refresh = instruction_reads(&project) - n;
-    server.shutdown();
-    server.join().await.unwrap();
-    assert_eq!(reply["result"]["projectInstructions"], "off", "{reply}");
-    assert_eq!(reply["result"]["tools"], json!([]), "{reply}");
-    assert_eq!((after_query, before_refresh, after_refresh), (0, 0, 0));
-    assert!(!new_text, "{next}");
-    assert!(
-        !after.contains("PROJECT_AFTER_SAME_FORMAT_WRITE"),
-        "{after}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r6_empty_separate_user_refresh_survives_project_disable() {
     use std::io::Write;
     for disable in [false, true] {
@@ -3948,140 +3864,6 @@ async fn r6_empty_separate_user_refresh_survives_project_disable() {
             "disable={disable}, refresh={reply}, request={next}"
         );
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sqlite_same_format_write_back_and_fork_cuts() {
-    same_format_write_back_and_fork_cuts(None).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
-async fn postgres_same_format_write_back_and_fork_cuts() {
-    same_format_write_back_and_fork_cuts(Some(
-        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
-            .unwrap()
-            .into(),
-    ))
-    .await;
-}
-
-async fn same_format_write_back_and_fork_cuts(postgres: Option<PathBuf>) {
-    use dim_agent_types::ExtensionEvent;
-    let home = private_temp_dir("di-");
-    let root = home.path().canonicalize().unwrap();
-    let (server, mut client, model) = product(&root, postgres.clone()).await;
-    let (project, user) = files(&root);
-    let id = create_host(&mut client, &root).await;
-    let first = turn_messages(&mut client, &model, &id, "main", "prime").await;
-    assert!(first.contains("PROJECT_RULE_2986") && first.contains("USER_RULE_2986"));
-    let before = client
-        .rpc(
-            UPDATE,
-            json!({"sessionId":id,"expectedVersion":0,"tools":["read"]}),
-        )
-        .await;
-    assert_ok(&before);
-    let early = before["result"]["version"].as_u64().unwrap();
-    let between = r3_mode(&mut client, &id, "projectInstructions", "off").await["version"]
-        .as_u64()
-        .unwrap();
-    r3_mode(&mut client, &id, "userInstructions", "off").await;
-    let (last_version, late) = {
-        let session = server.agent().unwrap().get_session(&id).unwrap();
-        let line = session.line("main").unwrap();
-        let old = chain_events(&session, "main", ..)
-            .await
-            .unwrap()
-            .into_iter()
-            .find_map(|event| match &event.kind {
-                EventKind::Extension(ext) if event.sequence == early => Some(ext.data().clone()),
-                _ => None,
-            })
-            .unwrap();
-        for field in ["projectInstructions", "userInstructions"] {
-            assert!(old["settings"].get(field).is_none());
-        }
-        let batch = (0..257)
-            .map(|index| {
-                let mut legacy = old.clone();
-                legacy["settings"]["tools"] = if index % 2 == 0 {
-                    json!(["glob"])
-                } else {
-                    json!(["read"])
-                };
-                EventKind::Extension(ExtensionEvent::new("host-config", "updated", legacy).unwrap())
-                    .into()
-            })
-            .collect();
-        let written = line.timeline().append_batch(batch).unwrap();
-        let version = written.last().unwrap().sequence;
-        let mount = line
-            .timeline()
-            .append(
-                EventKind::Extension(
-                    ExtensionEvent::new(
-                        "host-config",
-                        "adopted",
-                        json!({"version":version,"separated":true,"tools":["glob"]}),
-                    )
-                    .unwrap(),
-                )
-                .into(),
-            )
-            .unwrap();
-        line.reached(mount.sequence).await.unwrap();
-        assert!(active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS).is_some());
-        assert!(active_instruction_body(&server, &id, USER_INSTRUCTIONS).is_some());
-        (version, mount.sequence)
-    };
-    drop(client);
-    server.shutdown();
-    server.join().await.unwrap();
-    std::fs::write(&project, "PROJECT_AFTER_SAME_FORMAT_WRITE").unwrap();
-    std::fs::write(&user, "USER_AFTER_SAME_FORMAT_WRITE").unwrap();
-    let reads = || (instruction_reads(&project), instruction_reads(&user));
-    let before_restart = reads();
-    let (server, mut client, model) = product(&root, postgres).await;
-    let mut queries = instruction_updates(&server, 4).await;
-    let get = queries.rpc(GET, json!({"sessionId":id})).await;
-    assert_eq!(get["result"]["version"], last_version);
-    assert_eq!(get["result"]["tools"], json!(["glob"]));
-    assert_eq!(get["result"]["appendSystemPrompt"], "OLD_HOST");
-    assert_eq!(get["result"]["projectInstructions"], "off");
-    assert_eq!(get["result"]["userInstructions"], "off");
-    let request = turn_messages(&mut client, &model, &id, "main", "upgraded").await;
-    assert_eq!(reads(), before_restart);
-    assert!(!request.contains("AFTER_SAME_FORMAT_WRITE"));
-    for source in [PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS] {
-        assert!(rule_revoked(&request, source), "{request}");
-        assert!(active_instruction_body(&server, &id, source).is_none());
-    }
-    for (cut, p, u) in [
-        (early, true, true),
-        (between, false, true),
-        (late, false, false),
-    ] {
-        let start = reads();
-        let fork = client
-            .rpc("session.fork", json!({"sessionId":id,"at":cut}))
-            .await;
-        assert_ok(&fork);
-        let fid = fork["result"]["sessionId"].as_str().unwrap();
-        let get = queries.rpc(GET, json!({"sessionId":fid})).await;
-        let body = turn_messages(&mut client, &model, fid, "main", "fork").await;
-        for (key, marker, enabled) in [
-            ("projectInstructions", "PROJECT_AFTER_SAME_FORMAT_WRITE", p),
-            ("userInstructions", "USER_AFTER_SAME_FORMAT_WRITE", u),
-        ] {
-            assert_eq!(get["result"][key], if enabled { "auto" } else { "off" });
-            assert_eq!(body.contains(marker), enabled, "cut={cut}, key={key}");
-        }
-        let end = reads();
-        assert_eq!((end.0 > start.0, end.1 > start.1), (p, u), "cut={cut}");
-    }
-    server.shutdown();
-    server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
