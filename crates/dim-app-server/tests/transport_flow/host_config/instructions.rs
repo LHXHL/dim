@@ -3810,7 +3810,7 @@ async fn r5_late_link_must_not_reclassify_project_text() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r5_legacy_snapshot_write_back() {
+async fn same_format_snapshot_write_back_preserves_in_place_off() {
     use dim_agent_capabilities::host_config::Creation;
     use dim_agent_types::ExtensionEvent;
     use serde::{Deserialize, Serialize};
@@ -3875,14 +3875,14 @@ async fn r5_legacy_snapshot_write_back() {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
-    std::fs::write(&project, "R5_PROJECT_AFTER_DOWNGRADE").unwrap();
+    std::fs::write(&project, "PROJECT_AFTER_SAME_FORMAT_WRITE").unwrap();
     let n = instruction_reads(&project);
     let (server, mut client, model) = product(&root, None).await;
     let mut queries = instruction_updates(&server, 4).await;
     let reply = queries.rpc(GET, json!({"sessionId":id})).await;
     let after_query = instruction_reads(&project) - n;
     let next = turn_messages(&mut client, &model, &id, "main", "after").await;
-    let new_text = next.contains("R5_PROJECT_AFTER_DOWNGRADE");
+    let new_text = next.contains("PROJECT_AFTER_SAME_FORMAT_WRITE");
     let before_refresh = instruction_reads(&project) - n;
     refresh_main(&mut client, &id).await;
     let after = turn_messages(&mut client, &model, &id, "main", "after refresh").await;
@@ -3893,7 +3893,10 @@ async fn r5_legacy_snapshot_write_back() {
     assert_eq!(reply["result"]["tools"], json!([]), "{reply}");
     assert_eq!((after_query, before_refresh, after_refresh), (0, 0, 0));
     assert!(!new_text, "{next}");
-    assert!(!after.contains("R5_PROJECT_AFTER_DOWNGRADE"), "{after}");
+    assert!(
+        !after.contains("PROJECT_AFTER_SAME_FORMAT_WRITE"),
+        "{after}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3948,14 +3951,14 @@ async fn r6_empty_separate_user_refresh_survives_project_disable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r6_sqlite_old_write_back_and_fork_cuts() {
-    r6_old_write_back_and_fork_cuts(None).await;
+async fn sqlite_same_format_write_back_and_fork_cuts() {
+    same_format_write_back_and_fork_cuts(None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
-async fn r6_postgres_old_write_back_and_fork_cuts() {
-    r6_old_write_back_and_fork_cuts(Some(
+async fn postgres_same_format_write_back_and_fork_cuts() {
+    same_format_write_back_and_fork_cuts(Some(
         std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
             .unwrap()
             .into(),
@@ -3963,7 +3966,7 @@ async fn r6_postgres_old_write_back_and_fork_cuts() {
     .await;
 }
 
-async fn r6_old_write_back_and_fork_cuts(postgres: Option<PathBuf>) {
+async fn same_format_write_back_and_fork_cuts(postgres: Option<PathBuf>) {
     use dim_agent_types::ExtensionEvent;
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
@@ -4035,8 +4038,8 @@ async fn r6_old_write_back_and_fork_cuts(postgres: Option<PathBuf>) {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
-    std::fs::write(&project, "PROJECT_AFTER_DOWNGRADE").unwrap();
-    std::fs::write(&user, "USER_AFTER_DOWNGRADE").unwrap();
+    std::fs::write(&project, "PROJECT_AFTER_SAME_FORMAT_WRITE").unwrap();
+    std::fs::write(&user, "USER_AFTER_SAME_FORMAT_WRITE").unwrap();
     let reads = || (instruction_reads(&project), instruction_reads(&user));
     let before_restart = reads();
     let (server, mut client, model) = product(&root, postgres).await;
@@ -4049,7 +4052,7 @@ async fn r6_old_write_back_and_fork_cuts(postgres: Option<PathBuf>) {
     assert_eq!(get["result"]["userInstructions"], "off");
     let request = turn_messages(&mut client, &model, &id, "main", "upgraded").await;
     assert_eq!(reads(), before_restart);
-    assert!(!request.contains("AFTER_DOWNGRADE"));
+    assert!(!request.contains("AFTER_SAME_FORMAT_WRITE"));
     for source in [PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS] {
         assert!(rule_revoked(&request, source), "{request}");
         assert!(active_instruction_body(&server, &id, source).is_none());
@@ -4068,8 +4071,8 @@ async fn r6_old_write_back_and_fork_cuts(postgres: Option<PathBuf>) {
         let get = queries.rpc(GET, json!({"sessionId":fid})).await;
         let body = turn_messages(&mut client, &model, fid, "main", "fork").await;
         for (key, marker, enabled) in [
-            ("projectInstructions", "PROJECT_AFTER_DOWNGRADE", p),
-            ("userInstructions", "USER_AFTER_DOWNGRADE", u),
+            ("projectInstructions", "PROJECT_AFTER_SAME_FORMAT_WRITE", p),
+            ("userInstructions", "USER_AFTER_SAME_FORMAT_WRITE", u),
         ] {
             assert_eq!(get["result"][key], if enabled { "auto" } else { "off" });
             assert_eq!(body.contains(marker), enabled, "cut={cut}, key={key}");
@@ -4119,4 +4122,247 @@ async fn r6_project_off_between_refresh_checks_keeps_independent_user() {
         "{reply}"
     );
     assert!(next.contains("R6_REFRESH_USER"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() {
+    const SKILLS_FEATURE: &str = "session.host_config.skills";
+    let home = private_temp_dir("di-matrix-");
+    let (server, mut setup, _) = product(home.path(), None).await;
+    let mut none = Client::new_version(&server, false, 4).await;
+    let mut only_skills = Client::new_version_offering(&server, false, 4, &[SKILLS_FEATURE]).await;
+    let mut only_instr_query = Client::new_version_offering(&server, false, 4, &[FEATURE]).await;
+    let mut only_instr_update =
+        Client::new_version_offering(&server, false, 4, &[UPDATE_FEATURE]).await;
+    let mut query_and_skills =
+        Client::new_version_offering(&server, false, 4, &[FEATURE, SKILLS_FEATURE]).await;
+    let mut update_and_skills =
+        Client::new_version_offering(&server, false, 4, &[UPDATE_FEATURE, SKILLS_FEATURE]).await;
+
+    for feature in [FEATURE, UPDATE_FEATURE, SKILLS_FEATURE] {
+        assert!(
+            update_and_skills
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!(feature)),
+            "missing advertised feature {feature}"
+        );
+    }
+
+    let provider = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &setup
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": provider, "displayName": "Fixture",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:9/v1", "auth": {"type": "anonymous"}},
+                    "models": [{"modelId": "alpha", "displayName": "alpha", "status": "active",
+                        "capabilities": dim_agent_types::CatalogCapabilities::with_limits(32000, 2048)}],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &setup
+            .rpc(
+                "provider.select",
+                json!({"providerId": provider, "modelId": "alpha"}),
+            )
+            .await,
+    );
+
+    let created = update_and_skills
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.path(),
+                "tools": ["glob"],
+                "appendSystemPrompt": "OLD_HOST",
+                "skills": ["docs-style"],
+                "projectInstructions": "auto",
+                "userInstructions": "auto"
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    for field in ["skills", "projectInstructions", "userInstructions"] {
+        assert!(
+            created["result"].get(field).is_none(),
+            "session.create must not add {field}: {created}"
+        );
+    }
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let get = json!({"sessionId": id});
+
+    let assert_gets = |v: u64,
+                       project: &str,
+                       user: &str,
+                       r_none: Value,
+                       r_skills: Value,
+                       r_query: Value,
+                       r_update: Value,
+                       r_query_skills: Value,
+                       r_update_skills: Value| {
+        assert_eq!(
+            r_none,
+            json!({"version": v, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST"})
+        );
+        assert_eq!(
+            r_skills,
+            json!({"version": v, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST", "skills": ["docs-style"]})
+        );
+        let instr = json!({
+            "version": v, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST",
+            "projectInstructions": project, "userInstructions": user
+        });
+        assert_eq!(r_query, instr);
+        assert_eq!(r_update, instr);
+        let both = json!({
+            "version": v, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST",
+            "projectInstructions": project, "userInstructions": user, "skills": ["docs-style"]
+        });
+        assert_eq!(r_query_skills, both);
+        assert_eq!(r_update_skills, both);
+    };
+
+    assert_gets(
+        0,
+        "auto",
+        "auto",
+        none.rpc(GET, get.clone()).await["result"].clone(),
+        only_skills.rpc(GET, get.clone()).await["result"].clone(),
+        only_instr_query.rpc(GET, get.clone()).await["result"].clone(),
+        only_instr_update.rpc(GET, get.clone()).await["result"].clone(),
+        query_and_skills.rpc(GET, get.clone()).await["result"].clone(),
+        update_and_skills.rpc(GET, get.clone()).await["result"].clone(),
+    );
+
+    let skills_update = update_and_skills
+        .rpc(
+            UPDATE,
+            json!({"sessionId": id, "expectedVersion": 0, "skills": []}),
+        )
+        .await;
+    assert_eq!(skills_update["error"]["code"], -32602, "{skills_update}");
+    assert_eq!(
+        skills_update["error"]["data"]["appError"], "invalid_params",
+        "{skills_update}"
+    );
+
+    let empty = update_and_skills
+        .rpc(UPDATE, json!({"sessionId": id, "expectedVersion": 0}))
+        .await;
+    assert_eq!(empty["error"]["code"], -32602, "{empty}");
+    let empty_msg = empty["error"]["message"].as_str().unwrap();
+    for field in [
+        "tools",
+        "appendSystemPrompt",
+        "projectInstructions",
+        "userInstructions",
+    ] {
+        assert!(empty_msg.contains(field), "{empty_msg}");
+    }
+    assert!(!empty_msg.contains("skills"), "{empty_msg}");
+
+    let disable_project = only_skills
+        .rpc(
+            UPDATE,
+            json!({"sessionId": id, "expectedVersion": 0, "projectInstructions": "off"}),
+        )
+        .await;
+    assert_ok(&disable_project);
+    let v1 = disable_project["result"]["version"].as_u64().unwrap();
+    assert!(v1 > 0);
+    assert_eq!(
+        disable_project["result"],
+        json!({"version": v1, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST"})
+    );
+
+    assert_gets(
+        v1,
+        "off",
+        "auto",
+        none.rpc(GET, get.clone()).await["result"].clone(),
+        only_skills.rpc(GET, get.clone()).await["result"].clone(),
+        only_instr_query.rpc(GET, get.clone()).await["result"].clone(),
+        only_instr_update.rpc(GET, get.clone()).await["result"].clone(),
+        query_and_skills.rpc(GET, get.clone()).await["result"].clone(),
+        update_and_skills.rpc(GET, get.clone()).await["result"].clone(),
+    );
+
+    let disable_user = update_and_skills
+        .rpc(
+            UPDATE,
+            json!({"sessionId": id, "expectedVersion": v1, "userInstructions": "off"}),
+        )
+        .await;
+    assert_ok(&disable_user);
+    let v2 = disable_user["result"]["version"].as_u64().unwrap();
+    assert!(v2 > v1);
+    assert_eq!(
+        disable_user["result"],
+        json!({
+            "version": v2, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST",
+            "projectInstructions": "off", "userInstructions": "off"
+        })
+    );
+
+    let legacy_v2 = json!({"version": v2, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST"});
+    assert_eq!(
+        none.rpc(
+            UPDATE,
+            json!({"sessionId": id, "expectedVersion": v2, "tools": ["glob"]})
+        )
+        .await["result"],
+        legacy_v2
+    );
+    assert_eq!(
+        only_instr_query
+            .rpc(
+                UPDATE,
+                json!({"sessionId": id, "expectedVersion": v2, "tools": ["glob"]})
+            )
+            .await["result"],
+        legacy_v2
+    );
+    assert_eq!(
+        query_and_skills
+            .rpc(
+                UPDATE,
+                json!({"sessionId": id, "expectedVersion": v2, "tools": ["glob"]})
+            )
+            .await["result"],
+        legacy_v2
+    );
+    assert_eq!(
+        only_instr_update
+            .rpc(
+                UPDATE,
+                json!({"sessionId": id, "expectedVersion": v2, "tools": ["glob"]})
+            )
+            .await["result"],
+        json!({
+            "version": v2, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST",
+            "projectInstructions": "off", "userInstructions": "off"
+        })
+    );
+
+    let fork = update_and_skills
+        .rpc("session.fork", json!({"sessionId": id, "at": v1}))
+        .await;
+    assert_ok(&fork);
+    let fid = fork["result"]["sessionId"].as_str().unwrap();
+    assert_eq!(
+        update_and_skills.rpc(GET, json!({"sessionId": fid})).await["result"],
+        json!({
+            "version": v1, "tools": ["glob"], "appendSystemPrompt": "OLD_HOST",
+            "projectInstructions": "off", "userInstructions": "auto", "skills": ["docs-style"]
+        })
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
 }
