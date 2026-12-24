@@ -278,3 +278,65 @@ async fn cancel_after_retention_keeps_cancelled_when_stop_is_healthy() {
     .await;
     assert_eq!(text, "Tool execution cancelled.");
 }
+
+struct RefusedKill {
+    disconnected: bool,
+}
+
+impl HostDispatch for RefusedKill {
+    fn methods(&self) -> Option<JsonValue> {
+        Some(json!({"wait": "async", "kill": "async", "settle": "async"}))
+    }
+
+    fn invoke(&self, method: &str, _args: Value) -> Reply {
+        match method {
+            "kill" if self.disconnected => Err(Error::Transport("lost on kill".into())),
+            "kill" => Err(Error::binding("failed", "kill refused".into(), None)),
+            "wait" => Ok(Value::future(std::future::pending::<Reply>())),
+            "settle" => Err(Error::binding("task_running", "still running".into(), None)),
+            other => panic!("unexpected method {other}"),
+        }
+    }
+}
+
+async fn handoff_interrupted_with_unsettled_wait(disconnected: bool) {
+    let target = MountTarget::remote("remote").unwrap();
+    let dispatch = Arc::new(RefusedKill { disconnected });
+    let (text, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        cancel_after_retention_for_test(target, dispatch),
+    )
+    .await
+    .expect("cleanup never replied after a failed kill");
+    if disconnected {
+        assert!(text.contains("its outcome is unknown"), "{text}");
+    } else {
+        assert_eq!(text, "Tool execution cancelled.");
+    }
+}
+
+#[tokio::test]
+async fn handoff_interrupt_after_rejected_kill() {
+    handoff_interrupted_with_unsettled_wait(false).await;
+}
+
+#[tokio::test]
+async fn handoff_interrupt_after_disconnected_kill() {
+    handoff_interrupted_with_unsettled_wait(true).await;
+}
+
+#[tokio::test]
+async fn disconnected_stop_does_not_wait_for_a_terminal() {
+    let target = MountTarget::remote("remote").unwrap();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        remote_stop_report_for_test(
+            target,
+            Arc::new(RefusedKill { disconnected: true }),
+            "remote",
+        ),
+    )
+    .await
+    .expect("stop waited after a disconnected kill");
+    assert_eq!(report, "disconnected");
+}

@@ -2,7 +2,7 @@ use super::{
     WorkspaceTools,
     background::{
         AdoptRefusal, AdoptRequest, BackgroundExec, StopReport, adopt_target as adopt_background,
-        stop_remote,
+        stop_remote_without_wait,
     },
     files::{disconnected_command_message, env_offline_result, env_unknown_result},
 };
@@ -1742,6 +1742,23 @@ fn offload_failed(reason: &str) -> ToolResult {
     )
 }
 
+fn offload_failed_after_disconnect(
+    reason: &str,
+    target: &MountTarget,
+    on_demand: bool,
+) -> ToolResult {
+    ToolResult {
+        structured_content: Some(object(json!({
+            "code": "env_offline",
+            "env": target.as_str(),
+        }))),
+        ..ToolResult::error(format!(
+            "exec output offload failed: {reason}\n{}",
+            disconnected_command_message(target, on_demand)
+        ))
+    }
+}
+
 fn disconnected_result(target: &MountTarget, on_demand: bool) -> ToolResult {
     ToolResult {
         structured_content: Some(object(json!({
@@ -2595,7 +2612,7 @@ async fn cancel_after_retention(
     host_task_id: &str,
     on_demand: bool,
 ) -> ToolResult {
-    let stop = stop_remote(remote, host_task_id).await;
+    let stop = stop_remote_without_wait(remote, host_task_id).await;
     if matches!(stop, StopReport::Disconnected) {
         disconnected_result(target, on_demand)
     } else {
@@ -2637,11 +2654,12 @@ async fn hand_off_remote(
     let retained = match remote.retain_output(host_task_id.to_owned()).await {
         Ok(path) => path.output_path,
         Err(error) => {
-            let _ = remote.kill(host_task_id.to_owned()).await;
-            let _ = remote.settle(host_task_id.to_owned()).await;
+            let stop = stop_remote_without_wait(remote, host_task_id).await;
             return Ok((
                 if error.is_disconnected() {
                     disconnected_result(target, on_demand)
+                } else if matches!(stop, StopReport::Disconnected) {
+                    offload_failed_after_disconnect(&error.to_string(), target, on_demand)
                 } else {
                     offload_failed(&error.to_string())
                 },

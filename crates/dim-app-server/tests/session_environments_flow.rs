@@ -6576,6 +6576,7 @@ mod background_disconnect {
     };
     use dim_agent_capabilities::workspace_tools::background::testing::hold_start;
     use dim_agent_capabilities::workspace_tools::background::{BackgroundExec, WAKE_TASK_TAG};
+    use rusqlite::Connection;
     use rutis::host::CtxHost;
     use rutis_bridge::session::{
         Error as BridgeError, HostDispatch, Reply as BridgeReply, Value as BridgeValue, host_key,
@@ -6710,12 +6711,20 @@ mod background_disconnect {
                         .unwrap()
                         .to_owned();
                     let (command, output_path) = self.tasks.lock().unwrap()[&task_id].clone();
+                    if command.starts_with("handoff-io-") {
+                        return Err(BridgeError::binding(
+                            "output_unavailable",
+                            "no space left on device".into(),
+                            None,
+                        ));
+                    }
                     if command.starts_with("retain-success-cancel") {
                         let started = self.retain_started.clone();
                         let release = self.retain_release.clone();
                         return Ok(BridgeValue::future(async move {
                             started.notify_one();
                             release.notified().await;
+                            tokio::task::yield_now().await;
                             Ok(BridgeValue::from(
                                 serde_json::to_value(OutputPathReply { output_path }).unwrap(),
                             ))
@@ -6749,6 +6758,16 @@ mod background_disconnect {
                     let req: WaitRequest =
                         serde_json::from_value(arg_list.next().unwrap().json().unwrap()).unwrap();
                     let (command, output_path) = self.tasks.lock().unwrap()[&req.task_id].clone();
+                    if command.ends_with("-missing") && *self.disconnected.borrow() {
+                        return Err(BridgeError::binding(
+                            "task_unknown",
+                            "unknown execution task".into(),
+                            None,
+                        ));
+                    }
+                    if command == "handoff-io-healthy" {
+                        return Ok(fake_wait_reply(WaitStatus::Cancelled, None, output_path));
+                    }
                     if command.starts_with("retain-success-cancel") {
                         if command.ends_with("-healthy") {
                             return Ok(fake_wait_reply(WaitStatus::Cancelled, None, output_path));
@@ -6783,6 +6802,10 @@ mod background_disconnect {
                                     "cancelled".into(),
                                     None,
                                 ));
+                            }
+                            if command == "stop-unload-probe-pending" {
+                                started.notify_one();
+                                release.notified().await;
                             }
                             let status = if command == "stop-unload-second-failed" {
                                 WaitStatus::Failed
@@ -6827,7 +6850,36 @@ mod background_disconnect {
                         .unwrap()
                         .to_owned();
                     let command = self.tasks.lock().unwrap()[&task_id].0.clone();
-                    if command == "retain-success-cancel" {
+                    if command == "stop-unload-probe-pending" {
+                        return Err(BridgeError::binding("failed", "kill refused".into(), None));
+                    }
+                    if matches!(
+                        command.as_str(),
+                        "handoff-io-lost"
+                            | "handoff-close-lost"
+                            | "handoff-close-missing"
+                            | "handoff-timeline-lost"
+                            | "stop-unload-probe-missing"
+                            | "retain-success-cancel"
+                            | "retain-success-cancel-missing"
+                    ) {
+                        self.disconnected.send_replace(true);
+                        return Err(BridgeError::Transport(
+                            "the remote environment went away".into(),
+                        ));
+                    }
+                    Ok(BridgeValue::from(Value::Null))
+                }
+                "settle" if *self.disconnected.borrow() => {
+                    let id = arg_list.next().unwrap().json().unwrap()["taskId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let command = self.tasks.lock().unwrap()[&id].0.clone();
+                    if command.starts_with("handoff-")
+                        || command.starts_with("retain-success-cancel")
+                        || command.starts_with("stop-unload-probe-")
+                    {
                         return Err(BridgeError::Transport(
                             "the remote environment went away".into(),
                         ));
@@ -6905,6 +6957,7 @@ mod background_disconnect {
         view: FiberView,
         disconnect: watch::Sender<bool>,
         retain_started: Arc<Notify>,
+        retain_release: Arc<Notify>,
         wait_started: Arc<Notify>,
         wait_release: Arc<Notify>,
         home: String,
@@ -6947,6 +7000,7 @@ mod background_disconnect {
             view,
             disconnect: disconnected,
             retain_started,
+            retain_release,
             wait_started,
             wait_release,
             home: remote_home,
@@ -7900,7 +7954,25 @@ mod background_disconnect {
             _ = tokio::task::yield_now() => {}
         }
         remote.wait_release.notify_one();
-        let stopped = stop.await.expect("stop returned a terminal");
+        let stopped = if command == "stop-unload-probe-pending" {
+            tokio::time::timeout(WAIT_TIMEOUT, remote.wait_started.notified())
+                .await
+                .unwrap();
+            let pending = tokio::time::timeout(WAIT_TIMEOUT, &mut stop).await;
+            remote.wait_release.notify_one();
+            assert!(
+                matches!(
+                    pending,
+                    Ok(Err(
+                        dim_agent_capabilities::workspace_tools::background::TaskError::Running
+                    ))
+                ),
+                "stop must reply while the second wait is still held"
+            );
+            owner.wait(task_id.clone(), 15000).await.unwrap()
+        } else {
+            stop.await.expect("stop returned a terminal")
+        };
         assert_eq!(stopped.status, dim_agent_types::ExecStatus::Failed);
         let text = result_text(&stopped.result);
         assert_disconnect_text(&text, "worker-a", false);
@@ -7951,5 +8023,185 @@ mod background_disconnect {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_while_unloading_reports_unknown_outcome_on_the_second_failed_wait() {
         stop_unload_case("stop-unload-second-failed").await;
+    }
+
+    async fn handoff_case(command: &str, immediate: bool, on_demand: bool) {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": command, "title": "Handoff",
+                    "runInBackground": immediate, "env": "worker-a"
+                }),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, false).await;
+        let remote = mount_absent(&server, "worker-a", &home.worker_a().to_string_lossy()).await;
+        let mut client = Client::connect(&server).await;
+        let sid = create_session(&mut client, &home, &["local", "worker-a"]).await;
+        attach(&mut client, &sid).await;
+        if on_demand {
+            mark_on_demand(&mut client, &sid, "worker-a").await;
+        }
+        let mut hold = command
+            .starts_with("handoff-close")
+            .then(|| hold_start(Path::new(&output_dir(&remote.home, &sid))));
+        submit(&mut client, &sid, "handoff").await;
+        let session = live_session(&server, &sid);
+        let line = session.line("main").unwrap();
+        if let Some(gate) = hold.as_mut() {
+            tokio::time::timeout(WAIT_TIMEOUT, gate.arrived())
+                .await
+                .unwrap();
+            let event = line
+                .timeline()
+                .append(
+                    EventKind::StopInterrupt(dim_agent_types::StopInterruptData {
+                        reason: "closing during handoff".into(),
+                        scope: dim_agent_types::InterruptScope::Branch,
+                    })
+                    .into(),
+                )
+                .unwrap();
+            tokio::time::timeout(WAIT_TIMEOUT, line.context().wait_dispatched(event.sequence))
+                .await
+                .unwrap()
+                .unwrap();
+        } else if command.starts_with("retain-success-cancel") {
+            tokio::time::timeout(WAIT_TIMEOUT, remote.retain_started.notified())
+                .await
+                .unwrap();
+            let seq = line
+                .context()
+                .interrupt("interrupt during retention".into())
+                .unwrap();
+            tokio::time::timeout(WAIT_TIMEOUT, line.context().wait_dispatched(seq))
+                .await
+                .unwrap()
+                .unwrap();
+            remote.retain_release.notify_one();
+        }
+        drop(hold);
+        idle(&mut client, &sid).await;
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let results = tool_results(&events);
+        server.shutdown();
+        server.join().await.unwrap();
+        assert_eq!(results.len(), 1, "{results:?}");
+        let (_, failed, text, fields) = &results[0];
+        assert!(*failed, "{text}");
+        assert!(
+            !events.iter().any(|event| matches!(
+                &event.kind,
+                EventKind::ExecStarted(_) | EventKind::ExecEnded(_)
+            )),
+            "{text}"
+        );
+        if command == "retain-success-cancel-healthy" {
+            assert_eq!(text, "Tool execution cancelled.");
+        } else if command == "handoff-io-healthy" {
+            assert!(text.contains("exec output offload failed"), "{text}");
+            assert_eq!(
+                fields.as_ref().unwrap()["code"],
+                "exec_output_offload_failed"
+            );
+        } else {
+            assert!(*remote.disconnect.borrow(), "kill did not observe the loss");
+            assert_disconnect_text(text, "worker-a", on_demand);
+            assert_eq!(fields.as_ref().unwrap()["code"], "env_offline");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_io_error_then_lost_kill() {
+        handoff_case("handoff-io-lost", true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_io_error_then_lost_kill_after_foreground_wait() {
+        handoff_case("handoff-io-lost", false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_io_error_healthy_cleanup() {
+        handoff_case("handoff-io-healthy", true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_successful_retention_then_interrupted_lost_kill() {
+        handoff_case("retain-success-cancel", true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_successful_retention_then_interrupted_healthy() {
+        handoff_case("retain-success-cancel-healthy", true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_successful_retention_then_interrupted_lost_kill_no_terminal() {
+        handoff_case("retain-success-cancel-missing", true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_handoff_lost_kill_reports_unknown_outcome() {
+        handoff_case("handoff-close-lost", true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_handoff_lost_kill_reports_unknown_outcome_no_terminal() {
+        handoff_case("handoff-close-missing", true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn timeline_failure_during_handoff_reports_unknown_outcome() {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "exec",
+                json!({"command": "handoff-timeline-lost", "runInBackground": true, "env": "worker-a"}),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, false).await;
+        mount_absent(&server, "worker-a", &home.worker_a().to_string_lossy()).await;
+        let mut client = Client::connect(&server).await;
+        let sid = create_session(&mut client, &home, &["local", "worker-a"]).await;
+        attach(&mut client, &sid).await;
+        let store = home.0.join("native").join("dimcode.sqlite");
+        Connection::open(&store)
+            .expect("session store opens")
+            .execute_batch(
+                "CREATE TRIGGER fail_exec_started BEFORE INSERT ON timeline_events WHEN NEW.kind = 'exec/started' BEGIN SELECT RAISE(ABORT, 'injected exec started failure'); END;",
+            )
+            .expect("timeline failure trigger installs");
+        submit(&mut client, &sid, "timeline failure during handoff").await;
+        idle(&mut client, &sid).await;
+        let (failed, text, structured) = last_tool_result(&server, &sid).await;
+        let events = chain_events(&live_session(&server, &sid), "main", ..)
+            .await
+            .unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+        assert!(failed, "{text}");
+        assert_disconnect_text(&text, "worker-a", false);
+        assert_eq!(structured.as_ref().unwrap()["code"], "env_offline");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(&event.kind, EventKind::ExecStarted(_))),
+            "a failed timeline append must not register a task"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_registered_stop_lost_kill_no_terminal() {
+        stop_unload_case("stop-unload-probe-missing").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_registered_stop_replies_before_second_wait_finishes() {
+        stop_unload_case("stop-unload-probe-pending").await;
     }
 }

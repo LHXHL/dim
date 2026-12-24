@@ -1,7 +1,9 @@
 use super::exec::{background_result, disconnected_background_result, recovered_result};
 use crate::{
     context_block,
-    environment::{MountTarget, RemotePlatformClient, remote_error_to_platform_error},
+    environment::{
+        MountTarget, RemotePlatformClient, SessionEnvironments, remote_error_to_platform_error,
+    },
     host_platform::{
         HostPlatform, HostPlatformError, OutputFileRequest, OutputPageReply, OutputRequest,
         TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus,
@@ -322,6 +324,9 @@ async fn wait_owner(
     {
         pending.send_replace(true);
     }
+    if matches!(killed, KillReport::Disconnected) {
+        return OwnerWait::Disconnected;
+    }
     let waited = platform
         .wait(
             WaitRequest {
@@ -360,6 +365,10 @@ fn stop_report(killed: KillReport, waited: OwnerWait) -> StopReport {
 
 async fn stop_owner(platform: &ExecPlatform, host_task_id: &str) -> StopReport {
     let killed = platform.kill_report(host_task_id).await;
+    if matches!(killed, KillReport::Disconnected) {
+        let _ = platform.settle(host_task_id).await;
+        return StopReport::Disconnected;
+    }
     let waited = platform
         .wait(
             WaitRequest {
@@ -373,8 +382,21 @@ async fn stop_owner(platform: &ExecPlatform, host_task_id: &str) -> StopReport {
     stop_report(killed, classify_wait(platform, waited))
 }
 
-pub(crate) async fn stop_remote(remote: &RemotePlatformClient, host_task_id: &str) -> StopReport {
-    stop_owner(&ExecPlatform::Remote(remote.clone()), host_task_id).await
+pub(crate) async fn stop_remote_without_wait(
+    remote: &RemotePlatformClient,
+    host_task_id: &str,
+) -> StopReport {
+    let killed = ExecPlatform::Remote(remote.clone())
+        .kill_report(host_task_id)
+        .await;
+    let settled = remote.settle(host_task_id.to_owned()).await;
+    if matches!(killed, KillReport::Disconnected)
+        || settled.is_err_and(|error| error.is_disconnected())
+    {
+        StopReport::Disconnected
+    } else {
+        StopReport::Unconfirmed
+    }
 }
 
 #[cfg(feature = "testing")]
@@ -471,7 +493,13 @@ impl BackgroundExec {
             .as_deref()
             .and_then(|raw| MountTarget::parse(raw).ok())
             .unwrap_or(MountTarget::Local);
-        self.adopt_target(request, target, false, None)
+        let on_demand = self
+            .inner
+            .ctx
+            .get::<SessionEnvironments>()
+            .and_then(|envs| envs.resolve(Some(target.as_str())).ok())
+            .is_some_and(|resolved| resolved.on_demand);
+        self.adopt_target(request, target, on_demand, None)
             .await
             .map_err(|refusal| match refusal {
                 AdoptRefusal::Disconnected | AdoptRefusal::Closing { .. } => AdoptError::Closing,
