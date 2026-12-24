@@ -699,12 +699,30 @@ pub(crate) async fn restore(
                 let EventKind::Extension(extension) = &event.kind else {
                     unreachable!()
                 };
-                let result = live.host_config.lock().unwrap().consume(
-                    &live.config,
-                    extension.key(),
-                    event.sequence,
-                    extension.data().clone(),
-                );
+                let (result, notify) = {
+                    let mut state = live.host_config.lock().unwrap();
+                    let before = state.published.as_ref().map_or_else(
+                        || live.config.tools.clone(),
+                        |snapshot| snapshot.effective_tools(&live.config),
+                    );
+                    let result = state.consume(
+                        &live.config,
+                        extension.key(),
+                        event.sequence,
+                        extension.data().clone(),
+                    );
+                    let after = state.published.as_ref().map_or_else(
+                        || live.config.tools.clone(),
+                        |snapshot| snapshot.effective_tools(&live.config),
+                    );
+                    (
+                        result,
+                        extension.key() == "host-config/updated" && before != after,
+                    )
+                };
+                if result.is_ok() && notify {
+                    live.mode_changes.send_replace(live.mode());
+                }
                 Box::pin(async move { result })
             }),
         )

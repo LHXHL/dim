@@ -1,6 +1,6 @@
 use crate::config::CodeModeConfig;
 use dim_agent_types::{
-    JsonSchema, ToolContent, ToolContentBlock, ToolDefinition, ToolResult, ToolSource,
+    JsonSchema, SchemaType, ToolContent, ToolContentBlock, ToolDefinition, ToolResult, ToolSource,
     temporary_mcp_server,
 };
 use serde::{Deserialize, Serialize};
@@ -476,6 +476,165 @@ pub(crate) fn schema_entries(
         ));
     }
     Ok(entries)
+}
+
+const CORE_BUILTIN_TOOLS: &[&str] = &["exec", "read", "edit", "write", "grep", "glob"];
+const CORE_TOOLS_HEADER: &str = "Delegated core builtin tools callable directly via tools.call(name, args) (? = optional; call tools.schema(name) for full details; discover other tools via tools.list()/tools.search()):";
+const MAX_SCHEMA_DEPTH: usize = 8;
+
+fn is_core_builtin(tool: &ToolDefinition) -> bool {
+    tool.source == ToolSource::Builtin
+        && tool
+            .metadata
+            .as_ref()
+            .and_then(|meta| meta.mcp_server_id.as_deref())
+            .is_none()
+}
+
+fn is_js_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+}
+
+fn format_prop_name(name: &str) -> String {
+    if is_js_identifier(name) {
+        name.to_owned()
+    } else {
+        serde_json::to_string(name).expect("property name serializes")
+    }
+}
+
+fn format_literal(value: &Value) -> String {
+    let mut normalized = value.clone();
+    normalized.sort_all_objects();
+    serde_json::to_string(&normalized).expect("JSON literal serializes")
+}
+
+fn format_object_schema(schema: &JsonSchema, depth: usize) -> String {
+    let mut required_order = Vec::new();
+    let mut required_set = HashSet::new();
+    if let Some(required) = &schema.required {
+        for name in required {
+            if required_set.insert(name.as_str()) {
+                required_order.push(name.as_str());
+            }
+        }
+    }
+    let props = schema.properties.as_ref();
+    if props.is_none_or(|map| map.is_empty()) && required_order.is_empty() {
+        if depth == 0 {
+            return "{}".into();
+        }
+        return match schema.extensions.get("additionalProperties") {
+            Some(Value::Bool(false)) => "{}".into(),
+            Some(value @ Value::Object(_)) => serde_json::from_value::<JsonSchema>(value.clone())
+                .ok()
+                .map(|sub| format!("{{[key: string]: {}}}", format_schema(&sub, depth + 1)))
+                .unwrap_or_else(|| "object".into()),
+            _ => "object".into(),
+        };
+    }
+
+    let mut fields = Vec::new();
+    for name in required_order {
+        let field_type = props
+            .and_then(|map| map.get(name))
+            .map(|sub| format_schema(sub, depth + 1))
+            .unwrap_or_else(|| "any".into());
+        fields.push(format!("{}: {field_type}", format_prop_name(name)));
+    }
+    if let Some(map) = props {
+        for (name, sub) in map {
+            if !required_set.contains(name.as_str()) {
+                fields.push(format!(
+                    "{}?: {}",
+                    format_prop_name(name),
+                    format_schema(sub, depth + 1)
+                ));
+            }
+        }
+    }
+    format!("{{{}}}", fields.join(", "))
+}
+
+fn format_schema(schema: &JsonSchema, depth: usize) -> String {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return "any".into();
+    }
+    if let Some(constant) = schema.extensions.get("const") {
+        return format_literal(constant);
+    }
+    if let Some(values) = &schema.enum_values
+        && !values.is_empty()
+    {
+        return values
+            .iter()
+            .map(format_literal)
+            .collect::<Vec<_>>()
+            .join(" | ");
+    }
+    for keyword in ["anyOf", "oneOf"] {
+        if let Some(Value::Array(branches)) = schema.extensions.get(keyword)
+            && !branches.is_empty()
+        {
+            let mut parts = Vec::with_capacity(branches.len());
+            for branch in branches {
+                if let Ok(sub) = serde_json::from_value::<JsonSchema>(branch.clone()) {
+                    let rendered = format_schema(&sub, depth + 1);
+                    if !parts.contains(&rendered) {
+                        parts.push(rendered);
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return parts.join(" | ");
+            }
+        }
+    }
+    if schema.schema_type == Some(SchemaType::Object) || schema.properties.is_some() {
+        return format_object_schema(schema, depth);
+    }
+    if schema.schema_type == Some(SchemaType::Array) || schema.items.is_some() {
+        let item_type = schema
+            .items
+            .as_deref()
+            .map(|items| format_schema(items, depth + 1))
+            .unwrap_or_else(|| "any".into());
+        return format!("[{item_type}]");
+    }
+    match schema.schema_type {
+        Some(SchemaType::String) => "string".into(),
+        Some(SchemaType::Number) => "number".into(),
+        Some(SchemaType::Integer) => "integer".into(),
+        Some(SchemaType::Boolean) => "boolean".into(),
+        Some(SchemaType::Null) => "null".into(),
+        Some(SchemaType::Object) | Some(SchemaType::Array) => unreachable!(),
+        None => "any".into(),
+    }
+}
+
+pub(crate) fn core_tools_body(delegated: &[ToolDefinition]) -> Option<String> {
+    let mut lines = Vec::new();
+    for &name in CORE_BUILTIN_TOOLS {
+        if let Some(tool) = delegated
+            .iter()
+            .find(|tool| tool.name == name && is_core_builtin(tool))
+        {
+            lines.push(format!(
+                "- {}({})",
+                tool.name,
+                format_schema(&tool.input_schema, 0)
+            ));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!("{CORE_TOOLS_HEADER}\n{}", lines.join("\n")))
 }
 
 pub(crate) fn delegated_fingerprint(tools: &[ToolDefinition]) -> [u8; 32] {

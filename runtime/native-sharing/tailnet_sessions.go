@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"path/filepath"
@@ -135,6 +136,9 @@ func (s *tailnetSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error)
 				if errors.Is(err, errPinMismatch) {
 					reason = "pin-mismatch"
 				}
+				if errors.Is(err, errTailnetIncompatible) {
+					reason = "tailscale-incompatible"
+				}
 				if e := save(filepath.Join(filepath.Dir(s.terminal.config.Ready), "target.json"), terminalAdmission{Error: reason}); e != nil {
 					return e
 				}
@@ -170,10 +174,10 @@ func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, er
 		}
 	case "dim-tailnet/1":
 		if s.pair != nil {
-			return nil, errors.New("pairing protocol is unavailable")
+			return nil, fmt.Errorf("%w: pairing protocol is unavailable", errTailnetIncompatible)
 		}
 	default:
-		return nil, errors.New("incompatible tailnet terminal")
+		return nil, errTailnetIncompatible
 	}
 	if s.token == nil {
 		var proof [secretSize]byte

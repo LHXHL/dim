@@ -320,6 +320,7 @@ struct Worker {
     output_request: Option<(u64, bool)>,
     repository_request: Option<(u64, uuid::Uuid)>,
     catalog_request: Option<(u64, String, bool, SessionsScope, bool)>,
+    active_sessions_request: Option<(u64, String)>,
     account_read: Option<(u64, AccountRead)>,
     account_expiration_request: Option<(u64, Instant, tokio::sync::oneshot::Sender<()>)>,
     expired_account: Option<AccountGeneration>,
@@ -1446,6 +1447,7 @@ impl Worker {
             output_request: None,
             repository_request: None,
             catalog_request: None,
+            active_sessions_request: None,
             account_read: None,
             account_expiration_request: None,
             expired_account: None,
@@ -2195,6 +2197,7 @@ impl Worker {
         let same_instance = self.client.instance_id() == old_instance;
         self.opening_reads.clear();
         self.catalog_request = None;
+        self.active_sessions_request = None;
         self.task_history_request = None;
         self.context_request = None;
         self.output_request = None;
@@ -3609,8 +3612,34 @@ impl Worker {
                     }
                 }
             }
+            Command::ListActiveSessions { id } => {
+                if !self.client.offers("session.active") {
+                    self.active_sessions_request = None;
+                    self.send(Update::ActiveSessions {
+                        id,
+                        result: Err(crate::model::session::ActiveSessionsError::Unsupported),
+                    });
+                } else {
+                    #[derive(Serialize)]
+                    struct Empty {}
+                    match self
+                        .client
+                        .send("session.active", serde_json::to_value(Empty {})?)
+                        .await
+                    {
+                        Ok(request) => self.active_sessions_request = Some((request, id)),
+                        Err(error) => self.send(Update::ActiveSessions {
+                            id,
+                            result: Err(crate::model::session::ActiveSessionsError::Failed(
+                                error.to_string(),
+                            )),
+                        }),
+                    }
+                }
+            }
             Command::CloseSessions => {
                 self.repository_request = None;
+                self.active_sessions_request = None;
                 self.cancel_catalog().await?;
             }
             Command::Usage { line, .. } => {
@@ -7162,6 +7191,42 @@ impl Worker {
                 ))
             });
             self.send(Update::Sessions { id, paged, result });
+            return Ok(());
+        }
+        if let Some((request, _)) = &self.active_sessions_request
+            && *request == id
+        {
+            let (_, request_id) = self
+                .active_sessions_request
+                .take()
+                .expect("matched active sessions request");
+            let result = match result {
+                Ok(value) => match serde_json::from_value::<Vec<crate::devices::Session>>(value) {
+                    Ok(sessions) => Ok(sessions
+                        .into_iter()
+                        .map(|session| crate::model::session::ActiveSessionItem {
+                            id: session.session_id,
+                            title: session.title,
+                            cwd: session.cwd,
+                            running: session.running,
+                            updated_at: session.updated_at,
+                        })
+                        .collect()),
+                    Err(error) => Err(crate::model::session::ActiveSessionsError::Failed(format!(
+                        "Invalid active sessions reply: {error}"
+                    ))),
+                },
+                Err(error) if error.code == -32601 => {
+                    Err(crate::model::session::ActiveSessionsError::Unsupported)
+                }
+                Err(error) => Err(crate::model::session::ActiveSessionsError::Failed(
+                    error.to_string(),
+                )),
+            };
+            self.send(Update::ActiveSessions {
+                id: request_id,
+                result,
+            });
             return Ok(());
         }
         if let Some(index) = self

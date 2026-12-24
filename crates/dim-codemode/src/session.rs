@@ -17,7 +17,8 @@ const DESCRIPTION: &str = "Run a raw JavaScript async function body in a fresh c
 Give every program a title: one short line, at most 20 characters, saying what it does. The transcript shows it instead of `Ran code`, so write it for the person watching.
 
 All tools are discovered and called through `codemode`.
-Find the tools you need with `tools.list` or `tools.search` (search may miss tools whose wording differs, so check `tools.list` before assuming something is unavailable), inspect parameters with `tools.schema`, then call them with `tools.call`.
+Delegated core builtin tool signatures are already provided in `<dim-state source=\"dim/codemode/core-tools\">` and can be called directly with `tools.call(name, args)` (use `tools.schema` if you need full details).
+For other tools, find what you need with `tools.list` or `tools.search` (search may miss tools whose wording differs, so check `tools.list` before assuming something is unavailable), inspect parameters with `tools.schema`, then call them with `tools.call`.
 
 tools.search(query, { type?, cursor? }) -> Page
 tools.list({ type?, cursor? }) -> Page

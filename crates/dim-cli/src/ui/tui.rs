@@ -1809,7 +1809,7 @@ struct ImageRead {
 
 enum Prompt {
     Devices(Box<DevicePanel>),
-    Sessions(SessionsPanel),
+    Sessions(Box<SessionsPanel>),
     Tasks(TasksPanel),
     Lines(Box<LinesPanel>),
     Timeline(Box<TimelinePanel>),
@@ -2358,15 +2358,15 @@ impl App {
         let (Some(runtime), Some(target)) = (self.devices.clone(), self.target.clone()) else {
             return;
         };
-        let reconnect = target.address.as_ref().map(|_| {
-            (
-                self.cwd_key.clone(),
-                (!self.session_id.is_empty()).then(|| self.session_id.clone()),
-            )
-        });
+        let current_session_id = (!self.session_id.is_empty()).then(|| self.session_id.clone());
+        let reconnect = target
+            .address
+            .as_ref()
+            .map(|_| (self.cwd_key.clone(), current_session_id.clone()));
         let mut panel = DevicePanel::new(
             runtime,
             target,
+            current_session_id,
             self.local_return.clone(),
             reconnect,
             self.failure.is_some(),
@@ -2391,9 +2391,10 @@ impl App {
     }
 
     fn sync_sessions(&mut self) {
-        if let Some(Prompt::Sessions(panel)) = &mut self.prompt
-            && let Some(command) = panel.request()
-        {
+        while let Some(command) = match &mut self.prompt {
+            Some(Prompt::Sessions(panel)) => panel.request(),
+            _ => None,
+        } {
             self.host.send(command);
         }
     }
@@ -3496,6 +3497,11 @@ impl App {
             Update::Sessions { id, paged, result } => {
                 if let Some(Prompt::Sessions(panel)) = &mut self.prompt {
                     panel.page(&id, paged, result);
+                }
+            }
+            Update::ActiveSessions { id, result } => {
+                if let Some(Prompt::Sessions(panel)) = &mut self.prompt {
+                    panel.active_sessions(&id, result);
                 }
             }
             Update::RepositoryWorkspaces { picker, workspaces } => {
@@ -4736,6 +4742,9 @@ impl App {
             };
             let outcome = self.apply_effect(effect);
             self.sync_task_details();
+            if matches!(self.prompt, Some(Prompt::Sessions(_))) {
+                self.sync_sessions();
+            }
             return outcome;
         }
         self.composer_key(key)
@@ -7580,9 +7589,12 @@ impl App {
             }
             "web" => Outcome::Web,
             "resume" => {
-                let panel = SessionsPanel::new(crate::ui::config::saved_show_acp(&self.home));
+                let current_session =
+                    (!self.session_id.is_empty()).then(|| self.session_id.clone());
+                let panel = SessionsPanel::new(crate::ui::config::saved_show_acp(&self.home))
+                    .with_current_session(current_session);
                 let picker = panel.id;
-                self.open_prompt(Prompt::Sessions(panel));
+                self.open_prompt(Prompt::Sessions(Box::new(panel)));
                 self.host.send(Command::FindRepository { picker });
                 self.sync_sessions();
                 Outcome::Continue
@@ -12258,7 +12270,7 @@ mod tests {
                     closed: false,
                 })
                 .collect()));
-            Prompt::Sessions(panel)
+            Prompt::Sessions(Box::new(panel))
         };
         let workflow = || {
             let mut panel = ManagementPanel::new(Area::Workflow, None);
