@@ -1259,41 +1259,28 @@ pub(crate) fn resolve_bounded_path(
     let mut outside_anchor: Option<PathBuf> = None;
 
     while let Some(step) = pending.pop_front() {
-        match step {
-            PathStep::CurDir => {
-                if last_is_file {
-                    let full = append_remaining(&current, &pending);
-                    if !inside(boundary, &current, access) {
-                        return Err(PathFailure::Refused(outside_anchor.unwrap_or(full)));
-                    }
-                    return Err(PathFailure::Failed {
-                        path: full,
-                        error: not_a_directory_error(),
-                    });
-                }
+        if last_is_file {
+            let full = match step {
+                PathStep::Normal(name) => append_remaining(&current.join(name), &pending),
+                PathStep::CurDir | PathStep::ParentDir => append_remaining(&current, &pending),
+            };
+            if !inside(boundary, &current, access) {
+                return Err(PathFailure::Refused(outside_anchor.unwrap_or(full)));
             }
+            return Err(PathFailure::Failed {
+                path: full,
+                error: not_a_directory_error(),
+            });
+        }
+        match step {
+            PathStep::CurDir => {}
             PathStep::ParentDir => {
-                if last_is_file {
-                    let full = append_remaining(&current, &pending);
-                    if !inside(boundary, &current, access) {
-                        return Err(PathFailure::Refused(outside_anchor.unwrap_or(full)));
-                    }
-                    return Err(PathFailure::Failed {
-                        path: full,
-                        error: not_a_directory_error(),
-                    });
-                }
                 if matches!(current.components().next_back(), Some(Component::Normal(_))) {
                     current.pop();
                 }
-                last_is_file = false;
             }
             PathStep::Normal(name) => {
                 let candidate = current.join(&name);
-                if last_is_file && !inside(boundary, &current, access) {
-                    let full = append_remaining(&candidate, &pending);
-                    return Err(PathFailure::Refused(outside_anchor.unwrap_or(full)));
-                }
                 match std::fs::symlink_metadata(&candidate) {
                     Ok(metadata) => {
                         if is_reparse_or_symlink(&metadata) {
@@ -1338,7 +1325,6 @@ pub(crate) fn resolve_bounded_path(
                                     for part in target_steps.into_iter().rev() {
                                         pending.push_front(part);
                                     }
-                                    last_is_file = false;
                                 }
                                 Err(error) => {
                                     let full = append_remaining(&candidate, &pending);
