@@ -657,7 +657,6 @@ pub fn render(
             label: format!("@{}", candidate.text),
             detail: String::new(),
             key: None,
-            unavailable: false,
             active: false,
         })
         .collect();

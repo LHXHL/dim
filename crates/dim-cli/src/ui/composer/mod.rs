@@ -862,25 +862,65 @@ impl Composer {
                 Some(Outcome::Handled)
             }
             KeyCode::Enter => {
-                let Some(row) = rows.get(self.palette.current(&rows)) else {
-                    return (trigger == "$" && !newline_key(&key)).then_some(Outcome::Handled);
-                };
-                if matches!(row.kind, crate::ui::rows::Kind::Skill { .. }) && newline_key(&key) {
+                let row = rows.get(self.palette.current(&rows));
+                if matches!(
+                    row,
+                    Some(row) if matches!(row.kind, crate::ui::rows::Kind::Skill { .. })
+                ) && newline_key(&key)
+                {
                     return None;
                 }
-                match Self::row_command(row, filter) {
-                    Some(command) => {
-                        let name = command.name.to_owned();
-                        let menu = (filter.to_owned(), self.palette.current(&rows));
-                        self.clear();
-                        self.palette_return = Some(menu);
-                        Some(Outcome::Command {
-                            name,
-                            args: String::new(),
-                        })
-                    }
-                    None => Some(self.complete_row(row)),
+                let navigated = self.palette.navigated();
+                let filter = filter.to_lowercase();
+                let available_prefix = trigger == "/"
+                    && crate::ui::commands::COMMANDS.iter().any(|command| {
+                        command.slash
+                            && command.available(self.context)
+                            && (command.name.starts_with(&filter)
+                                || command
+                                    .aliases
+                                    .iter()
+                                    .any(|alias| alias.starts_with(&filter)))
+                    });
+                // Enter dispatches the highlighted row when it can run now —
+                // including an explicitly navigated selection. Otherwise, when
+                // no available command name or alias starts with the filter,
+                // the typed prefix resolves to the best context-hidden
+                // command: bare ones dispatch with the context refusal as
+                // feedback, argument ones complete with a trailing space.
+                let hidden = if trigger == "/" && !navigated && !available_prefix {
+                    palette::ranked_commands(&filter)
+                        .first()
+                        .copied()
+                        .filter(|command| !command.available(self.context))
+                } else {
+                    None
+                };
+                let hidden_row = hidden.map(|command| crate::ui::rows::Row {
+                    kind: crate::ui::rows::Kind::Command(command),
+                    label: String::new(),
+                    detail: String::new(),
+                    key: None,
+                    active: false,
+                });
+                let dispatchable = match &hidden_row {
+                    Some(hidden) => Self::row_command(hidden, &filter),
+                    None => row.and_then(|row| Self::row_command(row, &filter)),
+                };
+                if let Some(command) = dispatchable {
+                    let name = command.name.to_owned();
+                    let menu = (filter.to_owned(), self.palette.current(&rows));
+                    self.clear();
+                    self.palette_return = Some(menu);
+                    return Some(Outcome::Command {
+                        name,
+                        args: String::new(),
+                    });
                 }
+                if let Some(row) = hidden_row.as_ref().or(row) {
+                    return Some(self.complete_row(row));
+                }
+                (trigger == "$" && !newline_key(&key)).then_some(Outcome::Handled)
             }
             KeyCode::Tab => {
                 let row = rows.get(self.palette.current(&rows))?;
@@ -1115,10 +1155,45 @@ impl Composer {
             }
             self.palette.set_query(&query);
             let rows = self.palette_rows();
-            return match rows.get(self.palette.current(&rows)) {
-                None => trigger == "/" && !newline_key(key),
-                Some(row) => Self::row_command(row, filter).is_some(),
+            let row = rows.get(self.palette.current(&rows));
+            let navigated = self.palette.navigated();
+            let filter = filter.to_lowercase();
+            let available_prefix = trigger == "/"
+                && crate::ui::commands::COMMANDS.iter().any(|command| {
+                    command.slash
+                        && command.available(self.context)
+                        && (command.name.starts_with(&filter)
+                            || command
+                                .aliases
+                                .iter()
+                                .any(|alias| alias.starts_with(&filter)))
+                });
+            let hidden = if trigger == "/" && !navigated && !available_prefix {
+                palette::ranked_commands(&filter)
+                    .first()
+                    .copied()
+                    .filter(|command| !command.available(self.context))
+            } else {
+                None
             };
+            let hidden_row = hidden.map(|command| crate::ui::rows::Row {
+                kind: crate::ui::rows::Kind::Command(command),
+                label: String::new(),
+                detail: String::new(),
+                key: None,
+                active: false,
+            });
+            let dispatchable = match &hidden_row {
+                Some(hidden) => Self::row_command(hidden, &filter),
+                None => row.and_then(|row| Self::row_command(row, &filter)),
+            };
+            if dispatchable.is_some() {
+                return true;
+            }
+            if hidden_row.is_some() || row.is_some() {
+                return false;
+            }
+            return trigger == "/" && !newline_key(key);
         }
         if self.mention_open()
             && key.mods.0 == 0
@@ -2724,9 +2799,153 @@ mod tests {
     }
 
     #[test]
+    fn enter_dispatches_an_exactly_typed_unavailable_command() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/compact");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "compact".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_dispatches_a_hidden_command_prefix_ahead_of_fuzzy_rows() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/comp");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "compact".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_resolves_a_hidden_command_prefix_instead_of_submitting_it() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/ren");
+        assert_eq!(c.handle_key(key(KeyCode::Enter)), Outcome::Handled);
+        assert_eq!(c.text(), "/rename ");
+        assert!(!c.palette_open());
+    }
+
+    #[test]
+    fn enter_keeps_the_navigated_row_after_a_partial_query() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/comp");
+        c.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "tools".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_runs_the_highlighted_row_after_navigation_returns_to_the_top() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/comp");
+        c.handle_key(key(KeyCode::Down));
+        c.handle_key(key(KeyCode::Up));
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "devices".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_folds_the_query_case() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/L");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "login".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_runs_a_description_match_in_one_enter() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/computer");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "devices".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_after_an_unrendered_edit_beats_a_matching_skill() {
+        let mut c = Composer::new(Vec::new());
+        c.set_skills(vec![palette::Skill {
+            name: "compact-notes".into(),
+            description: "Writes compact notes".into(),
+            display_name: None,
+            display_description: None,
+        }]);
+        typed(&mut c, "/compac");
+        c.handle_key(key(KeyCode::Down));
+        typed(&mut c, "t");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "compact".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_fills_an_exactly_typed_unavailable_argument_command() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/rename");
+        assert_eq!(c.handle_key(key(KeyCode::Enter)), Outcome::Handled);
+        assert_eq!(c.text(), "/rename ");
+        assert!(!c.palette_open());
+    }
+
+    #[test]
+    fn navigation_that_moves_nothing_keeps_the_hidden_resolution() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/ren");
+        c.handle_key(key(KeyCode::Down));
+        assert_eq!(c.handle_key(key(KeyCode::Enter)), Outcome::Handled);
+        assert_eq!(c.text(), "/rename ");
+
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/compact");
+        c.handle_key(key(KeyCode::Down));
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "compact".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
     fn a_command_that_declares_an_argument_fills_the_prompt_instead_of_running() {
         for code in [KeyCode::Enter, KeyCode::Tab] {
             let mut c = Composer::new(Vec::new());
+            c.set_context(crate::ui::commands::Context {
+                session: true,
+                ..crate::ui::commands::Context::default()
+            });
             typed(&mut c, "/ren");
             assert_eq!(c.handle_key(key(code)), Outcome::Handled);
             assert_eq!(c.text(), "/rename ", "the palette waits for the title");
@@ -2744,6 +2963,10 @@ mod tests {
             ("/ex", "/export"),
         ] {
             let mut c = Composer::new(Vec::new());
+            c.set_context(crate::ui::commands::Context {
+                session: true,
+                ..crate::ui::commands::Context::default()
+            });
             typed(&mut c, query);
             assert_eq!(c.handle_key(key(KeyCode::Tab)), Outcome::Handled, "{query}");
             assert_eq!(c.text(), filled, "{query}");

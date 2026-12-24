@@ -595,7 +595,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Commands" => "명령",
         "Command Palette" => "명령 팔레트",
         "No matches" => "결과 없음",
-        " (unavailable)" => " (사용 불가)",
 
         "[Text: {preview} ({count} chars)]" => "[텍스트: {preview} ({count}자)]",
         "[... {count} lines]" => "[… {count}줄]",

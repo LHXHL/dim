@@ -347,7 +347,6 @@ fn row(item: &PluginItem) -> Row {
         label: item.name.clone(),
         detail,
         key: None,
-        unavailable: false,
         active: false,
     }
 }

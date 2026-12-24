@@ -25,7 +25,6 @@ pub struct Row {
     pub label: String,
     pub detail: String,
     pub key: Option<String>,
-    pub unavailable: bool,
     pub active: bool,
 }
 
@@ -76,7 +75,6 @@ pub struct Columns {
 
 impl Columns {
     pub fn of(rows: &[Row], inner: usize) -> Self {
-        let marker = display_width(t(UNAVAILABLE));
         let widest = |f: &dyn Fn(&Row) -> Option<usize>| {
             rows.iter()
                 .filter(|r| r.selectable())
@@ -84,21 +82,9 @@ impl Columns {
                 .max()
                 .unwrap_or(0)
         };
-        let label = widest(&|r| {
-            (!r.detail.is_empty())
-                .then(|| display_width(&r.label) + if r.unavailable { marker } else { 0 })
-        });
+        let label = widest(&|r| (!r.detail.is_empty()).then(|| display_width(&r.label)));
         let command = widest(&|r| match r.kind {
-            Kind::Command(command) => Some(
-                display_width(command.name)
-                    + 1
-                    + if r.unavailable {
-                        marker + usize::from(command.argument.is_some())
-                    } else {
-                        0
-                    }
-                    + DETAIL_GAP,
-            ),
+            Kind::Command(command) => Some(display_width(command.name) + 1 + DETAIL_GAP),
             _ => None,
         });
         let room = inner.saturating_sub(ROW_INDENT);
@@ -112,8 +98,6 @@ impl Columns {
         ROW_INDENT + if self.status { STATUS_WIDTH } else { 0 } + self.label
     }
 }
-
-const UNAVAILABLE: &str = " (unavailable)";
 
 pub struct RowEdit {
     pub draft: String,
@@ -154,8 +138,6 @@ pub fn panel_row_caret(
             None,
         );
     }
-    let marker = if row.unavailable { t(UNAVAILABLE) } else { "" };
-    let marker_width = display_width(marker);
     let status = if columns.status {
         if row.active { "● " } else { "  " }
     } else {
@@ -167,12 +149,7 @@ pub fn panel_row_caret(
         .as_deref()
         .map(|key| format!("{}{key}", " ".repeat(DETAIL_GAP)))
         .filter(|key| {
-            ROW_INDENT
-                + status_width
-                + display_width(&row.label)
-                + marker_width
-                + display_width(key)
-                <= inner
+            ROW_INDENT + status_width + display_width(&row.label) + display_width(key) <= inner
         })
         .unwrap_or_default();
     let room = inner
@@ -183,22 +160,7 @@ pub fn panel_row_caret(
     } else {
         room.min(columns.label.saturating_sub(DETAIL_GAP).max(1))
     };
-    let min_head = match row.kind {
-        Kind::Command(command) => {
-            display_width(command.name) + 1 + usize::from(command.argument.is_some())
-        }
-        _ => 1,
-    };
-    let label = if !row.unavailable {
-        truncate_cells(&row.label, limit)
-    } else if limit < min_head + marker_width {
-        truncate_cells(&format!("{}{marker}", row.label), room)
-    } else {
-        format!(
-            "{}{marker}",
-            truncate_cells(&row.label, limit - marker_width)
-        )
-    };
+    let label = truncate_cells(&row.label, limit);
     let gap = columns
         .label
         .saturating_sub(display_width(&label))
@@ -251,24 +213,13 @@ fn finish_row(
             Paint {
                 fg: Some(fg),
                 bg: selected.then_some(p.accent.as_str()),
-                bold: bold && !row.unavailable,
-                dim: selected && row.unavailable,
+                bold,
                 ..Paint::default()
             },
         )
     };
     let (text, faint, keyed) = if selected {
-        (
-            &p.on_accent,
-            &p.on_accent,
-            if row.unavailable {
-                &p.on_accent
-            } else {
-                &p.keybind
-            },
-        )
-    } else if row.unavailable {
-        (&p.faint, &p.faint, &p.faint)
+        (&p.on_accent, &p.on_accent, &p.keybind)
     } else {
         (&p.text, &p.muted, &p.keybind)
     };
