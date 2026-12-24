@@ -1,6 +1,8 @@
 use super::{
     CatalogChanged, CatalogView, SkillDefinition, SkillSummary, SkillView, SkillsError,
-    SkillsFaceError, management_key,
+    SkillsFaceError,
+    content::{Missing, MissingReason},
+    management_key,
 };
 use crate::{
     host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
@@ -25,6 +27,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -33,6 +36,30 @@ pub const LIST: &str = "dim/skills/list";
 pub const INSTRUCTIONS_SOURCE: &str = "dim/skills/instructions";
 
 type View = Result<Arc<SkillView>, SkillsError>;
+
+const RETRY_START: Duration = Duration::from_millis(100);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+fn retry_delays(_missing: &[Missing]) -> (Duration, Duration) {
+    #[cfg(feature = "testing")]
+    if let Some(delays) = super::testing::retry_delays(_missing) {
+        return delays;
+    }
+    (RETRY_START, RETRY_MAX)
+}
+
+fn log_missing(logged: &mut BTreeMap<String, MissingReason>, missing: &[Missing]) {
+    logged.retain(|name, _| missing.iter().any(|missing| &missing.name == name));
+    for missing in missing {
+        if logged.insert(missing.name.clone(), missing.reason) != Some(missing.reason) {
+            tracing::error!(
+                skill = ?missing.name,
+                error = %missing.error,
+                "Skill content is unavailable",
+            );
+        }
+    }
+}
 
 fn view_version(view: &View) -> String {
     match view {
@@ -258,6 +285,8 @@ impl DynPlugin for SkillsPlugin {
                     );
                     let selection = config.skills.clone();
                     async move {
+                        #[cfg(feature = "testing")]
+                        super::testing::update_started(&cwd);
                         let view = catalog.first_view(Some(&cwd)).await;
                         let view = offered(view, &selection);
                         contents.lock().await.update(view, &stopped).await
@@ -294,8 +323,16 @@ impl DynPlugin for SkillsPlugin {
                     }
                 }
             };
+            let mut logged: BTreeMap<String, MissingReason> = BTreeMap::new();
+            let (initial_view, initial_missing) = match initial {
+                Ok(update) => {
+                    log_missing(&mut logged, &update.missing);
+                    (Ok(update.view), update.missing)
+                }
+                Err(error) => (Err(error), Vec::new()),
+            };
             let skills = Arc::new(SessionSkills::new(
-                initial,
+                initial_view,
                 config.skills.clone(),
                 instructions,
             ));
@@ -314,30 +351,68 @@ impl DynPlugin for SkillsPlugin {
                     _ = stopped.cancelled() => return,
                     published = session.activated() => if !published { return },
                 }
+                let mut retry = (!initial_missing.is_empty()).then(tokio::time::Instant::now);
+                let mut retries = 0u32;
                 loop {
+                    #[cfg(feature = "testing")]
+                    super::testing::loop_waiting(&cwd, retry.is_some());
+                    let retry_at = retry;
                     tokio::select! {
                         biased;
                         _ = stopped.cancelled() => return,
                         _ = session.closing() => return,
-                        changed = changes.changed() => if changed.is_err() { return },
+                        changed = changes.changed() => {
+                            if changed.is_err() { return }
+                            retries = 0;
+                        }
+                        _ = async {
+                            tokio::time::sleep_until(retry_at.expect("guarded by retry_at.is_some()"))
+                                .await;
+                        }, if retry_at.is_some() => {}
                     }
-                    let cancel = stopped.child_token();
-                    let update = async {
+                    let query = async {
+                        #[cfg(feature = "testing")]
+                        super::testing::update_started(&cwd);
                         let view = catalog.query(Some(&cwd)).await;
-                        let view = offered(view, &selection);
-                        contents.lock().await.update(view, &cancel).await
+                        offered(view, &selection)
                     };
-                    tokio::pin!(update);
+                    tokio::pin!(query);
                     let view = tokio::select! {
+                        biased;
+                        _ = stopped.cancelled() => return,
+                        _ = session.closing() => return,
+                        view = &mut query => view,
+                    };
+                    let cancel = stopped.child_token();
+                    let update = async { contents.lock().await.update(view, &cancel).await };
+                    tokio::pin!(update);
+                    let update = tokio::select! {
                         biased;
                         _ = session.closing() => {
                             cancel.cancel();
                             let _ = update.await;
                             return;
                         }
-                        view = &mut update => view,
+                        update = &mut update => update,
                     };
-                    owner.replace(view);
+                    let missing = match update {
+                        Ok(update) => {
+                            owner.replace(Ok(update.view));
+                            update.missing
+                        }
+                        Err(error) => {
+                            owner.replace(Err(error));
+                            logged.clear();
+                            retry = None;
+                            retries = 0;
+                            continue;
+                        }
+                    };
+                    log_missing(&mut logged, &missing);
+                    let (start, max) = retry_delays(&missing);
+                    let delay = start.saturating_mul(1u32 << retries.min(10)).min(max);
+                    retry = (!missing.is_empty()).then(|| tokio::time::Instant::now() + delay);
+                    retries = if missing.is_empty() { 0 } else { retries + 1 };
                 }
             });
             ToolRegistry::register_contribution(
