@@ -741,6 +741,7 @@ impl Connection {
             .session_record(&host, &session, version)
             .await
             .map_err(RpcError::from_session_read)?;
+        record.info.cwd = usage.effective_cwd.clone();
         if let Some(expected) = &params.expected_config {
             #[cfg(feature = "testing")]
             if let Some(hold) = self.hub.take_attach_check_hold() {

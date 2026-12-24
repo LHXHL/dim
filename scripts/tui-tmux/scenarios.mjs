@@ -1421,19 +1421,11 @@ const scenarios = [
   {
     name: 'home_commands_without_a_session_answer_and_send_nothing',
     area: 'no-session',
-    title: 'Commands that need a session answer at home, keep the draft and reach no model',
+    title: 'Commands that need a session stay hidden at home; /mcp list keeps the draft',
     async run(tui) {
       await tui.setup({respond: () => ({text: ANSWER})});
-      // The palette is the only way to run a command over a draft: typing `/`
-      // into a non-empty composer appends it, so every command here is picked
-      // from the palette and the draft it restored is asserted after it.
-      const runFromPalette = async (terminal, filter, expected) => {
-        terminal.key('C-p');
-        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
-        terminal.send(filter);
-        await terminal.waitFor(`/${filter}`, {describe: `the ${filter} entry`});
-        terminal.key('Enter');
-        await terminal.waitFor(expected);
+      const backspace = (terminal, count) => {
+        for (let index = 0; index < count; index += 1) terminal.key('BSpace');
       };
       for (const args of [[], ['--fullscreen']]) {
         const terminal = await tui.launch(args, {waitForComposer: true});
@@ -1441,14 +1433,39 @@ const scenarios = [
         terminal.send('kept draft');
         await terminal.waitFor('kept draft');
 
-        await runFromPalette(terminal, 'export', '/export needs a session');
-        assert(!terminal.capture().includes('Export session'), 'no export dialog opened');
+        terminal.key('C-p');
+        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
+        terminal.send('export');
+        await terminal.waitFor('No matches');
+        terminal.key('Enter');
+        await terminal.waitFor('/export needs a session');
+        await terminal.waitFor('kept draft');
         assert(terminal.capture().includes('kept draft'), 'the draft survives /export');
 
-        await runFromPalette(terminal, 'queue', '/queue needs a session');
+        terminal.key('C-p');
+        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
+        terminal.send('queue');
+        await terminal.waitFor('No matches');
+        terminal.key('Enter');
+        await terminal.waitFor('/queue needs a session');
+        await terminal.waitFor('kept draft');
         assert(terminal.capture().includes('kept draft'), 'the draft survives /queue');
 
-        await runFromPalette(terminal, 'mcp list', 'No MCP server is configured.');
+        terminal.key('C-p');
+        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
+        terminal.send('compact');
+        terminal.key('Enter');
+        await terminal.waitFor('/compact needs a session');
+        await terminal.waitFor('kept draft');
+        assert(terminal.capture().includes('kept draft'), 'the draft survives /compact');
+
+        terminal.key('C-p');
+        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
+        terminal.send('mcp list');
+        await terminal.waitFor('/mcp', {describe: 'the /mcp entry'});
+        terminal.key('Enter');
+        await terminal.waitFor('No MCP server is configured.');
+        await terminal.waitFor('kept draft');
         assert(terminal.capture().includes('kept draft'), 'the draft survives /mcp list');
 
         assert(

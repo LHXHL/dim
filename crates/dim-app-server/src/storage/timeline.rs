@@ -99,6 +99,24 @@ pub mod testing {
     use std::sync::{Arc, Condvar, Mutex};
     use tokio::sync::mpsc;
 
+    static FAIL_CREATION_RECORD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    pub fn fail_creation_record(session_id: &str) {
+        FAIL_CREATION_RECORD
+            .lock()
+            .unwrap()
+            .push(session_id.to_owned());
+    }
+
+    pub(super) fn take_creation_record_failure(session_id: &str) -> bool {
+        let mut sessions = FAIL_CREATION_RECORD.lock().unwrap();
+        let Some(index) = sessions.iter().position(|id| id == session_id) else {
+            return false;
+        };
+        sessions.swap_remove(index);
+        true
+    }
+
     type Hold = (
         String,
         String,
@@ -2182,6 +2200,10 @@ impl SessionStore {
         &self,
         session_id: &str,
     ) -> Result<(SessionOrigin, Option<String>)> {
+        #[cfg(feature = "testing")]
+        if testing::take_creation_record_failure(session_id) {
+            return Err(error("injected creation record read failure"));
+        }
         let id = session_id.to_owned();
         let sqlite = match &self.backend {
             SessionBackend::Postgres(t) => return t.db.creation_record(&id).await,

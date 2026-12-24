@@ -36,8 +36,8 @@ const platforms = [
 ];
 assert(Array.isArray(manifest.npmPackages), 'Missing npm package manifest');
 const shipped = platforms.filter(([platform]) => manifest.npmPackages.some(({ name }) => name === `dimcode-${platform}`));
-if (fromRelease && (tag === 'alpha' || tag === 'beta')) {
-  assert.equal(manifest.account, true, `CI ${tag} releases require the Dim account build`);
+if (fromRelease) {
+  assert.equal(manifest.account, true, 'CI releases require the Dim account build');
 }
 assert(shipped.length === platforms.length || (!fromRelease && tag === 'alpha' && shipped.length > 0),
   'Release must contain all six platform packages and one wrapper');
@@ -140,10 +140,13 @@ async function registryField(spec, field, deadline) {
   }
 }
 
-const isPrereleaseChannel = tag === 'alpha' || tag === 'beta';
-const stagingTag = `${tag}-staging`;
-const publishTag = (name) => (fromRelease && isPrereleaseChannel && name === wrapper ? stagingTag : tag);
-const channelVersionPattern = new RegExp(`^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)-${tag}\\.(0|[1-9]\\d*)$`);
+const channelTag = tag === 'latest' ? 'stable' : tag;
+const stagingTag = `${channelTag}-staging`;
+const promotedTags = tag === 'alpha' ? ['alpha', 'latest'] : tag === 'beta' ? ['beta'] : ['stable', 'latest'];
+const publishTag = (name) => (fromRelease && name === wrapper ? stagingTag : channelTag);
+const channelVersionPattern = tag === 'latest'
+  ? /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+  : new RegExp(`^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)-${tag}\\.(0|[1-9]\\d*)$`);
 const compareChannelVersions = (left, right) => {
   const a = left.match(channelVersionPattern).slice(1).map(BigInt);
   const b = right.match(channelVersionPattern).slice(1).map(BigInt);
@@ -152,6 +155,9 @@ const compareChannelVersions = (left, right) => {
 };
 if (tag === 'beta') {
   assert(compareChannelVersions(version, '0.6.0-beta.0') >= 0, `Beta ${version} must be at least 0.6.0-beta.0`);
+}
+if (tag === 'latest') {
+  assert(compareChannelVersions(version, '0.6.0') >= 0, `Stable ${version} must be at least 0.6.0`);
 }
 
 console.log(`Validated ${archives.length} npm packages for ${version} (${sourceCommit}).`);
@@ -171,10 +177,8 @@ if (mode) {
   const pending = [];
   for (const [index, archive] of archives.entries()) {
     const name = names[index];
-    if (fromRelease && isPrereleaseChannel) {
-      const checkedLabels = name === wrapper
-        ? (tag === 'alpha' ? ['alpha', 'latest', stagingTag] : ['beta', stagingTag])
-        : [tag];
+    if (fromRelease) {
+      const checkedLabels = name === wrapper ? [...promotedTags, stagingTag] : [channelTag];
       for (const label of checkedLabels) {
         const current = await registryField(name + '@' + label, 'version', deadline);
         if (current !== undefined) {

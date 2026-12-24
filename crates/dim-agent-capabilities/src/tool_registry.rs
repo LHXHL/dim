@@ -130,6 +130,9 @@ pub trait ToolHandler: Send + Sync + 'static {
     fn risk(&self, _: &ToolCall) -> Option<&'static str> {
         None
     }
+    fn approval_env(&self, _: &ToolCall, _: &ToolExecutionContext) -> Option<String> {
+        None
+    }
     fn mcp_origin(&self) -> Option<McpToolOrigin> {
         None
     }
@@ -487,6 +490,7 @@ pub struct ReleaseClaims {
 
 pub(crate) struct ToolAdmissionInfo {
     pub(crate) risk: Option<String>,
+    pub(crate) approval_env: Option<String>,
     pub(crate) mcp_origin: Option<McpToolOrigin>,
     pub(crate) mcp_owner: Option<McpBindingOwner>,
 }
@@ -902,6 +906,7 @@ impl ToolRegistry {
         registry: &Self,
         adoption: &str,
         call: &ToolCall,
+        context: &ToolExecutionContext,
     ) -> Result<ToolAdmissionInfo, ToolError> {
         let handler = registry.adopted(adoption, &call.name)?;
         Ok(ToolAdmissionInfo {
@@ -910,6 +915,7 @@ impl ToolRegistry {
                 .risk(call)
                 .map(str::to_owned)
                 .or_else(|| handler.definition.risk.clone()),
+            approval_env: handler.handler.approval_env(call, context),
             mcp_origin: handler.handler.mcp_origin(),
             mcp_owner: handler.handler.mcp_owner(),
         })

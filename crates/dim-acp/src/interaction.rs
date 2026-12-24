@@ -19,6 +19,8 @@ pub(crate) struct Approval {
     pub call: ApprovalCallView,
     pub reason: String,
     #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
     pub tool: Option<ApprovalToolMeta>,
 }
 
@@ -69,9 +71,14 @@ pub(crate) async fn approval(
                     &Value::Object(descriptor.call.input.clone()),
                     descriptor.call.mcp.as_ref(),
                 );
+                let env_tag = approval
+                    .env
+                    .as_deref()
+                    .map(|env| format!(" [{env}]"))
+                    .unwrap_or_default();
                 (
                     format!(
-                        "{} / {} / {}: {} — {}",
+                        "{} / {} / {}{env_tag}: {} — {}",
                         approval.branch_id,
                         descriptor.member.agent_id,
                         descriptor.member.branch_id,
@@ -118,8 +125,12 @@ pub(crate) async fn approval(
         }
         if member {
             let detail = serde_json::to_string_pretty(&input).ok()?;
+            let text = match approval.env.as_deref() {
+                Some(env) => format!("Target environment: {env}\n{detail}"),
+                None => detail,
+            };
             fields = fields.content(vec![acp::ToolCallContent::from(acp::ContentBlock::Text(
-                acp::TextContent::new(detail),
+                acp::TextContent::new(text),
             ))]);
         }
         let tool_call = acp::ToolCallUpdate::new(

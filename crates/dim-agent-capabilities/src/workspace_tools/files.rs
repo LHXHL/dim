@@ -215,6 +215,15 @@ pub(crate) fn unknown_outcome_message(target: &MountTarget) -> String {
     )
 }
 
+pub(crate) fn disconnected_command_message(target: &MountTarget, on_demand: bool) -> String {
+    if on_demand {
+        return unknown_outcome_message(target);
+    }
+    format!(
+        "Environment `{target}` is currently offline. The command was already sent, so its outcome is unknown; check the result before deciding to repeat it. Do not fall back to another environment; ask the user to reconnect or switch environments."
+    )
+}
+
 pub(crate) fn env_unknown_result(target: &MountTarget) -> ToolResult {
     failed(
         unknown_outcome_message(target),

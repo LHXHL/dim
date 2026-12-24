@@ -1662,6 +1662,16 @@ impl NativeAgentLoop {
                     }
                     turn_settled.store(true, Ordering::Release);
                 }
+                let environments = owner.environments.as_ref().and_then(|k| owner.ctx.get_at(k));
+                if recovery.is_none()
+                    && let Some(env) = &environments
+                    && crate::environment::managed_parent(env).is_some()
+                    && let Some(message) = env.get().invalid
+                {
+                    return Err(AgentError::InvalidInput(format!(
+                        "the parent session's execution environments are invalid: {message}"
+                    )));
+                }
                 let tool_mode = owner.binding.effective_mode();
                 through = through.max(owner.timeline.sequence());
                 if let Some(mut source) = recovery {
@@ -1686,11 +1696,7 @@ impl NativeAgentLoop {
                     streamed.prompt.clone(),
                 );
                 let mut history = prefix.messages(entries);
-                if let Some(environments) = owner
-                    .environments
-                    .as_ref()
-                    .and_then(|key| owner.ctx.get_at(key))
-                {
+                if let Some(environments) = environments {
                     let files = owner.files.as_ref().and_then(|key| owner.ctx.get_at(key));
                     crate::session_files::stage_for_environment(
                         crate::session_files::StageContext {

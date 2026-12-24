@@ -639,7 +639,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Commands" => "Perintah",
         "Command Palette" => "Palet Perintah",
         "No matches" => "Tak ada hasil",
-        " (unavailable)" => " (tak tersedia)",
 
         "[Text: {preview} ({count} chars)]" => "[Teks: {preview} ({count} karakter)]",
         "[... {count} lines]" => "[… {count} baris]",

@@ -769,7 +769,14 @@ impl PermissionPrompt {
 
     fn member_panel(&self, width: usize, height: usize, p: &Palette) -> Vec<String> {
         let inner = width.saturating_sub(4).max(1);
-        let title = t("Subagent tool approval");
+        let title = match &self.env {
+            Some(env) => format!(
+                "{} [{}]",
+                t("Subagent tool approval"),
+                crate::sanitize::safe(env)
+            ),
+            None => t("Subagent tool approval").to_owned(),
+        };
         let hint = if matches!(&self.member, Some(Ok(_))) {
             "Up/Down scroll · y allow once · n reject"
         } else if self.actions.contains(&PermissionAction::Retry) {
@@ -783,7 +790,7 @@ impl PermissionPrompt {
         ];
         let approved = match &self.member {
             Some(Ok(detail)) => {
-                lines.extend(crate::member_approval::lines(detail));
+                lines.extend(crate::member_approval::lines(detail, self.env.as_deref()));
                 crate::member_approval::tool_line(detail)
             }
             Some(Err(error)) => {
@@ -802,7 +809,7 @@ impl PermissionPrompt {
             .flat_map(|line| wrap_cells(&crate::sanitize::safe(line), inner))
             .collect();
         if height < 5 {
-            return self.compact(width, height, title, Some(&approved), hint, p);
+            return self.compact(width, height, &title, Some(&approved), hint, p);
         }
         let budget = height.saturating_sub(5).max(1);
         let offset = window_offset(&self.offset, wrapped.len(), budget);
@@ -819,7 +826,7 @@ impl PermissionPrompt {
             .map(|action| action.label().to_owned())
             .collect();
         content.push(choices(&labels, self.selected, p));
-        bordered(&content, width, None, &p.border, Some(title), Some(hint))
+        bordered(&content, width, None, &p.border, Some(&title), Some(hint))
     }
 
     fn grant_for(
@@ -2435,6 +2442,60 @@ mod tests {
             "five rows is the smallest full panel: {:#?}",
             rows(&p, 5)
         );
+    }
+
+    #[test]
+    fn a_member_approval_with_env_shows_target_in_title_body_and_compact_rows() {
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        for target in ["worker-a", "local"] {
+            let mut p = PermissionPrompt::new(
+                "r1".into(),
+                "main".into(),
+                "leader reason".into(),
+                dim_agent_types::MEMBER_APPROVAL_ALLOW.into(),
+                serde_json::Value::Null,
+                false,
+            )
+            .with_env(Some(target.into()), true);
+            p.set_member(Some(Ok(dim_agent_types::MemberApprovalDescriptorView {
+                delegation_id: "d1".into(),
+                member: dim_agent_types::MemberApprovalTarget {
+                    agent_id: "reviewer".into(),
+                    session_id: "s2".into(),
+                    branch_id: "main".into(),
+                },
+                request_id: "a1".into(),
+                call: dim_agent_types::ApprovalCallView {
+                    name: "exec".into(),
+                    input: serde_json::Map::new(),
+                    mcp: None,
+                },
+                reason: "member reason".into(),
+            })));
+            let rows = |height| -> Vec<String> {
+                p.render_sized(80, height, &theme.palette)
+                    .iter()
+                    .map(|r| strip(r))
+                    .collect()
+            };
+            let full = rows(16).join("\n");
+            let expected_title = format!("Subagent tool approval [{target}]");
+            let expected_line = format!("Target environment: {target}");
+            assert!(full.contains(&expected_title), "{full}");
+            assert!(full.contains(&expected_line), "{full}");
+            assert!(full.contains("Allow once"), "{full}");
+            assert!(full.contains("Reject"), "{full}");
+            assert!(!full.contains("Allow always"), "{full}");
+            assert!(!full.contains("Allow for session"), "{full}");
+            assert!(!full.contains("Allow for workspace"), "{full}");
+            for height in [2, 3, 4] {
+                let compact = rows(height);
+                assert!(
+                    compact[0].contains(&expected_title),
+                    "height={height}: {compact:#?}"
+                );
+            }
+        }
     }
 
     #[test]

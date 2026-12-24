@@ -13,8 +13,39 @@ use crate::mcp_identity;
 pub(super) struct Route {
     id: String,
     pub(super) descriptor: MemberApprovalDescriptor,
+    pub(super) env: Option<String>,
     input_id: String,
     turn_id: Option<String>,
+}
+
+struct PendingApprovalEnv(Option<(Arc<CollaborationSession>, String, String)>);
+
+impl PendingApprovalEnv {
+    fn insert(
+        leader: &Arc<CollaborationSession>,
+        branch_id: &str,
+        approval_id: &str,
+        env: String,
+    ) -> Option<Self> {
+        let mut state = leader.state.lock().unwrap();
+        let branch = state.branches.get_mut(branch_id).filter(|b| !b.closing)?;
+        branch.approval_envs.insert(approval_id.to_owned(), env);
+        Some(Self(Some((
+            leader.clone(),
+            branch_id.to_owned(),
+            approval_id.to_owned(),
+        ))))
+    }
+}
+
+impl Drop for PendingApprovalEnv {
+    fn drop(&mut self) {
+        if let Some((leader, branch_id, approval_id)) = self.0.take()
+            && let Some(branch) = leader.state.lock().unwrap().branches.get_mut(&branch_id)
+        {
+            branch.approval_envs.remove(&approval_id);
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
@@ -244,6 +275,7 @@ impl CollaborationSession {
             return;
         }
         let leader_branch = destination.branch_id;
+        let env = request.env.clone();
         let source = Source::new(MemberApprovalDescriptor {
             delegation_id: destination.delegation_id,
             member: MemberApprovalTarget {
@@ -287,6 +319,22 @@ impl CollaborationSession {
                     let _ = released.await;
                 }
             }
+            let mut pending_env = match env {
+                Some(env) => match PendingApprovalEnv::insert(
+                    &leader_service,
+                    &leader_branch,
+                    &source.approval_id,
+                    env,
+                ) {
+                    Some(guard) => guard,
+                    None => {
+                        owner.end_approval(&branch_id, &source.descriptor.request_id);
+                        owner.deny(&branch_id, &source.descriptor.request_id);
+                        return;
+                    }
+                },
+                None => PendingApprovalEnv(None),
+            };
             let input = source.input(false);
             let committed = super::line_input(
                 owner.collaboration.sessions.as_ref(),
@@ -305,6 +353,7 @@ impl CollaborationSession {
                 owner.deny(&branch_id, &source.descriptor.request_id);
                 return;
             }
+            pending_env.0 = None;
             tokio::select! {
                 _ = ended.cancelled() => {},
                 _ = abort.cancelled() => {},
@@ -376,6 +425,7 @@ impl CollaborationSession {
         Some(Route {
             id: source.approval_id,
             descriptor: source.descriptor,
+            env: None,
             input_id: event.id.clone(),
             turn_id: None,
         })
@@ -493,8 +543,11 @@ impl CollaborationSession {
                 .lock()
                 .unwrap()
                 .branches
-                .get(branch_id)
-                .map(|branch| branch.tasks.clone());
+                .get_mut(branch_id)
+                .map(|branch| {
+                    branch.approval_envs.remove(&source.approval_id);
+                    branch.tasks.clone()
+                });
             if let Some(tasks) = resources {
                 let owner = self.clone();
                 let branch_id = branch_id.to_owned();
@@ -559,7 +612,8 @@ impl CollaborationSession {
             let mut removed = Vec::new();
             match &event.kind {
                 EventKind::InputMessage(data) => {
-                    if let Some(route) = committed {
+                    if let Some(mut route) = committed {
+                        route.env = branch.approval_envs.remove(&route.id);
                         branch.approvals.entry(route.id.clone()).or_insert(route);
                     }
                     if let Some(source) = Source::parse(data, true)
@@ -731,6 +785,16 @@ struct DecisionTool {
     allow: bool,
 }
 impl ToolHandler for DecisionTool {
+    fn approval_env(&self, call: &ToolCall, context: &ToolExecutionContext) -> Option<String> {
+        if !self.allow {
+            return None;
+        }
+        let answer: Answer = serde_json::from_value(Value::Object(call.input.clone())).ok()?;
+        self.session
+            .approval_route(&context.branch_id, &answer.approval_id)?
+            .env
+    }
+
     fn execute(
         &self,
         call: ToolCall,

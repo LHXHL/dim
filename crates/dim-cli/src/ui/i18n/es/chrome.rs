@@ -665,7 +665,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Commands" => "Comandos",
         "Command Palette" => "Paleta de comandos",
         "No matches" => "Sin coincidencias",
-        " (unavailable)" => " (no disponible)",
 
         "[Text: {preview} ({count} chars)]" => "[Texto: {preview} ({count} caracteres)]",
         "[... {count} lines]" => "[… {count} líneas]",

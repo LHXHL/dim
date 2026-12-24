@@ -7,6 +7,7 @@ use crate::{
     input_queue::{
         CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks, SubmitEntry,
     },
+    prompt::{Prompt, PromptConfigure, PromptConfigureError, PromptSourceAdoption},
     prompt_sources::{
         PromptRegistryReady, PromptSources, registry_ready_key, sha256_version, source_callback,
         targets,
@@ -14,8 +15,8 @@ use crate::{
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{
-    BranchLifecycle, Names, PromptSourceTarget, SESSION_GROUP, SessionLifecycle, SessionLoader,
-    SessionScope,
+    AgentError, BRANCH_GROUP, BranchLifecycle, BranchOpening, BranchPhase, ConfigureOutcome, Names,
+    PromptSourceTarget, SESSION_GROUP, SessionLifecycle, SessionLoader, SessionScope,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
@@ -52,11 +53,12 @@ fn offered(
     Ok(view)
 }
 
+fn is_empty_selection(selection: &Option<Vec<String>>) -> bool {
+    selection.as_ref().is_some_and(Vec::is_empty)
+}
+
 fn visible(view: View, selection: &Option<Vec<String>>) -> View {
-    if selection
-        .as_ref()
-        .is_some_and(|selection| selection.is_empty())
-    {
+    if is_empty_selection(selection) {
         return Ok(Arc::new(SkillView::from_contributions(
             BTreeMap::new(),
             BTreeSet::new(),
@@ -80,6 +82,9 @@ impl SessionSkills {
             instructions,
             changed: watch::Sender::new(()),
         }
+    }
+    fn is_empty_selection(&self) -> bool {
+        is_empty_selection(&self.selection)
     }
     fn offers(&self, name: &str) -> bool {
         self.selection
@@ -124,11 +129,7 @@ impl LoadPrompt for SessionSkills {
                 return Err(HostError::Cancelled("prompt source load cancelled".into()));
             }
             if target.source == INSTRUCTIONS_SOURCE {
-                if self
-                    .selection
-                    .as_ref()
-                    .is_some_and(|selection| selection.is_empty())
-                {
+                if self.is_empty_selection() {
                     return Ok(None);
                 }
                 return Ok(Some(PromptEntry {
@@ -604,10 +605,61 @@ impl SkillsBranch {
     }
 }
 
+async fn clear_stale_instructions(
+    prompt: &Prompt,
+    cancel: &CancellationToken,
+) -> dim_agent_runtime::Result<()> {
+    if cancel.is_cancelled() {
+        return Err(AgentError::Cancelled("skill instructions opening".into()));
+    }
+    crate::prompt::initial_completion(prompt).await?;
+    let sources: Vec<PromptSourceAdoption> = crate::prompt::snapshot(prompt)
+        .entries
+        .keys()
+        .filter(|(source, _)| source == INSTRUCTIONS_SOURCE)
+        .map(|(source, scope)| PromptSourceAdoption {
+            target: PromptSourceTarget {
+                source: source.clone(),
+                scope: scope.clone(),
+            },
+            entry: None,
+            version: None,
+        })
+        .collect();
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let request = PromptConfigure {
+        model: None,
+        sources,
+        reload: Vec::new(),
+    };
+    tokio::select! {
+        _ = cancel.cancelled() => Err(AgentError::Cancelled("skill instructions opening".into())),
+        result = prompt.configure(request) => match result {
+            Ok(ConfigureOutcome::Adopted | ConfigureOutcome::Unchanged) => Ok(()),
+            Ok(ConfigureOutcome::Superseded) => {
+                Err(AgentError::Cancelled("stale skill instructions superseded".into()))
+            }
+            Err(PromptConfigureError::Closed { message }) => Err(AgentError::Closed(message)),
+            Err(PromptConfigureError::Reloading { message }) => Err(AgentError::Reloading(message)),
+            Err(PromptConfigureError::Cancelled { message }) => Err(AgentError::Cancelled(message)),
+            Err(PromptConfigureError::InvalidInput { message }) => {
+                Err(AgentError::InvalidInput(message))
+            }
+            Err(error) => Err(AgentError::fault(
+                "SkillsBranch",
+                format!("stale skill instructions were not cleared: {error}"),
+            )),
+        },
+    }
+}
+
 pub struct SkillsBranchPlugin {
     skills: Key<SessionSkills>,
     phase: Key<BranchLifecycle>,
-    configure: Key<crate::prompt::Prompt>,
+    opening: Key<BranchOpening>,
+    configure: Key<Prompt>,
     branch: Key<SkillsBranch>,
 }
 impl SkillsBranchPlugin {
@@ -615,6 +667,7 @@ impl SkillsBranchPlugin {
         Ok(Self {
             skills: Key::of().instance(names.instance(SESSION_GROUP)?),
             phase: names.key()?,
+            opening: Key::of().instance(names.instance(BRANCH_GROUP)?),
             configure: names.key()?,
             branch: names.key()?,
         })
@@ -628,6 +681,7 @@ impl DynPlugin for SkillsBranchPlugin {
         vec![
             self.skills.erase(),
             self.phase.erase(),
+            self.opening.erase(),
             self.configure.erase(),
         ]
     }
@@ -635,8 +689,16 @@ impl DynPlugin for SkillsBranchPlugin {
         Box::pin(async move {
             let skills = ctx.require_at(&self.skills)?;
             let phase = ctx.require_at(&self.phase)?;
+            let opening = ctx.require_at(&self.opening)?;
             let configure = ctx.require_at(&self.configure)?;
             let lifecycle = ctx.cancellation_token();
+            if skills.is_empty_selection() && phase.phase() == BranchPhase::Loading {
+                let prompt = configure.clone();
+                let cancel = lifecycle.clone();
+                opening.admit_with(Box::new(move |_| {
+                    Box::pin(async move { clear_stale_instructions(&prompt, &cancel).await })
+                }))?;
+            }
             let mut changed = skills.changed.subscribe();
             changed.mark_unchanged();
             let tasks = TaskTracker::new();
@@ -651,7 +713,7 @@ impl DynPlugin for SkillsBranchPlugin {
                         _ = phase.closing() => return,
                         result = changed.changed() => if result.is_err() { return },
                     }
-                    let request = crate::prompt::PromptConfigure {
+                    let request = PromptConfigure {
                         model: None,
                         sources: Vec::new(),
                         reload: targets([LIST]),

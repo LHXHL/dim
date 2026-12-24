@@ -505,7 +505,6 @@ impl ListPanel {
                     item.detail.clone()
                 },
                 key: None,
-                unavailable: false,
                 active: item.active,
             })
             .collect();

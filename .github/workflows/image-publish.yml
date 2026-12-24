@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Published prerelease tag (vX.Y.Z-alpha.N or vX.Y.Z-beta.N)
+        description: Published release tag (vX.Y.Z, vX.Y.Z-alpha.N or vX.Y.Z-beta.N)
         required: true
         type: string
       publish:
@@ -62,12 +62,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta)\.(0|[1-9][0-9]*)$ ]]
-          channel="${BASH_REMATCH[4]}"
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta)\.(0|[1-9][0-9]*))?$ ]]
+          channel="${BASH_REMATCH[5]:-stable}"
           if [[ "$channel" == beta ]]; then
             major="${BASH_REMATCH[1]}"
             minor="${BASH_REMATCH[2]}"
             (( major > 0 || minor >= 6 )) || { echo "Beta release tag $RELEASE_TAG must be at least v0.6.0-beta.0." >&2; exit 1; }
+          fi
+          if [[ "$channel" == stable ]]; then
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            (( major > 0 || minor >= 6 )) || { echo "Stable release tag $RELEASE_TAG must be at least v0.6.0." >&2; exit 1; }
           fi
           sha=$(git rev-parse HEAD)
           {
@@ -83,15 +88,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "$RELEASE_TAG" == *-alpha.* || "$RELEASE_TAG" == *-beta.* ]]; then expected_prerelease=true; else expected_prerelease=false; fi
           mkdir -p staging
           if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > staging/github-release.json; then
             echo "Release $RELEASE_TAG is not visible; it must be published and non-draft." >&2
             exit 1
           fi
-          if ! jq -e --arg tag "$RELEASE_TAG" \
-            '.draft == false and .prerelease == true and .published_at != null and .tag_name == $tag' \
+          if ! jq -e --arg tag "$RELEASE_TAG" --argjson pre "$expected_prerelease" \
+            '.draft == false and .prerelease == $pre and .published_at != null and .tag_name == $tag' \
             staging/github-release.json > /dev/null; then
-            echo "Release $RELEASE_TAG is not a published, non-draft prerelease." >&2
+            echo "Release $RELEASE_TAG is not a published, non-draft release of its channel." >&2
             exit 1
           fi
       - name: Download the release archives
@@ -264,10 +270,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$CHANNEL" == alpha || "$CHANNEL" == beta ]]
+          [[ "$CHANNEL" == alpha || "$CHANNEL" == beta || "$CHANNEL" == stable ]]
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
           version="${RELEASE_TAG#v}"
-          version_pattern="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-$CHANNEL\.(0|[1-9][0-9]*)$"
+          if [[ "$CHANNEL" == stable ]]; then
+            version_pattern="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+          else
+            version_pattern="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-$CHANNEL\.(0|[1-9][0-9]*)$"
+          fi
           [[ "$version" =~ $version_pattern ]]
           channel_digest() {
             local output

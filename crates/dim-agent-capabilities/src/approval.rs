@@ -259,6 +259,25 @@ pub struct Approval {
     platform: Option<Key<HostPlatform>>,
     inner: Mutex<Inner>,
 }
+pub async fn prompt_with_recheck<F>(
+    approval: &Approval,
+    request: PromptRequest,
+    cancelled: CancelledFn,
+    recheck: F,
+) -> Result<(), AdmitError>
+where
+    F: FnOnce() -> Option<String> + Send,
+{
+    let cancel = CancellationToken::new();
+    let _dropped = cancel.clone().drop_guard();
+    call_until_cancelled(
+        cancelled,
+        cancel.clone(),
+        approval.prompt_inner(request, &cancel, recheck),
+    )
+    .await
+}
+
 #[rutis::service]
 impl Approval {
     pub fn pending(&self) -> Vec<ApprovalRequestData> {
@@ -388,21 +407,18 @@ impl Approval {
         request: PromptRequest,
         cancelled: CancelledFn,
     ) -> Result<(), AdmitError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(
-            cancelled,
-            cancel.clone(),
-            self.prompt_inner(request, &cancel),
-        )
-        .await
+        prompt_with_recheck(self, request, cancelled, || None).await
     }
 
-    async fn prompt_inner(
+    async fn prompt_inner<F>(
         &self,
         request: PromptRequest,
         cancel: &CancellationToken,
-    ) -> Result<(), AdmitError> {
+        recheck: F,
+    ) -> Result<(), AdmitError>
+    where
+        F: FnOnce() -> Option<String> + Send,
+    {
         if self.inner.lock().unwrap().closed {
             return Err(AdmitError::Closed);
         }
@@ -549,6 +565,9 @@ impl Approval {
                     Err(AdmitError::Cancelled {
                         reason: CANCELLED.into(),
                     })
+                } else if let Some(reason) = recheck() {
+                    self.cancelled(approval_id, &reason);
+                    Err(AdmitError::Denied { reason })
                 } else {
                     Ok(())
                 }

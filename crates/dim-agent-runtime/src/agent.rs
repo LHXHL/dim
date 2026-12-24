@@ -9,7 +9,7 @@ use crate::{
 };
 use rutis::host::{CtxHost, FiberView};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::watch;
@@ -44,10 +44,15 @@ enum Cleanup {
 }
 #[derive(Default)]
 pub struct CreateSessionOptions {
+    id: Option<String>,
     prepare: Option<(String, Preparation)>,
     extension: Option<Extension>,
 }
 impl CreateSessionOptions {
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
     pub fn prepare<F>(mut self, id: impl Into<String>, prepare: F) -> Self
     where
         F: FnOnce(String) -> BoxFuture<'static, Result<()>> + Send + 'static,
@@ -67,10 +72,20 @@ impl CreateSessionOptions {
 #[derive(Default)]
 pub struct RestoreSessionOptions {
     protocol_version: Option<u32>,
+    environments: Option<(String, Option<SessionEnvironmentsConfig>, BTreeSet<String>)>,
 }
 impl RestoreSessionOptions {
     pub fn protocol_version(mut self, protocol_version: u32) -> Self {
         self.protocol_version = Some(protocol_version);
+        self
+    }
+    pub fn environments(
+        mut self,
+        cwd: impl Into<String>,
+        environments: Option<SessionEnvironmentsConfig>,
+        on_demand_envs: BTreeSet<String>,
+    ) -> Self {
+        self.environments = Some((cwd.into(), environments, on_demand_envs));
         self
     }
 }
@@ -121,14 +136,25 @@ impl Agent {
         config: SessionConfig,
         options: CreateSessionOptions,
     ) -> Result<Session> {
-        let CreateSessionOptions { prepare, extension } = options;
+        let CreateSessionOptions {
+            id,
+            prepare,
+            extension,
+        } = options;
         let (id, start) = match prepare {
             Some((id, prepare)) => {
                 check_session_id(&id)?;
                 check_new_session_id(&id)?;
                 (id, SessionStart::Prepared(prepare))
             }
-            None => (Uuid::new_v4().to_string(), SessionStart::Create),
+            None => match id {
+                Some(id) => {
+                    check_session_id(&id)?;
+                    check_new_session_id(&id)?;
+                    (id, SessionStart::Create)
+                }
+                None => (Uuid::new_v4().to_string(), SessionStart::Create),
+            },
         };
         self.create(id, config, start, extension).await
     }
@@ -146,6 +172,11 @@ impl Agent {
             .ok_or_else(|| AgentError::Storage(format!("unknown session {id}")))?;
         if let Some(protocol_version) = options.protocol_version {
             config.exclude_codemode_below(protocol_version);
+        }
+        if let Some((cwd, environments, on_demand_envs)) = options.environments {
+            config.cwd = cwd;
+            config.environments = environments;
+            config.on_demand_envs = on_demand_envs;
         }
         let session = self.create(id, config, SessionStart::Restore, None).await?;
         crate::memory::trim_if_large();
