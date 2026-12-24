@@ -13,11 +13,15 @@ use crate::{
     },
     prompt::Prompt,
     prompt_state::PromptSnapshot,
-    tool_registry::ToolRegistry,
+    tool_registry::{
+        ToolRegistry,
+        host_config::{self, InstructionGate, InstructionSource},
+    },
 };
 use dim_agent_runtime::{
-    AgentBuilder, BranchLifecycle, BranchPhase, ConfigureUpdate, Names, PromptSourceTarget,
-    Registrations, ReplyLanguage, SESSION_GROUP, SessionConfig, SessionScope, StateCell,
+    AgentBuilder, BranchLifecycle, BranchPhase, ConfigureUpdate, InstructionMode, Names,
+    PromptSourceTarget, Registrations, ReplyLanguage, SESSION_GROUP, SessionConfig, SessionScope,
+    StateCell,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
@@ -517,53 +521,36 @@ async fn render_session_environments(
     ))
 }
 
-#[derive(Clone, Copy)]
-enum InstructionFile {
-    Project,
-    User { dedupe_with_project: bool },
+#[derive(Clone, Debug)]
+pub(crate) struct InstructionStamp {
+    pub source: InstructionSource,
+    pub gate: InstructionGate,
+    pub env_version: u64,
+    pub start_seq: u64,
 }
 
-async fn load_remote_instructions(
-    ctx: &Ctx,
-    target: &MountTarget,
-    cwd: &str,
-    file: InstructionFile,
-) -> Option<String> {
-    let fs = RemoteFsClient::resolve(ctx, target).ok()?;
-    let manifest = describe_env(ctx, target).await?;
-    let project = resolve_remote_path(cwd, &manifest.home, "AGENTS.md").ok()?;
-    let path = match file {
-        InstructionFile::Project => project,
-        InstructionFile::User {
-            dedupe_with_project,
-        } => {
-            let user = resolve_remote_path(cwd, &manifest.home, "~/AGENTS.md").ok()?;
-            if dedupe_with_project && user == project {
-                return None;
-            }
-            user
-        }
-    };
-    #[cfg(feature = "testing")]
-    crate::prompt::testing::instruction_read(Path::new(&path));
-    let reply = fs.read(path.clone()).await.ok()?;
-    let bytes = reply.data?.decode().ok()?;
-    let content = String::from_utf8(bytes).ok()?;
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return None;
+#[derive(Clone, Debug)]
+pub(crate) struct InstructionLoad {
+    pub entry: Option<PromptEntry>,
+    pub stamp: InstructionStamp,
+}
+
+enum InstructionRead {
+    Stale,
+    Loaded(Option<String>),
+}
+
+fn load_cancelled() -> PromptLoadError {
+    PromptLoadError::Cancelled {
+        message: "prompt source load cancelled".into(),
     }
-    if matches!(file, InstructionFile::User { .. }) {
-        Some(format!(
-            "# User instructions (~/AGENTS.md)\n{}",
-            context_block::text(trimmed)
-        ))
-    } else {
-        Some(format!(
-            "# Project instructions ({}; applies to this directory and below)\n{}",
-            context_block::text(&path),
-            context_block::text(trimmed)
-        ))
+}
+
+fn load_failed(message: impl Into<String>) -> PromptLoadError {
+    PromptLoadError::Failed {
+        message: message.into(),
+        cause_code: None,
+        cause_data: None,
     }
 }
 
@@ -581,63 +568,79 @@ fn read_project_instructions(path: &Path) -> Result<String, HostError> {
     })
 }
 
-fn read_instructions(
-    cwd: &Path,
-    home: &Path,
-    file: InstructionFile,
-) -> Result<Option<String>, HostError> {
-    let project_path = cwd
-        .ancestors()
-        .map(|dir| dir.join("AGENTS.md"))
-        .find(|candidate| candidate.exists());
-    let user_path = home.join("AGENTS.md");
-    if matches!(
-        file,
-        InstructionFile::User {
-            dedupe_with_project: true
-        }
-    ) && project_path.as_ref().is_some_and(
-        |path| matches!((path.canonicalize(), user_path.canonicalize()), (Ok(a), Ok(b)) if a == b),
-    ) {
-        return Ok(None);
+fn format_instruction_body(source: InstructionSource, path: &str, content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if matches!(file, InstructionFile::Project) {
-        return project_path
-            .map(|path| {
-                let content = read_project_instructions(&path)?;
-                Ok((!content.trim().is_empty()).then(|| {
-                    format!(
-                        "# Project instructions ({}; applies to this directory and below)\n{}",
-                        context_block::text(&path.display().to_string()),
-                        context_block::text(content.trim())
-                    )
-                }))
-            })
-            .transpose()
-            .map(Option::flatten);
+    if source == InstructionSource::User {
+        Some(format!(
+            "# User instructions (~/AGENTS.md)\n{}",
+            context_block::text(trimmed)
+        ))
+    } else {
+        Some(format!(
+            "# Project instructions ({}; applies to this directory and below)\n{}",
+            context_block::text(path),
+            context_block::text(trimmed)
+        ))
     }
-    #[cfg(feature = "testing")]
-    crate::prompt::testing::instruction_read(&user_path);
-    Ok(std::fs::read_to_string(user_path)
-        .ok()
-        .filter(|content| !content.trim().is_empty())
-        .map(|content| {
-            format!(
-                "# User instructions (~/AGENTS.md)\n{}",
-                context_block::text(content.trim())
-            )
-        }))
 }
 
-async fn load_instructions(
-    cwd: &str,
+fn local_project_path(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .map(|dir| dir.join("AGENTS.md"))
+        .find(|candidate| candidate.exists())
+}
+
+fn read_instructions_checked(
+    cwd: &Path,
     home: &Path,
-    file: InstructionFile,
-) -> Result<Option<String>, HostError> {
-    let (cwd, home) = (PathBuf::from(cwd), home.to_owned());
-    tokio::task::spawn_blocking(move || read_instructions(&cwd, &home, file))
-        .await
-        .map_err(|_| HostError::failed("AGENTS.md read task failed"))?
+    source: InstructionSource,
+    dedupe_with_project: bool,
+    off_token: &CancellationToken,
+) -> Result<InstructionRead, HostError> {
+    if off_token.is_cancelled() {
+        return Ok(InstructionRead::Stale);
+    }
+    match source {
+        InstructionSource::Project => {
+            let Some(path) = local_project_path(cwd) else {
+                return Ok(InstructionRead::Loaded(None));
+            };
+            if off_token.is_cancelled() {
+                return Ok(InstructionRead::Stale);
+            }
+            let content = read_project_instructions(&path)?;
+            Ok(InstructionRead::Loaded(format_instruction_body(
+                source,
+                &path.display().to_string(),
+                &content,
+            )))
+        }
+        InstructionSource::User => {
+            let user_path = home.join("AGENTS.md");
+            if dedupe_with_project
+                && local_project_path(cwd).is_some_and(|project_path| {
+                    matches!(
+                        (project_path.canonicalize(), user_path.canonicalize()),
+                        (Ok(a), Ok(b)) if a == b
+                    )
+                })
+            {
+                return Ok(InstructionRead::Loaded(None));
+            }
+            if off_token.is_cancelled() {
+                return Ok(InstructionRead::Stale);
+            }
+            #[cfg(feature = "testing")]
+            crate::prompt::testing::instruction_read(&user_path);
+            let body = std::fs::read_to_string(&user_path)
+                .ok()
+                .and_then(|content| format_instruction_body(source, "", &content));
+            Ok(InstructionRead::Loaded(body))
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -955,6 +958,7 @@ enum SourceBacking {
 
 pub struct PromptSources {
     backing: SourceBacking,
+    builtin: Option<Arc<Sources>>,
     active: Arc<ActiveLoads>,
     closed: CancellationToken,
 }
@@ -966,6 +970,7 @@ impl PromptSources {
                 sources: Arc::default(),
                 config,
             },
+            builtin: None,
             active: Arc::default(),
             closed,
         }
@@ -981,10 +986,58 @@ impl PromptSources {
                 host,
                 initial: initial.map(Box::new),
             },
+            builtin: None,
             active: Arc::default(),
             closed,
         }
     }
+}
+
+pub(crate) fn has_builtin_instructions(sources: &PromptSources) -> bool {
+    sources.builtin.is_some()
+}
+
+pub(crate) fn env_version(sources: &PromptSources) -> Option<u64> {
+    sources
+        .builtin
+        .as_ref()
+        .map(|builtin| builtin.environments.get().version)
+}
+
+pub(crate) fn instruction_gate(
+    sources: &PromptSources,
+    source: InstructionSource,
+) -> dim_agent_runtime::Result<InstructionGate> {
+    let Some(builtin) = &sources.builtin else {
+        return Err(dim_agent_runtime::AgentError::Closed(
+            "builtin prompt sources unavailable".into(),
+        ));
+    };
+    host_config::instruction_gate(&builtin.tools, source)
+}
+
+pub(crate) async fn load_instruction(
+    sources: &PromptSources,
+    target: PromptSourceTarget,
+    source: InstructionSource,
+    gate: InstructionGate,
+    start_seq: u64,
+    dedupe_with_project: bool,
+    cancel: CancellationToken,
+) -> std::result::Result<Option<InstructionLoad>, PromptLoadError> {
+    if sources.closed.is_cancelled() {
+        return Err(PromptLoadError::Closed {
+            message: "prompt sources are closed".into(),
+        });
+    }
+    let Some(builtin) = &sources.builtin else {
+        return Err(PromptLoadError::Unknown {
+            name: target.source,
+        });
+    };
+    builtin
+        .load_instruction(target, source, gate, start_seq, dedupe_with_project, cancel)
+        .await
 }
 
 #[rutis::service]
@@ -1178,6 +1231,200 @@ struct Sources {
     environments: Arc<SessionEnvironments>,
 }
 
+impl Sources {
+    async fn load_remote(
+        &self,
+        target: &MountTarget,
+        cwd: &str,
+        stamp: &InstructionStamp,
+        dedupe_with_project: bool,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<InstructionRead, PromptLoadError> {
+        let off_token = &stamp.gate.off_token;
+        let stale =
+            || off_token.is_cancelled() || self.environments.get().version != stamp.env_version;
+        if cancel.is_cancelled() {
+            return Err(load_cancelled());
+        }
+        if stale() {
+            return Ok(InstructionRead::Stale);
+        }
+        let Ok(fs) = RemoteFsClient::resolve(&self.ctx, target) else {
+            return Ok(InstructionRead::Loaded(None));
+        };
+        let manifest = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(load_cancelled()),
+            _ = off_token.cancelled() => return Ok(InstructionRead::Stale),
+            manifest = describe_env(&self.ctx, target) => manifest,
+        };
+        let Some(manifest) = manifest else {
+            return Ok(InstructionRead::Loaded(None));
+        };
+        if stale() {
+            return Ok(InstructionRead::Stale);
+        }
+        let path = match stamp.source {
+            InstructionSource::Project => {
+                match resolve_remote_path(cwd, &manifest.home, "AGENTS.md") {
+                    Ok(path) => path,
+                    Err(_) => return Ok(InstructionRead::Loaded(None)),
+                }
+            }
+            InstructionSource::User => {
+                let Ok(user) = resolve_remote_path(cwd, &manifest.home, "~/AGENTS.md") else {
+                    return Ok(InstructionRead::Loaded(None));
+                };
+                if dedupe_with_project
+                    && resolve_remote_path(cwd, &manifest.home, "AGENTS.md")
+                        .ok()
+                        .as_deref()
+                        == Some(user.as_str())
+                {
+                    return Ok(InstructionRead::Loaded(None));
+                }
+                user
+            }
+        };
+        if stale() {
+            return Ok(InstructionRead::Stale);
+        }
+        #[cfg(feature = "testing")]
+        crate::prompt::testing::instruction_read(Path::new(&path));
+        let combined = cancel.child_token();
+        let read_fut = fs.read(path.clone(), Some(&combined));
+        tokio::pin!(read_fut);
+        let reply = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                combined.cancel();
+                return Err(load_cancelled());
+            }
+            _ = off_token.cancelled() => {
+                combined.cancel();
+                return Ok(InstructionRead::Stale);
+            }
+            reply = &mut read_fut => reply,
+        };
+        if stale() {
+            return Ok(InstructionRead::Stale);
+        }
+        let body = reply
+            .ok()
+            .and_then(|reply| reply.data)
+            .and_then(|data| data.decode().ok())
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|content| format_instruction_body(stamp.source, &path, &content));
+        Ok(InstructionRead::Loaded(body))
+    }
+
+    async fn load_instruction(
+        &self,
+        target: PromptSourceTarget,
+        source: InstructionSource,
+        gate: InstructionGate,
+        start_seq: u64,
+        dedupe_with_project: bool,
+        cancel: CancellationToken,
+    ) -> std::result::Result<Option<InstructionLoad>, PromptLoadError> {
+        if cancel.is_cancelled() {
+            return Err(load_cancelled());
+        }
+        if self.stopped.is_cancelled() {
+            return Err(load_failed("prompt sources reloading"));
+        }
+        let env_state = self.environments.get();
+        let env_version = env_state.version;
+        let stamp = InstructionStamp {
+            source,
+            gate,
+            env_version,
+            start_seq,
+        };
+        if stamp.gate.mode == InstructionMode::Off {
+            return Ok(Some(InstructionLoad { entry: None, stamp }));
+        }
+        let is_stale = || {
+            stamp.gate.off_token.is_cancelled() || self.environments.get().version != env_version
+        };
+        if is_stale() {
+            return Ok(None);
+        }
+        let body = if env_state.invalid.is_some() {
+            None
+        } else {
+            let snapshot = env_state.snapshot();
+            match (
+                &snapshot.default_env,
+                snapshot.envs.get(&snapshot.default_env),
+            ) {
+                (MountTarget::Local, Some(entry)) => {
+                    let info = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(load_cancelled()),
+                        _ = stamp.gate.off_token.cancelled() => return Ok(None),
+                        result = self.platform.info() => match result {
+                            Ok(info) => info,
+                            Err(_) if is_stale() => return Ok(None),
+                            Err(error) => return Err(load_failed(error.to_string())),
+                        }
+                    };
+                    if is_stale() {
+                        return Ok(None);
+                    }
+                    let (cwd, home, token) = (
+                        PathBuf::from(&entry.cwd),
+                        PathBuf::from(&info.home),
+                        stamp.gate.off_token.clone(),
+                    );
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        read_instructions_checked(&cwd, &home, source, dedupe_with_project, &token)
+                    })
+                    .await
+                    .map_err(|_| load_failed("AGENTS.md read task failed"))?;
+                    if is_stale() {
+                        return Ok(None);
+                    }
+                    match outcome {
+                        Ok(InstructionRead::Loaded(body)) => body,
+                        Ok(InstructionRead::Stale) => return Ok(None),
+                        Err(error) => {
+                            return Err(PromptLoadError::from_host(&target.source, error));
+                        }
+                    }
+                }
+                (remote, Some(entry)) => {
+                    match self
+                        .load_remote(remote, &entry.cwd, &stamp, dedupe_with_project, &cancel)
+                        .await?
+                    {
+                        InstructionRead::Loaded(body) => body,
+                        InstructionRead::Stale => return Ok(None),
+                    }
+                }
+                (_, None) => None,
+            }
+        };
+        if is_stale() {
+            return Ok(None);
+        }
+        let order = if source == InstructionSource::Project {
+            100
+        } else {
+            110
+        };
+        let entry = body.map(|body| PromptEntry {
+            source: target.source,
+            version: sha256_version(&body),
+            body,
+            scope: target.scope,
+            delivery: PromptDelivery::Context,
+            order,
+        });
+        Ok(Some(InstructionLoad { entry, stamp }))
+    }
+}
+
 impl LoadPrompt for Sources {
     fn load(
         &self,
@@ -1201,47 +1448,35 @@ impl LoadPrompt for Sources {
                     0,
                 ),
                 PROJECT_INSTRUCTIONS | USER_INSTRUCTIONS => {
-                    use dim_agent_runtime::InstructionMode::{Auto, Off};
-                    let project = target.source == PROJECT_INSTRUCTIONS;
-                    let modes = self.config.instructions;
-                    let file = match (project, modes.project_instructions, modes.user_instructions)
+                    let source = InstructionSource::from_name(&target.source)
+                        .expect("matched instruction source");
+                    let gate =
+                        host_config::instruction_gate(&self.tools, source).map_err(|error| {
+                            match error {
+                                dim_agent_runtime::AgentError::Closed(message)
+                                | dim_agent_runtime::AgentError::BranchEnded(message) => {
+                                    HostError::classified(HostErrorKind::OwnerClosed, message)
+                                }
+                                dim_agent_runtime::AgentError::Cancelled(message) => {
+                                    HostError::Cancelled(message)
+                                }
+                                other => HostError::failed(other.to_string()),
+                            }
+                        })?;
+                    let dedupe_with_project = !gate.project_off;
+                    return match self
+                        .load_instruction(target, source, gate, 0, dedupe_with_project, cancel)
+                        .await
                     {
-                        (true, Off, _) | (false, _, Off) => return Ok(None),
-                        (true, Auto, _) => InstructionFile::Project,
-                        (false, _, Auto) => InstructionFile::User {
-                            dedupe_with_project: matches!(modes.project_instructions, Auto),
-                        },
-                    };
-                    let state = self.environments.get();
-                    let body = if state.invalid.is_some() {
-                        None
-                    } else {
-                        let snapshot = state.snapshot();
-                        match &snapshot.default_env {
-                            MountTarget::Local => {
-                                if let Some(entry) = snapshot.envs.get(&MountTarget::Local) {
-                                    let info =
-                                        self.platform.info().await.map_err(|error| {
-                                            HostError::failed(error.to_string())
-                                        })?;
-                                    load_instructions(&entry.cwd, Path::new(&info.home), file)
-                                        .await?
-                                } else {
-                                    None
-                                }
-                            }
-                            remote => {
-                                if let Some(entry) = snapshot.envs.get(remote) {
-                                    load_remote_instructions(&self.ctx, remote, &entry.cwd, file)
-                                        .await
-                                } else {
-                                    None
-                                }
-                            }
+                        Ok(loaded) => Ok(loaded.and_then(|value| value.entry)),
+                        Err(PromptLoadError::Cancelled { message }) => {
+                            Err(HostError::Cancelled(message))
                         }
+                        Err(PromptLoadError::Closed { message }) => {
+                            Err(HostError::classified(HostErrorKind::OwnerClosed, message))
+                        }
+                        Err(other) => Err(HostError::failed(other.to_string())),
                     };
-                    let order = if project { 100 } else { 110 };
-                    (body, PromptDelivery::Context, order)
                 }
                 ENVIRONMENT => {
                     let snapshot = self.environments.get().snapshot();
@@ -1378,7 +1613,7 @@ impl DynPlugin for PromptSourcesPlugin {
                     }
                 }
             }
-            let sources: Arc<dyn LoadPrompt> = Arc::new(Sources {
+            let builtin = Arc::new(Sources {
                 ctx: ctx.clone(),
                 platform,
                 config: config.clone(),
@@ -1389,8 +1624,16 @@ impl DynPlugin for PromptSourcesPlugin {
                 language: language.clone(),
                 environments: environments.clone(),
             });
-            let prompt_sources =
-                Arc::new(PromptSources::registry(config, ctx.cancellation_token()));
+            let sources: Arc<dyn LoadPrompt> = builtin.clone();
+            let prompt_sources = Arc::new(PromptSources {
+                backing: SourceBacking::Registry {
+                    sources: Arc::default(),
+                    config,
+                },
+                builtin: Some(builtin),
+                active: Arc::default(),
+                closed: ctx.cancellation_token(),
+            });
             for name in SOURCES {
                 prompt_sources.register(
                     ctx,
@@ -1476,6 +1719,52 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                         .into_iter()
                         .filter(|target| target.source != LANGUAGE)
                     {
+                        if has_builtin_instructions(&host)
+                            && let Some(source) = InstructionSource::from_name(&target.source)
+                        {
+                            let Some((gate, start_seq, dedupe_with_project)) =
+                                crate::prompt::prepare_instruction_read(&configure, source)
+                            else {
+                                continue;
+                            };
+                            let loaded = tokio::select! {
+                                _ = lifecycle.cancelled() => return,
+                                _ = branch.closing() => return,
+                                loaded = load_instruction(
+                                    &host,
+                                    target.clone(),
+                                    source,
+                                    gate,
+                                    start_seq,
+                                    dedupe_with_project,
+                                    lifecycle.clone(),
+                                ) => loaded,
+                            };
+                            match loaded {
+                                Ok(None) => {}
+                                Ok(Some(loaded)) => {
+                                    if loaded.entry.as_ref()
+                                        == prompts
+                                            .borrow()
+                                            .entries
+                                            .get(&(target.source.clone(), target.scope.clone()))
+                                    {
+                                        crate::prompt::settle_instruction_unchanged(
+                                            &configure, loaded,
+                                        );
+                                    } else {
+                                        changed.push((
+                                            target,
+                                            crate::prompt::LoadedValue::Instruction(Some(loaded)),
+                                        ));
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, source = target.source, "prompt source was not checked");
+                                }
+                            }
+                            continue;
+                        }
                         let current = tokio::select! {
                             _ = lifecycle.cancelled() => return,
                             loaded = host.load(target.clone(), cancelled_on(&lifecycle)) => loaded,
@@ -1488,28 +1777,16 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                                         .entries
                                         .get(&(target.source.clone(), target.scope.clone())) =>
                             {
-                                changed.push((target, current));
+                                changed.push((target, crate::prompt::LoadedValue::Plain(current)));
                             }
                             Ok(_) => {}
                             Err(error) => tracing::warn!(%error, source = target.source, "prompt source was not checked"),
                         }
                     }
                     if !changed.is_empty() {
-                        let request = crate::prompt::PromptConfigure {
-                            model: None,
-                            sources: changed
-                                .into_iter()
-                                .map(|(target, entry)| crate::prompt::PromptSourceAdoption {
-                                    target,
-                                    entry,
-                                    version: None,
-                                })
-                                .collect(),
-                            reload: Vec::new(),
-                        };
                         tokio::select! {
                             _ = lifecycle.cancelled() => return,
-                            result = configure.configure(request) => {
+                            result = crate::prompt::configure_periodic(&configure, changed) => {
                                 if let Err(error) = result {
                                     tracing::warn!(%error, "changed prompt sources were not adopted");
                                 }

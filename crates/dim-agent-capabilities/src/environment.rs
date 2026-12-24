@@ -860,7 +860,11 @@ impl RemoteFsClient {
         })
     }
 
-    pub async fn read(&self, path: String) -> Result<ReadReply, RemoteEnvError> {
+    pub async fn read(
+        &self,
+        path: String,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<ReadReply, RemoteEnvError> {
         self.call(
             "read",
             &ReadRequest {
@@ -868,7 +872,7 @@ impl RemoteFsClient {
                 offset: None,
                 length: None,
             },
-            None,
+            cancel,
         )
         .await
     }
