@@ -11,7 +11,7 @@ use crate::{
         REQUEST_RESOURCE_ACCESS_TOOL,
         files::{
             Access, PathFailure, PathSpelling, canonical_prefix, local_path_spelling,
-            resolve_path_failure, scope_failure_text, windows_path,
+            not_sent_message, resolve_path_failure, scope_failure_text, windows_path,
         },
         is_human_required_tool, resource_request,
     },
@@ -1133,7 +1133,7 @@ impl Permission {
             Ok(client) => client,
             Err(RemoteEnvError::Offline { target }) => {
                 return Ok(Err(Decision::Deny {
-                    reason: format!("Environment `{target}` is offline"),
+                    reason: offline_denial(&target, remote.on_demand),
                 }));
             }
             Err(RemoteEnvError::Cancelled) => {
@@ -1166,7 +1166,7 @@ impl Permission {
                 reason: CANCELLED.into(),
             }),
             Err(RemoteEnvError::Offline { target }) => Ok(Err(Decision::Deny {
-                reason: format!("Environment `{target}` is offline"),
+                reason: offline_denial(&target, remote.on_demand),
             })),
             Err(RemoteEnvError::CallFailed { message, .. }) => Ok(Err(Decision::Deny {
                 reason: format!("File access facts could not be read: {message}"),
@@ -1526,6 +1526,14 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
     match rule.matching {
         CommandMatch::Exact => words == expected,
         CommandMatch::Prefix => words.starts_with(&expected),
+    }
+}
+
+fn offline_denial(target: &crate::environment::MountTarget, on_demand: bool) -> String {
+    if on_demand {
+        not_sent_message(target)
+    } else {
+        format!("Environment `{target}` is offline")
     }
 }
 

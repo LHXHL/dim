@@ -939,6 +939,7 @@ impl Connection {
                                             if params.protocol_version >= 3 {
                                                 features.extend([
                                                     "session.create.envs",
+                                                    crate::protocol::SESSION_ENV_ON_DEMAND_FEATURE,
                                                     "session.history.display",
                                                     "session.history.detail",
                                                     dim_agent_types::MCP_IDENTITY_FEATURE,
@@ -2823,7 +2824,7 @@ impl Connection {
                 }
             };
             let release_key = launch_input.clone();
-            let (cwd, environments, owned_envs, provision_guard) =
+            let (cwd, environments, on_demand_envs, owned_envs, provision_guard) =
                 match provision_create_environments(envs_plan, &rpc.unloading).await {
                     Ok(resolved) => resolved,
                     Err(error) => {
@@ -2837,7 +2838,7 @@ impl Connection {
                     }
                 };
             config.cwd = cwd;
-            config.environments = environments;
+            store_create_environments(&mut config, environments, on_demand_envs);
             let provision_slot = Arc::new(Mutex::new(provision_guard));
             let finish_provision = provision_slot.clone();
             let finish = move |session: Session| -> BoxFuture<
@@ -2916,7 +2917,7 @@ impl Connection {
                 }
             };
             let release_key = launch_input.clone();
-            let (cwd, environments, owned_envs, mut provision_guard) =
+            let (cwd, environments, on_demand_envs, owned_envs, mut provision_guard) =
                 match provision_create_environments(envs_plan, &rpc.unloading).await {
                     Ok(resolved) => resolved,
                     Err(error) => {
@@ -2930,7 +2931,7 @@ impl Connection {
                     }
                 };
             config.cwd = cwd;
-            config.environments = environments;
+            store_create_environments(&mut config, environments, on_demand_envs);
             let target = params.model.unwrap_or_else(|| {
                 host_profile
                     .model
@@ -3150,7 +3151,7 @@ impl Connection {
                 }
             };
             let release_key = launch_input.clone();
-            let (cwd, environments, owned_envs, provision_guard) =
+            let (cwd, environments, on_demand_envs, owned_envs, provision_guard) =
                 match provision_create_environments(envs_plan, &rpc.unloading).await {
                     Ok(resolved) => resolved,
                     Err(error) => {
@@ -3164,7 +3165,7 @@ impl Connection {
                     }
                 };
             config.cwd = cwd;
-            config.environments = environments;
+            store_create_environments(&mut config, environments, on_demand_envs);
             let provision_slot = Arc::new(Mutex::new(provision_guard));
             let finish_provision = provision_slot.clone();
             let finish = move |session: Session| -> BoxFuture<
@@ -3310,6 +3311,7 @@ struct PlannedProvisionEnv {
 
 struct CreateEnvsPlan {
     envs: BTreeMap<String, dim_agent_runtime::SessionEnvEntry>,
+    on_demand_envs: BTreeSet<String>,
     default_target: Option<dim_agent_capabilities::environment::MountTarget>,
     primary_cwd_fallback: Option<String>,
     worktree_requested: bool,
@@ -3361,6 +3363,7 @@ async fn plan_create_environments(
         }
         return Ok(CreateEnvsPlan {
             envs: BTreeMap::new(),
+            on_demand_envs: BTreeSet::new(),
             default_target: None,
             primary_cwd_fallback: Some(session_cwd(&params.cwd).await?),
             worktree_requested: params.worktree.is_some(),
@@ -3376,20 +3379,37 @@ async fn plan_create_environments(
     let mut seen = BTreeSet::new();
     let mut first_target = None;
     let mut owned = Vec::new();
+    let mut on_demand_envs = BTreeSet::new();
     let mut provisions = Vec::new();
     let registry = rpc.ctx.get::<crate::environment::ExecutionEnvironments>();
     for spec in specs {
-        let (raw_target, raw_cwd, owner, provision) = match spec {
-            CreateEnvSpec::Target(target) => (target.as_str(), None, false, None),
+        let (raw_target, raw_cwd, owner, on_demand, provision) = match spec {
+            CreateEnvSpec::Target(target) => (target.as_str(), None, false, false, None),
             CreateEnvSpec::Detailed(entry) => (
                 entry.target.as_str(),
                 entry.cwd.as_deref(),
                 entry.owner,
+                entry.on_demand,
                 entry.provision,
             ),
         };
         let target = dim_agent_capabilities::environment::MountTarget::parse(raw_target)
             .map_err(|error| RpcError::invalid(error.to_string()))?;
+        if on_demand && (target.is_local() || provision.is_some()) {
+            return Err(RpcError::invalid(
+                "only a remote environment that hosts start themselves can be marked as on-demand",
+            ));
+        }
+        if on_demand
+            && rpc
+                .ctx
+                .get::<crate::e2b_environment::E2bEnvironments>()
+                .is_some_and(|e2b| e2b.manages(&target))
+        {
+            return Err(RpcError::invalid(
+                "E2B sandbox environments cannot be marked as on-demand",
+            ));
+        }
         if !seen.insert(target.clone()) {
             return Err(RpcError::invalid(format!(
                 "duplicate environment target `{target}`"
@@ -3451,6 +3471,9 @@ async fn plan_create_environments(
         if owner {
             owned.push(target.clone());
         }
+        if on_demand {
+            on_demand_envs.insert(target.as_str().to_owned());
+        }
         envs.insert(
             target.as_str().to_owned(),
             dim_agent_runtime::SessionEnvEntry { cwd },
@@ -3489,6 +3512,7 @@ async fn plan_create_environments(
     };
     Ok(CreateEnvsPlan {
         envs,
+        on_demand_envs,
         default_target: Some(default_target),
         primary_cwd_fallback: None,
         worktree_requested: params.worktree.is_some(),
@@ -3505,6 +3529,7 @@ async fn provision_create_environments(
     (
         String,
         Option<dim_agent_runtime::SessionEnvironmentsConfig>,
+        BTreeSet<String>,
         Vec<dim_agent_capabilities::environment::MountTarget>,
         Option<crate::e2b_environment::ProvisionedE2bGuard>,
     ),
@@ -3514,6 +3539,7 @@ async fn provision_create_environments(
         return Ok((
             plan.primary_cwd_fallback.expect("cwd validated"),
             None,
+            BTreeSet::new(),
             Vec::new(),
             None,
         ));
@@ -3571,9 +3597,19 @@ async fn provision_create_environments(
             envs: plan.envs,
             default_env: default_target.as_str().to_owned(),
         }),
+        plan.on_demand_envs,
         plan.owned,
         guard,
     ))
+}
+
+fn store_create_environments(
+    config: &mut dim_agent_runtime::SessionConfig,
+    environments: Option<dim_agent_runtime::SessionEnvironmentsConfig>,
+    on_demand_envs: BTreeSet<String>,
+) {
+    config.environments = environments;
+    config.on_demand_envs = on_demand_envs;
 }
 
 pub(crate) fn configuration_outcome(
@@ -5911,6 +5947,33 @@ mod tests {
             ))
             .expect("an admitted frame");
         (sender, frame, outbound)
+    }
+
+    #[test]
+    fn unmarked_environment_entries_keep_the_legacy_fingerprint_text() {
+        let legacy: Create = serde_json::from_value(serde_json::json!({
+            "cwd": "/work",
+            "envs": [{"target": "box", "cwd": "/work"}]
+        }))
+        .expect("create params parse");
+        let legacy_fingerprint =
+            create_launch_fingerprint(&legacy, 4).expect("fingerprint serializes");
+        assert!(
+            !legacy_fingerprint.contains("onDemand"),
+            "an unmarked request must keep the pre-upgrade fingerprint: {legacy_fingerprint}"
+        );
+
+        let marked: Create = serde_json::from_value(serde_json::json!({
+            "cwd": "/work",
+            "envs": [{"target": "box", "cwd": "/work", "onDemand": true}]
+        }))
+        .expect("create params parse");
+        let marked_fingerprint =
+            create_launch_fingerprint(&marked, 4).expect("fingerprint serializes");
+        assert!(
+            marked_fingerprint.contains("\"onDemand\":true"),
+            "a marked request must take part in the fingerprint: {marked_fingerprint}"
+        );
     }
 
     #[tokio::test]

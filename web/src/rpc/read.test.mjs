@@ -560,16 +560,41 @@ test("approval.request preserves target env and session.notice decodes SessionEn
     sessionId: "s1",
     data: {
       envs: [
-        { target: "local", cwd: "/repo", online: true },
+        { target: "local", cwd: "/repo", online: true, onDemand: false },
         {
           target: "gpu-box",
           cwd: "/work",
           online: false,
+          onDemand: false,
           manifest: { os: "linux", arch: "x86_64", home: "/home/user", roots: ["/work"] },
         },
       ],
       defaultEnv: "gpu-box",
       version: 3,
+    },
+  })
+
+  assert.deepEqual(readNotification("session.notice", {
+    sessionId: "s1",
+    source: "SessionEnvironments",
+    kind: "environments",
+    data: {
+      envs: [
+        { target: "box", cwd: "/work", online: false, onDemand: true },
+      ],
+      defaultEnv: "box",
+      onDemandEnvs: ["box"],
+      version: 4,
+    },
+  }), {
+    method: "session.environments",
+    sessionId: "s1",
+    data: {
+      envs: [
+        { target: "box", cwd: "/work", online: false, onDemand: true },
+      ],
+      defaultEnv: "box",
+      version: 4,
     },
   })
 })

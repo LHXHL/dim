@@ -308,6 +308,7 @@ export interface SessionConfig {
   readonly excludedTools?: readonly string[];
   readonly language?: import('./branch-services.js').ReplyLanguage;
   readonly initialTitle?: string;
+  readonly onDemandEnvs?: readonly string[];
 }
 
 /**

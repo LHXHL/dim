@@ -461,6 +461,63 @@ impl PostgresStorage {
         self.set_config_json(id, field, json_value.as_ref()).await
     }
 
+    pub(in crate::storage) async fn set_environment_record(
+        &self,
+        id: &str,
+        environments: Option<&serde_json::Value>,
+        on_demand: Option<&serde_json::Value>,
+        keep_listed_marks: bool,
+        mark_target: Option<&str>,
+    ) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(db_error)?;
+        let row = tx
+            .query_opt(
+                "SELECT config FROM agent_sessions WHERE session_id=$1 FOR UPDATE",
+                &[&id],
+            )
+            .await
+            .map_err(db_error)?
+            .ok_or_else(|| AgentError::Closed(id.into()))?;
+        let mut members: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(row.get(0)).map_err(|err| AgentError::Storage(err.to_string()))?;
+        let on_demand: Option<serde_json::Value> = match mark_target {
+            Some(target) => crate::storage::timeline::retained_on_demand_envs_for_target(
+                row.get(0),
+                environments,
+                target,
+            )?,
+            None if keep_listed_marks => {
+                crate::storage::timeline::retained_on_demand_envs(row.get(0), environments)?
+            }
+            None => on_demand.cloned(),
+        };
+        let on_demand = on_demand.as_ref();
+        for (field, value) in [("environments", environments), ("onDemandEnvs", on_demand)] {
+            match value {
+                Some(value) => {
+                    members.insert(
+                        field.to_owned(),
+                        serde_json::value::to_raw_value(value)
+                            .map_err(|err| AgentError::Storage(err.to_string()))?,
+                    );
+                }
+                None => {
+                    members.remove(field);
+                }
+            }
+        }
+        let wire =
+            serde_json::to_string(&members).map_err(|err| AgentError::Storage(err.to_string()))?;
+        tx.execute(
+            "UPDATE agent_sessions SET config=$2 WHERE session_id=$1",
+            &[&id, &wire],
+        )
+        .await
+        .map_err(db_error)?;
+        tx.commit().await.map_err(db_error)
+    }
+
     pub(in crate::storage) async fn set_config_json(
         &self,
         id: &str,
@@ -820,7 +877,8 @@ mod tests {
     };
     use dim_agent_capabilities::defaults;
     use dim_agent_runtime::{
-        AgentBuilder, AgentConfig, CollaborationRole, ReplyLanguage, ToolMode,
+        AgentBuilder, AgentConfig, CollaborationRole, ReplyLanguage, SessionEnvEntry,
+        SessionEnvironmentsConfig, ToolMode,
     };
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1011,6 +1069,211 @@ mod tests {
         assert!(store.delete_session(&id).await.unwrap());
         assert!(store.delete_session(&fork).await.unwrap());
         assert!(store.remove_worktree_directory(worktree).await.unwrap());
+        drop(store);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a disposable PostgreSQL database via DIM_TEST_POSTGRES_URL_FILE"]
+    async fn postgres_environment_marks_write_once_and_survive_fork_and_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().canonicalize().unwrap();
+        let url_file =
+            std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE");
+        let local = directory.join("settings.sqlite");
+        let serve = || {
+            let mut builder = AgentBuilder::new(AgentConfig::default());
+            defaults::install(&mut builder);
+            defaults::mock_hosts(&mut builder);
+            crate::serve(
+                builder,
+                ServerConfig {
+                    database_path: Some(local.clone()),
+                    session_postgres_url_file: Some(url_file.clone().into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let server = serve().await.unwrap();
+        let store = server.service::<SessionStore>().unwrap();
+        let agent = server
+            .service::<AgentIndex>()
+            .unwrap()
+            .default_agent_id()
+            .to_owned();
+        let id = uuid::Uuid::new_v4().to_string();
+        let fork = uuid::Uuid::new_v4().to_string();
+        let (a, b, c) = (
+            directory.join("a"),
+            directory.join("b"),
+            directory.join("c"),
+        );
+        for root in [&a, &b, &c] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let mut envs = std::collections::BTreeMap::new();
+        envs.insert(
+            "worker-a".to_owned(),
+            SessionEnvEntry {
+                cwd: a.to_string_lossy().into_owned(),
+            },
+        );
+        envs.insert(
+            "worker-b".to_owned(),
+            SessionEnvEntry {
+                cwd: b.to_string_lossy().into_owned(),
+            },
+        );
+        let config = SessionConfig {
+            cwd: a.to_string_lossy().into_owned(),
+            environments: Some(SessionEnvironmentsConfig {
+                envs: envs.clone(),
+                default_env: "worker-a".to_owned(),
+            }),
+            on_demand_envs: ["worker-a".to_owned()].into(),
+            ..Default::default()
+        };
+        store
+            .create_owned_session(&id, &config, &agent, 4, None, SessionOrigin::Client, None)
+            .await
+            .unwrap();
+
+        let mut changed = envs;
+        changed.insert(
+            "worker-c".to_owned(),
+            SessionEnvEntry {
+                cwd: c.to_string_lossy().into_owned(),
+            },
+        );
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                Some(["worker-b".to_owned()].into()),
+            )
+            .await
+            .unwrap();
+        let mut invalid = changed.clone();
+        invalid.insert(
+            "local".to_owned(),
+            SessionEnvEntry {
+                cwd: directory.to_string_lossy().into_owned(),
+            },
+        );
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: invalid,
+                    default_env: "local".to_owned(),
+                }),
+                Some(["local".to_owned()].into()),
+            )
+            .await
+            .unwrap();
+        let accepted: SessionConfig =
+            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        assert_eq!(accepted.on_demand_envs, ["local".to_owned()].into());
+        store
+            .set_session_environments(&id, None, Some(["local".to_owned()].into()))
+            .await
+            .unwrap();
+        let cleared_text = store.session_config_text(&id).await.unwrap().unwrap();
+        let cleared_raw: serde_json::Value = serde_json::from_str(&cleared_text).unwrap();
+        assert!(cleared_raw.get("environments").is_none(), "{cleared_raw}");
+        assert!(cleared_raw.get("onDemandEnvs").is_none(), "{cleared_raw}");
+        let cleared: SessionConfig = serde_json::from_str(&cleared_text).unwrap();
+        assert!(cleared.environments.is_none());
+        assert!(cleared.on_demand_envs.is_empty());
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let readded: SessionConfig =
+            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        assert!(readded.environments.is_some());
+        assert!(readded.on_demand_envs.is_empty());
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                Some(["worker-b".to_owned()].into()),
+            )
+            .await
+            .unwrap();
+        store
+            .mark_session_environment_on_demand(
+                &id,
+                &SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                },
+                "worker-c",
+            )
+            .await
+            .unwrap();
+        let marked: SessionConfig =
+            serde_json::from_str(&store.session_config_text(&id).await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            marked.on_demand_envs,
+            ["worker-b".to_owned(), "worker-c".to_owned()].into()
+        );
+        store
+            .set_session_environments(
+                &id,
+                Some(SessionEnvironmentsConfig {
+                    envs: changed.clone(),
+                    default_env: "worker-c".to_owned(),
+                }),
+                Some(["worker-b".to_owned()].into()),
+            )
+            .await
+            .unwrap();
+
+        let text = store.session_config_text(&id).await.unwrap().unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(stored["onDemandEnvs"], serde_json::json!(["worker-b"]));
+        assert_eq!(stored["environments"]["defaultEnv"], "worker-c");
+        assert!(
+            stored["environments"]
+                .as_object()
+                .is_some_and(|environments| !environments.contains_key("onDemandEnvs")),
+            "{stored}"
+        );
+        store.fork_session(&id, &fork, 0, &text).await.unwrap();
+        let forked_text = store.session_config_text(&fork).await.unwrap().unwrap();
+        let forked: SessionConfig = serde_json::from_str(&forked_text).unwrap();
+        assert_eq!(forked.on_demand_envs, ["worker-b".to_owned()].into());
+        assert_eq!(forked.environments.unwrap().envs, changed);
+
+        drop(store);
+        server.shutdown();
+        server.join().await.unwrap();
+
+        let server = serve().await.unwrap();
+        let store = server.service::<SessionStore>().unwrap();
+        let restarted_text = store.session_config_text(&id).await.unwrap().unwrap();
+        let restarted: SessionConfig = serde_json::from_str(&restarted_text).unwrap();
+        assert_eq!(restarted.on_demand_envs, ["worker-b".to_owned()].into());
+        let environments = restarted.environments.expect("environments restored");
+        assert_eq!(environments.envs, changed);
+        assert_eq!(environments.default_env, "worker-c");
+        assert!(store.delete_session(&id).await.unwrap());
+        assert!(store.delete_session(&fork).await.unwrap());
         drop(store);
         server.shutdown();
         server.join().await.unwrap();
