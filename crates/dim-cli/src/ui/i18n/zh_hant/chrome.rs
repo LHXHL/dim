@@ -575,7 +575,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Commands" => "指令",
         "Command Palette" => "命令面板",
         "No matches" => "無相符項目",
-        " (unavailable)" => "（無法使用）",
 
         "[Text: {preview} ({count} chars)]" => "[文字：{preview}（{count} 個字元）]",
         "[... {count} lines]" => "[… {count} 行]",

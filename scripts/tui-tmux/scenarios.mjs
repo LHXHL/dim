@@ -1436,10 +1436,10 @@ const scenarios = [
         terminal.key('C-p');
         await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
         terminal.send('export');
-        await terminal.waitForAbsent('/export');
+        await terminal.waitFor('No matches');
         backspace(terminal, 'export'.length);
         terminal.send('queue');
-        await terminal.waitForAbsent('/queue');
+        await terminal.waitFor('No matches');
         backspace(terminal, 'queue'.length);
         terminal.send('mcp list');
         await terminal.waitFor('/mcp', {describe: 'the /mcp entry'});

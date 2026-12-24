@@ -833,7 +833,10 @@ impl Composer {
         }
         if key.code == KeyCode::Enter
             && trigger == "/"
-            && let Some(command) = Self::exact_unavailable(filter, self.context)
+            && let Some(command) = palette::ranked_commands(filter)
+                .first()
+                .copied()
+                .filter(|command| !command.available(self.context))
         {
             let row = crate::ui::rows::Row {
                 kind: crate::ui::rows::Kind::Command(command),
@@ -920,18 +923,6 @@ impl Composer {
             command.slash
                 && !command.listed(self.context)
                 && (command.name == query || command.aliases.contains(&query))
-        })
-    }
-
-    fn exact_unavailable(
-        filter: &str,
-        context: crate::ui::commands::Context,
-    ) -> Option<&'static crate::ui::commands::Command> {
-        crate::ui::commands::COMMANDS.iter().find(|command| {
-            command.slash
-                && command.listed(context)
-                && !command.available(context)
-                && (command.name == filter || command.aliases.contains(&filter))
         })
     }
 
@@ -1148,7 +1139,10 @@ impl Composer {
                 return true;
             }
             if trigger == "/"
-                && let Some(command) = Self::exact_unavailable(filter, self.context)
+                && let Some(command) = palette::ranked_commands(filter)
+                    .first()
+                    .copied()
+                    .filter(|command| !command.available(self.context))
             {
                 let row = crate::ui::rows::Row {
                     kind: crate::ui::rows::Kind::Command(command),
@@ -2780,6 +2774,28 @@ mod tests {
                 args: String::new()
             }
         );
+    }
+
+    #[test]
+    fn enter_dispatches_a_hidden_command_prefix_ahead_of_fuzzy_rows() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/comp");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "compact".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn enter_resolves_a_hidden_command_prefix_instead_of_submitting_it() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/ren");
+        assert_eq!(c.handle_key(key(KeyCode::Enter)), Outcome::Handled);
+        assert_eq!(c.text(), "/rename ");
+        assert!(!c.palette_open());
     }
 
     #[test]

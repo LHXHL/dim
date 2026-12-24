@@ -16,21 +16,29 @@ fn skill_hint(state: &PaletteState, rows: &[Row]) -> Option<&'static str> {
         .then(|| t("Tab / Enter complete"))
 }
 
-pub fn filter_commands(query: &str, context: Context) -> Vec<&'static Command> {
+/// Every slash command the query matches, curated order first, context-hidden
+/// ones included; Enter resolves the typed prefix against this list.
+pub fn ranked_commands(query: &str) -> Vec<&'static Command> {
     let normalized = query.trim().to_lowercase();
     let normalized = normalized
         .strip_prefix('/')
         .map(str::trim_start)
         .unwrap_or(&normalized)
         .to_owned();
-    let listed = COMMANDS
+    let mut ranked: Vec<(u8, &'static Command)> = COMMANDS
         .iter()
-        .filter(|c| c.listed(context) && c.available(context));
-    let mut ranked: Vec<(u8, &'static Command)> = listed
+        .filter(|command| command.slash)
         .filter_map(|command| rank(command, &normalized).map(|r| (r, command)))
         .collect();
     ranked.sort_by_key(|(rank, _)| *rank);
     ranked.into_iter().map(|(_, command)| command).collect()
+}
+
+pub fn filter_commands(query: &str, context: Context) -> Vec<&'static Command> {
+    ranked_commands(query)
+        .into_iter()
+        .filter(|command| command.listed(context) && command.available(context))
+        .collect()
 }
 
 fn rank(command: &Command, query: &str) -> Option<u8> {
