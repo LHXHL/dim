@@ -5059,13 +5059,9 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
     .await;
     let msg = text(&u2028_err);
     assert_eq!(u2028_err.is_error, Some(true));
-    assert!(msg.contains("Error: u2028 (program.js:2)"), "{msg}");
-    assert!(
-        msg.contains("  2 | const b = 2;\u{2028}throw new Error(\"u2028\")"),
-        "{msg}"
-    );
+    assert!(msg.contains("Error: u2028 (program.js:3:11)"), "{msg}");
+    assert!(msg.contains(r#"  3 | throw new Error("u2028")"#), "{msg}");
     assert_eq!(msg.matches("at <anonymous>").count(), 1, "{msg}");
-    assert!(!msg.contains("program.js:3"), "{msg}");
     assert!(!msg.contains("program.js:4"), "{msg}");
     assert!(!msg.contains("<codemode-host>"), "{msg}");
 
@@ -5078,13 +5074,38 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
     let msg = text(&u2028_col1_err);
     assert_eq!(u2028_col1_err.is_error, Some(true));
     assert!(msg.contains("ReferenceError:"), "{msg}");
-    assert!(msg.contains("(program.js:1)"), "{msg}");
-    assert!(
-        msg.contains("  1 | const a = 1;\u{2028}missingAfterU2028()"),
-        "{msg}"
-    );
+    assert!(msg.contains("(program.js:2:1)"), "{msg}");
+    assert!(msg.contains("  2 | missingAfterU2028()"), "{msg}");
     assert_eq!(msg.matches("at <anonymous>").count(), 1, "{msg}");
-    assert!(!msg.contains("program.js:2"), "{msg}");
+    assert!(!msg.contains("program.js:3"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let u2029_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\nconst b = 2;\u{2029}throw new Error(\"u2029\")",
+    )
+    .await;
+    let msg = text(&u2029_err);
+    assert_eq!(u2029_err.is_error, Some(true));
+    assert!(msg.contains("Error: u2029 (program.js:3:11)"), "{msg}");
+    assert!(msg.contains(r#"  3 | throw new Error("u2029")"#), "{msg}");
+    assert_eq!(msg.matches("at <anonymous>").count(), 1, "{msg}");
+    assert!(!msg.contains("program.js:4"), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let u2029_col1_err = run_one(
+        &fixture,
+        vec!["codemode"],
+        "const a = 1;\u{2029}missingAfterU2029()",
+    )
+    .await;
+    let msg = text(&u2029_col1_err);
+    assert_eq!(u2029_col1_err.is_error, Some(true));
+    assert!(msg.contains("ReferenceError:"), "{msg}");
+    assert!(msg.contains("(program.js:2:1)"), "{msg}");
+    assert!(msg.contains("  2 | missingAfterU2029()"), "{msg}");
+    assert_eq!(msg.matches("at <anonymous>").count(), 1, "{msg}");
     assert!(!msg.contains("program.js:3"), "{msg}");
     assert!(!msg.contains("<codemode-host>"), "{msg}");
 
@@ -5103,14 +5124,52 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     .await;
     let msg = text(&direct_known);
     assert_eq!(direct_known.is_error, Some(true));
-    assert!(msg.contains("TypeError:"), "{msg}");
-    assert!(msg.contains("tools.echo()"), "{msg}");
-    assert!(msg.contains(r#"tools.call("echo", args)"#), "{msg}");
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("echo", args) instead)"#
+        ),
+        "{msg}"
+    );
     assert!(msg.contains("(program.js:2:"), "{msg}");
     assert!(
         msg.contains(r#"  2 | await tools.echo({text: "hi"});"#),
         "{msg}"
     );
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let direct_known_line1 = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        r#"tools.echo({text: "hi"});"#,
+    )
+    .await;
+    let msg = text(&direct_known_line1);
+    assert_eq!(direct_known_line1.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("echo", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:1:"), "{msg}");
+    assert!(msg.contains(r#"  1 | tools.echo({text: "hi"});"#), "{msg}");
+    assert!(!msg.contains("<codemode-host>"), "{msg}");
+
+    let direct_known_bracket = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        r#"await tools["echo"]({text: "hi"});"#,
+    )
+    .await;
+    let msg = text(&direct_known_bracket);
+    assert_eq!(direct_known_bracket.is_error, Some(true));
+    assert!(
+        msg.contains(
+            r#"TypeError: not a function (if calling a Code Mode tool, use tools.call("echo", args) instead)"#
+        ),
+        "{msg}"
+    );
+    assert!(msg.contains("(program.js:1:"), "{msg}");
     assert!(!msg.contains("<codemode-host>"), "{msg}");
 
     let caught_known = run_one(
@@ -5122,12 +5181,21 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     assert_eq!(caught_known.is_error, None);
     let caught_value: serde_json::Value = serde_json::from_str(text(&caught_known)).unwrap();
     assert_eq!(caught_value["name"], "TypeError");
-    let caught_msg = caught_value["message"].as_str().unwrap();
-    assert!(caught_msg.contains("tools.echo()"), "{caught_msg}");
-    assert!(
-        caught_msg.contains(r#"tools.call("echo", args)"#),
-        "{caught_msg}"
+    assert_eq!(caught_value["message"], "not a function");
+
+    let nullish_fallback = run_one(
+        &fixture,
+        vec!["codemode", "echo"],
+        r#"const callEcho = tools.echo ?? ((args) => tools.call("echo", args)); return await callEcho({text: "fallback"});"#,
+    )
+    .await;
+    assert_eq!(
+        nullish_fallback.is_error,
+        None,
+        "{}",
+        text(&nullish_fallback)
     );
+    assert_eq!(text(&nullish_fallback), r#"{"content":"fallback"}"#);
 
     let direct_unknown_exec = run_one(
         &fixture,
@@ -5153,7 +5221,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     let direct_unknown_read = run_one(
         &fixture,
         vec!["codemode"],
-        r#"const label = "中文"; await tools.read({path: "a.txt"});"#,
+        r#"const label = "中文中文中文中文中文中文中文中文中文中文"; await tools.read({path: "a.txt"});"#,
     )
     .await;
     let msg = text(&direct_unknown_read);
@@ -5166,7 +5234,9 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     );
     assert!(msg.contains("(program.js:1:"), "{msg}");
     assert!(
-        msg.contains(r#"  1 | const label = "中文"; await tools.read({path: "a.txt"});"#),
+        msg.contains(
+            r#"  1 | const label = "中文中文中文中文中文中文中文中文中文中文"; await tools.read({path: "a.txt"});"#
+        ),
         "{msg}"
     );
 
@@ -5227,6 +5297,9 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
         vec!["codemode", "echo"],
         r#"
         return {
+          echoType: typeof tools.echo,
+          echoUndefined: tools.echo === undefined,
+          echoInTools: "echo" in tools,
           thenType: typeof tools.then,
           toStringResult: tools.toString(),
           valueOfSelf: tools.valueOf() === tools,
@@ -5243,6 +5316,9 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     .await;
     assert_eq!(semantics.is_error, None, "{}", text(&semantics));
     let value: serde_json::Value = serde_json::from_str(text(&semantics)).unwrap();
+    assert_eq!(value["echoType"], "undefined");
+    assert_eq!(value["echoUndefined"], true);
+    assert_eq!(value["echoInTools"], false);
     assert_eq!(value["thenType"], "undefined");
     assert_eq!(value["toStringResult"], "[object Object]");
     assert_eq!(value["valueOfSelf"], true);

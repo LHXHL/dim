@@ -42,10 +42,9 @@ const PROGRAM_SUFFIX: &str = "\n})(); })";
 const MAX_EXCERPT_CHARS: usize = 160;
 
 const RUN_PROGRAM: &str = r#"
-(async function (__host, program, toolNames) {
+(async function (__host, program) {
   const results = new WeakMap();
   const stringify = JSON.stringify;
-  const knownTools = new Set(toolNames);
   const resultText = (content) => {
     if (typeof content === "string") return content;
     if (Array.isArray(content)) {
@@ -55,7 +54,7 @@ const RUN_PROGRAM: &str = r#"
     }
     return "";
   };
-  const toolsBase = {
+  const tools = {
     list: (options) => JSON.parse(__host.list(stringify(options ?? {}))),
     search: (query, options) =>
       JSON.parse(__host.search(query === undefined || query === null ? "" : String(query), stringify(options ?? {}))),
@@ -98,21 +97,6 @@ const RUN_PROGRAM: &str = r#"
       return value;
     },
   };
-  const tools = new Proxy(toolsBase, {
-    get(target, prop, receiver) {
-      if (typeof prop !== "string" || prop in target || prop === "then" || prop === "toJSON") {
-        return Reflect.get(target, prop, receiver);
-      }
-      if (knownTools.has(prop)) {
-        return () => {
-          throw new TypeError(
-            `tools.${prop}() is not a function; use tools.call(${stringify(prop)}, args) instead.`
-          );
-        };
-      }
-      return undefined;
-    },
-  });
   const output = await program(tools);
   return stringify(output === undefined ? null : output, (_, item) =>
     results.get(item)?.modified === false ? {content: item.content} : item
@@ -260,7 +244,6 @@ pub(crate) async fn run_program(
         .map_err(js_error)?;
         host_tools.set("call", call).map_err(js_error)?;
 
-        let tool_names: Vec<String> = definitions.iter().map(|tool| tool.name.clone()).collect();
         let runner: Function = ctx
             .eval_with_options(RUN_PROGRAM, eval_options(HOST_FILENAME))
             .map_err(js_error)?;
@@ -271,7 +254,7 @@ pub(crate) async fn run_program(
             )
             .map_err(|error| format_js_error(&ctx, error, &run_source))?;
         let promise: Promise = runner
-            .call((host_tools, program, tool_names))
+            .call((host_tools, program))
             .map_err(|error| format_js_error(&ctx, error, &run_source))?;
         match promise.into_future::<String>().await {
             Ok(output) => Ok(output),
@@ -1141,26 +1124,25 @@ fn format_exception(exception: &Exception<'_>, code: &str) -> String {
 }
 
 fn split_source_lines(code: &str) -> Vec<&str> {
-    let bytes = code.as_bytes();
     let mut lines = Vec::new();
     let mut start = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\n' => {
+    let mut chars = code.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\n' | '\u{2028}' | '\u{2029}' => {
                 lines.push(&code[start..index]);
-                index += 1;
-                start = index;
+                start = index + ch.len_utf8();
             }
-            b'\r' => {
+            '\r' => {
                 lines.push(&code[start..index]);
-                index += 1;
-                if bytes.get(index) == Some(&b'\n') {
-                    index += 1;
+                if let Some(&(_, '\n')) = chars.peek() {
+                    chars.next();
+                    start = index + 2;
+                } else {
+                    start = index + 1;
                 }
-                start = index;
             }
-            _ => index += 1,
+            _ => {}
         }
     }
     lines.push(&code[start..]);
