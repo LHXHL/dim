@@ -3,6 +3,7 @@ use crate::{
     branch::CodeModeError,
     config::CodeModeConfig,
     discovery::{DiscoveryOptions, list_tools, schema_entries, search_tools, should_remind_schema},
+    memory::{BoundedAllocator, SharedMemoryBudget},
 };
 use dim_agent_capabilities::{
     host::ToolExecutionContext,
@@ -96,6 +97,7 @@ const RUN_PROGRAM: &str = r#"
 pub(crate) async fn run_program(
     executor: Arc<ToolExecutor>,
     config: Arc<CodeModeConfig>,
+    memory: Arc<SharedMemoryBudget>,
     outer_call_id: String,
     code: String,
     context: ToolExecutionContext,
@@ -132,10 +134,15 @@ pub(crate) async fn run_program(
         Err(error) => return Ok(ToolResult::error(error.to_string())),
     };
 
-    let runtime = AsyncRuntime::new().map_err(|error| CodeModeError::Runtime {
-        message: format!("runtime: {error}"),
+    let runtime = AsyncRuntime::new_with_alloc(BoundedAllocator::new(memory)).map_err(|error| {
+        CodeModeError::Runtime {
+            message: format!("runtime: {error}"),
+        }
     })?;
-    runtime.set_memory_limit(config.max_memory_bytes).await;
+    let per_program_limit = config.max_memory_bytes.min(config.max_total_memory_bytes);
+    if per_program_limit > 0 {
+        runtime.set_memory_limit(per_program_limit).await;
+    }
     let interrupted = child_cancel.clone();
     runtime
         .set_interrupt_handler(Some(Box::new(move || {

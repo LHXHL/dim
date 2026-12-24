@@ -198,14 +198,22 @@ async fn op_inner(
             index,
         )));
     }
-    let (cwd, home, requested, boundary) = (
+    let (cwd, home, requested, boundary, spelling) = (
         cwd.to_owned(),
         fs.home().to_owned(),
         input.path.clone(),
         fs.boundary.clone(),
+        fs.spelling(),
     );
     let path = match blocking(move || {
-        resolve_path(&cwd, &home, boundary.as_ref(), Access::Write, &requested)
+        resolve_path(
+            &cwd,
+            &home,
+            boundary.as_ref(),
+            spelling,
+            Access::Write,
+            &requested,
+        )
     })
     .await?
     {

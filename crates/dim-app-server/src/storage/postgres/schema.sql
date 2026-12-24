@@ -9,7 +9,8 @@ CREATE TABLE agent_sessions (
     created_at_ms BIGINT NOT NULL CHECK (created_at_ms >= 0),
     leader_session_id TEXT REFERENCES agent_sessions DEFERRABLE INITIALLY DEFERRED,
     is_member BOOLEAN NOT NULL DEFAULT FALSE,
-    origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client','internal','acp','automation','unknown'))
+    origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client','internal','acp','automation','unknown')),
+    archived_at_ms BIGINT CHECK (archived_at_ms IS NULL OR archived_at_ms >= 0)
 );
 CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id) WHERE leader_session_id IS NOT NULL;
 CREATE TABLE timeline_branches (

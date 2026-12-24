@@ -71,7 +71,11 @@ fn put_error(error: SessionFileError) -> RpcError {
     RpcError::app(-32000, code, error.message)
 }
 
-fn prepare_image(path: String) -> Result<(tempfile::NamedTempFile, &'static str), RpcError> {
+fn prepare_image(
+    path: String,
+    decode_budget: Arc<dim_agent_capabilities::images::ImageDecodeBudget>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(tempfile::NamedTempFile, &'static str), RpcError> {
     use std::io::{BufReader, Write};
     if !std::path::Path::new(&path).is_absolute() {
         return Err(RpcError::invalid("Image source path must be absolute"));
@@ -99,8 +103,15 @@ fn prepare_image(path: String) -> Result<(tempfile::NamedTempFile, &'static str)
             "Image source exceeds 16 MiB",
         ));
     }
-    let image = dim_agent_capabilities::images::scale_image(BufReader::new(file))
-        .map_err(|e| RpcError::invalid(format!("Invalid image: {e:?}")))?;
+    let image = dim_agent_capabilities::images::scale_image_with_budget(
+        BufReader::new(file),
+        &decode_budget,
+        &cancel,
+    )
+    .map_err(|error| match error {
+        dim_agent_capabilities::images::ImageRefusal::Cancelled => RpcError::reloading(),
+        other => RpcError::invalid(format!("Invalid image: {other:?}")),
+    })?;
     let mut temporary =
         tempfile::NamedTempFile::new().map_err(|e| RpcError::invalid(e.to_string()))?;
     temporary
@@ -171,6 +182,9 @@ impl DynPlugin for AttachmentsPlugin {
                     })
                 }),
             )?;
+            let decode_budget = ctx
+                .get::<dim_agent_capabilities::images::ImageDecodeBudget>()
+                .unwrap_or_default();
             SessionMethods::register_handler(
                 &methods,
                 ctx,
@@ -186,7 +200,8 @@ impl DynPlugin for AttachmentsPlugin {
                         method,
                         ..
                     } = call;
-                    let (files, session_id) = (files.clone(), session_id.clone());
+                    let (files, session_id, decode_budget) =
+                        (files.clone(), session_id.clone(), decode_budget.clone());
                     Box::pin(async move {
                         if method == "attachment.read" {
                             use base64::Engine;
@@ -214,8 +229,10 @@ impl DynPlugin for AttachmentsPlugin {
                             let name = input.name.unwrap_or_else(|| fallback.into());
                             let prepared = if input.image {
                                 let path = input.path.clone();
-                                let prepared =
-                                    tokio::task::spawn_blocking(move || prepare_image(path));
+                                let token = cancel.clone();
+                                let prepared = tokio::task::spawn_blocking(move || {
+                                    prepare_image(path, decode_budget, token)
+                                });
                                 Some(
                                     prepared
                                         .await

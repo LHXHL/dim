@@ -67,14 +67,26 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
 - **Rejected alternatives:**
   - Leaving store format markers at `v67`/`v7` (lets older builds open stores containing `auto-review` permission changes and fail mid-history during replay).
 
-## 7. Per-Agent Skill Selection and Store Format Markers (`SQLite v69` / `PostgreSQL v9`)
+## 7. Server-Side Session Archiving and Store Format Markers (`SQLite v69` / `PostgreSQL v9`)
+
+- **Status:** Proposed (`#3066`).
+- **Question:** Supporting persistent, reversible, lease-free Session archiving across clients requires storing an optional archive timestamp per Session and filtering archived Sessions out of default catalog, summary, and workspace aggregation reads. How should store format markers and migrations accommodate this column?
+- **Decision:**
+  - **Additive archive column:** Sessions persist a nullable non-negative archive timestamp on the primary Session table (`NULL` when active, Unix epoch milliseconds when archived). Archiving never mutates or deletes Timeline history, branches, titles, grants, files, or worktrees, and refuses collaborative member Sessions.
+  - **Store format markers (`SQLite v69`, `PostgreSQL v9`):** Advance the native SQLite store format from `v68` to `v69` and the PostgreSQL Session store format from `v8` to `v9` via an additive in-place column migration. Supported older stores upgrade cleanly on open without rewriting existing rows, offline pre-v62 SQLite migrations preserve explicit column mapping, SQLite-to-PostgreSQL imports project `NULL` for pre-v69 SQLite databases, and older builds reject `v69`/`v9` up front.
+- **Rejected alternatives:**
+  - Client-local hidden lists (drift across clients, break server-side keyset pagination, and skew workspace counts).
+  - Reusing `v68`/`v8` for a schema with an additional column (breaks exact SQLite schema validation and older-build detection).
+
+## 8. Per-Agent Skill Selection and Store Format Markers (`SQLite v70` / `PostgreSQL v10`)
 
 - **Status:** Proposed (`#3089` / PR `#3113`, awaiting maintainer acceptance).
 - **Question:** Persisted custom Agent configurations can carry a Skill selection that older builds cannot decode. How should a store stay safe when a build without this feature opens it?
 - **Decision:**
   - **Custom Agent Skill selection:** A custom Agent may persist a Skill selection, and Sessions created from it inherit that selection at creation. Existing Sessions keep the selection recorded at their creation when the Agent changes later.
-  - **Store format markers (`SQLite v69`, `PostgreSQL v9`):** Advance the native SQLite store format marker from `v68` to `v69` and the PostgreSQL Session store format marker from `v8` to `v9` as pure marker upgrades with no table-layout changes. New builds upgrade supported older stores (including `v68`/`v8`) in place and preserve existing Agents, Sessions, history, and Skill selections across reopen, while older builds reject the store up front before reading Agents or Sessions.
-  - **Backup recovery path:** Pre-upgrade native store backups (including `v68` archives) remain directly restorable without modifying the archive so the next open upgrades the restored store in place to `v69`; future or mismatched archive markers are rejected up front.
+  - **Store format markers (`SQLite v70`, `PostgreSQL v10`):** Advance the native SQLite store format marker from `v69` to `v70` and the PostgreSQL Session store format marker from `v9` to `v10` after Decision 033's additive archive timestamp upgrade. Stores at `v68`/`v8` first receive the archive timestamp and then move to `v70`/`v10`; stores at `v69`/`v9` already have it and only move their marker. The step changes no table layout and preserves existing Agents, Sessions, archived state, history, and Skill selections across reopen, while older builds reject `v70`/`v10` up front before reading Agents or Sessions.
+  - **Backup recovery path:** Pre-upgrade native store backups (including `v68` and `v69` archives) remain directly restorable without modifying the archive so the next open upgrades the restored store in place to `v70`; future or mismatched archive markers are rejected up front.
 - **Rejected alternatives:**
-  - Leaving the store format markers at `v68`/`v8` (lets older builds open the store, fail to decode the custom Agent, and later fail Session reads).
+  - Leaving the store format markers at `v69`/`v9` (lets older builds open the store, fail to decode the custom Agent, and later fail Session reads).
+  - Reusing `v69`/`v9` for a store that lacks the archive timestamp (breaks exact schema validation and older-build detection).
   - Requiring an offline migration, a manual export, or a separate database before the selection can be persisted.

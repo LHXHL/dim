@@ -28,6 +28,11 @@ pub fn platform_with(facts: HostFacts) -> HostPlatform {
     HostPlatform::from_facts(facts).expect("the fixture facts name a home")
 }
 
+pub fn with_strict_boundary(mut platform: HostPlatform) -> HostPlatform {
+    platform.strict_boundary = true;
+    platform
+}
+
 pub fn current(shell: ShellStatus) -> HostPlatform {
     platform_with(HostFacts::from_process(shell).expect("the process names a home"))
 }

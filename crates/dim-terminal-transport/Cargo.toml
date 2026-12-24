@@ -7,7 +7,7 @@ repository.workspace = true
 
 [dependencies]
 rutis.workspace = true
-rutis-host = "=0.25.0"
+rutis-host = "=0.26.0"
 rutis-loader.workspace = true
 rutis-bridge.workspace = true
 serde.workspace = true

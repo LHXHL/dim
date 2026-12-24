@@ -1982,7 +1982,7 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
-async fn postgres_upgrades_format_8_to_9_and_preserves_agent_and_session_skill_selections() {
+async fn postgres_upgrades_format_8_to_10_and_preserves_agent_and_session_skill_selections() {
     use dim_agent_types::AgentProfile;
 
     let url_file = PathBuf::from(
@@ -1992,7 +1992,7 @@ async fn postgres_upgrades_format_8_to_9_and_preserves_agent_and_session_skill_s
         .expect("read DIM_TEST_POSTGRES_URL_FILE")
         .trim()
         .to_owned();
-    let schema = format!("dim_v8_v9_{}", Uuid::new_v4().simple());
+    let schema = format!("dim_v8_v10_{}", Uuid::new_v4().simple());
     let (observer, conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -2068,10 +2068,10 @@ async fn postgres_upgrades_format_8_to_9_and_preserves_agent_and_session_skill_s
     drop(pg);
     drop(first);
     observer
-        .execute(
-            &format!("UPDATE {schema}.dim_store_format SET version = 8 WHERE singleton"),
-            &[],
-        )
+        .batch_execute(&format!(
+            "ALTER TABLE {schema}.agent_sessions DROP COLUMN archived_at_ms;
+             UPDATE {schema}.dim_store_format SET version = 8 WHERE singleton;"
+        ))
         .await
         .unwrap();
 
@@ -2160,6 +2160,149 @@ async fn postgres_upgrades_format_8_to_9_and_preserves_agent_and_session_skill_s
         config(&observer, &schema, "selected-session").await.skills,
         before_config.skills
     );
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_upgrades_format_9_to_10_and_preserves_archived_skill_selections() {
+    use dim_agent_types::AgentProfile;
+
+    let url_file = PathBuf::from(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
+    );
+    let base_url = std::fs::read_to_string(&url_file)
+        .expect("read DIM_TEST_POSTGRES_URL_FILE")
+        .trim()
+        .to_owned();
+    let schema = format!("dim_v9_v10_{}", Uuid::new_v4().simple());
+    let (observer, conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    observer
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+
+    let first = PostgresStorage::open(&scoped).await.unwrap();
+    let selected = AgentProfile {
+        name: "archived-selected".into(),
+        description: "archived selected Agent".into(),
+        system_prompt: String::new(),
+        tools: Some(vec![]),
+        skills: Some(vec!["docs-style".into()]),
+        model: None,
+    };
+    let selected_config = SessionConfig {
+        cwd: "/tmp/archived-selected".into(),
+        skills: Some(vec!["docs-style".into()]),
+        ..SessionConfig::default()
+    };
+    let pg = PostgresTimelineStore::new(first.clone());
+    pg.create_session("archived-session", &selected_config)
+        .await
+        .unwrap();
+    observer
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.agents(agent_id, profile, is_default) VALUES
+                    ('archived-selected', $1, TRUE)"
+            ),
+            &[&serde_json::to_string(&selected).unwrap()],
+        )
+        .await
+        .unwrap();
+    observer
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.session_owners(session_id, agent_id, protocol_version)
+                 VALUES ('archived-session', 'archived-selected', 4)"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    observer
+        .execute(
+            &format!(
+                "UPDATE {schema}.agent_sessions SET archived_at_ms=1700000000000
+                 WHERE session_id='archived-session'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    drop(pg);
+    drop(first);
+    observer
+        .execute(
+            &format!("UPDATE {schema}.dim_store_format SET version = 9 WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let upgraded = PostgresStorage::open(&scoped).await.unwrap();
+    let marker: i32 = observer
+        .query_one(
+            &format!("SELECT version FROM {schema}.dim_store_format WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(marker, dim_app_server::storage::postgres::FORMAT);
+    drop(upgraded);
+    let reopened = PostgresStorage::open(&scoped).await.unwrap();
+    drop(reopened);
+
+    async fn profile(observer: &tokio_postgres::Client, schema: &str, id: &str) -> AgentProfile {
+        let text: String = observer
+            .query_one(
+                &format!("SELECT profile FROM {schema}.agents WHERE agent_id = $1"),
+                &[&id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        serde_json::from_str(&text).unwrap()
+    }
+    async fn config(observer: &tokio_postgres::Client, schema: &str, id: &str) -> SessionConfig {
+        let text: String = observer
+            .query_one(
+                &format!("SELECT config FROM {schema}.agent_sessions WHERE session_id = $1"),
+                &[&id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        serde_json::from_str(&text).unwrap()
+    }
+    let archived_at: Option<i64> = observer
+        .query_one(
+            &format!(
+                "SELECT archived_at_ms FROM {schema}.agent_sessions WHERE session_id='archived-session'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        profile(&observer, &schema, "archived-selected")
+            .await
+            .skills,
+        selected.skills
+    );
+    assert_eq!(
+        config(&observer, &schema, "archived-session").await.skills,
+        selected_config.skills
+    );
+    assert_eq!(archived_at, Some(1_700_000_000_000));
 }
 
 #[tokio::test]

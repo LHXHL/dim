@@ -1334,6 +1334,174 @@ pub(crate) enum RemovalError<E> {
     Step(E),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveStoreOutcome {
+    Archived { archived_at: u64, changed: bool },
+    NotFound,
+    MemberRefused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnarchiveStoreOutcome {
+    Unarchived { changed: bool },
+    NotFound,
+    MemberRefused,
+}
+
+pub(crate) async fn session_protocol_version(
+    store: &SessionStore,
+    id: &str,
+) -> Result<Option<u32>> {
+    let id = id.to_owned();
+    let sqlite = match &store.backend {
+        SessionBackend::Postgres(timeline) => {
+            return timeline.db.session_protocol_version(&id).await;
+        }
+        SessionBackend::Sqlite(timeline) => &timeline.db,
+    };
+    sqlite
+        .run_read(move |connection| {
+            let value: Option<i64> = connection
+                .query_row(
+                    "SELECT protocol_version FROM session_owners WHERE session_id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(error)?;
+            value
+                .map(|version| {
+                    u32::try_from(version)
+                        .map_err(|_| AgentError::Storage("invalid session protocol version".into()))
+                })
+                .transpose()
+        })
+        .await
+}
+
+pub(crate) async fn session_archived_at(store: &SessionStore, id: &str) -> Result<Option<u64>> {
+    let id = id.to_owned();
+    let sqlite = match &store.backend {
+        SessionBackend::Postgres(timeline) => return timeline.db.archived_at(&id).await,
+        SessionBackend::Sqlite(timeline) => &timeline.db,
+    };
+    sqlite
+        .run_read(move |connection| {
+            let value: Option<Option<i64>> = connection
+                .query_row(
+                    "SELECT archived_at_ms FROM agent_sessions WHERE session_id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(error)?;
+            match value.flatten() {
+                Some(ms) if ms >= 0 => Ok(Some(ms as u64)),
+                Some(_) => Err(AgentError::Storage("negative archived timestamp".into())),
+                None => Ok(None),
+            }
+        })
+        .await
+}
+
+pub(crate) async fn archive_session(
+    store: &SessionStore,
+    id: &str,
+    now_ms: u64,
+) -> Result<ArchiveStoreOutcome> {
+    let id = id.to_owned();
+    let sqlite = match &store.backend {
+        SessionBackend::Postgres(timeline) => {
+            return timeline.db.archive_session(&id, now_ms).await;
+        }
+        SessionBackend::Sqlite(timeline) => &timeline.db,
+    };
+    let now = i64::try_from(now_ms)
+        .map_err(|_| AgentError::InvalidInput("archive timestamp overflow".into()))?;
+    sqlite
+        .run(move |connection| {
+            let existing: Option<(Option<i64>, bool)> = connection
+                .query_row(
+                    "SELECT archived_at_ms, \
+                     coalesce(CASE WHEN json_valid(config) \
+                          THEN json_extract(config, '$.collaborationRole') = 'member' END, 0) \
+                     FROM agent_sessions WHERE session_id = ?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+                )
+                .optional()
+                .map_err(error)?;
+            let Some((archived_at_ms, is_member)) = existing else {
+                return Ok(ArchiveStoreOutcome::NotFound);
+            };
+            if is_member {
+                return Ok(ArchiveStoreOutcome::MemberRefused);
+            }
+            if let Some(existing) = archived_at_ms {
+                if existing < 0 {
+                    return Err(AgentError::Storage("negative archived timestamp".into()));
+                }
+                return Ok(ArchiveStoreOutcome::Archived {
+                    archived_at: existing as u64,
+                    changed: false,
+                });
+            }
+            connection
+                .execute(
+                    "UPDATE agent_sessions SET archived_at_ms = ?2 WHERE session_id = ?1",
+                    params![id, now],
+                )
+                .map_err(error)?;
+            Ok(ArchiveStoreOutcome::Archived {
+                archived_at: now_ms,
+                changed: true,
+            })
+        })
+        .await
+}
+
+pub(crate) async fn unarchive_session(
+    store: &SessionStore,
+    id: &str,
+) -> Result<UnarchiveStoreOutcome> {
+    let id = id.to_owned();
+    let sqlite = match &store.backend {
+        SessionBackend::Postgres(timeline) => return timeline.db.unarchive_session(&id).await,
+        SessionBackend::Sqlite(timeline) => &timeline.db,
+    };
+    sqlite
+        .run(move |connection| {
+            let existing: Option<(Option<i64>, bool)> = connection
+                .query_row(
+                    "SELECT archived_at_ms, \
+                     coalesce(CASE WHEN json_valid(config) \
+                          THEN json_extract(config, '$.collaborationRole') = 'member' END, 0) \
+                     FROM agent_sessions WHERE session_id = ?1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+                )
+                .optional()
+                .map_err(error)?;
+            let Some((archived_at_ms, is_member)) = existing else {
+                return Ok(UnarchiveStoreOutcome::NotFound);
+            };
+            if is_member {
+                return Ok(UnarchiveStoreOutcome::MemberRefused);
+            }
+            if archived_at_ms.is_none() {
+                return Ok(UnarchiveStoreOutcome::Unarchived { changed: false });
+            }
+            connection
+                .execute(
+                    "UPDATE agent_sessions SET archived_at_ms = NULL WHERE session_id = ?1",
+                    [&id],
+                )
+                .map_err(error)?;
+            Ok(UnarchiveStoreOutcome::Unarchived { changed: true })
+        })
+        .await
+}
+
 impl Drop for Deleting {
     fn drop(&mut self) {
         self.store
