@@ -53,7 +53,8 @@ const incrementPrerelease = (version) => version.replace(/\d+$/, (number) => Str
 const extractVersions = (text) => {
   const found = [];
   for (const match of text.matchAll(embeddedVersionPattern)) {
-    if (versionPattern.test(match[1])) found.push(match[1]);
+    if (prereleasePattern.test(match[1])) found.push(match[1]);
+    else if (stablePattern.test(match[1]) && match[0].slice(0, match[0].length - match[1].length).endsWith('v')) found.push(match[1]);
   }
   return found;
 };
@@ -165,11 +166,19 @@ export function nextReleaseVersion(channel, {
     return version;
   }
   const betas = released.filter((value) => isChannelVersion(value, 'beta')).sort(comparePrerelease);
+  const stables = released.filter((value) => isChannelVersion(value, 'stable')).sort(compareCore);
+  let baseCore = MIN_BETA_CORE;
+  const committedCore = coreOf(baseVersion);
+  if ((isChannelVersion(baseVersion, 'alpha') || isChannelVersion(baseVersion, 'beta'))
+    && compareCore(committedCore, baseCore) > 0) {
+    baseCore = committedCore;
+  }
+  if (stables.length > 0 && compareCore(baseCore, coreOf(stables.at(-1))) <= 0) {
+    const [major, minor] = parseCore(coreOf(stables.at(-1)));
+    baseCore = `${major}.${minor + 1}.0`;
+  }
   let version = requested;
   if (!version) {
-    const baseCore = isChannelVersion(baseVersion, 'beta') && compareCore(coreOf(baseVersion), MIN_BETA_CORE) > 0
-      ? coreOf(baseVersion)
-      : MIN_BETA_CORE;
     const eligible = betas.filter((value) => compareCore(coreOf(value), baseCore) >= 0);
     version = eligible.length === 0 ? `${baseCore}-beta.0` : incrementPrerelease(eligible.at(-1));
   }
@@ -179,6 +188,10 @@ export function nextReleaseVersion(channel, {
   assert(!released.includes(version), `${version} is already on npm or reserved`);
   if (betas.length > 0) {
     assert(comparePrerelease(version, betas.at(-1)) > 0, `Beta ${version} must advance past ${betas.at(-1)}`);
+  }
+  if (stables.length > 0) {
+    assert(compareCore(coreOf(version), coreOf(stables.at(-1))) > 0,
+      `Beta ${version} must advance past the newest dimcode stable ${stables.at(-1)}`);
   }
   return version;
 }

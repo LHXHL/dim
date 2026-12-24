@@ -84,6 +84,7 @@ jobs:
             channel=beta
           else
             channel=$(node scripts/alpha-version.mjs --print-channel)
+            [[ "$channel" != stable ]] || { echo 'Stable releases ship from release/* branch tags, not from a main dispatch.' >&2; exit 1; }
           fi
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
           jq -n --arg sourceCommit "$GITHUB_SHA" --arg channel "$channel" '{sourceCommit: $sourceCommit, channel: $channel}' > nightly-source.json
@@ -115,6 +116,11 @@ jobs:
             major="${BASH_REMATCH[1]}"
             minor="${BASH_REMATCH[2]}"
             (( major > 0 || minor >= 6 )) || { echo "Beta release tag $RELEASE_TAG must be at least v0.6.0-beta.0." >&2; exit 1; }
+          fi
+          if [[ "$channel" == stable ]]; then
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            (( major > 0 || minor >= 6 )) || { echo "Stable release tag $RELEASE_TAG must be at least v0.6.0." >&2; exit 1; }
           fi
           source_sha=$(git rev-parse HEAD)
           [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$source_sha" ]]

@@ -239,6 +239,30 @@ test('allocates beta versions from 0.6.0-beta.0 past legacy v2 betas while prese
     /must advance past 0\.6\.0-beta\.3/,
   );
 
+  const afterFirstStable = (name) => (name === 'dimcode'
+    ? ['0.1.0-alpha.7', '0.5.38', '0.6.0-beta.0', '0.6.0-beta.3', '0.6.0']
+    : lookup(name));
+  assert.equal(
+    nextReleaseVersion('beta', { lookup: afterFirstStable, baseVersion: '0.1.0-alpha.40' }),
+    '0.7.0-beta.0',
+    'after a stable ships, the beta line reopens on the next minor past it',
+  );
+  const withNextLineBeta = (name) => (name === 'dimcode'
+    ? [...afterFirstStable('dimcode'), '0.7.0-beta.0']
+    : lookup(name));
+  assert.equal(
+    nextReleaseVersion('beta', { lookup: withNextLineBeta, baseVersion: '0.1.0-alpha.40' }),
+    '0.7.0-beta.1',
+  );
+  assert.throws(
+    () => nextReleaseVersion('beta', { requested: '0.6.0-beta.4', lookup: afterFirstStable }),
+    /must advance past the newest dimcode stable 0\.6\.0/,
+  );
+  assert.throws(
+    () => nextReleaseVersion('beta', { requested: '0.7.0-alpha.0', lookup: afterFirstStable }),
+    /Expected X\.Y\.Z-beta\.N/,
+  );
+
   const afterFirstBeta = (name) => (name === 'dimcode' ? [...registry.dimcode, '0.6.0-beta.0'] : lookup(name));
   assert.equal(
     nextReleaseVersion('alpha', { lookup: afterFirstBeta, baseVersion: '0.6.0-beta.0' }),
@@ -331,10 +355,10 @@ if [ "$GH_FAIL" = 1 ]; then
 fi
 case "$3" in
   repos/arcships/dim/releases*)
-    printf 'v0.6.0-beta.1\\nDim v0.6.0-beta.1 (draft)\\nv0.1.0-alpha.35\\n'
+    printf 'v0.6.0-beta.1\\nDim v0.6.0-beta.1 (draft)\\nv0.1.0-alpha.35\\nDim v0.5.19 (legacy)\\nDim 1.102.0\\n'
     ;;
   repos/arcships/dim/pulls*)
-    printf 'chore: prepare v0.6.0-beta.2\\nrelease/v0.6.0-beta.2\\nfeat: unrelated work\\nfeat/branch\\n'
+    printf 'chore: prepare v0.6.0-beta.2\\nrelease/v0.6.0-beta.2\\nfeat: unrelated work\\nfeat/branch\\nbuild(deps): upgrade rutis to 1.102.0\\n'
     ;;
   *)
     exit 1
@@ -350,20 +374,21 @@ esac
   const withPrs = collectReservedVersions(local, { includeOpenPrs: true, githubRepo: 'arcships/dim' });
   assert.deepEqual(
     withPrs.sort(),
-    ['0.1.0-alpha.34', '0.1.0-alpha.35', '0.6.0', '0.6.0-beta.0', '0.6.0-beta.1', '0.6.0-beta.2'],
+    ['0.1.0-alpha.34', '0.1.0-alpha.35', '0.5.19', '0.6.0', '0.6.0-beta.0', '0.6.0-beta.1', '0.6.0-beta.2'],
   );
   const withoutPrs = collectReservedVersions(local, { includeOpenPrs: false, githubRepo: 'arcships/dim' });
   assert.deepEqual(
     withoutPrs.sort(),
-    ['0.1.0-alpha.34', '0.1.0-alpha.35', '0.6.0', '0.6.0-beta.0', '0.6.0-beta.1'],
+    ['0.1.0-alpha.34', '0.1.0-alpha.35', '0.5.19', '0.6.0', '0.6.0-beta.0', '0.6.0-beta.1'],
   );
   assert.equal(
     nextReleaseVersion('beta', { reserved: withPrs, lookup: () => ['0.5.37-beta.0', '0.5.38'], baseVersion: '0.1.0-alpha.34' }),
-    '0.6.0-beta.3',
+    '0.7.0-beta.0',
+    'the reserved stable 0.6.0 reopens the beta line past itself',
   );
   assert.equal(
     nextReleaseVersion('beta', { reserved: withoutPrs, lookup: () => ['0.5.37-beta.0', '0.5.38'], baseVersion: '0.6.0-beta.2' }),
-    '0.6.0-beta.2',
+    '0.7.0-beta.0',
   );
 
   process.env.GH_FAIL = '1';
