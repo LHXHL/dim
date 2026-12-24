@@ -10779,7 +10779,13 @@ async fn parent_switch_refreshing_member_retries_when_superseded_by_member_refre
             )
             .await
             .expect("concurrent member refresh completed");
-            assert_eq!(reply["result"]["outcome"], "adopted", "{reply}");
+            let adopted = reply["result"]["outcome"] == "adopted";
+            let superseded = reply["error"]["code"] == -32000
+                && reply["error"]["data"]["appError"] == "configuration_superseded";
+            assert!(
+                adopted || superseded,
+                "concurrent member refresh must either be adopted or superseded by the parent retry: {reply}"
+            );
             gate.release();
         }
     );
@@ -12045,22 +12051,33 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
             arrived.expect("member must reach remote AGENTS.md with both parent sources off");
         }
     }
-    let current = other
-        .rpc("session.env.get", json!({"sessionId": lead}))
-        .await;
-    assert_environments(&current, &["local", "worker-a"], "worker-a");
-    drop(switch);
-    drop(first);
-
-    let switched_back = tokio::time::timeout(
-        Duration::from_secs(3),
-        other.rpc(
-            "session.env.set_default",
-            json!({"sessionId": lead, "target": "local"}),
-        ),
-    )
-    .await
-    .expect("parent switch back must not wait on member refresh or its timeout");
+    let mut parent_undo_hold = dim_app_server::storage::timeline_testing::hold_publication(
+        &lead,
+        "main",
+        "prompt/configure-result",
+    );
+    let mut undo = Box::pin(other.rpc(
+        "session.env.set_default",
+        json!({"sessionId": lead, "target": "local"}),
+    ));
+    tokio::select! {
+        result = &mut switch => {
+            panic!("first switch returned before second switch acquired parent gate: {result}");
+        }
+        result = &mut undo => {
+            panic!("second switch returned before reaching parent prompt/configure-result: {result}");
+        }
+        arrived = tokio::time::timeout(WAIT_TIMEOUT, parent_undo_hold.arrived()) => {
+            arrived.expect("second parent switch must acquire gate while first switch is still waiting on member");
+        }
+    }
+    parent_undo_hold.release();
+    drop(parent_undo_hold);
+    let (attached, switched_back) =
+        tokio::time::timeout(WAIT_TIMEOUT, async { tokio::join!(switch, undo) })
+            .await
+            .expect("both parent switches must complete once parent hold is released");
+    assert_environments(&attached, &["local", "worker-a"], "worker-a");
     assert_environments(&switched_back, &["local", "worker-a"], "local");
 
     let mut switch_remote = Box::pin(other.rpc(

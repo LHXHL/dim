@@ -10483,7 +10483,8 @@ fn tui_reconnect_budget_expiry_reports_latest_reconnect_error() {
 #[test]
 fn tui_member_approval_shows_target_environment_and_only_allow_once_or_reject() {
     let home = Home::new();
-    let daemon = home.daemon(|wire| {
+    let (send_approval, wait_approval) = std::sync::mpsc::channel::<()>();
+    let daemon = home.daemon(move |wire| {
         wire.hello(&[]);
         let attach = wire.read("session.attach");
         wire.reply(&attach, attach_record(&attach));
@@ -10495,6 +10496,7 @@ fn tui_member_approval_shows_target_environment_and_only_allow_once_or_reject() 
         wire.no_context();
         let providers = wire.read("account.providers");
         wire.reply(&providers, json!([]));
+        wait_approval.recv().unwrap();
         wire.notice(
             "approval.request",
             json!({
@@ -10543,6 +10545,7 @@ fn tui_member_approval_shows_target_environment_and_only_allow_once_or_reject() 
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.resize(160, 32);
     terminal.until("test / model");
+    send_approval.send(()).unwrap();
     terminal.until("Subagent tool approval [worker-a]");
     terminal.until("Target environment: worker-a");
     terminal.until("explicit member env action");
