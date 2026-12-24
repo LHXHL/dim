@@ -10,7 +10,10 @@ use crate::{
     },
 };
 use dim_agent_capabilities::{
-    approval::Approval, methods::RpcError, provider_service::ProviderService,
+    approval::Approval,
+    methods::RpcError,
+    prompt_sources::{self, PromptSources},
+    provider_service::ProviderService,
 };
 use dim_agent_runtime::{
     AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
@@ -200,7 +203,7 @@ fn process_default(defaults: &SessionConfig) -> AgentProfile {
         model: None,
     }
 }
-fn local_project_cwd(config: &SessionConfig) -> Option<String> {
+pub(crate) fn local_project_cwd(config: &SessionConfig) -> Option<String> {
     match &config.environments {
         Some(environments) => environments
             .envs
@@ -208,6 +211,34 @@ fn local_project_cwd(config: &SessionConfig) -> Option<String> {
             .map(|entry| entry.cwd.clone()),
         None => Some(config.cwd.clone()),
     }
+}
+
+fn effective_attach_cwd<'a>(
+    config: &'a SessionConfig,
+    inherited: Option<&'a Result<crate::session_environments::InheritedEnvironments, String>>,
+) -> Result<&'a str, &'a str> {
+    match inherited {
+        Some(Ok(inherited)) => Ok(inherited.cwd()),
+        Some(Err(message)) => Err(message.as_str()),
+        None => Ok(config.cwd.as_str()),
+    }
+}
+
+async fn check_expected_cwd(
+    effective_cwd: Result<&str, &str>,
+    expected: &Path,
+) -> dim_agent_runtime::Result<()> {
+    let cwd = effective_cwd.map_err(|message| AgentError::InvalidInput(message.to_owned()))?;
+    if Path::new(cwd) != expected
+        && !tokio::fs::canonicalize(cwd)
+            .await
+            .is_ok_and(|actual| actual == expected)
+    {
+        return Err(AgentError::InvalidInput(
+            "Session cwd does not match expectedCwd".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn session_config(profile: &AgentProfile, defaults: &SessionConfig) -> SessionConfig {
@@ -356,6 +387,7 @@ pub(crate) struct SummaryCutoff {
 pub(crate) struct SessionUse {
     pub host: Arc<AgentHost>,
     pub session: Session,
+    pub(crate) effective_cwd: String,
     slot: Arc<SessionSlot>,
     _activity: Arc<tokio_util::sync::DropGuard>,
 }
@@ -374,6 +406,7 @@ impl Clone for SessionUse {
         Self {
             host: self.host.clone(),
             session: self.session.clone(),
+            effective_cwd: self.effective_cwd.clone(),
             slot: self.slot.clone(),
             _activity: self._activity.clone(),
         }
@@ -598,8 +631,22 @@ impl Inner {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MemberLineage {
+    NonMember,
+    LocalParent(String),
+    RemoteHosted,
+}
+
+pub(crate) struct MemberEnvironment {
+    pub leader: String,
+    pub state: Arc<Mutex<dim_agent_capabilities::environment::SessionEnvState>>,
+}
+
 pub(crate) struct AgentDirectory {
     pub(crate) attention_changes: tokio::sync::broadcast::Sender<String>,
+    family_environments: Arc<dim_agent_capabilities::environment::SessionEnvironmentResolver>,
+    lineage: Mutex<HashMap<String, MemberLineage>>,
     inner: Mutex<Inner>,
     settings: Mutex<Weak<Settings>>,
     finished: AtomicBool,
@@ -609,7 +656,132 @@ pub(crate) struct AgentDirectory {
     default_agent_id: OnceLock<String>,
     server_instance_id: String,
 }
+struct MemberRegistrationGuard {
+    directory: Arc<AgentDirectory>,
+    member: String,
+    state: Option<Arc<Mutex<dim_agent_capabilities::environment::SessionEnvState>>>,
+    committed: bool,
+}
+
+impl Drop for MemberRegistrationGuard {
+    fn drop(&mut self) {
+        drop(self.state.take());
+        if !self.committed {
+            self.directory.forget_member(&self.member);
+        } else {
+            self.directory.family_environments.prune();
+        }
+    }
+}
+
+async fn run_session_creation(
+    host: Arc<AgentHost>,
+    config: SessionConfig,
+    options: CreateSessionOptions,
+    mut guard: Option<MemberRegistrationGuard>,
+) -> dim_agent_runtime::Result<Session> {
+    tokio::spawn(async move {
+        let result = host.agent.create_session(config, options).await;
+        if result.is_ok()
+            && let Some(guard) = &mut guard
+        {
+            guard.committed = true;
+        }
+        result
+    })
+    .await
+    .map_err(|error| AgentError::fault("Session creation", error.to_string()))?
+}
+
 impl AgentDirectory {
+    fn register_member_for_creation(
+        self: &Arc<Self>,
+        id: &str,
+        role: CollaborationRole,
+        member: Option<&MemberEnvironment>,
+    ) -> Option<MemberRegistrationGuard> {
+        let state = if let Some(member) = member {
+            self.record_local_parent(id, &member.leader);
+            Some(
+                self.family_environments
+                    .get_or_insert_state(&member.leader, || member.state.clone()),
+            )
+        } else if role == CollaborationRole::Member {
+            self.record_remote_hosted(id);
+            None
+        } else {
+            return None;
+        };
+        Some(MemberRegistrationGuard {
+            directory: self.clone(),
+            member: id.to_owned(),
+            state,
+            committed: false,
+        })
+    }
+
+    pub(crate) fn record_remote_hosted(&self, member: &str) {
+        self.lineage
+            .lock()
+            .expect("member lineage")
+            .insert(member.to_owned(), MemberLineage::RemoteHosted);
+    }
+
+    pub(crate) fn record_local_parent(&self, member: &str, leader: &str) {
+        self.lineage.lock().expect("member lineage").insert(
+            member.to_owned(),
+            MemberLineage::LocalParent(leader.to_owned()),
+        );
+        self.family_environments.link(member, leader);
+    }
+
+    pub(crate) fn lineage(&self, member: &str) -> MemberLineage {
+        self.lineage
+            .lock()
+            .expect("member lineage")
+            .get(member)
+            .cloned()
+            .unwrap_or(MemberLineage::NonMember)
+    }
+
+    pub(crate) fn forget_member(&self, member: &str) {
+        self.lineage.lock().expect("member lineage").remove(member);
+        self.family_environments.unlink(member);
+        self.family_environments.prune();
+    }
+
+    fn members_of(&self, leader: &str) -> Vec<String> {
+        self.lineage
+            .lock()
+            .expect("member lineage")
+            .iter()
+            .filter(|(_, lineage)| {
+                matches!(lineage, MemberLineage::LocalParent(candidate) if candidate == leader)
+            })
+            .map(|(member, _)| member.clone())
+            .collect()
+    }
+
+    pub(crate) fn loaded_members_of(&self, leader: &str) -> Vec<dim_agent_runtime::RoutedSession> {
+        let ids = self.members_of(leader);
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let hosts: Vec<_> = {
+            let inner = self.inner.lock().expect("agent index");
+            inner
+                .agents
+                .values()
+                .filter(|entry| entry.host.driver.is_none())
+                .map(|entry| entry.host.clone())
+                .collect()
+        };
+        ids.into_iter()
+            .filter_map(|id| hosts.iter().find_map(|h| h.agent.routed_session(&id)))
+            .filter(|r| !r.session().is_closing() && !r.session().is_unloading())
+            .collect()
+    }
+
     pub(crate) fn routed_session(&self, id: &str) -> Option<dim_agent_runtime::RoutedSession> {
         let inner = self.inner.lock().expect("agent index");
         inner
@@ -779,8 +951,15 @@ impl Plugin for AgentDirectoryPlugin {
             let _ = changes.send(event.session_id.clone());
             async { Ok(None) }
         })?;
+        let family_environments =
+            dim_agent_capabilities::environment::SessionEnvironmentResolver::new();
+        ctx.provide_as::<dim_agent_capabilities::environment::SessionEnvironmentResolver>(
+            family_environments.clone(),
+        )?;
         ctx.provide_as::<AgentDirectory>(Arc::new(AgentDirectory {
             attention_changes,
+            family_environments,
+            lineage: Mutex::new(HashMap::new()),
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
@@ -1717,6 +1896,93 @@ impl AgentIndex {
         let slot = inner.sessions.entry(id.to_owned()).or_default().clone();
         Some((host, slot))
     }
+    async fn member_environment(
+        &self,
+        id: &str,
+        config: &SessionConfig,
+    ) -> dim_agent_runtime::Result<Option<MemberEnvironment>> {
+        if config.collaboration_role != CollaborationRole::Member {
+            return Ok(None);
+        }
+        let leader = match self.directory.lineage(id) {
+            MemberLineage::LocalParent(leader) => leader,
+            MemberLineage::RemoteHosted => return Ok(None),
+            MemberLineage::NonMember => {
+                let store = self.session_store.as_ref().ok_or_else(|| {
+                    AgentError::Storage(format!("Session {id} has no member relation store"))
+                })?;
+                match store.creation_record(id).await? {
+                    (_, Some(leader)) => {
+                        self.directory.record_local_parent(id, &leader);
+                        leader
+                    }
+                    (_, None) => {
+                        self.directory.record_remote_hosted(id);
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        let state = self.family_state(&leader).await?;
+        Ok(Some(MemberEnvironment { leader, state }))
+    }
+
+    pub(crate) async fn family_state(
+        &self,
+        leader: &str,
+    ) -> dim_agent_runtime::Result<Arc<Mutex<dim_agent_capabilities::environment::SessionEnvState>>>
+    {
+        if let Some(state) = self.directory.family_environments.live_state(leader) {
+            return Ok(state);
+        }
+        if let Some((_, session)) = self.session(leader) {
+            match session
+                .session_service::<dim_agent_capabilities::environment::SessionEnvironments>()
+            {
+                Ok(environments) => {
+                    let state =
+                        dim_agent_capabilities::environment::shared_state(environments.as_ref());
+                    return Ok(self
+                        .directory
+                        .family_environments
+                        .get_or_insert_state(leader, || state));
+                }
+                Err(error)
+                    if matches!(error, AgentError::InvalidInput(_))
+                        || (matches!(error, AgentError::Reloading(_))
+                            && matches!(
+                                session.session_service::<PromptSources>(),
+                                Ok(sources) if !prompt_sources::provides_environments(&sources)
+                            )) =>
+                {
+                    let config = session.config().clone();
+                    return Ok(self.directory.family_environments.get_or_insert_state(
+                        leader,
+                        || {
+                            dim_agent_capabilities::environment::SessionEnvironments::fresh_state(
+                                &config,
+                            )
+                        },
+                    ));
+                }
+                Err(AgentError::Closed(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let store = self.session_store.as_ref().ok_or_else(|| {
+            AgentError::Storage(format!("the parent session {leader} is not readable"))
+        })?;
+        let config = store.session_config(leader).await?.ok_or_else(|| {
+            AgentError::Storage(format!("the parent session {leader} is not readable"))
+        })?;
+        Ok(self
+            .directory
+            .family_environments
+            .get_or_insert_state(leader, || {
+                dim_agent_capabilities::environment::SessionEnvironments::fresh_state(&config)
+            }))
+    }
+
     pub(crate) async fn acquire(&self, id: &str) -> dim_agent_runtime::Result<SessionUse> {
         self.acquire_checked(id, None).await
     }
@@ -1756,65 +2022,100 @@ impl AgentIndex {
         if self.stopping.is_cancelled() {
             return Err(AgentError::Reloading("process admission".into()));
         }
-        let (session, _gate, activity) = match host.agent.get_session(id) {
+        let (session, _gate, activity, effective_cwd) = match host.agent.get_session(id) {
             Some(session) => {
-                if let Some(expected) = expected_cwd
-                    && std::path::Path::new(&session.config().cwd) != expected
-                    && !tokio::fs::canonicalize(&session.config().cwd)
-                        .await
-                        .is_ok_and(|actual| actual == expected)
-                {
-                    return Err(AgentError::InvalidInput(
-                        "Session cwd does not match expectedCwd".into(),
-                    ));
+                let member = self.member_environment(id, session.config()).await?;
+                let inherited = member.as_ref().map(|member| {
+                    crate::session_environments::inherited_from_state(
+                        session.config(),
+                        &member.state,
+                    )
+                });
+                if let Some(expected) = expected_cwd {
+                    check_expected_cwd(
+                        effective_attach_cwd(session.config(), inherited.as_ref()),
+                        expected,
+                    )
+                    .await?;
                 }
-                (session, gate, activity)
+                let effective_cwd = match inherited {
+                    Some(Ok(inherited)) => inherited.cwd().to_owned(),
+                    Some(Err(_)) | None => session.config().cwd.clone(),
+                };
+                (session, gate, activity, effective_cwd)
             }
             None if self.session_store.is_some() => {
                 if slot.closing.load(Ordering::Acquire) {
                     return Err(AgentError::Closed(id.into()));
                 }
+                let config = self
+                    .session_store
+                    .as_ref()
+                    .unwrap()
+                    .session_config(id)
+                    .await?
+                    .ok_or_else(|| AgentError::Storage(format!("unknown session {id}")))?;
+                let member = self.member_environment(id, &config).await?;
+                let inherited = member.as_ref().map(|member| {
+                    crate::session_environments::inherited_from_state(&config, &member.state)
+                });
+                if let Some(expected) = expected_cwd {
+                    check_expected_cwd(effective_attach_cwd(&config, inherited.as_ref()), expected)
+                        .await?;
+                }
+                let (effective_cwd, effective_environments, effective_on_demand, local_cwd) =
+                    match inherited {
+                        Some(Ok(inherited)) => (
+                            inherited.cwd().to_owned(),
+                            inherited.stored(),
+                            inherited.on_demand_envs(),
+                            inherited.local_cwd().map(str::to_owned),
+                        ),
+                        Some(Err(_)) => (
+                            config.cwd.clone(),
+                            config.environments.clone(),
+                            config.on_demand_envs.clone(),
+                            None,
+                        ),
+                        None => (
+                            config.cwd.clone(),
+                            config.environments.clone(),
+                            config.on_demand_envs.clone(),
+                            local_project_cwd(&config),
+                        ),
+                    };
                 let mut ownership = None;
-                if self.settings.is_some() || expected_cwd.is_some() {
-                    let config = self
-                        .session_store
-                        .as_ref()
-                        .unwrap()
-                        .session_config(id)
-                        .await?
-                        .ok_or_else(|| AgentError::Storage(format!("unknown session {id}")))?;
-                    if let Some(expected) = expected_cwd
-                        && std::path::Path::new(&config.cwd) != expected
-                        && !tokio::fs::canonicalize(&config.cwd)
-                            .await
-                            .is_ok_and(|actual| actual == expected)
-                    {
-                        return Err(AgentError::InvalidInput(
-                            "Session cwd does not match expectedCwd".into(),
-                        ));
-                    }
-                    if let Some(settings) = &self.settings
-                        && let Some(local_cwd) = local_project_cwd(&config)
-                    {
-                        settings
-                            .authorize_project(
-                                crate::settings::AuthorizeProject {
-                                    cwd: local_cwd.clone(),
-                                },
-                                dim_agent_capabilities::host::cancelled_on(&self.stopping),
-                            )
-                            .await
-                            .map_err(|error| {
-                                AgentError::fault("project authorization", error.to_string())
-                            })?;
-                        ownership = Some(self.directory.own(id, &host.agent_id, &local_cwd));
-                    }
+                if let Some(settings) = &self.settings
+                    && let Some(local_cwd) = local_cwd
+                {
+                    settings
+                        .authorize_project(
+                            crate::settings::AuthorizeProject {
+                                cwd: local_cwd.clone(),
+                            },
+                            dim_agent_capabilities::host::cancelled_on(&self.stopping),
+                        )
+                        .await
+                        .map_err(|error| {
+                            AgentError::fault("project authorization", error.to_string())
+                        })?;
+                    ownership = Some(self.directory.own(id, &host.agent_id, &local_cwd));
                 }
                 let version = self
                     .version_of(id)
                     .unwrap_or(crate::protocol::PROTOCOL_VERSION);
+                let mut options = RestoreSessionOptions::default().protocol_version(version);
+                if member.is_some() {
+                    options = options.environments(
+                        effective_cwd.clone(),
+                        effective_environments,
+                        effective_on_demand,
+                    );
+                }
+                let state_hold = member.map(|member| member.state);
                 let host = host.clone();
                 let slot = slot.clone();
+                let directory = self.directory.clone();
                 let restoring = id.to_owned();
                 let ctx = self
                     .ctx
@@ -1822,19 +2123,28 @@ impl AgentIndex {
                     .expect("AgentsPlugin apply sets its context")
                     .clone();
                 tokio::spawn(async move {
-                    let session = host
+                    let session = match host
                         .agent
-                        .restore_session(
-                            restoring.clone(),
-                            RestoreSessionOptions::default().protocol_version(version),
-                        )
-                        .await?;
+                        .restore_session(restoring.clone(), options)
+                        .await
+                    {
+                        Ok(session) => session,
+                        Err(error) => {
+                            drop(state_hold);
+                            directory.family_environments.prune();
+                            return Err(error);
+                        }
+                    };
                     if slot.closing.load(Ordering::Acquire) {
                         if let Err(error) = session.close().await {
                             tracing::warn!(%error, session_id = %restoring, "Restored Session close failed");
                         }
+                        drop(session);
+                        drop(state_hold);
+                        directory.family_environments.prune();
                         return Err(AgentError::Closed(restoring));
                     }
+                    drop(state_hold);
                     if let Some(ownership) = ownership {
                         tokio::spawn(ownership.when_closed(session.closed()));
                     }
@@ -1843,7 +2153,7 @@ impl AgentIndex {
                         session_id: restoring,
                     })
                     .await?;
-                    Ok::<_, AgentError>((session, gate, activity))
+                    Ok::<_, AgentError>((session, gate, activity, effective_cwd))
                 })
                 .await
                 .map_err(|error| AgentError::fault("Session restoration", error.to_string()))
@@ -1856,6 +2166,7 @@ impl AgentIndex {
         Ok(SessionUse {
             host,
             session,
+            effective_cwd,
             slot: slot.clone(),
             _activity: activity,
         })
@@ -1907,6 +2218,7 @@ impl AgentIndex {
             }
             *marks = next;
             self.directory.inner.lock().expect("agent index").sweep();
+            self.directory.family_environments.prune();
         })
         .await;
     }
@@ -2659,12 +2971,12 @@ impl AgentIndex {
         host: &Arc<AgentHost>,
         config: SessionConfig,
         version: u32,
-        leader: Option<&str>,
+        member: Option<MemberEnvironment>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
     ) -> dim_agent_runtime::Result<Session> {
         let (session, _held) = self
-            .create_session_with_launch(host, config, version, leader, origin, worktree, None)
+            .create_session_with_launch(host, config, version, member, origin, worktree, None)
             .await?;
         Ok(session)
     }
@@ -2678,7 +2990,7 @@ impl AgentIndex {
         host: &Arc<AgentHost>,
         config: SessionConfig,
         version: u32,
-        leader: Option<&str>,
+        member: Option<MemberEnvironment>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
         launch: Option<LaunchKeyInput>,
@@ -2689,23 +3001,35 @@ impl AgentIndex {
         ProcessActivity::keep_typed(&self.activity, self.admission_ctx(), || async {
             let mut config = config;
             config.exclude_codemode_below(version);
+            let leader = member.as_ref().map(|member| member.leader.as_str());
             match self
                 .prepare_session(host, &config, version, leader, origin, worktree, launch)
                 .await
             {
                 Some((id, options, ownership)) => {
-                    let creation = host.agent.create_session(config, options);
+                    let guard = self.directory.register_member_for_creation(
+                        &id,
+                        config.collaboration_role,
+                        member.as_ref(),
+                    );
+                    let creation = run_session_creation(host.clone(), config, options, guard);
                     self.admit(host, &id, &host.agent_id, version, creation, ownership)
                         .await
                 }
-                None => match host.agent.create_session(config, Default::default()).await {
-                    Ok(session) => {
-                        self.insert_version(session.id(), &host.agent_id, version);
-                        let held = self.acquire(session.id()).await?;
-                        Ok((session, held))
-                    }
-                    Err(error) => Err(error),
-                },
+                None => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let guard = self.directory.register_member_for_creation(
+                        &id,
+                        config.collaboration_role,
+                        member.as_ref(),
+                    );
+                    let options = CreateSessionOptions::default().id(id);
+                    let session =
+                        run_session_creation(host.clone(), config, options, guard).await?;
+                    self.insert_version(session.id(), &host.agent_id, version);
+                    let held = self.acquire(session.id()).await?;
+                    Ok((session, held))
+                }
             }
         })
         .await
@@ -2743,6 +3067,7 @@ impl AgentIndex {
             let held = SessionUse {
                 host: host.clone(),
                 session: session.clone(),
+                effective_cwd: session.config().cwd.clone(),
                 slot: slot.clone(),
                 _activity: activity,
             };
@@ -2969,7 +3294,7 @@ impl AgentIndex {
             let loaded = self
                 .host_by_session(id)
                 .and_then(|host| host.agent.get_session(id));
-            if let Some(session) = &loaded {
+            if let Some(session) = loaded {
                 slot.closed.store(true, Ordering::Release);
                 if let Err(error) = session.close().await {
                     tracing::error!(
@@ -2980,6 +3305,7 @@ impl AgentIndex {
                 }
             }
             self.directory.settle(id, None);
+            self.directory.forget_member(id);
             if let Some(store) = &self.session_store {
                 use dim_agent_runtime::TimelineStore;
                 store.timeline_store().rollback_session(id).await?;
@@ -3022,14 +3348,15 @@ impl AgentIndex {
         let loaded = self
             .host_by_session(id)
             .and_then(|host| host.agent.get_session(id));
-        if let Some(session) = &loaded {
+        let had_loaded = loaded.is_some();
+        if let Some(session) = loaded {
             slot.closed.store(true, Ordering::Release);
             if let Err(error) = session.close().await {
                 tracing::error!(%error, session_id = id, "Session cleanup failed before its delete");
             }
         }
         self.directory.settle(id, None);
-        let unloaded = loaded.is_none() && !slot.closed.load(Ordering::Acquire);
+        let unloaded = !had_loaded && !slot.closed.load(Ordering::Acquire);
         let recorded_owner = match &self.session_store {
             Some(store) => store.owner(id).await?,
             None => None,
@@ -3038,7 +3365,11 @@ impl AgentIndex {
             Some(store) => store.delete_session(id).await?,
             None => false,
         };
-        let deleted = stored || (self.session_store.is_none() && loaded.is_some());
+        let deleted = stored || (self.session_store.is_none() && had_loaded);
+        self.directory.forget_member(id);
+        for member in self.directory.members_of(id) {
+            self.directory.forget_member(&member);
+        }
         let owner = {
             let mut inner = self.directory.inner.lock().expect("agent index");
             let owner = inner.versions.remove(id);
@@ -3922,6 +4253,11 @@ impl DynPlugin for AgentsPlugin {
                 }
                 None => (None, None),
             };
+            if let Some(records) = &records {
+                for (member, leader) in records.members().await? {
+                    directory.record_local_parent(&member, &leader);
+                }
+            }
             let default_id = match &records {
                 Some(records) => records
                     .agents()

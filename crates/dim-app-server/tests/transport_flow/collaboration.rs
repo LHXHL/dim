@@ -11583,3 +11583,64 @@ async fn non_interactive_leaders_omit_member_approvals_and_partial_or_denied_all
     .await
     .unwrap_or_else(|_| panic!("the flow did not finish within {FLOW_GUARD:?}"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_approval_for_non_env_tool_omits_leader_env() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        let (server, agent) = identity_approval_team().await;
+        let mut client = Client::new_version(&server, false, 4).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": std::env::temp_dir(),
+                    "tools": ["agent", "echo", "wait", "danger", "member_approval_allow", "member_approval_reject"],
+                    "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+                }),
+            )
+            .await;
+        assert_ok(&created);
+        let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        let leader = agent.get_session(&lead).unwrap();
+        assert_ok(&client.rpc("session.attach", json!({"sessionId": lead})).await);
+        say(
+            &mut client,
+            &lead,
+            tool(json!({
+                "action": "request",
+                "profile": {
+                    "name": "approval-worker",
+                    "description": "non-env approval fixture",
+                    "systemPrompt": "work",
+                    "tools": ["danger"]
+                },
+                "prompt": "tool:danger {\"command\":\"cargo test\"}"
+            })),
+            "queue",
+        )
+        .await;
+        let request = client.notice("approval.request").await;
+        assert_eq!(request["params"]["call"]["name"], "member_approval_allow");
+        assert!(
+            request["params"].get("env").is_none(),
+            "non-env member tools must leave leader approval env absent: {request}"
+        );
+        let request_id = request["params"]["requestId"].as_str().unwrap();
+        assert_ok(
+            &client
+                .rpc(
+                    "approval.respond",
+                    json!({"sessionId": lead, "branchId": "main", "requestId": request_id, "decision": "deny"}),
+                )
+                .await,
+        );
+        returned(&mut client, &lead, &leader, 1).await;
+        let socket = server.unix_path.clone().unwrap();
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+        std::fs::remove_dir_all(socket.parent().unwrap()).unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the flow did not finish within {FLOW_GUARD:?}"));
+}

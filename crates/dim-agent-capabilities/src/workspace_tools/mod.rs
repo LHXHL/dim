@@ -523,7 +523,11 @@ impl DynPlugin for WorkspaceToolsPlugin {
                 || PathBuf::from(&host.home),
                 |boundary| boundary.home.clone(),
             );
-            let fallback_environments = Arc::new(SessionEnvironments::from_config(&config));
+            let fallback_environments = Arc::new(crate::environment::resolve_session_environments(
+                ctx,
+                &identity.session_id(),
+                &config,
+            )?);
             let image_decode_budget = ctx
                 .get::<crate::images::ImageDecodeBudget>()
                 .unwrap_or_default();

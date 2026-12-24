@@ -994,14 +994,15 @@ async fn admit(
     } else {
         None
     };
-    let resolved_env = bound_env
-        .as_ref()
-        .map(|bound| bound.resolved.target.as_str().to_owned());
     let adoption = binding
         .adoption(&context.request_id)
         .map_err(|message| AdmissionFailure::Failed(HostError::failed(message)))?;
-    let info = ToolRegistry::admission_info(registry, &adoption, &call)
+    let info = ToolRegistry::admission_info(registry, &adoption, &call, context)
         .map_err(|error| AdmissionFailure::Failed(error.into_host_error()))?;
+    let resolved_env = bound_env
+        .as_ref()
+        .map(|bound| bound.resolved.target.as_str().to_owned())
+        .or(info.approval_env);
     let call = if info.risk.as_deref() == Some("write_filesystem") {
         registry
             .resolve_write(

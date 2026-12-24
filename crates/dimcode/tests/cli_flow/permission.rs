@@ -1268,6 +1268,63 @@ fn member_approval_in_line_mode_allows_rejection_during_loading_and_rechecks_an_
     }
 }
 
+#[test]
+fn member_approval_in_line_mode_shows_target_environment() {
+    let home = Home::new();
+    let daemon = home.daemon(move |wire| {
+        wire.start(false);
+        let submit = wire.read("session.submit");
+        wire.reply(&submit, json!({"event":{}}));
+        let idle = wire.read("session.idle");
+        wire.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "review",
+                "requestId": "outer",
+                "call": {"name": "member_approval_allow", "input": {"approvalId": "route"}},
+                "reason": "Leader permission",
+                "env": "worker-a"
+            }),
+        );
+        let detail = wire.read("session.collaboration.approval.get");
+        let original = json!({
+            "state": "pending",
+            "approvalId": "route",
+            "descriptor": {
+                "delegationId": "delegation",
+                "member": {"agentId": "reviewer", "sessionId": "member", "branchId": "main"},
+                "requestId": "original",
+                "call": {"name": "exec", "input": {"command": "cargo test target"}},
+                "reason": "Member process request"
+            }
+        });
+        wire.reply(&detail, original.clone());
+        let refresh = wire.read("session.collaboration.approval.get");
+        wire.reply(&refresh, original);
+        let response = wire.read("approval.respond");
+        assert_eq!(
+            response["params"],
+            json!({"sessionId":"session","branchId":"review","requestId":"outer","decision":"allow"})
+        );
+        wire.reply(&response, json!({}));
+        wire.end(json!({"turn_id":"turn","status":"completed","reason":"end_turn"}));
+        wire.reply(&idle, json!({"sequence":9}));
+        wire.detach();
+    });
+    let mut terminal = Terminal::launch(home.command());
+    terminal.until("\n> ");
+    terminal.write(b"work\n");
+    terminal.until("[subagent approval] [worker-a]");
+    terminal.until("Target environment: worker-a");
+    terminal.until("Allow this member action once?");
+    terminal.write(b"y\n");
+    terminal.until("\n> ");
+    terminal.write(b"/exit\n");
+    assert!(terminal.wait().success());
+    daemon.join().unwrap();
+}
+
 fn rules_reply(revision: &str, command_rules: Value) -> Value {
     json!({"revision": revision, "commandRules": command_rules})
 }

@@ -23,6 +23,8 @@ mod reclaim;
 mod sqlite;
 mod text;
 mod timeline;
+#[cfg(feature = "testing")]
+pub use timeline::testing::fail_creation_record;
 
 pub use backup::{backup_store, restore_store};
 #[cfg(not(feature = "testing"))]

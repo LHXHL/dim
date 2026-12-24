@@ -5,19 +5,25 @@ use std::time::Duration;
 use dim_agent_aimux::{AimuxModels, config::ModelConfigFile};
 use dim_agent_capabilities::{
     defaults,
-    environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM},
+    environment::{MountTarget, SERVICE_FS_HOST, SERVICE_HOST_PLATFORM, SessionEnvironments},
     history::HistoryRenderer,
-    host::{HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream},
+    host::{
+        HostError, HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
+        ModelStream,
+    },
     model_provider::ModelProviderPlugin,
     shell_session::{CallContext, ShellCommandRequest, ShellSession},
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::testing::chain_events;
-use dim_agent_runtime::{AgentBuilder, AgentConfig, Session};
-use dim_agent_types::{EventKind, ModelRequest, ToolCall, ToolContent, ToolMode, TurnOutcome};
+use dim_agent_runtime::{AgentBuilder, AgentConfig, Session, SessionLines};
+use dim_agent_types::{
+    EventKind, InputBlock, InputMode, ModelRequest, ToolCall, ToolContent, ToolMode, TurnOutcome,
+};
 use dim_app_server::endpoint::{EndpointConfig, serve_channel};
 use dim_app_server::environment::ExecutionEnvironments;
-use dim_app_server::{RunningServer, ServerConfig, serve};
+use dim_app_server::storage::SessionStore;
+use dim_app_server::{HistoryRequest, RunningServer, ServerConfig, Sessions, serve};
 use rutis::host::{FiberState, FiberView};
 use rutis_bridge::memory;
 use serde_json::{Value, json};
@@ -103,6 +109,48 @@ impl CapturingScriptedModel {
     }
 }
 
+fn scripted_chunks(batch: Option<Vec<(String, Value)>>) -> Vec<Result<ModelChunk, HostError>> {
+    match batch {
+        Some(batch) if !batch.is_empty() => {
+            let message_id = format!("calls-{}", uuid::Uuid::new_v4());
+            let mut chunks = vec![Ok(ModelChunk::MessageStart {
+                message_id: message_id.clone(),
+            })];
+            for (idx, (name, input)) in batch.into_iter().enumerate() {
+                let id = format!("call-{idx}-{}", uuid::Uuid::new_v4());
+                chunks.push(Ok(ModelChunk::ToolStart {
+                    id: id.clone(),
+                    name: name.clone(),
+                }));
+                chunks.push(Ok(ModelChunk::ToolUse(ToolCall {
+                    id,
+                    name,
+                    input: serde_json::from_value(input).unwrap_or_default(),
+                })));
+            }
+            chunks.push(Ok(ModelChunk::MessageStop {
+                message_id,
+                reason: ModelStopReason::ToolUse,
+            }));
+            chunks
+        }
+        _ => {
+            let message_id = format!("done-{}", uuid::Uuid::new_v4());
+            vec![
+                Ok(ModelChunk::MessageStart {
+                    message_id: message_id.clone(),
+                }),
+                Ok(ModelChunk::Text("done".into())),
+                Ok(ModelChunk::TextEnd),
+                Ok(ModelChunk::MessageStop {
+                    message_id,
+                    reason: ModelStopReason::EndTurn,
+                }),
+            ]
+        }
+    }
+}
+
 impl ModelDriver for CapturingScriptedModel {
     fn invoke(
         &self,
@@ -112,46 +160,212 @@ impl ModelDriver for CapturingScriptedModel {
     ) -> HostFuture<'_, ModelStream> {
         self.requests.lock().unwrap().push(request);
         let next = self.rounds.lock().unwrap().pop_front();
-        let chunks = match next {
-            Some(batch) if !batch.is_empty() => {
-                let message_id = format!("calls-{}", uuid::Uuid::new_v4());
-                let mut chunks = vec![Ok(ModelChunk::MessageStart {
-                    message_id: message_id.clone(),
-                })];
-                for (idx, (name, input)) in batch.into_iter().enumerate() {
-                    let id = format!("call-{idx}-{}", uuid::Uuid::new_v4());
-                    chunks.push(Ok(ModelChunk::ToolStart {
-                        id: id.clone(),
-                        name: name.clone(),
-                    }));
-                    chunks.push(Ok(ModelChunk::ToolUse(ToolCall {
-                        id,
-                        name,
-                        input: serde_json::from_value(input).unwrap_or_default(),
-                    })));
-                }
-                chunks.push(Ok(ModelChunk::MessageStop {
-                    message_id,
-                    reason: ModelStopReason::ToolUse,
-                }));
-                chunks
-            }
-            _ => {
-                let message_id = format!("done-{}", uuid::Uuid::new_v4());
-                vec![
-                    Ok(ModelChunk::MessageStart {
-                        message_id: message_id.clone(),
-                    }),
-                    Ok(ModelChunk::Text("done".into())),
-                    Ok(ModelChunk::TextEnd),
-                    Ok(ModelChunk::MessageStop {
-                        message_id,
-                        reason: ModelStopReason::EndTurn,
-                    }),
-                ]
-            }
-        };
+        let chunks = scripted_chunks(next);
         Box::pin(async move { Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream) })
+    }
+}
+
+struct TeamScriptedModel {
+    captured: CapturedRequests,
+    leader_requests: Mutex<Vec<String>>,
+    leader: Mutex<Option<String>>,
+    leader_rounds: Mutex<std::collections::VecDeque<Vec<(String, Value)>>>,
+    member_rounds: Mutex<std::collections::VecDeque<Vec<(String, Value)>>>,
+    answered_approvals: Mutex<std::collections::HashSet<String>>,
+    approval_release: tokio::sync::Notify,
+    approval_open: std::sync::atomic::AtomicBool,
+    approval_waiting: std::sync::atomic::AtomicBool,
+}
+
+impl TeamScriptedModel {
+    fn new(leader_rounds: Vec<ScriptBatch<'_>>, member_rounds: Vec<ScriptBatch<'_>>) -> Arc<Self> {
+        fn queue(rounds: Vec<ScriptBatch<'_>>) -> std::collections::VecDeque<Vec<(String, Value)>> {
+            rounds
+                .into_iter()
+                .map(|batch| {
+                    batch
+                        .into_iter()
+                        .map(|(name, input)| (name.to_owned(), input))
+                        .collect()
+                })
+                .collect()
+        }
+        Arc::new(Self {
+            captured: Arc::new(Mutex::new(Vec::new())),
+            leader_requests: Mutex::new(Vec::new()),
+            leader: Mutex::new(None),
+            leader_rounds: Mutex::new(queue(leader_rounds)),
+            member_rounds: Mutex::new(queue(member_rounds)),
+            answered_approvals: Mutex::new(std::collections::HashSet::new()),
+            approval_release: tokio::sync::Notify::new(),
+            approval_open: std::sync::atomic::AtomicBool::new(false),
+            approval_waiting: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn release_member_approval(&self) {
+        self.approval_open
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.approval_release.notify_waiters();
+    }
+
+    fn member_approval_waiting(&self) -> bool {
+        self.approval_waiting
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn leader_requests(&self) -> Vec<String> {
+        self.leader_requests.lock().unwrap().clone()
+    }
+
+    fn member_requests(&self) -> Vec<String> {
+        self.captured
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| serde_json::to_string(&**request).unwrap())
+            .collect()
+    }
+
+    fn bind_leader(&self, session_id: &str) {
+        *self.leader.lock().unwrap() = Some(session_id.to_owned());
+    }
+
+    fn push_leader(&self, batch: ScriptBatch<'_>) {
+        self.leader_rounds.lock().unwrap().push_back(
+            batch
+                .into_iter()
+                .map(|(name, input)| (name.to_owned(), input))
+                .collect(),
+        );
+    }
+
+    fn push_member(&self, batch: ScriptBatch<'_>) {
+        self.member_rounds.lock().unwrap().push_back(
+            batch
+                .into_iter()
+                .map(|(name, input)| (name.to_owned(), input))
+                .collect(),
+        );
+    }
+}
+
+fn collect_member_approval_ids(
+    value: &Value,
+    open: &mut Vec<String>,
+    ended: &mut std::collections::HashSet<String>,
+) {
+    match value {
+        Value::String(text) => {
+            for (tag, is_end) in [
+                ("dim-agent-approval", false),
+                ("dim-agent-approval-ended", true),
+            ] {
+                let start = format!("<{tag}>");
+                let stop = format!("</{tag}>");
+                if let Some(body) = text
+                    .split(&start)
+                    .nth(1)
+                    .and_then(|rest| rest.split(&stop).next())
+                {
+                    let decoded = html_escape::decode_html_entities(body.trim());
+                    if let Ok(parsed) = serde_json::from_str::<Value>(&decoded)
+                        && let Some(id) = parsed
+                            .get("approvalId")
+                            .or_else(|| parsed.get("approval_id"))
+                            .and_then(Value::as_str)
+                    {
+                        if is_end {
+                            ended.insert(id.to_owned());
+                        } else {
+                            open.push(id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_member_approval_ids(item, open, ended);
+            }
+        }
+        Value::Object(entries) => {
+            for entry in entries.values() {
+                collect_member_approval_ids(entry, open, ended);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn member_approval_id(value: &Value) -> Option<String> {
+    let mut open = Vec::new();
+    let mut ended = std::collections::HashSet::new();
+    collect_member_approval_ids(value, &mut open, &mut ended);
+    open.into_iter().rev().find(|id| !ended.contains(id))
+}
+
+impl ModelDriver for TeamScriptedModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let leader = self.leader.lock().unwrap().clone();
+        let member = request
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.session_id.as_deref())
+            .is_some_and(|session| leader.as_deref() != Some(session));
+        if member {
+            self.captured.lock().unwrap().push(request.clone());
+        } else {
+            self.leader_requests
+                .lock()
+                .unwrap()
+                .push(serde_json::to_string(&*request).unwrap());
+        }
+        let approval = (!member)
+            .then(|| serde_json::to_value(&*request).ok())
+            .flatten()
+            .and_then(|value| member_approval_id(&value))
+            .filter(|id| self.answered_approvals.lock().unwrap().insert(id.clone()));
+        let next = if approval.is_none() {
+            if member {
+                self.member_rounds.lock().unwrap().pop_front()
+            } else {
+                self.leader_rounds.lock().unwrap().pop_front()
+            }
+        } else {
+            None
+        };
+        if approval.is_some() {
+            self.approval_waiting
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Box::pin(async move {
+            let next = match approval {
+                Some(approval_id) => {
+                    while !self.approval_open.load(std::sync::atomic::Ordering::SeqCst) {
+                        let notified = self.approval_release.notified();
+                        if self.approval_open.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        notified.await;
+                    }
+                    self.approval_waiting
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    Some(vec![(
+                        "member_approval_allow".to_owned(),
+                        json!({"approvalId": approval_id}),
+                    )])
+                }
+                None => next,
+            };
+            let chunks = scripted_chunks(next);
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
     }
 }
 
@@ -329,20 +543,151 @@ async fn launch_server_with_defaults(
     shell_mode: bool,
     session_defaults: dim_agent_runtime::SessionConfig,
 ) -> RunningServer {
-    let mut builder = AgentBuilder::new(AgentConfig::default());
-    defaults::install_local_execution(
-        &mut builder,
-        ModelProviderPlugin::new,
-        WorkspaceToolsConfig {
-            boundary: None,
-            output_root: home.0.join("outputs"),
+    launch_server_with_options(
+        home,
+        model,
+        shell_mode,
+        false,
+        None,
+        None,
+        None,
+        None,
+        session_defaults,
+    )
+    .await
+}
+
+async fn launch_server_with_collaboration(
+    home: &Home,
+    model: Arc<dyn ModelDriver>,
+) -> RunningServer {
+    launch_server_inner(home, model, false, true, None, None, None).await
+}
+
+async fn launch_stored_server(
+    home: &Home,
+    model: Arc<dyn ModelDriver>,
+    database: PathBuf,
+    postgres: Option<PathBuf>,
+) -> RunningServer {
+    launch_server_inner(home, model, false, true, Some(database), postgres, None).await
+}
+
+async fn launch_server_inner(
+    home: &Home,
+    model: Arc<dyn ModelDriver>,
+    shell_mode: bool,
+    collaboration: bool,
+    database: Option<PathBuf>,
+    postgres: Option<PathBuf>,
+    held: Option<SessionBuildHold>,
+) -> RunningServer {
+    launch_server_with_prompt_check(
+        home,
+        model,
+        shell_mode,
+        collaboration,
+        database,
+        postgres,
+        held,
+        None,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test server helper mirrors launch_server_inner with an optional prompt check interval"
+)]
+async fn launch_server_with_prompt_check(
+    home: &Home,
+    model: Arc<dyn ModelDriver>,
+    shell_mode: bool,
+    collaboration: bool,
+    database: Option<PathBuf>,
+    postgres: Option<PathBuf>,
+    held: Option<SessionBuildHold>,
+    prompt_check: Option<Duration>,
+) -> RunningServer {
+    launch_server_with_options(
+        home,
+        model,
+        shell_mode,
+        collaboration,
+        database,
+        postgres,
+        held,
+        prompt_check,
+        dim_agent_runtime::SessionConfig {
+            tools: None,
+            ..Default::default()
         },
-        Default::default(),
-    );
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "test server helper mirrors launch_server_inner with optional prompt check and defaults"
+)]
+async fn launch_server_with_options(
+    home: &Home,
+    model: Arc<dyn ModelDriver>,
+    shell_mode: bool,
+    collaboration: bool,
+    database: Option<PathBuf>,
+    postgres: Option<PathBuf>,
+    held: Option<SessionBuildHold>,
+    prompt_check: Option<Duration>,
+    session_defaults: dim_agent_runtime::SessionConfig,
+) -> RunningServer {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    if let Some(held) = held {
+        builder.require_feature(
+            dim_agent_runtime::Feature::new("SessionBuildHold")
+                .session("SessionBuildHold", move |_| Ok(Box::new(held.clone()))),
+        );
+    }
+    let workspace = WorkspaceToolsConfig {
+        boundary: None,
+        output_root: home.0.join("outputs"),
+    };
+    if let Some(every) = prompt_check {
+        defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
+        dim_agent_capabilities::workspace_tools::install(&mut builder, workspace);
+        dim_agent_capabilities::wait::install(&mut builder);
+        dim_agent_capabilities::recall::install(&mut builder);
+        dim_agent_capabilities::shell_input::install(&mut builder);
+        dim_agent_capabilities::prompt_sources::install_with_clock(
+            &mut builder,
+            Arc::new(dim_agent_capabilities::prompt_sources::local_today),
+            every,
+        );
+        builder.require_feature(dim_agent_runtime::Feature::new("ShellSession").branch(
+            "ShellSession",
+            |names| {
+                Ok(Box::new(
+                    dim_agent_capabilities::shell_session::ShellSessionPlugin::session(names)?,
+                ))
+            },
+        ));
+        dim_agent_capabilities::shell_tools::install(&mut builder);
+        dim_agent_capabilities::skills::install(&mut builder);
+    } else {
+        defaults::install_local_execution(
+            &mut builder,
+            ModelProviderPlugin::new,
+            workspace,
+            Default::default(),
+        );
+    }
     defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model);
     dim_app_server::permission_rules::install(&mut builder);
     dim_app_server::session_grants::install(&mut builder);
     dim_agent_capabilities::file_access::install(&mut builder);
+    if collaboration {
+        dim_app_server::collaboration::install(&mut builder);
+    }
     let models = AimuxModels::from_config(
         serde_json::from_value::<ModelConfigFile>(json!({
             "defaultModel": {"providerId": "local", "modelId": "scripted"},
@@ -371,7 +716,9 @@ async fn launch_server_with_defaults(
         ServerConfig {
             unix_path: Some(home.0.join("server.sock")),
             websocket_address: None,
-            target_home: Some(home.0.join("native")),
+            target_home: database.is_none().then(|| home.0.join("native")),
+            database_path: database,
+            session_postgres_url_file: postgres,
             platform_home: Some(home.0.join("user")),
             file_roots: vec![home.local_dir()],
             model_catalog: Some(Arc::new(models)),
@@ -429,6 +776,38 @@ fn tool_results(
             _ => Vec::new(),
         })
         .collect()
+}
+
+async fn wait_for_delegation_reports(session: &Session, expected: usize) {
+    let publication = session.publication("main").unwrap();
+    let mut published = publication.watch();
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            let through = publication.sequence();
+            let events = chain_events(session, "main", ..).await.unwrap();
+            let reports = events
+                .iter()
+                .filter(|event| delegation_report(event))
+                .count();
+            if reports >= expected {
+                return;
+            }
+            published
+                .wait_for(|&(sequence, _)| sequence > through)
+                .await
+                .expect("the session timeline closed");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {expected} delegation reports"))
+}
+
+fn delegation_report(event: &dim_agent_types::AgentEvent) -> bool {
+    matches!(&event.kind, EventKind::InputMessage(data)
+    if matches!(
+        data.blocks.as_slice(),
+        [InputBlock::Raw { text, .. }] if text.starts_with("<dim-agent-report ")
+    ))
 }
 
 async fn run_turn(client: &mut Client, session_id: &str, text: &str) {
@@ -6562,6 +6941,6572 @@ async fn a_held_writer_does_not_fail_environment_writes() {
         .collect();
     assert_eq!(marked_entries, vec![json!("worker-c")], "{attached}");
 
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_session_inherits_the_parent_remote_environment() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.0.join("user").join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.local_dir().join("AGENTS.md"), "LOCAL_PROJECT_RULE").unwrap();
+    std::fs::write(home.local_dir().join("secret.txt"), "LOCAL_SECRET").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "REMOTE_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_PROJECT_RULE").unwrap();
+    let local_secret = home
+        .local_dir()
+        .join("secret.txt")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let model = TeamScriptedModel::new(
+        vec![vec![
+            ("read", json!({"path": "~/marker.txt"})),
+            (
+                "agent",
+                json!({
+                    "action": "request",
+                    "profile": {
+                        "name": "scout",
+                        "description": "environment inheritance fixture",
+                        "systemPrompt": "environment inheritance fixture",
+                        "tools": ["read", "write", "exec"]
+                    },
+                    "prompt": "inspect the marker"
+                }),
+            ),
+        ]],
+        vec![vec![
+            ("read", json!({"path": "~/marker.txt"})),
+            ("exec", json!({"command": "cat marker.txt"})),
+            ("read", json!({"path": "~/marker.txt", "env": "worker-a"})),
+            ("read", json!({"path": local_secret.clone()})),
+            (
+                "read",
+                json!({"path": local_secret.clone(), "env": "local"}),
+            ),
+            (
+                "exec",
+                json!({"command": format!("cat {local_secret}"), "env": "local"}),
+            ),
+        ]],
+    );
+
+    let server = launch_server_with_collaboration(&home, model.clone()).await;
+    let (remote_view, remote_task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["read", "exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let remote_attached = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_eq!(
+        remote_attached["result"]["defaultEnv"], "worker-a",
+        "{remote_attached}"
+    );
+    let local_detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert!(local_detached.get("error").is_none(), "{local_detached}");
+
+    let parent_env = client
+        .rpc("session.env.get", json!({"sessionId": lead}))
+        .await;
+    assert_eq!(
+        parent_env["result"]["defaultEnv"], "worker-a",
+        "the fixture parent session must run only on worker-a: {parent_env}"
+    );
+    assert_eq!(
+        parent_env["result"]["envs"].as_array().map(Vec::len),
+        Some(1),
+        "{parent_env}"
+    );
+
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+
+    let parent_results = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(parent_results.len(), 2, "{parent_results:?}");
+    assert!(
+        !parent_results[0].1 && parent_results[0].2.contains("REMOTE_MARKER"),
+        "the parent session itself reads ~/marker.txt on worker-a; the fixture environment is mounted: {:?}",
+        parent_results[0]
+    );
+    assert!(
+        !parent_results[1].1,
+        "the agent request must reach a member session: {:?}",
+        parent_results[1]
+    );
+    let delivered: Value = serde_json::from_str(&parent_results[1].2).unwrap_or_else(|error| {
+        panic!(
+            "the agent reply is not JSON ({error}): {:?}",
+            parent_results[1]
+        )
+    });
+    let member = delivered["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the agent reply names no member session: {delivered}"))
+        .to_owned();
+
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let member_history = server
+        .service::<Sessions>()
+        .expect("Sessions")
+        .history(HistoryRequest {
+            session_id: member.clone(),
+            branch_id: "main".into(),
+            after: None,
+            through: None,
+            at_least: None,
+            limit: None,
+        })
+        .await
+        .expect("the member session history");
+    let results = tool_results(&member_history.events);
+    assert_eq!(results.len(), 6, "{results:?}");
+    let member_env = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_eq!(
+        member_env["result"]["defaultEnv"], "worker-a",
+        "a member session must inherit the parent's remote environment as default; `local` means the member fell back to the App Server host. env: {member_env}; member read ~/marker.txt: {:?}; member command cat marker.txt: {:?}",
+        results[0], results[1]
+    );
+    assert_eq!(
+        member_env["result"]["envs"].as_array().map(Vec::len),
+        Some(1),
+        "a member session must hold exactly the parent's environment set: {member_env}"
+    );
+    assert_eq!(
+        member_env["result"]["envs"][0]["target"], "worker-a",
+        "{member_env}"
+    );
+
+    assert!(
+        !results[0].1
+            && results[0].2.contains("REMOTE_MARKER")
+            && !results[0].2.contains("LOCAL_MARKER"),
+        "a member read without an explicit env must resolve on the parent's remote environment; LOCAL_MARKER means the member read the App Server host home: {:?}",
+        results[0]
+    );
+    assert!(
+        !results[1].1
+            && results[1].2.contains("REMOTE_MARKER")
+            && !results[1].2.contains("LOCAL_MARKER"),
+        "a member command without an explicit env must run where the parent's environment points; LOCAL_MARKER means the member ran the command in the local workspace on the App Server host: {:?}",
+        results[1]
+    );
+    assert!(
+        !results[2].1 && results[2].2.contains("REMOTE_MARKER"),
+        "a member read naming the parent's remote environment must succeed: {:?}",
+        results[2]
+    );
+    assert!(
+        results[3].1
+            && !results[3].2.contains("LOCAL_SECRET")
+            && results[3]
+                .3
+                .as_ref()
+                .is_some_and(|structured| structured["code"] == "outside_file_roots"),
+        "a member read without an explicit env must not reach App Server host files; the parent's remote root is its only environment: {:?}",
+        results[3]
+    );
+    assert!(
+        results[4].1
+            && !results[4].2.contains("LOCAL_SECRET")
+            && results[4]
+                .3
+                .as_ref()
+                .is_some_and(|structured| structured["code"] == "env_not_allowed"),
+        "a member read naming `local` must be refused because the member has no local environment: {:?}",
+        results[4]
+    );
+    assert!(
+        results[5].1
+            && !results[5].2.contains("LOCAL_SECRET")
+            && results[5]
+                .3
+                .as_ref()
+                .is_some_and(|structured| structured["code"] == "env_not_allowed"),
+        "a member command naming `local` must be refused because the member has no local environment: {:?}",
+        results[5]
+    );
+
+    let member_requests = model.member_requests();
+    assert!(!member_requests.is_empty(), "member must issue a request");
+    let first_member_request = &member_requests[0];
+    assert!(
+        last_environments_block(first_member_request)
+            .contains(r#"<execution_environments default=\"worker-a\">"#),
+        "new member's first request must describe worker-a: {first_member_request}"
+    );
+    assert!(
+        first_member_request.contains("REMOTE_PROJECT_RULE")
+            && !first_member_request.contains("LOCAL_PROJECT_RULE"),
+        "new member's first request must load remote project instructions: {first_member_request}"
+    );
+
+    let member_idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    assert!(member_idle.get("error").is_none(), "{member_idle}");
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    let disposed = remote_view.dispose();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, disposed).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, remote_task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+fn delivered_member(result: &(String, bool, String, Option<Value>)) -> (String, String) {
+    assert!(
+        !result.1,
+        "the agent request must reach a member session: {result:?}"
+    );
+    let delivered: Value = serde_json::from_str(&result.2)
+        .unwrap_or_else(|error| panic!("the agent reply is not JSON ({error}): {result:?}"));
+    let agent = delivered["agentId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the agent reply names no member agent: {delivered}"))
+        .to_owned();
+    let session_id = delivered["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the agent reply names no member session: {delivered}"))
+        .to_owned();
+    (agent, session_id)
+}
+
+async fn session_events(
+    server: &RunningServer,
+    session: &str,
+) -> Vec<Arc<dim_agent_types::AgentEvent>> {
+    server
+        .service::<Sessions>()
+        .expect("Sessions")
+        .history(HistoryRequest {
+            session_id: session.to_owned(),
+            branch_id: "main".into(),
+            after: None,
+            through: None,
+            at_least: None,
+            limit: None,
+        })
+        .await
+        .expect("the session history")
+        .events
+}
+
+async fn member_tool_results(
+    server: &RunningServer,
+    member: &str,
+) -> Vec<(String, bool, String, Option<Value>)> {
+    let history = server
+        .service::<Sessions>()
+        .expect("Sessions")
+        .history(HistoryRequest {
+            session_id: member.to_owned(),
+            branch_id: "main".into(),
+            after: None,
+            through: None,
+            at_least: None,
+            limit: None,
+        })
+        .await
+        .expect("the member session history");
+    tool_results(&history.events)
+}
+
+fn assert_environments(reply: &Value, expected: &[&str], default: &str) {
+    let state = &reply["result"];
+    assert_eq!(state["defaultEnv"], default, "{reply}");
+    let mut actual: Vec<&str> = state["envs"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{reply}"))
+        .iter()
+        .map(|env| env["target"].as_str().unwrap())
+        .collect();
+    actual.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "{reply}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_session_follows_parent_environment_changes() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.0.join("user").join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+    std::fs::write(home.worker_b().join("marker.txt"), "B_MARKER").unwrap();
+
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "environment follow fixture",
+                    "systemPrompt": "environment follow fixture",
+                    "tools": ["read", "exec"]
+                },
+                "prompt": "first pass"
+            }),
+        )]],
+        vec![vec![("exec", json!({"command": "cat marker.txt"}))]],
+    );
+    let server = launch_server_with_collaboration(&home, model.clone()).await;
+    let (view_a, task_a) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let (view_b, task_b) =
+        mount_remote_with_home(&server, "worker-b", vec![home.worker_b()], home.worker_b()).await;
+    let mut client = Client::connect(&server).await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [
+                    {"target": "local", "cwd": home.local_dir()},
+                    "worker-a"
+                ],
+                "defaultEnv": "worker-a",
+                "tools": ["read", "exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+
+    run_turn(&mut client, &lead, "delegate the first pass").await;
+    let parent_results = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (member_agent, member) = delivered_member(parent_results.last().unwrap());
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let member_env = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&member_env, &["local", "worker-a"], "worker-a");
+    let first = member_tool_results(&server, &member).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(
+        !first[0].1 && first[0].2.contains("A_MARKER"),
+        "the member's first command must run on the parent's default worker-a environment: {:?}",
+        first[0]
+    );
+
+    let attached_remote = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-b", "makeDefault": true}),
+        )
+        .await;
+    assert!(attached_remote.get("error").is_none(), "{attached_remote}");
+    let member_env = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&member_env, &["local", "worker-a", "worker-b"], "worker-b");
+
+    let switched = client
+        .rpc(
+            "session.env.set_default",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert!(switched.get("error").is_none(), "{switched}");
+    let member_env = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&member_env, &["local", "worker-a", "worker-b"], "local");
+
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "worker-b"}),
+        )
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    let member_env = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&member_env, &["local", "worker-a"], "local");
+
+    let before_second = model.member_requests().len();
+    model.push_leader(vec![(
+        "agent",
+        json!({
+            "action": "request",
+            "agentId": member_agent,
+            "sessionId": member,
+            "prompt": "second pass"
+        }),
+    )]);
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, &lead, "delegate the second pass").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 2).await;
+    let member_requests = model.member_requests();
+    assert!(
+        member_requests.len() > before_second,
+        "expected a member request for the second pass"
+    );
+    let second_block = last_environments_block(&member_requests[before_second]);
+    assert!(
+        second_block.contains(r#"<execution_environments default=\"local\">"#)
+            && !second_block.contains("worker-b"),
+        "the first request of the second pass must report local as default without detached worker-b: {second_block}"
+    );
+    let results = member_tool_results(&server, &member).await;
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(
+        !results[1].1
+            && results[1].2.contains("LOCAL_MARKER")
+            && !results[1].2.contains("A_MARKER"),
+        "a member command after the parent made `local` its default must run on the parent's local environment: {:?}",
+        results[1]
+    );
+    assert_eq!(
+        results[1]
+            .3
+            .as_ref()
+            .and_then(|structured| structured["cwd"].as_str()),
+        home.local_dir().to_str(),
+        "{:?}",
+        results[1]
+    );
+    let member_events = session_events(&server, &member).await;
+    let env_deliveries: Vec<_> = member_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                EventKind::InputMessage(data)
+                    if data.blocks.iter().any(|block| matches!(
+                        block,
+                        InputBlock::Raw { text, .. } if text.contains("<execution_environments")
+                    ))
+            )
+        })
+        .collect();
+    assert!(
+        !env_deliveries.is_empty(),
+        "the environment update must be delivered via InputMessage: {member_events:?}"
+    );
+    for delivery in env_deliveries {
+        let EventKind::InputMessage(data) = &delivery.kind else {
+            unreachable!();
+        };
+        assert!(
+            data.handover.is_none() && data.mode == Some(InputMode::Append),
+            "environment delivery must be a normal append: {delivery:?}"
+        );
+        assert!(
+            member_events.iter().any(|candidate| matches!(
+                &candidate.kind,
+                EventKind::PromptChanged(changed) if changed.inputs.contains(&delivery.id)
+            )),
+            "environment delivery must belong to PromptChanged.inputs: {delivery:?}"
+        );
+        let consumed: Vec<u64> = member_events
+            .iter()
+            .filter_map(|candidate| match &candidate.kind {
+                EventKind::InputConsumed(consumed) if consumed.input_id == delivery.id => {
+                    Some(candidate.sequence)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            consumed.len(),
+            1,
+            "environment delivery must be consumed once: {delivery:?}"
+        );
+        assert!(
+            member_events.iter().any(|candidate| matches!(
+                &candidate.kind,
+                EventKind::ModelStart(_) if candidate.sequence > consumed[0]
+            )),
+            "environment delivery must be consumed before ModelStart: {delivery:?}"
+        );
+    }
+
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    for (view, task) in [(view_a, task_a), (view_b, task_b)] {
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_environment_methods_are_read_only() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "member environment fixture",
+                    "systemPrompt": "member environment fixture",
+                    "tools": ["read", "exec"]
+                },
+                "prompt": "first pass"
+            }),
+        )]],
+        vec![vec![("exec", json!({"command": "cat marker.txt"}))]],
+    );
+    let server = launch_server_with_collaboration(&home, model.clone()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["read", "exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+
+    run_turn(&mut client, &lead, "delegate the first pass").await;
+    let parent_results = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent_results.last().unwrap());
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+
+    let attach = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": member, "target": "worker-a"}),
+        )
+        .await;
+    assert_eq!(
+        attach["error"]["data"]["appError"], "env_managed_by_parent",
+        "{attach}"
+    );
+    let set_default = client
+        .rpc(
+            "session.env.set_default",
+            json!({"sessionId": member, "target": "local"}),
+        )
+        .await;
+    assert_eq!(
+        set_default["error"]["data"]["appError"], "env_managed_by_parent",
+        "{set_default}"
+    );
+    let detach = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": member, "target": "local"}),
+        )
+        .await;
+    assert_eq!(
+        detach["error"]["data"]["appError"], "env_managed_by_parent",
+        "{detach}"
+    );
+    let member_env = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&member_env, &["local"], "local");
+
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_environment_failures_fail_closed() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "fail closed fixture",
+                    "systemPrompt": "fail closed fixture",
+                    "tools": ["read", "exec"]
+                },
+                "prompt": "first pass"
+            }),
+        )]],
+        vec![vec![("exec", json!({"command": "cat marker.txt"}))]],
+    );
+    let server = launch_server_with_collaboration(&home, model.clone()).await;
+    let (view_a, task_a) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [
+                    {"target": "local", "cwd": home.local_dir()},
+                    "worker-a"
+                ],
+                "defaultEnv": "worker-a",
+                "tools": ["read", "exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+
+    run_turn(&mut client, &lead, "delegate the first pass").await;
+    let parent_results = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (member_agent, member) = delivered_member(parent_results.last().unwrap());
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let first_pass_results = member_tool_results(&server, &member).await.len();
+
+    dim_agent_capabilities::environment::testing::invalidate(
+        live_session(&server, &lead)
+            .session_service::<SessionEnvironments>()
+            .expect("the parent session environments")
+            .as_ref(),
+        "the fail closed fixture invalidated the parent environments",
+    );
+
+    let requests_before = model.member_requests().len();
+    model.push_leader(vec![(
+        "agent",
+        json!({
+            "action": "request",
+            "agentId": member_agent,
+            "sessionId": member,
+            "prompt": "must not be delivered"
+        }),
+    )]);
+    run_turn(&mut client, &lead, "delegate while the parent is invalid").await;
+    let failed = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let delivered = failed.last().unwrap();
+    assert!(
+        !delivered.1,
+        "the request is accepted; the member turn must fail on its own check: {delivered:?}"
+    );
+    wait_for_delegation_reports(&live_session(&server, &lead), 2).await;
+    let reports = chain_events(&live_session(&server, &lead), "main", ..)
+        .await
+        .unwrap();
+    let report = reports
+        .iter()
+        .rev()
+        .find(|event| delegation_report(event))
+        .expect("the failed member turn reports to its parent");
+    let EventKind::InputMessage(data) = &report.kind else {
+        unreachable!()
+    };
+    let InputBlock::Raw { text, .. } = &data.blocks[0];
+    assert!(text.contains("Status: failed."), "{text}");
+    assert!(text.contains("invalid"), "{text}");
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    assert_eq!(
+        member_tool_results(&server, &member).await.len(),
+        first_pass_results,
+        "an invalid parent environment must not deliver work to the member"
+    );
+    assert_eq!(
+        model.member_requests().len(),
+        requests_before,
+        "a failed member turn must not issue a model request"
+    );
+    let member_events = session_events(&server, &member).await;
+    let outcome = member_events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(&data.outcome),
+            _ => None,
+        })
+        .expect("the member turn ends");
+    assert!(
+        matches!(outcome, TurnOutcome::Failed { error } if error.contains("invalid")),
+        "the failed member turn must end failed with the parent environment reason: {outcome:?}"
+    );
+    let state = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert!(
+        state["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid"),
+        "a member of an invalid parent must report it: {state}"
+    );
+
+    model.push_leader(vec![(
+        "agent",
+        json!({
+            "action": "request",
+            "profile": {
+                "name": "scout-2",
+                "description": "fail closed creation fixture",
+                "systemPrompt": "fail closed creation fixture",
+                "tools": ["read", "exec"]
+            },
+            "prompt": "must not create a member"
+        }),
+    )]);
+    run_turn(
+        &mut client,
+        &lead,
+        "create a member while the parent is invalid",
+    )
+    .await;
+    let failed = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let refused = failed.last().unwrap();
+    assert!(refused.1, "{refused:?}");
+    assert_eq!(
+        refused
+            .3
+            .as_ref()
+            .and_then(|structured| structured["error"].as_str()),
+        Some("member_create_failed"),
+        "{refused:?}"
+    );
+
+    let restored = client
+        .rpc(
+            "session.env.set_default",
+            json!({"sessionId": lead, "target": "worker-a"}),
+        )
+        .await;
+    assert!(restored.get("error").is_none(), "{restored}");
+    model.push_leader(vec![(
+        "agent",
+        json!({
+            "action": "request",
+            "agentId": member_agent,
+            "sessionId": member,
+            "prompt": "after recovery"
+        }),
+    )]);
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, &lead, "delegate after recovery").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 3).await;
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    let recovered = member_tool_results(&server, &member).await;
+    assert_eq!(recovered.len(), 2, "{recovered:?}");
+    assert!(
+        !recovered[1].1 && recovered[1].2.contains("A_MARKER"),
+        "a valid parent environment must resume delivery on the parent's target: {:?}",
+        recovered[1]
+    );
+
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[derive(Clone, Default)]
+struct SessionBuildHold {
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl rutis::Plugin for SessionBuildHold {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "SessionBuildHold"
+    }
+    async fn apply(&self, _: &rutis::Ctx, (): ()) -> rutis::Result {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_created_during_a_parent_switch_runs_on_the_parent_target() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.local_dir().join("AGENTS.md"), "LOCAL_INSTRUCTION").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_INSTRUCTION").unwrap();
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "member creation race fixture",
+                    "systemPrompt": "member creation race fixture",
+                    "tools": ["exec"]
+                },
+                "prompt": "inspect the marker"
+            }),
+        )]],
+        vec![vec![("exec", json!({"command": "cat marker.txt"}))]],
+    );
+    let held = SessionBuildHold::default();
+    let server = launch_server_inner(
+        &home,
+        model.clone(),
+        false,
+        true,
+        None,
+        None,
+        Some(held.clone()),
+    )
+    .await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    held.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut switch = Client::connect(&server).await;
+    let (_, ()) = tokio::join!(
+        run_turn(&mut client, &lead, "delegate the marker check"),
+        async {
+            tokio::time::timeout(WAIT_TIMEOUT, held.entered.notified())
+                .await
+                .expect("the member Session build must reach the hold");
+            let attached = switch
+                .rpc(
+                    "session.env.attach",
+                    json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+                )
+                .await;
+            assert_environments(&attached, &["local", "worker-a"], "worker-a");
+            let detached = switch
+                .rpc(
+                    "session.env.detach",
+                    json!({"sessionId": lead, "target": "local"}),
+                )
+                .await;
+            assert_environments(&detached, &["worker-a"], "worker-a");
+            held.release.notify_one();
+        }
+    );
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent.last().unwrap());
+    let state = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&state, &["worker-a"], "worker-a");
+    let requests = model.member_requests();
+    let first = requests
+        .first()
+        .expect("the member must issue a first model request");
+    let block = last_environments_block(first);
+    assert!(
+        block.contains(r#"<execution_environments default=\"worker-a\">"#),
+        "the first member model request must carry the parent's final environment: {first}"
+    );
+    assert!(
+        first.contains("REMOTE_INSTRUCTION") && !first.contains("LOCAL_INSTRUCTION"),
+        "the first member model request must load the parent's final project instructions: {first}"
+    );
+    let results = member_tool_results(&server, &member).await;
+    assert!(
+        !results[0].1
+            && results[0].2.contains("A_MARKER")
+            && !results[0].2.contains("LOCAL_MARKER"),
+        "a member created while the parent switched to its remote target must run there: {results:?}"
+    );
+    let _ = view.dispose().await;
+    let _ = task.await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_member_directly_submitted_runs_on_the_parent_and_never_rewrites_the_parent() {
+    stale_member_misalignment().await;
+}
+
+async fn stale_member_misalignment() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "stale member fixture",
+                    "systemPrompt": "stale member fixture",
+                    "tools": ["exec"]
+                },
+                "prompt": "inspect the marker"
+            }),
+        )]],
+        vec![],
+    );
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let agent = client.rpc("agent.list", json!({})).await["result"][0]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent.last().unwrap());
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    server.unload_idle_sessions().await;
+    assert!(
+        !server.has_session_slot(&member),
+        "the fixture member must unload before the parent switches"
+    );
+    let attached = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached, &["local", "worker-a"], "worker-a");
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert_environments(&detached, &["worker-a"], "worker-a");
+    let _ = view.dispose().await;
+    let _ = task.await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    for id in [&lead, &member] {
+        let attached = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(attached.get("error").is_none(), "{attached}");
+    }
+    let before = client
+        .rpc("session.env.get", json!({"sessionId": lead}))
+        .await;
+    assert_environments(&before, &["worker-a"], "worker-a");
+    model.push_member(vec![
+        ("exec", json!({"command": "cat marker.txt"})),
+        (
+            "agent",
+            json!({"action": "message", "agentId": agent, "sessionId": lead, "content": "report"}),
+        ),
+    ]);
+    run_turn(&mut client, &member, "check the marker and report").await;
+    let results = member_tool_results(&server, &member).await;
+    let after = client
+        .rpc("session.env.get", json!({"sessionId": lead}))
+        .await;
+    let stored: Value = serde_json::from_str(
+        &server
+            .service::<SessionStore>()
+            .expect("SessionStore")
+            .session_config_text(&lead)
+            .await
+            .unwrap()
+            .expect("the parent session config"),
+    )
+    .unwrap();
+    let _ = view.dispose().await;
+    let _ = task.await;
+    server.shutdown();
+    server.join().await.unwrap();
+    let first = results
+        .first()
+        .unwrap_or_else(|| panic!("the stale member turn must run: {results:?}"));
+    assert!(
+        !first.1 && first.2.contains("A_MARKER") && !first.2.contains("LOCAL_MARKER"),
+        "a stale member turn must run on the parent's target: {results:?}"
+    );
+    assert_environments(&after, &["worker-a"], "worker-a");
+    assert_eq!(
+        stored["environments"]["defaultEnv"], "worker-a",
+        "a member message must not rewrite the parent's stored environment: {stored}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_follows_a_parent_that_returns_to_the_implicit_local_environment() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "implicit local fixture",
+                    "systemPrompt": "implicit local fixture",
+                    "tools": ["exec"]
+                },
+                "prompt": "inspect the marker"
+            }),
+        )]],
+        vec![],
+    );
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let attached_remote = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached_remote, &["local", "worker-a"], "worker-a");
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent.last().unwrap());
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    server.unload_idle_sessions().await;
+    assert!(
+        !server.has_session_slot(&member),
+        "the fixture member must unload before the parent switches"
+    );
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "worker-a"}),
+        )
+        .await;
+    assert_environments(&detached, &["local"], "local");
+    let child = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    let _ = view.dispose().await;
+    let _ = task.await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_environments(&child, &["local"], "local");
+    assert_eq!(
+        child["result"]["envs"][0]["cwd"], detached["result"]["envs"][0]["cwd"],
+        "a member of an implicit local parent must use that parent's local working directory: parent {detached}, member {child}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_parent_environments_leave_no_temporary_agent() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "invalid parent fixture",
+                    "tools": ["read"]
+                },
+                "prompt": "inspect"
+            }),
+        )]],
+        vec![],
+    );
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["read", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    dim_agent_capabilities::environment::testing::invalidate(
+        live_session(&server, &lead)
+            .session_service::<SessionEnvironments>()
+            .expect("the parent session environments")
+            .as_ref(),
+        "the invalid parent fixture",
+    );
+    run_turn(&mut client, &lead, "delegate while the parent is invalid").await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    assert!(
+        parent[0].1 && parent[0].2.contains("execution environments"),
+        "member creation must fail on the parent's environments: {parent:?}"
+    );
+    let leaked: i64 = rusqlite::Connection::open(database)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM agents a WHERE a.owner_session_id=?1 \
+             AND NOT EXISTS (SELECT 1 FROM session_owners s WHERE s.agent_id=a.agent_id)",
+            [&lead],
+            |row| row.get(0),
+        )
+        .unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        leaked, 0,
+        "a refused member creation must not leave a temporary Agent behind"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_directly_submitted_after_a_restart_runs_on_the_parent_without_attaching_it() {
+    run_member_restart(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn member_directly_submitted_after_a_restart_runs_on_the_parent_on_postgres() {
+    let url = std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+        .expect("DIM_TEST_POSTGRES_URL_FILE must name a disposable PostgreSQL database");
+    run_member_restart(Some(PathBuf::from(url))).await;
+}
+
+async fn run_member_restart(postgres: Option<PathBuf>) {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.local_dir().join("AGENTS.md"), "LOCAL_INSTRUCTION").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_INSTRUCTION").unwrap();
+    let database = home.0.join("sessions.sqlite");
+
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "deleted local directory fixture",
+                    "systemPrompt": "deleted local directory fixture",
+                    "tools": ["exec"]
+                },
+                "prompt": "inspect the marker"
+            }),
+        )]],
+        vec![],
+    );
+    let server =
+        launch_stored_server(&home, model.clone(), database.clone(), postgres.clone()).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (member_agent, member) = delivered_member(parent.last().unwrap());
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    server.unload_idle_sessions().await;
+    assert!(!server.has_session_slot(&member));
+
+    let attached_remote = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert!(attached_remote.get("error").is_none(), "{attached_remote}");
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    let requests_before = model.member_requests().len();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let deleted_local = home.0.join("deleted-member-local");
+    set_session_cwd(&database, postgres.as_deref(), &member, &deleted_local).await;
+
+    let server =
+        launch_stored_server(&home, model.clone(), database.clone(), postgres.clone()).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    assert!(
+        !server.has_session_slot(&lead),
+        "the fixture must leave the parent unloaded"
+    );
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, &member, "check the marker").await;
+    let results = member_tool_results(&server, &member).await;
+    let first = results
+        .first()
+        .unwrap_or_else(|| panic!("the member turn must run: {results:?}"));
+    assert!(
+        !first.1 && first.2.contains("A_MARKER") && !first.2.contains("LOCAL_MARKER"),
+        "a member submitted without its parent loaded must run on the parent's target: {results:?}"
+    );
+    assert!(
+        !server.has_session_slot(&lead),
+        "the member turn must not load the parent"
+    );
+    let requests = model.member_requests();
+    let restored = requests
+        .get(requests_before)
+        .unwrap_or_else(|| panic!("the restored member must issue a request: {requests:?}"));
+    let block = last_environments_block(restored);
+    assert!(
+        block.contains(r#"<execution_environments default=\"worker-a\">"#),
+        "a restored member must be prompted with the parent's target: {restored}"
+    );
+    assert!(
+        restored.contains("worker-a/AGENTS.md") && restored.contains("REMOTE_INSTRUCTION"),
+        "a restored member must load the parent's project instructions: {restored}"
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = launch_stored_server(&home, model.clone(), database, postgres).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    assert!(
+        !server.has_session_slot(&member),
+        "the member must stay unloaded before parent re-delegation"
+    );
+    model.push_leader(vec![(
+        "agent",
+        json!({
+            "action": "request",
+            "agentId": member_agent,
+            "sessionId": member,
+            "prompt": "after restart"
+        }),
+    )]);
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, &lead, "delegate after restart").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 2).await;
+    let results = member_tool_results(&server, &member).await;
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(
+        !results[1].1
+            && results[1].2.contains("A_MARKER")
+            && !results[1].2.contains("LOCAL_MARKER"),
+        "an unloaded member re-delegated by its parent after restart must run on the parent's target: {:?}",
+        results[1]
+    );
+    let member_env = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&member_env, &["worker-a"], "worker-a");
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn set_session_cwd(database: &Path, postgres: Option<&Path>, session: &str, cwd: &Path) {
+    let cwd = cwd.to_string_lossy().into_owned();
+    match postgres {
+        None => {
+            rusqlite::Connection::open(database)
+                .unwrap()
+                .execute(
+                    "UPDATE agent_sessions SET config = json_set(config, '$.cwd', ?2) \
+                     WHERE session_id = ?1",
+                    rusqlite::params![session, cwd],
+                )
+                .unwrap();
+        }
+        Some(url_file) => {
+            let url = std::fs::read_to_string(url_file).unwrap();
+            let (client, connection) = tokio_postgres::connect(url.trim(), tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client
+                .execute(
+                    "UPDATE agent_sessions SET config = jsonb_set(config::jsonb, '{cwd}', to_jsonb($2::text))::text \
+                     WHERE session_id = $1",
+                    &[&session, &cwd],
+                )
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_of_a_closed_parent_runs_on_the_parent_target() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "closed parent fixture",
+                    "systemPrompt": "closed parent fixture",
+                    "tools": ["exec"]
+                },
+                "prompt": "inspect the marker"
+            }),
+        )]],
+        vec![],
+    );
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let attached_remote = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached_remote, &["local", "worker-a"], "worker-a");
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent.last().unwrap());
+    server
+        .close_session(&lead)
+        .await
+        .expect("the parent session closes");
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, &member, "check the marker").await;
+    let results = member_tool_results(&server, &member).await;
+    let first = results
+        .first()
+        .unwrap_or_else(|| panic!("the member turn must run: {results:?}"));
+    assert!(
+        !first.1 && first.2.contains("A_MARKER") && !first.2.contains("LOCAL_MARKER"),
+        "a member of a closed parent must run on the parent's stored target: {results:?}"
+    );
+    let _ = view.dispose().await;
+    let _ = task.await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_of_a_closed_local_parent_runs_like_main() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "closed local parent fixture",
+                    "systemPrompt": "closed local parent fixture",
+                    "tools": ["exec"]
+                },
+                "prompt": "inspect the marker"
+            }),
+        )]],
+        vec![],
+    );
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent.last().unwrap());
+    server
+        .close_session(&lead)
+        .await
+        .expect("the parent session closes");
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, &member, "check the marker").await;
+    let results = member_tool_results(&server, &member).await;
+    let first = results
+        .first()
+        .unwrap_or_else(|| panic!("the member turn must run: {results:?}"));
+    assert!(
+        !first.1 && first.2.contains("LOCAL_MARKER"),
+        "a member of a pure local parent must keep working after the parent closes: {results:?}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_parent_environments_fail_the_member_turn_without_running_tools() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "corrupt parent fixture",
+                    "systemPrompt": "corrupt parent fixture",
+                    "tools": ["exec"]
+                },
+                "prompt": "inspect the marker"
+            }),
+        )]],
+        vec![],
+    );
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let attached_remote = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached_remote, &["local", "worker-a"], "worker-a");
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent.last().unwrap());
+    let turn_starts_before = session_events(&server, &member)
+        .await
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    server.unload_idle_sessions().await;
+    assert!(!server.has_session_slot(&member));
+    let requests_before = model.member_requests().len();
+    let _ = view.dispose().await;
+    let _ = task.await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE agent_sessions SET config = json_set(config, '$.environments', json(?2)) \
+             WHERE session_id = ?1",
+            rusqlite::params![&lead, r#"{"envs":{},"defaultEnv":"worker-a"}"#],
+        )
+        .unwrap();
+
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(
+        attached.get("error").is_none(),
+        "a member with an unreadable parent environment must still open for its failure: {attached}"
+    );
+    assert!(
+        !server.has_session_slot(&lead),
+        "the parent must stay unloaded"
+    );
+    run_turn(&mut client, &member, "check the marker").await;
+    let member_events = session_events(&server, &member).await;
+    let outcome = member_events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(&data.outcome),
+            _ => None,
+        })
+        .expect("the member turn ends");
+    assert!(
+        matches!(outcome, TurnOutcome::Failed { error } if error.contains("invalid")),
+        "a member of a corrupt parent must fail its turn: {outcome:?}"
+    );
+    let turn_starts_after = member_events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnStart(_)))
+        .count();
+    let turn_ends_after = member_events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::TurnEnd(_)))
+        .count();
+    assert_eq!(
+        turn_starts_after,
+        turn_starts_before + 1,
+        "a failed turn on an invalid parent environment must not reopen new turns: {member_events:?}"
+    );
+    assert_eq!(
+        turn_ends_after, turn_starts_after,
+        "every turn must settle once: {member_events:?}"
+    );
+    assert_eq!(
+        model.member_requests().len(),
+        requests_before,
+        "a member of a corrupt parent must not issue a model request"
+    );
+    assert!(
+        member_tool_results(&server, &member).await.is_empty(),
+        "a member turn with unreadable parent environments must not run tools"
+    );
+    let state = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    let message = state["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("invalid"),
+        "a member with unreadable parent environments must report it: {state}"
+    );
+    let _ = view.dispose().await;
+    let _ = task.await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_of_a_pure_local_parent_keeps_the_stored_and_prompted_contract() {
+    run_pure_local_member(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn member_of_a_pure_local_parent_keeps_the_stored_and_prompted_contract_on_postgres() {
+    let url = std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+        .expect("DIM_TEST_POSTGRES_URL_FILE must name a disposable PostgreSQL database");
+    run_pure_local_member(Some(PathBuf::from(url))).await;
+}
+
+async fn run_pure_local_member(postgres: Option<PathBuf>) {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.local_dir().join("AGENTS.md"), "LOCAL_INSTRUCTION").unwrap();
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "pure local fixture",
+                    "systemPrompt": "pure local fixture",
+                    "tools": ["exec"]
+                },
+                "prompt": "inspect the marker"
+            }),
+        )]],
+        vec![vec![("exec", json!({"command": "cat marker.txt"}))]],
+    );
+    let server = match postgres {
+        Some(url) => {
+            launch_stored_server(
+                &home,
+                model.clone(),
+                home.0.join("pure-local.sqlite"),
+                Some(url),
+            )
+            .await
+        }
+        None => launch_server_with_collaboration(&home, model.clone()).await,
+    };
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent.last().unwrap());
+    let store = server.service::<SessionStore>().expect("SessionStore");
+    let raw_before = store
+        .session_config_text(&member)
+        .await
+        .unwrap()
+        .expect("the member session config");
+    let attached_member = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(attached_member.get("error").is_none(), "{attached_member}");
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, &member, "second pure local turn").await;
+    let stored: Value = serde_json::from_str(&raw_before).unwrap();
+    assert_eq!(
+        stored["cwd"],
+        Value::String(home.local_dir().to_string_lossy().into_owned())
+    );
+    assert!(
+        stored.get("environments").is_none() || stored["environments"].is_null(),
+        "a member of a pure local parent must not store environments: {stored}"
+    );
+    let reply = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_eq!(reply["result"]["defaultEnv"], "local", "{reply}");
+    assert_eq!(reply["result"]["version"], 0, "{reply}");
+    assert_eq!(
+        reply["result"]["envs"].as_array().map(Vec::len),
+        Some(1),
+        "{reply}"
+    );
+    assert_eq!(reply["result"]["envs"][0]["target"], "local", "{reply}");
+    assert_eq!(
+        reply["result"]["envs"][0]["cwd"],
+        Value::String(home.local_dir().to_string_lossy().into_owned()),
+        "{reply}"
+    );
+    assert_eq!(reply["result"]["envs"][0]["online"], true, "{reply}");
+    let events = session_events(&server, &member).await;
+    let configure: Vec<&str> = events
+        .iter()
+        .map(|event| event.kind.key())
+        .filter(|key| key.starts_with("prompt/configure"))
+        .collect();
+    assert!(
+        configure.is_empty(),
+        "a pure local member must record no prompt configure controls: {configure:?}"
+    );
+    let requests = model.member_requests();
+    let first = requests.first().expect("the member must issue a request");
+    assert!(
+        !first.contains("<execution_environments"),
+        "a pure local member must prompt without an environment block: {first}"
+    );
+    assert!(first.contains("LOCAL_INSTRUCTION"), "{first}");
+    assert!(!first.contains("worker-a"), "{first}");
+    let raw_after = store
+        .session_config_text(&member)
+        .await
+        .unwrap()
+        .expect("the member session config");
+    assert_eq!(
+        raw_after, raw_before,
+        "a pure local member must not rewrite its stored configuration"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn store_environments_service_keeps_its_published_calls_and_leaves_cwd() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(vec![], vec![]);
+    let server = launch_stored_server(&home, model, database, None).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let sid = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    let store = server.service::<SessionStore>().expect("SessionStore");
+    store
+        .set_session_environments(&sid, None, None)
+        .await
+        .unwrap();
+    let cleared: Value = serde_json::from_str(
+        &store
+            .session_config_text(&sid)
+            .await
+            .unwrap()
+            .expect("the session config"),
+    )
+    .unwrap();
+    assert_eq!(
+        cleared["cwd"],
+        Value::String(home.local_dir().to_string_lossy().into_owned()),
+        "the published call must leave the working directory alone: {cleared}"
+    );
+    assert!(
+        cleared.get("environments").is_none() || cleared["environments"].is_null(),
+        "the published call must clear environments: {cleared}"
+    );
+    let environments = dim_agent_runtime::SessionEnvironmentsConfig {
+        envs: [(
+            "local".to_owned(),
+            dim_agent_runtime::SessionEnvEntry {
+                cwd: home.worker_a().to_string_lossy().into_owned(),
+            },
+        )]
+        .into(),
+        default_env: "local".to_owned(),
+    };
+    store
+        .set_session_environments(&sid, Some(environments), None)
+        .await
+        .unwrap();
+    let written: Value = serde_json::from_str(
+        &store
+            .session_config_text(&sid)
+            .await
+            .unwrap()
+            .expect("the session config"),
+    )
+    .unwrap();
+    assert_eq!(
+        written["environments"]["envs"]["local"]["cwd"],
+        home.worker_a().to_string_lossy().as_ref(),
+        "{written}"
+    );
+    assert_eq!(
+        written["cwd"],
+        Value::String(home.local_dir().to_string_lossy().into_owned()),
+        "the published call must not move the working directory: {written}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+fn set_member_relation(database: &Path, member: &str, leader: Option<&str>) {
+    rusqlite::Connection::open(database)
+        .unwrap()
+        .execute(
+            "UPDATE agent_sessions SET leader_session_id = ?2 WHERE session_id = ?1",
+            rusqlite::params![member, leader],
+        )
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_relation_read_failure_refuses_to_open_and_never_runs_local() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "relation failure fixture",
+                    "systemPrompt": "relation failure fixture",
+                    "tools": ["exec"]
+                },
+                "prompt": "inspect the marker"
+            }),
+        )]],
+        vec![],
+    );
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent.last().unwrap());
+    server.shutdown();
+    server.join().await.unwrap();
+
+    set_member_relation(&database, &member, None);
+
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let mut client = Client::connect(&server).await;
+    dim_app_server::storage::fail_creation_record(&member);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(
+        attached.get("error").is_some(),
+        "a member whose relation cannot be read must not open: {attached}"
+    );
+    assert!(
+        !server.has_session_slot(&lead),
+        "the relation failure must not load the parent"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_hosted_member_without_a_local_parent_runs_on_its_own_configuration() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "remote hosted fixture",
+                    "systemPrompt": "remote hosted fixture",
+                    "tools": ["exec"]
+                },
+                "prompt": "inspect the marker"
+            }),
+        )]],
+        vec![],
+    );
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent.last().unwrap());
+    server.shutdown();
+    server.join().await.unwrap();
+
+    set_member_relation(&database, &member, None);
+
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(
+        attached.get("error").is_none(),
+        "a hosted member without a local parent must open: {attached}"
+    );
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, &member, "check the marker").await;
+    let results = member_tool_results(&server, &member).await;
+    let first = results.first().expect("the hosted member turn must run");
+    assert!(
+        !first.1 && first.2.contains("LOCAL_MARKER"),
+        "a hosted member runs on its own stored environments: {results:?}"
+    );
+    assert!(
+        !server.has_session_slot(&lead),
+        "a hosted member must not load a parent"
+    );
+    let attach = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": member, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attach, &["local", "worker-a"], "worker-a");
+    let switch = client
+        .rpc(
+            "session.env.set_default",
+            json!({"sessionId": member, "target": "local"}),
+        )
+        .await;
+    assert_environments(&switch, &["local", "worker-a"], "local");
+    let detach = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": member, "target": "worker-a"}),
+        )
+        .await;
+    assert_environments(&detach, &["local"], "local");
+    assert!(
+        !server.has_session_slot(&lead),
+        "modifying a remote-hosted member's environments must not load a parent"
+    );
+    drop(client);
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn wait_for_member_approval(server: &RunningServer, leader: &str) {
+    let session = live_session(server, leader);
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            let seen = events.iter().any(|event| {
+                matches!(&event.kind, EventKind::InputMessage(data)
+                    if data.blocks.iter().any(|block| matches!(block,
+                        InputBlock::Raw { text, .. } if text.contains("<dim-agent-approval>"))))
+            });
+            if seen {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the member approval must reach the parent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_approval_after_target_detach_is_rejected_and_the_turn_continues_elsewhere() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+    let model = TeamScriptedModel::new(
+        vec![
+            vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "profile": {
+                        "name": "scout",
+                        "description": "approval detach fixture",
+                        "systemPrompt": "approval detach fixture",
+                        "tools": ["exec", "read"]
+                    },
+                    "prompt": "check the marker"
+                }),
+            )],
+            vec![],
+        ],
+        vec![
+            vec![("exec", json!({"command": "cat marker.txt"}))],
+            vec![("read", json!({"path": "marker.txt"}))],
+        ],
+    );
+    let server = launch_server_with_collaboration(&home, model.clone()).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent", "member_approval_allow", "member_approval_reject"],
+                "permissionPolicy": {
+                    "preset": "workspace-write",
+                    "allowedTools": ["agent"]
+                }
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let remote_attached = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&remote_attached, &["local", "worker-a"], "worker-a");
+    run_turn(&mut client, &lead, "delegate the marker check").await;
+    wait_for_member_approval(&server, &lead).await;
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !model.member_approval_waiting() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        let requests = model.leader_requests();
+        panic!(
+            "the parent model must wait on the member approval; leader requests: {}; last: {}",
+            requests.len(),
+            requests.last().map(String::as_str).unwrap_or("none")
+        )
+    });
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "worker-a"}),
+        )
+        .await;
+    assert_environments(&detached, &["local"], "local");
+    model.release_member_approval();
+    let approval = client
+        .next_notice(|notice| {
+            notice["method"] == "approval.request"
+                && notice["params"]["call"]["name"] == "member_approval_allow"
+        })
+        .await;
+    assert_eq!(
+        approval["params"]["env"], "worker-a",
+        "leader approval must still display the member's locked worker-a target after detach: {approval}"
+    );
+    let request_id = approval["params"]["requestId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{approval}"))
+        .to_owned();
+    let responded = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": lead,
+                "branchId": "main",
+                "requestId": request_id,
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(responded.get("error").is_none(), "{responded}");
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let parent = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let delivered = parent
+        .iter()
+        .rev()
+        .find(|result| result.2.contains("\"status\":\"running\""))
+        .expect("the agent request must reach the member");
+    let (_, member) = delivered_member(delivered);
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    let results = member_tool_results(&server, &member).await;
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(
+        results[0].1 && results[0].2.contains("is not allowed in this session"),
+        "an approval that outlives its target must be rejected: {:?}",
+        results[0]
+    );
+    assert!(
+        !results[0].2.contains("A_MARKER") && !results[0].2.contains("LOCAL_MARKER"),
+        "the rejected call must not run anywhere: {:?}",
+        results[0]
+    );
+    assert!(
+        !results[1].1 && results[1].2.contains("LOCAL_MARKER"),
+        "the member's next step must run on the new environment: {:?}",
+        results[1]
+    );
+    let _ = view.dispose().await;
+    let _ = task.await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+fn last_environments_block(request: &str) -> &str {
+    let start = request
+        .rfind("<execution_environments")
+        .unwrap_or_else(|| panic!("expected an execution_environments block: {request}"));
+    let rest = &request[start..];
+    match rest.find("</execution_environments>") {
+        Some(end) => &rest[..end + "</execution_environments>".len()],
+        None => rest,
+    }
+}
+
+async fn persisted_team_fixture(
+    home: &Home,
+    count: usize,
+) -> (Arc<TeamScriptedModel>, String, Vec<String>) {
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "REMOTE_MARKER").unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(vec![], vec![]);
+    let server = launch_stored_server(home, model.clone(), database, None).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["read", "exec", "agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let reply = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    let mut members = Vec::new();
+    for index in 1..=count {
+        model.push_leader(vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": format!("scout-{index}"),
+                    "description": "scout",
+                    "systemPrompt": "scout",
+                    "tools": ["read", "exec"]
+                },
+                "prompt": format!("do job {index}")
+            }),
+        )]);
+        run_turn(&mut client, &lead, "delegate").await;
+        wait_for_delegation_reports(&live_session(&server, &lead), index).await;
+        let reply = client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": lead, "branchId": "main"}),
+            )
+            .await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        let results = tool_results(
+            &chain_events(&live_session(&server, &lead), "main", ..)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(results.len(), index, "{results:?}");
+        let (_, member) = delivered_member(results.last().unwrap());
+        assert!(!members.contains(&member));
+        members.push(member);
+    }
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    (model, lead, members)
+}
+
+async fn attach_remote_only_parent(
+    server: &RunningServer,
+    lead: &str,
+    member: &str,
+    attach_member: bool,
+) -> Client {
+    let mut client = Client::connect(server).await;
+    let reply = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    let reply = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&reply, &["local", "worker-a"], "worker-a");
+    let reply = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert_environments(&reply, &["worker-a"], "worker-a");
+    if attach_member {
+        let reply = client
+            .rpc("session.attach", json!({"sessionId": member}))
+            .await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    client
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sibling_members_restored_before_parent_share_subsequent_parent_switches() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 2).await;
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_INSTRUCTION").unwrap();
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    for id in [&members[0], &members[1], &lead] {
+        assert!(!server.has_session_slot(&lead));
+        let reply = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let attached = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached, &["local", "worker-a"], "worker-a");
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert_environments(&detached, &["worker-a"], "worker-a");
+    for id in &members {
+        let reply = client
+            .rpc("session.env.get", json!({"sessionId": id}))
+            .await;
+        assert_environments(&reply, &["worker-a"], "worker-a");
+        let requests_before = model.member_requests().len();
+        model.push_member(vec![
+            ("exec", json!({"command": "cat marker.txt"})),
+            ("read", json!({"path": "marker.txt"})),
+        ]);
+        run_turn(&mut client, id, "check the marker").await;
+        let tools = member_tool_results(&server, id).await;
+        assert!(tools.len() >= 2, "{tools:?}");
+        for tool in &tools[tools.len() - 2..] {
+            assert!(
+                !tool.1 && tool.2.contains("REMOTE_MARKER") && !tool.2.contains("LOCAL_MARKER"),
+                "both restored siblings must run on the parent's switched target: {tool:?}"
+            );
+        }
+        let requests = model.member_requests();
+        let request = &requests[requests_before];
+        let block = last_environments_block(request);
+        assert!(
+            block.contains(r#"<execution_environments default=\"worker-a\">"#),
+            "sibling prompt must reflect the parent's switched target: {request}"
+        );
+        assert!(
+            request.contains("REMOTE_INSTRUCTION"),
+            "sibling prompt must include the parent target's project instructions: {request}"
+        );
+    }
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_service_set_is_rejected_and_leaves_parent_environments_intact() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = attach_remote_only_parent(&server, &lead, member, true).await;
+    let before = client
+        .rpc("session.env.get", json!({"sessionId": lead}))
+        .await;
+    let local_config = json!({
+        "envs": {"local": {"cwd": home.local_dir()}},
+        "defaultEnv": "local"
+    });
+    let result = server
+        .service::<Sessions>()
+        .unwrap()
+        .call(dim_app_server::CallRequest::session(
+            member,
+            "sessionEnvironments",
+            "set",
+            vec![local_config.clone()],
+        ))
+        .await;
+    match result {
+        Err(dim_app_server::SessionsError::Routed {
+            owner_code, data, ..
+        }) => {
+            assert_eq!(owner_code.as_deref(), Some("invalid"), "{data:?}");
+            let error: dim_agent_capabilities::environment::SessionEnvError =
+                serde_json::from_value(*data.expect("routed SessionEnvError payload"))
+                    .expect("decode SessionEnvError");
+            assert!(
+                matches!(
+                    error,
+                    dim_agent_capabilities::environment::SessionEnvError::Invalid { .. }
+                ),
+                "{error:?}"
+            );
+        }
+        other => panic!(
+            "direct sessionEnvironments.set on a member must return SessionEnvError::Invalid: {other:?}"
+        ),
+    }
+    let after = client
+        .rpc("session.env.get", json!({"sessionId": lead}))
+        .await;
+    assert_environments(&after, &["worker-a"], "worker-a");
+    assert_eq!(after["result"]["version"], before["result"]["version"]);
+    model.push_leader(vec![
+        ("exec", json!({"command": "cat marker.txt"})),
+        ("read", json!({"path": "marker.txt"})),
+    ]);
+    run_turn(&mut client, &lead, "check the parent marker").await;
+    let parent_tools = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    assert!(parent_tools.len() >= 2, "{parent_tools:?}");
+    for tool in &parent_tools[parent_tools.len() - 2..] {
+        assert!(
+            !tool.1 && tool.2.contains("REMOTE_MARKER") && !tool.2.contains("LOCAL_MARKER"),
+            "parent tools must stay on worker-a after rejected member set: {tool:?}"
+        );
+    }
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, member, "check the member marker").await;
+    let member_tools = member_tool_results(&server, member).await;
+    let last_member = member_tools.last().expect("member tool result");
+    assert!(
+        !last_member.1
+            && last_member.2.contains("REMOTE_MARKER")
+            && !last_member.2.contains("LOCAL_MARKER"),
+        "member tools must stay on worker-a after rejected member set: {last_member:?}"
+    );
+    let parent_set = server
+        .service::<Sessions>()
+        .unwrap()
+        .call(dim_app_server::CallRequest::session(
+            &lead,
+            "sessionEnvironments",
+            "set",
+            vec![local_config],
+        ))
+        .await;
+    assert!(
+        parent_set.is_ok(),
+        "sessionEnvironments.set on the parent session must keep working: {parent_set:?}"
+    );
+    let updated = client
+        .rpc("session.env.get", json!({"sessionId": lead}))
+        .await;
+    assert_environments(&updated, &["local"], "local");
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_restored_while_target_is_offline_refreshes_prompt_after_reconnect() {
+    use dim_agent_capabilities::prompt_sources::{ENVIRONMENT, PROJECT_INSTRUCTIONS};
+
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let database = home.0.join("sessions.sqlite");
+    std::fs::write(
+        home.worker_a().join("AGENTS.md"),
+        "RECONNECTED_PROJECT_RULE",
+    )
+    .unwrap();
+    {
+        let setup = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+        let (view, task) =
+            mount_remote_with_home(&setup, "worker-a", vec![home.worker_a()], home.worker_a())
+                .await;
+        let client = attach_remote_only_parent(&setup, &lead, member, false).await;
+        drop(client);
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+        setup.shutdown();
+        setup.join().await.unwrap();
+    }
+
+    let server = launch_server_with_prompt_check(
+        &home,
+        model.clone(),
+        false,
+        true,
+        Some(database),
+        None,
+        None,
+        Some(Duration::from_millis(100)),
+    )
+    .await;
+    let mut client = Client::connect(&server).await;
+    let reply = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    let state = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_eq!(state["result"]["envs"][0]["online"], false, "{state}");
+
+    let reconnect_cutoff = session_events(&server, member)
+        .await
+        .last()
+        .unwrap()
+        .sequence;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let state = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_eq!(state["result"]["envs"][0]["online"], true, "{state}");
+    model.push_member(vec![
+        ("exec", json!({"command": "cat marker.txt"})),
+        ("read", json!({"path": "marker.txt"})),
+    ]);
+    run_turn(
+        &mut client,
+        member,
+        "check tools immediately after reconnect",
+    )
+    .await;
+    let tools = member_tool_results(&server, member).await;
+    assert!(tools.len() >= 2, "{tools:?}");
+    for tool in &tools[tools.len() - 2..] {
+        assert!(
+            !tool.1 && tool.2.contains("REMOTE_MARKER") && !tool.2.contains("LOCAL_MARKER"),
+            "reconnected member tools must run on worker-a immediately: {tool:?}"
+        );
+    }
+    wait_for_prompt_change_applied(
+        &server,
+        member,
+        reconnect_cutoff,
+        ENVIRONMENT,
+        r#"id="worker-a" status="online" default="true""#,
+    )
+    .await;
+    wait_for_prompt_change_applied(
+        &server,
+        member,
+        reconnect_cutoff,
+        PROJECT_INSTRUCTIONS,
+        "RECONNECTED_PROJECT_RULE",
+    )
+    .await;
+    let before = model.member_requests().len();
+    run_turn(
+        &mut client,
+        member,
+        "check prompt after reconnect periodic check",
+    )
+    .await;
+    let requests = model.member_requests();
+    let request = &requests[before];
+    let block = last_environments_block(request);
+    assert!(
+        block.contains(r#"id=\"worker-a\" status=\"online\" default=\"true\""#)
+            && !block.contains(r#"status=\"offline\""#),
+        "request after reconnect periodic check must report worker-a online: {block}"
+    );
+    assert!(
+        request.contains("RECONNECTED_PROJECT_RULE"),
+        "request after reconnect periodic check must include remote project instructions: {request}"
+    );
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    let remount_cutoff = session_events(&server, member)
+        .await
+        .last()
+        .unwrap()
+        .sequence;
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOUNTED_PROJECT_RULE").unwrap();
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let state = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_eq!(state["result"]["envs"][0]["online"], true, "{state}");
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, member, "check tool immediately after remount").await;
+    let tools = member_tool_results(&server, member).await;
+    let last_tool = tools.last().expect("remount tool result");
+    assert!(
+        !last_tool.1
+            && last_tool.2.contains("REMOTE_MARKER")
+            && !last_tool.2.contains("LOCAL_MARKER"),
+        "remounted member tool must run on worker-a immediately: {last_tool:?}"
+    );
+    wait_for_prompt_change_applied(
+        &server,
+        member,
+        remount_cutoff,
+        PROJECT_INSTRUCTIONS,
+        "REMOUNTED_PROJECT_RULE",
+    )
+    .await;
+    let before_remount = model.member_requests().len();
+    run_turn(&mut client, member, "check after same-name remount").await;
+    let requests: Vec<String> = model
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .collect();
+    let remounted = &requests[before_remount];
+    assert!(
+        last_environments_block(remounted)
+            .contains(r#"id=\"worker-a\" status=\"online\" default=\"true\""#),
+        "request after same-name remount periodic check must report worker-a online: {remounted}"
+    );
+    let latest_rule = remounted
+        .rsplit_once(r#"<dim-rule source=\"dim/instructions/project\""#)
+        .expect("project rule after remount")
+        .1
+        .split_once("</dim-rule>")
+        .expect("closed project rule")
+        .0;
+    assert!(
+        latest_rule.contains("REMOUNTED_PROJECT_RULE"),
+        "request after same-name remount periodic check must reload project instructions: {latest_rule}"
+    );
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_member_restore_does_not_replace_invalid_parent_with_member_local_config() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let database = home.0.join("sessions.sqlite");
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE agent_sessions SET config = json_set(config, '$.environments', json(?2)) \
+             WHERE session_id = ?1",
+            rusqlite::params![&lead, r#"{"envs":{},"defaultEnv":"worker-a"}"#],
+        )
+        .unwrap();
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let services = server.service::<Sessions>().unwrap();
+    let resolver = server
+        .service::<dim_agent_capabilities::environment::SessionEnvironmentResolver>()
+        .unwrap();
+    assert!(resolver.state_for(member).is_none());
+    {
+        let mut first = Box::pin(services.call(dim_app_server::CallRequest::session(
+            member,
+            "sessionEnvironments",
+            "get",
+            vec![],
+        )));
+        tokio::time::timeout(
+            WAIT_TIMEOUT,
+            std::future::poll_fn(|cx| {
+                let polled = first.as_mut().poll(cx);
+                if resolver.state_for(member).is_some() {
+                    std::task::Poll::Ready(())
+                } else {
+                    assert!(polled.is_pending());
+                    std::task::Poll::Pending
+                }
+            }),
+        )
+        .await
+        .expect("cancelled restore must register the parent state before timeout");
+    }
+    let mut client = Client::connect(&server).await;
+    let reply = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    let state = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert!(
+        state["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid"),
+        "cancelled restore must preserve the invalid parent state: {state}"
+    );
+    let requests_before = model.member_requests().len();
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, member, "check the marker").await;
+    let events = session_events(&server, member).await;
+    let outcome = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(&data.outcome),
+            _ => None,
+        })
+        .expect("member turn must end");
+    assert!(
+        matches!(outcome, TurnOutcome::Failed { error } if error.contains("invalid")),
+        "member turn with invalid parent must fail closed: {outcome:?}"
+    );
+    assert_eq!(model.member_requests().len(), requests_before);
+    assert!(member_tool_results(&server, member).await.is_empty());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undecodable_parent_config_refuses_member_attach_without_fallback() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let database = home.0.join("sessions.sqlite");
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE agent_sessions SET config = json_set(config, '$.environments', 'wrong type') \
+             WHERE session_id = ?1",
+            [&lead],
+        )
+        .unwrap();
+    let server = launch_stored_server(&home, model, database, None).await;
+    let mut client = Client::connect(&server).await;
+    let reply = client
+        .rpc("session.attach", json!({"sessionId": members[0]}))
+        .await;
+    assert!(
+        reply.get("error").is_some(),
+        "undecodable parent config must refuse member attach: {reply}"
+    );
+    assert!(!server.has_session_slot(&lead));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[derive(Default)]
+struct GatedScriptedModel {
+    captured: Mutex<Vec<String>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl ModelDriver for GatedScriptedModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let first = {
+            let mut requests = self.captured.lock().unwrap();
+            requests.push(serde_json::to_string(&*request).unwrap());
+            requests.len() == 1
+        };
+        Box::pin(async move {
+            let batch = if first {
+                self.entered.notify_one();
+                tokio::select! {
+                    _ = self.release.notified() => Some(vec![("exec".to_owned(), json!({"command": "cat marker.txt"}))]),
+                    _ = cancel.cancelled() => return Err(HostError::Cancelled("stopped".into())),
+                }
+            } else {
+                None
+            };
+            Ok(Box::pin(futures_util::stream::iter(scripted_chunks(batch))) as ModelStream)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parent_switch_during_member_inference_routes_new_tool_calls_to_new_default() {
+    let home = Home::new();
+    let (_, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_ONLY_RULE").unwrap();
+    std::fs::write(home.local_dir().join("AGENTS.md"), "LOCAL_ONLY_RULE").unwrap();
+    let model = Arc::new(GatedScriptedModel::default());
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = attach_remote_only_parent(&server, &lead, member, true).await;
+    let submit = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": member, "branchId": "main", "text": "look at marker"}),
+        )
+        .await;
+    assert!(submit.get("error").is_none(), "{submit}");
+    tokio::time::timeout(WAIT_TIMEOUT, model.entered.notified())
+        .await
+        .expect("member inference must start");
+    let reply = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "local", "cwd": home.local_dir(), "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&reply, &["local", "worker-a"], "local");
+    let reply = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "worker-a"}),
+        )
+        .await;
+    assert_environments(&reply, &["local"], "local");
+    model.release.notify_one();
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+    let results = member_tool_results(&server, member).await;
+    let requests = model.captured.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        requests[0].contains("REMOTE_ONLY_RULE") && !requests[0].contains("LOCAL_ONLY_RULE"),
+        "{}",
+        requests[0]
+    );
+    assert!(requests[1].contains("LOCAL_ONLY_RULE"), "{}", requests[1]);
+    let last = results.last().expect("member tool result");
+    assert!(
+        !last.1 && last.2.contains("LOCAL_MARKER") && !last.2.contains("REMOTE_MARKER"),
+        "{last:?}"
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_environment_handover_survives_stop_and_restart_without_duplication() {
+    let home = Home::new();
+    let (_, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    std::fs::write(home.worker_a().join("AGENTS.md"), "DELIVERY_RULE").unwrap();
+    let model = Arc::new(GatedScriptedModel::default());
+    let database = home.0.join("sessions.sqlite");
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut first = Client::connect(&server).await;
+    for id in [&lead, member] {
+        let reply = first.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let mut client = attach_remote_only_parent(&server, &lead, member, false).await;
+    let submit = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": member, "branchId": "main", "text": "original-input-token"}),
+        )
+        .await;
+    assert!(submit.get("error").is_none(), "{submit}");
+    tokio::time::timeout(WAIT_TIMEOUT, model.entered.notified())
+        .await
+        .expect("member model request must start");
+    let line = json!({"sessionId": member, "branchId": "main"});
+    for method in ["session.stop", "session.idle"] {
+        let reply = client.rpc(method, line.clone()).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    drop(first);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let reply = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    run_turn(&mut client, member, "new-input-token").await;
+    let events = session_events(&server, member).await;
+    let mut rule_deliveries = 0;
+    let mut env_deliveries = 0;
+    for event in &events {
+        if let EventKind::InputMessage(data) = &event.kind {
+            let has_rule = data.blocks.iter().any(|block| {
+                matches!(block, InputBlock::Raw { text, .. } if text.contains("DELIVERY_RULE"))
+            });
+            let has_env = data.blocks.iter().any(|block| {
+                matches!(block, InputBlock::Raw { text, .. } if text.contains("<execution_environments"))
+            });
+            if has_rule || has_env {
+                assert!(
+                    data.handover.is_none() && data.mode == Some(InputMode::Append),
+                    "environment delivery must be a normal append: {event:?}"
+                );
+                let consumed: Vec<u64> = events
+                    .iter()
+                    .filter_map(|candidate| match &candidate.kind {
+                        EventKind::InputConsumed(consumed) if consumed.input_id == event.id => {
+                            Some(candidate.sequence)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(consumed.len(), 1, "consumed {consumed:?}");
+                assert!(
+                    events.iter().any(|candidate| matches!(
+                        &candidate.kind,
+                        EventKind::ModelStart(_) if candidate.sequence > consumed[0]
+                    )),
+                    "environment delivery must be consumed before ModelStart: {event:?}"
+                );
+                assert!(events.iter().any(|candidate| {
+                    matches!(
+                        &candidate.kind,
+                        EventKind::PromptChanged(changed) if changed.inputs.contains(&event.id)
+                    )
+                }));
+                if has_rule {
+                    rule_deliveries += 1;
+                }
+                if has_env {
+                    env_deliveries += 1;
+                }
+            }
+        }
+    }
+    let requests = model.captured.lock().unwrap().clone();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(rule_deliveries, 1);
+    assert_eq!(env_deliveries, 2);
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.matches("DELIVERY_RULE").count(), 1);
+        assert_eq!(request.matches("original-input-token").count(), 1);
+    }
+    assert_eq!(requests[1].matches("new-input-token").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_parent_and_member_restore_share_one_environment_state() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_INSTRUCTION").unwrap();
+    let database = home.0.join("sessions.sqlite");
+
+    let held = SessionBuildHold::default();
+    let server = launch_server_inner(
+        &home,
+        model.clone(),
+        false,
+        true,
+        Some(database.clone()),
+        None,
+        Some(held.clone()),
+    )
+    .await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut lead_client = Client::connect(&server).await;
+    let mut member_client = Client::connect(&server).await;
+    held.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (lead_attach, member_attach) = tokio::join!(
+        lead_client.rpc("session.attach", json!({"sessionId": lead})),
+        async {
+            tokio::time::timeout(WAIT_TIMEOUT, held.entered.notified())
+                .await
+                .expect("parent restore must reach the build hold");
+            let reply = member_client
+                .rpc("session.attach", json!({"sessionId": member}))
+                .await;
+            held.release.notify_one();
+            reply
+        }
+    );
+    assert!(lead_attach.get("error").is_none(), "{lead_attach}");
+    assert!(member_attach.get("error").is_none(), "{member_attach}");
+    let attached = lead_client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached, &["local", "worker-a"], "worker-a");
+    let detached = lead_client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert_environments(&detached, &["worker-a"], "worker-a");
+    let member_env = member_client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&member_env, &["worker-a"], "worker-a");
+    let requests_before = model.member_requests().len();
+    model.push_member(vec![
+        ("exec", json!({"command": "cat marker.txt"})),
+        ("read", json!({"path": "marker.txt"})),
+    ]);
+    run_turn(&mut member_client, member, "check after concurrent restore").await;
+    let tools = member_tool_results(&server, member).await;
+    assert!(tools.len() >= 2, "{tools:?}");
+    for tool in &tools[tools.len() - 2..] {
+        assert!(
+            !tool.1 && tool.2.contains("REMOTE_MARKER") && !tool.2.contains("LOCAL_MARKER"),
+            "concurrently restored member must follow parent switch: {tool:?}"
+        );
+    }
+    let requests = model.member_requests();
+    let request = &requests[requests_before];
+    assert!(
+        last_environments_block(request)
+            .contains(r#"<execution_environments default=\"worker-a\">"#)
+            && request.contains("REMOTE_INSTRUCTION"),
+        "{request}"
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    drop(lead_client);
+    drop(member_client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let held = SessionBuildHold::default();
+    let server = launch_server_inner(
+        &home,
+        model.clone(),
+        false,
+        true,
+        Some(database),
+        None,
+        Some(held.clone()),
+    )
+    .await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut lead_client = Client::connect(&server).await;
+    let mut member_client = Client::connect(&server).await;
+    held.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (member_attach, lead_attach) = tokio::join!(
+        member_client.rpc("session.attach", json!({"sessionId": member})),
+        async {
+            tokio::time::timeout(WAIT_TIMEOUT, held.entered.notified())
+                .await
+                .expect("member restore must reach the build hold");
+            let reply = lead_client
+                .rpc("session.attach", json!({"sessionId": lead}))
+                .await;
+            held.release.notify_one();
+            reply
+        }
+    );
+    assert!(member_attach.get("error").is_none(), "{member_attach}");
+    assert!(lead_attach.get("error").is_none(), "{lead_attach}");
+    let attached = lead_client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "local", "cwd": home.local_dir(), "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached, &["local", "worker-a"], "local");
+    let detached = lead_client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "worker-a"}),
+        )
+        .await;
+    assert_environments(&detached, &["local"], "local");
+    let member_env = member_client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&member_env, &["local"], "local");
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut member_client, member, "check back on local").await;
+    let tools = member_tool_results(&server, member).await;
+    let last = tools.last().expect("member tool result");
+    assert!(
+        !last.1 && last.2.contains("LOCAL_MARKER") && !last.2.contains("REMOTE_MARKER"),
+        "{last:?}"
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sibling_restored_after_parent_idle_unload_shares_state_with_live_sibling() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 2).await;
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_INSTRUCTION").unwrap();
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    for id in [&lead, &members[0]] {
+        let reply = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+    let detached = client
+        .rpc("session.detach", json!({"sessionId": lead}))
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    wait_until_unloaded(&server, &lead).await;
+    assert!(
+        server.has_session_slot(&members[0]),
+        "attached sibling must stay loaded"
+    );
+    assert!(
+        !server.has_session_slot(&members[1]),
+        "second sibling must stay unloaded until attached"
+    );
+    let reply = client
+        .rpc("session.attach", json!({"sessionId": members[1]}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert!(
+        !server.has_session_slot(&lead),
+        "restoring the second sibling must not load the parent"
+    );
+    let reply = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    let attached = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached, &["local", "worker-a"], "worker-a");
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert_environments(&detached, &["worker-a"], "worker-a");
+    let resolver = server
+        .service::<dim_agent_capabilities::environment::SessionEnvironmentResolver>()
+        .unwrap();
+    for id in &members {
+        let env = client
+            .rpc("session.env.get", json!({"sessionId": id}))
+            .await;
+        assert_environments(&env, &["worker-a"], "worker-a");
+        let requests_before = model.member_requests().len();
+        model.push_member(vec![
+            ("exec", json!({"command": "cat marker.txt"})),
+            ("read", json!({"path": "marker.txt"})),
+        ]);
+        run_turn(&mut client, id, "check after parent idle unload").await;
+        let tools = member_tool_results(&server, id).await;
+        assert!(tools.len() >= 2, "{tools:?}");
+        for tool in &tools[tools.len() - 2..] {
+            assert!(
+                !tool.1 && tool.2.contains("REMOTE_MARKER") && !tool.2.contains("LOCAL_MARKER"),
+                "both siblings must share the parent's switched target after parent idle unload: {tool:?}"
+            );
+        }
+        let requests = model.member_requests();
+        let request = &requests[requests_before];
+        assert!(
+            last_environments_block(request)
+                .contains(r#"<execution_environments default=\"worker-a\">"#)
+                && request.contains("REMOTE_INSTRUCTION"),
+            "{request}"
+        );
+    }
+    for id in [&lead, &members[0], &members[1]] {
+        let reply = client
+            .rpc("session.idle", json!({"sessionId": id, "branchId": "main"}))
+            .await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        let reply = client.rpc("session.detach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    for id in [&lead, &members[0], &members[1]] {
+        wait_until_unloaded(&server, id).await;
+    }
+    assert!(resolver.state_for(&lead).is_none());
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+async fn wait_until_unloaded(server: &RunningServer, session_id: &str) {
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while server.has_session_slot(session_id) {
+            server.unload_idle_sessions().await;
+            if !server.has_session_slot(session_id) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("session {session_id} must unload while idle"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_refresh_during_preparation_returns_unchanged_after_parent_switch() {
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_REFRESH_RULE").unwrap();
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut submitter = Client::connect(&server).await;
+    let reply = submitter
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    let mut refresh = attach_remote_only_parent(&server, &lead, member, true).await;
+    let before = model.member_requests().len();
+    let mut held = hold_first_preparation(member, "main");
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    let ((), ()) = tokio::join!(
+        run_turn(&mut submitter, member, "refresh during preparation"),
+        async {
+            tokio::time::timeout(WAIT_TIMEOUT, held.arrived())
+                .await
+                .expect("member preparation must reach the hold");
+            let updated = tokio::time::timeout(
+                WAIT_TIMEOUT,
+                refresh.rpc(
+                    "session.prompt.refresh",
+                    json!({"sessionId": member, "branchId": "main"}),
+                ),
+            )
+            .await;
+            held.release();
+            let updated = updated.expect("concurrent refresh must complete during preparation");
+            assert_eq!(updated["result"]["outcome"], "unchanged", "{updated}");
+        }
+    );
+    let requests = model.member_requests();
+    let tools = member_tool_results(&server, member).await;
+    let events = session_events(&server, member).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let tool = tools.last().expect("member command");
+    assert!(
+        !tool.1 && tool.2.contains("REMOTE_MARKER") && !tool.2.contains("LOCAL_MARKER"),
+        "{tool:?}"
+    );
+    assert!(requests.len() > before, "no member request");
+    let first = &requests[before];
+    assert!(
+        first.contains("REMOTE_REFRESH_RULE")
+            && last_environments_block(first)
+                .contains(r#"<execution_environments default=\"worker-a\">"#),
+        "{first}"
+    );
+    let mut saw_rule = false;
+    let mut saw_env = false;
+    for event in &events {
+        if let EventKind::InputMessage(data) = &event.kind {
+            let has_rule = data.blocks.iter().any(|block| {
+                matches!(block, InputBlock::Raw { text, .. } if text.contains("REMOTE_REFRESH_RULE"))
+            });
+            let has_env = data.blocks.iter().any(|block| {
+                matches!(block, InputBlock::Raw { text, .. } if text.contains("<execution_environments"))
+            });
+            if has_rule || has_env {
+                assert!(data.handover.is_none(), "expected normal append: {event:?}");
+                saw_rule |= has_rule;
+                saw_env |= has_env;
+                let consumed = events
+                    .iter()
+                    .filter(|candidate| {
+                        matches!(
+                            &candidate.kind,
+                            EventKind::InputConsumed(consumed) if consumed.input_id == event.id
+                        )
+                    })
+                    .count();
+                assert_eq!(
+                    consumed, 1,
+                    "prompt delivery {} must be consumed exactly once",
+                    event.id
+                );
+            }
+        }
+    }
+    assert!(
+        saw_rule && saw_env,
+        "expected rule and environment deliveries"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_periodic_prompt_check_during_preparation_applies_on_next_step() {
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+    use dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
+
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let database = home.0.join("sessions.sqlite");
+    {
+        let setup = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+        let (view, task) =
+            mount_remote_with_home(&setup, "worker-a", vec![home.worker_a()], home.worker_a())
+                .await;
+        let client = attach_remote_only_parent(&setup, &lead, member, false).await;
+        drop(client);
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+        setup.shutdown();
+        setup.join().await.unwrap();
+    }
+    let server = launch_server_with_prompt_check(
+        &home,
+        model.clone(),
+        false,
+        true,
+        Some(database),
+        None,
+        None,
+        Some(Duration::from_millis(100)),
+    )
+    .await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut submitter = Client::connect(&server).await;
+    for id in [&lead, member] {
+        let reply = submitter
+            .rpc("session.attach", json!({"sessionId": id}))
+            .await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let before = model.member_requests().len();
+    let mut held = hold_first_preparation(member, "main");
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    let ((), ()) = tokio::join!(
+        run_turn(&mut submitter, member, "periodic check during preparation"),
+        async {
+            tokio::time::timeout(WAIT_TIMEOUT, held.arrived())
+                .await
+                .expect("member preparation must reach the hold");
+            std::fs::write(home.worker_a().join("AGENTS.md"), "PERIODIC_REMOTE_RULE").unwrap();
+            let periodic_adopted = tokio::time::timeout(WAIT_TIMEOUT, async {
+                loop {
+                    let events = session_events(&server, member).await;
+                    let inputs = events.iter().find_map(|event| match &event.kind {
+                        EventKind::PromptChanged(data)
+                            if data.changes.iter().any(|change| {
+                                matches!(
+                                    change,
+                                    dim_agent_types::PromptChange::Set { entry }
+                                        if entry.source == PROJECT_INSTRUCTIONS
+                                            && entry.body.contains("PERIODIC_REMOTE_RULE")
+                                )
+                            }) =>
+                        {
+                            Some(data.inputs.clone())
+                        }
+                        _ => None,
+                    });
+                    if let Some(inputs) = inputs
+                        && !inputs.is_empty()
+                        && inputs.iter().all(|id| {
+                            events.iter().any(|event| {
+                                matches!(
+                                    &event.kind,
+                                    EventKind::InputApplied(applied) if applied.input_id == *id
+                                )
+                            })
+                        })
+                    {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            held.release();
+            periodic_adopted.expect("periodic prompt check must adopt remote project instructions");
+        }
+    );
+    let requests = model
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .collect::<Vec<_>>();
+    let tools = member_tool_results(&server, member).await;
+    let events = session_events(&server, member).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let tool = tools.last().expect("member command");
+    assert!(
+        !tool.1 && tool.2.contains("REMOTE_MARKER") && !tool.2.contains("LOCAL_MARKER"),
+        "{tool:?}"
+    );
+    assert_eq!(requests.len() - before, 2, "expected two model steps");
+    assert!(
+        last_environments_block(&requests[before])
+            .contains(r#"<execution_environments default=\"worker-a\">"#),
+        "{}",
+        requests[before]
+    );
+    let rule_counts: Vec<usize> = requests[before..]
+        .iter()
+        .map(|request| request.matches("PERIODIC_REMOTE_RULE").count())
+        .collect();
+    assert_eq!(
+        rule_counts,
+        vec![0, 1],
+        "requests: {:?}",
+        &requests[before..]
+    );
+    let mut saw_rule = false;
+    let mut saw_env = false;
+    for event in &events {
+        if let EventKind::InputMessage(data) = &event.kind {
+            let has_rule = data.blocks.iter().any(|block| {
+                matches!(block, InputBlock::Raw { text, .. } if text.contains("PERIODIC_REMOTE_RULE"))
+            });
+            let has_env = data.blocks.iter().any(|block| {
+                matches!(block, InputBlock::Raw { text, .. } if text.contains("<execution_environments"))
+            });
+            if has_rule || has_env {
+                assert!(data.handover.is_none(), "expected normal append: {event:?}");
+                saw_rule |= has_rule;
+                saw_env |= has_env;
+                let consumed = events
+                    .iter()
+                    .filter(|candidate| {
+                        matches!(
+                            &candidate.kind,
+                            EventKind::InputConsumed(consumed) if consumed.input_id == event.id
+                        )
+                    })
+                    .count();
+                assert_eq!(
+                    consumed, 1,
+                    "prompt delivery {} must be consumed exactly once",
+                    event.id
+                );
+            }
+        }
+    }
+    assert!(
+        saw_rule && saw_env,
+        "expected normal append rule and environment deliveries"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parent_switch_refreshing_member_retries_when_superseded_by_member_refresh() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let path = home.worker_a().join("AGENTS.md");
+    std::fs::write(&path, "SUPERSEDED_BEFORE_RULE").unwrap();
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 2).await;
+    let mut client = Client::connect(&server).await;
+    let mut refresh = Client::connect(&server).await;
+    for id in [&lead, member] {
+        let attached = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(attached.get("error").is_none(), "{attached}");
+    }
+    let attached_refresh = refresh
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(
+        attached_refresh.get("error").is_none(),
+        "{attached_refresh}"
+    );
+
+    let (attached_remote, ()) = tokio::join!(
+        client.rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        ),
+        async {
+            tokio::time::timeout(WAIT_TIMEOUT, gate.arrived())
+                .await
+                .expect("member adoption paused on its first remote AGENTS.md read");
+            std::fs::write(&path, "SUPERSEDED_AFTER_RULE").unwrap();
+            let reply = tokio::time::timeout(
+                WAIT_TIMEOUT,
+                refresh.rpc(
+                    "session.prompt.refresh",
+                    json!({"sessionId": member, "branchId": "main"}),
+                ),
+            )
+            .await
+            .expect("concurrent member refresh completed");
+            let adopted = reply["result"]["outcome"] == "adopted";
+            let superseded = reply["error"]["code"] == -32000
+                && reply["error"]["data"]["appError"] == "configuration_superseded";
+            assert!(
+                adopted || superseded,
+                "concurrent member refresh must either be adopted or superseded by the parent retry: {reply}"
+            );
+            gate.release();
+        }
+    );
+    assert!(
+        attached_remote.get("error").is_none(),
+        "parent attach must not fail when member adoption is superseded: {attached_remote}"
+    );
+    let before = model.member_requests().len();
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(
+        &mut client,
+        member,
+        "check prompt after superseded member refresh",
+    )
+    .await;
+    let requests: Vec<String> = model
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .collect();
+    let events = session_events(&server, member).await;
+    let tools = tool_results(&events);
+    backing.dispose().await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let tool = tools.last().expect("member command");
+    assert!(!tool.1 && tool.2.contains("REMOTE_MARKER"), "{tool:?}");
+    let first = &requests[before];
+    assert!(
+        last_environments_block(first).contains(r#"<execution_environments default=\"worker-a\">"#),
+        "{first}"
+    );
+    let latest = first
+        .rsplit_once(r#"<dim-rule source=\"dim/instructions/project\""#)
+        .expect("project rule")
+        .1
+        .split_once("</dim-rule>")
+        .expect("closed rule")
+        .0;
+    assert!(
+        latest.contains("SUPERSEDED_AFTER_RULE") && !latest.contains("SUPERSEDED_BEFORE_RULE"),
+        "last project rule: {latest}"
+    );
+    let newer_deliveries: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                EventKind::InputMessage(data)
+                    if data.blocks.iter().any(|block| matches!(
+                        block,
+                        InputBlock::Raw { text, .. } if text.contains("SUPERSEDED_AFTER_RULE")
+                    ))
+            )
+        })
+        .collect();
+    assert_eq!(newer_deliveries.len(), 1, "{newer_deliveries:?}");
+    let consumed = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                &event.kind,
+                EventKind::InputConsumed(data) if data.input_id == newer_deliveries[0].id
+            )
+        })
+        .count();
+    assert_eq!(consumed, 1, "newer rule must be consumed once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_of_implicit_local_parent_keeps_refresh_at_next_step() {
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+
+    let home = Home::new();
+    let (model, _, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let mut client = Client::connect(&server).await;
+    let mut refresh = Client::connect(&server).await;
+    for connection in [&mut client, &mut refresh] {
+        let attached = connection
+            .rpc("session.attach", json!({"sessionId": member}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+    }
+    let before = model.member_requests().len();
+    let mut held = hold_first_preparation(member, "main");
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    let ((), ()) = tokio::join!(
+        run_turn(&mut client, member, "no environment switch"),
+        async {
+            tokio::time::timeout(WAIT_TIMEOUT, held.arrived())
+                .await
+                .unwrap();
+            std::fs::write(
+                home.local_dir().join("AGENTS.md"),
+                "LOCAL_REFRESH_NEXT_STEP",
+            )
+            .unwrap();
+            let reply = tokio::time::timeout(
+                WAIT_TIMEOUT,
+                refresh.rpc(
+                    "session.prompt.refresh",
+                    json!({"sessionId": member, "branchId": "main"}),
+                ),
+            )
+            .await;
+            held.release();
+            let reply = reply.expect("local refresh completed");
+            assert_eq!(reply["result"]["outcome"], "adopted", "{reply}");
+        }
+    );
+    let requests = model
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .collect::<Vec<_>>();
+    let tools = member_tool_results(&server, member).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let tool = tools.last().expect("member command");
+    assert!(!tool.1 && tool.2.contains("LOCAL_MARKER"), "{tool:?}");
+    let counts = requests[before..]
+        .iter()
+        .map(|request| request.matches("LOCAL_REFRESH_NEXT_STEP").count())
+        .collect::<Vec<_>>();
+    assert_eq!(counts, vec![0, 1], "implicit local refresh timing changed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_follows_parent_on_demand_environment_mark() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let database = home.0.join("sessions.sqlite");
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let mut client = Client::connect(&server).await;
+    for id in [&lead, member] {
+        let reply = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let attached = client
+        .rpc(
+            "session.env.attach",
+            json!({
+                "sessionId": lead,
+                "target": "worker-a",
+                "cwd": home.worker_a(),
+                "makeDefault": true,
+                "onDemand": true
+            }),
+        )
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+
+    let member_env = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_eq!(
+        member_env["result"]["defaultEnv"], "worker-a",
+        "{member_env}"
+    );
+    assert_eq!(
+        member_env["result"]["envs"].as_array().map(Vec::len),
+        Some(1),
+        "{member_env}"
+    );
+    assert_eq!(member_env["result"]["envs"][0]["target"], "worker-a");
+    assert_eq!(member_env["result"]["envs"][0]["onDemand"], true);
+    assert_eq!(member_env["result"]["envs"][0]["online"], false);
+
+    let before = model.member_requests().len();
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, member, "on-demand target prompt").await;
+    let requests = model
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .collect::<Vec<_>>();
+    let tools = member_tool_results(&server, member).await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let first = &requests[before];
+    let env_block = last_environments_block(first);
+    assert!(
+        env_block.contains(r#"<execution_environments default=\"worker-a\">"#)
+            && env_block.contains(r#"status=\"not_started\""#)
+            && !env_block.contains(r#"status=\"offline\""#),
+        "{env_block}"
+    );
+    let tool = tools.last().expect("member command refusal");
+    assert!(tool.1 && tool.2 == ON_DEMAND_NOT_SENT_TEXT, "{tool:?}");
+
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let mut client = Client::connect(&server).await;
+    let reply = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    let restarted_env = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_eq!(
+        restarted_env["result"]["defaultEnv"], "worker-a",
+        "{restarted_env}"
+    );
+    assert_eq!(restarted_env["result"]["envs"][0]["onDemand"], true);
+    assert_eq!(restarted_env["result"]["envs"][0]["online"], false);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_reopened_after_idle_unload_gets_switched_parent_prompt_in_first_request() {
+    let home = Home::new();
+    std::fs::write(home.local_dir().join("AGENTS.md"), "LOCAL_IDLE_RULE").unwrap();
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_IDLE_RULE").unwrap();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    for id in [&lead, member] {
+        let reply = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+    let detached = client
+        .rpc("session.detach", json!({"sessionId": member}))
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    wait_until_unloaded(&server, member).await;
+
+    let attached_remote = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached_remote, &["local", "worker-a"], "worker-a");
+    let detached_local = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert_environments(&detached_local, &["worker-a"], "worker-a");
+
+    let before = model.member_requests().len();
+    let reopened = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(reopened.get("error").is_none(), "{reopened}");
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, member, "check after member idle unload").await;
+    let tools = member_tool_results(&server, member).await;
+    let requests: Vec<String> = model
+        .captured
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::to_string(&request.messages).unwrap())
+        .collect();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let tool = tools.last().expect("member command");
+    assert!(
+        !tool.1 && tool.2.contains("REMOTE_MARKER") && !tool.2.contains("LOCAL_MARKER"),
+        "{tool:?}"
+    );
+    let first = &requests[before];
+    assert!(
+        last_environments_block(first).contains(r#"<execution_environments default=\"worker-a\">"#),
+        "first request after member idle unload must describe worker-a: {first}"
+    );
+    let latest_rule = first
+        .rsplit_once(r#"<dim-rule source=\"dim/instructions/project\""#)
+        .expect("project rule after idle unload")
+        .1
+        .split_once("</dim-rule>")
+        .expect("closed project rule")
+        .0;
+    assert!(
+        latest_rule.contains("REMOTE_IDLE_RULE") && !latest_rule.contains("LOCAL_IDLE_RULE"),
+        "first request after member idle unload must load remote project instructions: {latest_rule}"
+    );
+}
+
+async fn branch_events(
+    server: &RunningServer,
+    session: &str,
+    branch: &str,
+) -> Vec<Arc<dim_agent_types::AgentEvent>> {
+    server
+        .service::<Sessions>()
+        .expect("Sessions")
+        .history(HistoryRequest {
+            session_id: session.to_owned(),
+            branch_id: branch.to_owned(),
+            after: None,
+            through: None,
+            at_least: None,
+            limit: None,
+        })
+        .await
+        .expect("the branch history")
+        .events
+}
+
+async fn wait_for_prompt_change_applied(
+    server: &RunningServer,
+    session: &str,
+    after: u64,
+    source: &str,
+    needle: &str,
+) {
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            let events = session_events(server, session).await;
+            let inputs = events.iter().find_map(|event| match &event.kind {
+                EventKind::PromptChanged(data)
+                    if event.sequence > after
+                        && data.changes.iter().any(|change| {
+                            matches!(
+                                change,
+                                dim_agent_types::PromptChange::Set { entry }
+                                    if entry.source == source && entry.body.contains(needle)
+                            )
+                        }) =>
+                {
+                    Some(data.inputs.clone())
+                }
+                _ => None,
+            });
+            if let Some(inputs) = inputs
+                && !inputs.is_empty()
+                && inputs.iter().all(|id| {
+                    events.iter().any(|event| {
+                        matches!(
+                            &event.kind,
+                            EventKind::InputApplied(applied) if applied.input_id == *id
+                        )
+                    })
+                })
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for prompt source {source} containing {needle}"));
+}
+
+struct RemoteReadGate {
+    arrived: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<()>>,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+impl RemoteReadGate {
+    async fn arrived(&self) {
+        let _ = self.arrived.lock().await.recv().await;
+    }
+
+    fn release(&self) {
+        self.release.send_replace(true);
+    }
+}
+
+impl Drop for RemoteReadGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct GatedRemoteMount {
+    proxy_view: FiberView,
+    backing_view: FiberView,
+    backing_task: tokio::task::JoinHandle<()>,
+}
+
+impl GatedRemoteMount {
+    async fn dispose(self) {
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, self.proxy_view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, self.backing_view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, self.backing_task).await;
+    }
+}
+
+async fn mount_gated_remote(
+    server: &RunningServer,
+    target: &'static str,
+    root_dir: PathBuf,
+    hold_on_agents_read: usize,
+) -> (GatedRemoteMount, RemoteReadGate) {
+    use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, TypeKey};
+    use rutis_bridge::session::{
+        HostDispatch, Reply as BridgeReply, Value as BridgeValue, host_key, settle,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let exact_agents = format!("\"{}\"", root_dir.join("AGENTS.md").display());
+    let backing_name = format!("{target}-backing");
+    let (backing_view, backing_task) =
+        mount_remote_with_home(server, &backing_name, vec![root_dir.clone()], root_dir).await;
+    let (arrived_tx, arrived_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+    struct GatedFsHost {
+        inner: Arc<dyn HostDispatch>,
+        exact_agents: String,
+        hold_on_agents_read: usize,
+        reads: AtomicUsize,
+        arrived: tokio::sync::mpsc::UnboundedSender<()>,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl HostDispatch for GatedFsHost {
+        fn methods(&self) -> Option<Value> {
+            self.inner.methods()
+        }
+
+        fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
+            let is_agents_read = method == "read"
+                && args
+                    .clone()
+                    .json()
+                    .ok()
+                    .and_then(|value| serde_json::to_string(&value).ok())
+                    .is_some_and(|text| text.contains(&self.exact_agents));
+            if is_agents_read {
+                let count = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if self.hold_on_agents_read == 0 || count == self.hold_on_agents_read {
+                    let inner = self.inner.clone();
+                    let method = method.to_owned();
+                    let arrived = self.arrived.clone();
+                    let mut release = self.release.clone();
+                    return Ok(BridgeValue::cancellable_future(async move {
+                        let _ = arrived.send(());
+                        while !*release.borrow_and_update() {
+                            if release.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        let reply = inner.invoke(&method, args)?;
+                        settle(reply).await
+                    }));
+                }
+            }
+            self.inner.invoke(method, args)
+        }
+    }
+
+    struct ProxyEnvPlugin {
+        target: &'static str,
+        backing_name: String,
+        exact_agents: String,
+        hold_on_agents_read: usize,
+        arrived: tokio::sync::mpsc::UnboundedSender<()>,
+        release: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl DynPlugin for ProxyEnvPlugin {
+        fn name(&self) -> &str {
+            "gated-remote-env"
+        }
+
+        fn injects(&self) -> Vec<TypeKey> {
+            Vec::new()
+        }
+
+        fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+            let target = self.target;
+            let backing_name = self.backing_name.clone();
+            let exact_agents = self.exact_agents.clone();
+            let hold_on_agents_read = self.hold_on_agents_read;
+            let arrived = self.arrived.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                let backing_fs = ctx
+                    .get_at::<dyn HostDispatch>(&host_key(&format!("fsHost@{backing_name}")))
+                    .expect("backing fsHost");
+                let backing_platform = ctx
+                    .get_at::<dyn HostDispatch>(&host_key(&format!("hostPlatform@{backing_name}")))
+                    .expect("backing hostPlatform");
+                let backing_env = ctx
+                    .get_at::<dyn HostDispatch>(&host_key(&format!("env@{backing_name}")))
+                    .expect("backing env");
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("fsHost@{target}")),
+                    Arc::new(GatedFsHost {
+                        inner: backing_fs,
+                        exact_agents,
+                        hold_on_agents_read,
+                        reads: AtomicUsize::new(0),
+                        arrived,
+                        release,
+                    }),
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("hostPlatform@{target}")),
+                    backing_platform,
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("env@{target}")),
+                    backing_env,
+                )?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    let proxy_view = server.root().plugin(ProxyEnvPlugin {
+        target,
+        backing_name,
+        exact_agents,
+        hold_on_agents_read,
+        arrived: arrived_tx,
+        release: release_rx,
+    });
+    wait_fiber_active(&proxy_view).await;
+    let envs = server
+        .service::<ExecutionEnvironments>()
+        .expect("ExecutionEnvironments");
+    let mount_target = MountTarget::remote(target).unwrap();
+    envs.wait_target(
+        &mount_target,
+        &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+        WAIT_TIMEOUT,
+    )
+    .await
+    .expect("gated remote target mounted");
+    (
+        GatedRemoteMount {
+            proxy_view,
+            backing_view,
+            backing_task,
+        },
+        RemoteReadGate {
+            arrived: tokio::sync::Mutex::new(arrived_rx),
+            release: release_tx,
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_implicit_local_poll_does_not_force_a_second_project_read() {
+    let home = Home::new();
+    let (model, _, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let server = launch_server_with_prompt_check(
+        &home,
+        model.clone(),
+        false,
+        true,
+        Some(home.0.join("sessions.sqlite")),
+        None,
+        None,
+        Some(Duration::from_millis(100)),
+    )
+    .await;
+    let mut client = Client::connect(&server).await;
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let path = home.local_dir().join("AGENTS.md");
+    std::fs::write(&path, "LOCAL_POLL_ALREADY_ADOPTED").unwrap();
+    let through = tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            let events = session_events(&server, member).await;
+            if events.iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::InputMessage(data)
+                        if data.blocks.iter().any(|block| matches!(
+                            block,
+                            InputBlock::Raw { text, .. }
+                                if text.contains("LOCAL_POLL_ALREADY_ADOPTED")
+                        ))
+                ) && events.iter().any(|other| {
+                    matches!(
+                        &other.kind,
+                        EventKind::InputApplied(data) if data.input_id == event.id
+                    )
+                })
+            }) {
+                break events.last().unwrap().sequence;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the ordinary periodic check delivered the project rule");
+    std::fs::write(&path, [0xff_u8]).unwrap();
+    let reads = dim_agent_capabilities::prompt::testing::instruction_reads(&path);
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while dim_agent_capabilities::prompt::testing::instruction_reads(&path) == reads {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("another periodic check started after adoption");
+    let before = model.member_requests().len();
+    run_turn(&mut client, member, "use the previously adopted rule").await;
+    let events = session_events(&server, member).await;
+    let requests = model.member_requests();
+    server.shutdown();
+    server.join().await.unwrap();
+    let controls = events
+        .iter()
+        .filter(|event| {
+            event.sequence > through && matches!(&event.kind, EventKind::PromptConfigureRequest(_))
+        })
+        .count();
+    let outcome = events.iter().rev().find_map(|event| match &event.kind {
+        EventKind::TurnEnd(data) if event.sequence > through => Some(&data.outcome),
+        _ => None,
+    });
+    assert_eq!(
+        requests.len(),
+        before + 1,
+        "outcome {outcome:?}, extra configure requests {controls}"
+    );
+    assert!(requests[before].contains("LOCAL_POLL_ALREADY_ADOPTED"));
+    assert_eq!(controls, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_model_get_does_not_write_prompt_or_require_project_read() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let mut client = Client::connect(&server).await;
+    for id in [&lead, member] {
+        let reply = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let attached = client
+        .rpc(
+            "session.env.attach",
+            json!({
+                "sessionId": lead,
+                "target": "worker-a",
+                "cwd": home.worker_a(),
+                "makeDefault": true,
+                "onDemand": true
+            }),
+        )
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let through = session_events(&server, member)
+        .await
+        .last()
+        .unwrap()
+        .sequence;
+    let params = json!({"sessionId": member, "branchId": "main"});
+    let first = client.rpc("session.model.get", params.clone()).await;
+    assert!(first.get("error").is_none(), "{first}");
+    let events = session_events(&server, member).await;
+    let writes = events
+        .iter()
+        .filter(|event| {
+            event.sequence > through
+                && matches!(
+                    &event.kind,
+                    EventKind::PromptConfigureRequest(_)
+                        | EventKind::PromptConfigureResult(_)
+                        | EventKind::PromptChanged(_)
+                        | EventKind::InputMessage(_)
+                )
+        })
+        .map(|event| (event.sequence, event.kind.key()))
+        .collect::<Vec<_>>();
+    let local = client
+        .rpc(
+            "session.env.set_default",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert!(local.get("error").is_none(), "{local}");
+    std::fs::write(home.local_dir().join("AGENTS.md"), [0xff_u8]).unwrap();
+    let second = client.rpc("session.model.get", params).await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        writes.is_empty() && second.get("error").is_none(),
+        "first model query wrote {writes:?}, second model query returned {second}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_close_during_parent_switch_settles_without_blocking() {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    for id in [&lead, member] {
+        let reply = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let mut publishing = hold_publication(member, "main", "prompt/changed");
+    let (attach_reply, close_result) = tokio::join!(
+        tokio::time::timeout(
+            WAIT_TIMEOUT,
+            client.rpc(
+                "session.env.attach",
+                json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+            ),
+        ),
+        async {
+            tokio::time::timeout(WAIT_TIMEOUT, publishing.arrived())
+                .await
+                .expect("member adoption reached prompt/changed publication");
+            let mut closing = dim_agent_runtime::testing::hold_close(member, "main");
+            let (closed, ()) = tokio::join!(
+                tokio::time::timeout(WAIT_TIMEOUT, server.close_session(member)),
+                async {
+                    tokio::time::timeout(WAIT_TIMEOUT, closing.arrived())
+                        .await
+                        .expect("member entered Closing during parent switch");
+                    closing.release();
+                    publishing.release();
+                }
+            );
+            closed
+        }
+    );
+    let attach_reply = attach_reply.expect("parent attach settled while member closed");
+    assert!(attach_reply.get("error").is_none(), "{attach_reply}");
+    close_result
+        .expect("member close settled during parent switch")
+        .expect("member close succeeded");
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopped_member_delegation_is_not_consumed_by_the_next_turn() {
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    for id in [&lead, member] {
+        let reply = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let attached = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let parent = live_session(&server, &lead);
+    let prior = tool_results(&chain_events(&parent, "main", ..).await.unwrap());
+    let (agent, target) = delivered_member(prior.last().unwrap());
+    assert_eq!(target, *member);
+    let before = model.member_requests().len();
+    let through = session_events(&server, member)
+        .await
+        .last()
+        .unwrap()
+        .sequence;
+    let mut held = hold_first_preparation(member, "main");
+    model.push_leader(vec![(
+        "agent",
+        json!({
+            "action": "request",
+            "agentId": agent,
+            "sessionId": member,
+            "prompt": "STOPPED_DELEGATION_TASK"
+        }),
+    )]);
+    run_turn(&mut client, &lead, "delegate the task to stop").await;
+    tokio::time::timeout(WAIT_TIMEOUT, held.arrived())
+        .await
+        .expect("member reached first preparation");
+    let events = session_events(&server, member).await;
+    let input = events
+        .iter()
+        .find(|event| {
+            event.sequence > through
+                && matches!(
+                    &event.kind,
+                    EventKind::InputMessage(data)
+                        if data.blocks.iter().any(|block| matches!(
+                            block,
+                            InputBlock::Raw { text, .. }
+                                if text.contains("STOPPED_DELEGATION_TASK")
+                        ))
+                )
+        })
+        .expect("the delegated input")
+        .id
+        .clone();
+    let stopped = tokio::time::timeout(
+        WAIT_TIMEOUT,
+        client.rpc(
+            "session.stop",
+            json!({"sessionId": member, "branchId": "main"}),
+        ),
+    )
+    .await;
+    held.release();
+    let stopped = stopped.expect("stop settled during member preparation");
+    assert!(stopped.get("error").is_none(), "{stopped}");
+    wait_for_delegation_reports(&parent, 2).await;
+    let events = session_events(&server, member).await;
+    let cutoff = events.last().unwrap().sequence;
+    assert!(events.iter().any(|event| event.sequence > through
+        && matches!(
+            &event.kind,
+            EventKind::TurnEnd(data) if matches!(&data.outcome, TurnOutcome::Cancelled { .. })
+        )));
+    assert_eq!(model.member_requests().len(), before);
+
+    model.push_leader(vec![(
+        "agent",
+        json!({
+            "action": "request",
+            "agentId": agent,
+            "sessionId": member,
+            "prompt": "FOLLOWUP_DELEGATION_TASK"
+        }),
+    )]);
+    run_turn(&mut client, &lead, "reuse the member for a new task").await;
+    wait_for_delegation_reports(&parent, 3).await;
+    let events = session_events(&server, member).await;
+    let requests = model.member_requests();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(requests.len(), before + 1);
+    assert!(requests[before].contains("FOLLOWUP_DELEGATION_TASK"));
+    let consumed_after_stop = events.iter().find(|event| {
+        event.sequence > cutoff
+            && matches!(&event.kind, EventKind::InputConsumed(data) if data.input_id == input)
+    });
+    assert!(
+        consumed_after_stop.is_none(),
+        "stopped task {input} must not be consumed again by the next turn: {consumed_after_stop:?}"
+    );
+}
+
+async fn create_team_with_side_branch(
+    home: &Home,
+) -> (
+    RunningServer,
+    Arc<TeamScriptedModel>,
+    Client,
+    String,
+    String,
+    String,
+    u64,
+) {
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "REMOTE_MARKER").unwrap();
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "side branch team fixture",
+                    "systemPrompt": "side branch team fixture",
+                    "tools": ["read", "exec"]
+                },
+                "prompt": "seed member"
+            }),
+        )]],
+        vec![],
+    );
+    let server =
+        launch_stored_server(home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["read", "exec", "agent", "branch"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    let lead = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    run_turn(&mut client, &lead, "delegate seed").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let lead_idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    assert!(lead_idle.get("error").is_none(), "{lead_idle}");
+    let parent_results = tool_results(
+        &chain_events(&live_session(&server, &lead), "main", ..)
+            .await
+            .unwrap(),
+    );
+    let (_, member) = delivered_member(parent_results.last().unwrap());
+    let attached_member = client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(attached_member.get("error").is_none(), "{attached_member}");
+    let parent_through = session_events(&server, &lead)
+        .await
+        .last()
+        .unwrap()
+        .sequence;
+    let side_created = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": lead,
+                "parentBranchId": "main",
+                "at": parent_through,
+                "prompt": "open side branch"
+            }),
+        )
+        .await;
+    assert!(side_created.get("error").is_none(), "{side_created}");
+    let side_branch = side_created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{side_created}"))
+        .to_owned();
+    let side_idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": lead, "branchId": side_branch}),
+        )
+        .await;
+    assert!(side_idle.get("error").is_none(), "{side_idle}");
+    let side_before = branch_events(&server, &lead, &side_branch)
+        .await
+        .last()
+        .unwrap()
+        .sequence;
+    (
+        server,
+        model,
+        client,
+        lead,
+        member,
+        side_branch,
+        side_before,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parent_superseded_or_failed_refresh_still_refreshes_member_not_parent_branches() {
+    let home = Home::new();
+    std::fs::write(
+        home.worker_a().join("AGENTS.md"),
+        "PARENT_SUPERSEDED_MEMBER_RULE",
+    )
+    .unwrap();
+    let (server, model, mut client, lead, member, side_branch, side_before) =
+        create_team_with_side_branch(&home).await;
+    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 1).await;
+    let mut parent_refresh = Client::connect(&server).await;
+    let attached_refresh = parent_refresh
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(
+        attached_refresh.get("error").is_none(),
+        "{attached_refresh}"
+    );
+
+    let (attach_reply, ()) = tokio::join!(
+        client.rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        ),
+        async {
+            tokio::time::timeout(WAIT_TIMEOUT, gate.arrived())
+                .await
+                .expect("parent root adoption paused on remote AGENTS.md read");
+            let refreshed = tokio::time::timeout(
+                WAIT_TIMEOUT,
+                parent_refresh.rpc(
+                    "session.prompt.refresh",
+                    json!({"sessionId": lead, "branchId": "main"}),
+                ),
+            )
+            .await
+            .expect("concurrent parent refresh completed");
+            assert_eq!(refreshed["result"]["outcome"], "adopted", "{refreshed}");
+            gate.release();
+        }
+    );
+    assert_eq!(
+        attach_reply["error"]["code"], -32000,
+        "parent RPC must keep main's error code: {attach_reply}"
+    );
+    assert_eq!(
+        attach_reply["error"]["data"]["appError"], "configuration_superseded",
+        "parent RPC must keep main's configuration_superseded error: {attach_reply}"
+    );
+    let side_configures: Vec<_> = branch_events(&server, &lead, &side_branch)
+        .await
+        .into_iter()
+        .filter(|event| {
+            event.sequence > side_before
+                && matches!(&event.kind, EventKind::PromptConfigureRequest(_))
+        })
+        .collect();
+    assert!(
+        side_configures.is_empty(),
+        "parent non-root branch must not be refreshed when parent root adoption is superseded: {side_configures:?}"
+    );
+    let before = model.member_requests().len();
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client, &member, "member turn after parent superseded").await;
+    let requests = model.member_requests();
+    let tools = member_tool_results(&server, &member).await;
+    let tool = tools.last().expect("member command");
+    assert!(!tool.1 && tool.2.contains("REMOTE_MARKER"), "{tool:?}");
+    let first = &requests[before];
+    assert!(
+        last_environments_block(first).contains(r#"<execution_environments default=\"worker-a\">"#)
+            && first.contains("PARENT_SUPERSEDED_MEMBER_RULE"),
+        "member must still refresh when parent root adoption is superseded: {first}"
+    );
+    backing.dispose().await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let home2 = Home::new();
+    let (server2, model2, mut client2, lead2, member2, side2_branch, _) =
+        create_team_with_side_branch(&home2).await;
+    let (view2, task2) = mount_remote_with_home(
+        &server2,
+        "worker-a",
+        vec![home2.worker_a()],
+        home2.worker_a(),
+    )
+    .await;
+    let attached2 = client2
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead2, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert!(attached2.get("error").is_none(), "{attached2}");
+    let side2_before = branch_events(&server2, &lead2, &side2_branch)
+        .await
+        .last()
+        .unwrap()
+        .sequence;
+    let local_agents = home2.local_dir().join("AGENTS.md");
+    std::fs::write(&local_agents, [0xff_u8]).unwrap();
+    let mut parent_result = dim_app_server::storage::timeline_testing::hold_publication(
+        &lead2,
+        "main",
+        "prompt/configure-result",
+    );
+
+    let (error_reply, ()) = tokio::join!(
+        client2.rpc(
+            "session.env.set_default",
+            json!({"sessionId": lead2, "target": "local"}),
+        ),
+        async {
+            tokio::time::timeout(WAIT_TIMEOUT, parent_result.arrived())
+                .await
+                .expect("parent root configure failed and reached prompt/configure-result");
+            std::fs::write(&local_agents, "PARENT_FAILED_MEMBER_RULE").unwrap();
+            parent_result.release();
+        }
+    );
+    assert_eq!(
+        error_reply["error"]["code"], -32603,
+        "parent RPC must keep main's error code on prompt failure: {error_reply}"
+    );
+    assert_eq!(
+        error_reply["error"]["message"], "Session operation failed",
+        "parent RPC must keep main's prompt error message: {error_reply}"
+    );
+    let side2_configures: Vec<_> = branch_events(&server2, &lead2, &side2_branch)
+        .await
+        .into_iter()
+        .filter(|event| {
+            event.sequence > side2_before
+                && matches!(&event.kind, EventKind::PromptConfigureRequest(_))
+        })
+        .collect();
+    assert!(
+        side2_configures.is_empty(),
+        "parent non-root branch must not be refreshed when parent root adoption errors: {side2_configures:?}"
+    );
+    let before2 = model2.member_requests().len();
+    model2.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut client2, &member2, "member turn after parent error").await;
+    let requests2 = model2.member_requests();
+    let tools2 = member_tool_results(&server2, &member2).await;
+    let tool2 = tools2.last().expect("member2 command");
+    assert!(!tool2.1 && tool2.2.contains("LOCAL_MARKER"), "{tool2:?}");
+    let first2 = &requests2[before2];
+    assert!(
+        last_environments_block(first2).contains(r#"<execution_environments default=\"local\">"#)
+            && first2.contains("PARENT_FAILED_MEMBER_RULE"),
+        "member must still refresh when parent root adoption errors: {first2}"
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view2.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task2).await;
+    server2.shutdown();
+    server2.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_parent_switch_returns_promptly_while_member_refresh_is_slow() {
+    use dim_agent_capabilities::methods::SessionMethods;
+
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    std::fs::write(home.worker_a().join("AGENTS.md"), "SLOW_MEMBER_RULE").unwrap();
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 2).await;
+    let mut client = Client::connect(&server).await;
+    for id in [&lead, member] {
+        let reply = client.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let parent_session = live_session(&server, &lead);
+    let methods = parent_session
+        .session_service::<SessionMethods>()
+        .expect("SessionMethods");
+    let cancel = CancellationToken::new();
+    let accepted = SessionMethods::call(
+        &methods,
+        "session.env.attach".into(),
+        json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        None,
+        cancel.clone(),
+        |_| {},
+    )
+    .expect("attach call accepted");
+    tokio::time::timeout(WAIT_TIMEOUT, gate.arrived())
+        .await
+        .expect("slow member refresh reached the remote AGENTS.md read");
+    cancel.cancel();
+    let reply = tokio::time::timeout(WAIT_TIMEOUT, accepted.reply)
+        .await
+        .expect("cancelled parent switch must return promptly without waiting for slow member")
+        .expect("reply channel stayed open");
+    let error = reply.expect_err("cancelled parent switch must return interrupted");
+    assert_eq!(error.code, -32000, "{error:?}");
+    assert_eq!(
+        serde_json::to_value(&error.data).unwrap(),
+        json!({"appError": "operation_interrupted"}),
+        "{error:?}"
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, accepted.settled)
+        .await
+        .expect("cancelled parent switch must settle and release its gate while member is still blocked");
+    gate.release();
+    backing.dispose().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    std::fs::write(home.local_dir().join("AGENTS.md"), "CURRENT_LOCAL_RULE").unwrap();
+    std::fs::write(home.worker_a().join("AGENTS.md"), "STALLED_REMOTE_RULE").unwrap();
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 0).await;
+    let mut first = Client::connect(&server).await;
+    let mut other = Client::connect(&server).await;
+    let reply = first
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    for id in [&lead, member] {
+        let reply = other.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let changed = other
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId": lead,
+                "expectedVersion": 0,
+                "projectInstructions": "off",
+                "userInstructions": "off"
+            }),
+        )
+        .await;
+    assert!(changed.get("error").is_none(), "{changed}");
+
+    let mut switch = Box::pin(first.rpc(
+        "session.env.attach",
+        json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+    ));
+    tokio::select! {
+        result = &mut switch => panic!("parent returned before a blocked member read: {result}"),
+        arrived = tokio::time::timeout(WAIT_TIMEOUT, gate.arrived()) => {
+            arrived.expect("member must reach remote AGENTS.md with both parent sources off");
+        }
+    }
+    let mut parent_undo_hold = dim_app_server::storage::timeline_testing::hold_publication(
+        &lead,
+        "main",
+        "prompt/configure-result",
+    );
+    let mut undo = Box::pin(other.rpc(
+        "session.env.set_default",
+        json!({"sessionId": lead, "target": "local"}),
+    ));
+    tokio::select! {
+        result = &mut switch => {
+            panic!("first switch returned before second switch acquired parent gate: {result}");
+        }
+        result = &mut undo => {
+            panic!("second switch returned before reaching parent prompt/configure-result: {result}");
+        }
+        arrived = tokio::time::timeout(WAIT_TIMEOUT, parent_undo_hold.arrived()) => {
+            arrived.expect("second parent switch must acquire gate while first switch is still waiting on member");
+        }
+    }
+    parent_undo_hold.release();
+    drop(parent_undo_hold);
+    let (attached, switched_back) =
+        tokio::time::timeout(WAIT_TIMEOUT, async { tokio::join!(switch, undo) })
+            .await
+            .expect("both parent switches must complete once parent hold is released");
+    assert_environments(&attached, &["local", "worker-a"], "local");
+    assert_environments(&switched_back, &["local", "worker-a"], "local");
+    assert_eq!(
+        attached["result"]["version"], switched_back["result"]["version"],
+        "late first reply must reflect the current shared version: {attached} vs {switched_back}"
+    );
+
+    let mut switch_remote = Box::pin(other.rpc(
+        "session.env.set_default",
+        json!({"sessionId": lead, "target": "worker-a"}),
+    ));
+    tokio::select! {
+        result = &mut switch_remote => panic!("parent returned before member read arrived: {result}"),
+        arrived = tokio::time::timeout(WAIT_TIMEOUT, gate.arrived()) => {
+            arrived.expect("second member remote AGENTS.md read must be blocked");
+        }
+    }
+    let bounded_reply = tokio::time::timeout(WAIT_TIMEOUT, switch_remote)
+        .await
+        .expect("parent switch must return within the bounded member refresh deadline");
+    assert_environments(&bounded_reply, &["local", "worker-a"], "worker-a");
+
+    let before_detach_events = session_events(&server, member).await;
+    let before_detach_seq = before_detach_events.last().unwrap().sequence;
+    let pending_operation = before_detach_events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::PromptConfigureRequest(data) => Some(data.operation_id.clone()),
+            _ => None,
+        })
+        .expect("member configure request was recorded before detach");
+    std::fs::write(
+        home.local_dir().join("AGENTS.md"),
+        "LOCAL_RULE_AFTER_DETACH",
+    )
+    .unwrap();
+
+    let detached = tokio::time::timeout(
+        WAIT_TIMEOUT,
+        other.rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "worker-a"}),
+        ),
+    )
+    .await
+    .expect("parent detach must succeed while member remote read is still held");
+    assert_environments(&detached, &["local"], "local");
+
+    gate.release();
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            let events = session_events(&server, member).await;
+            if events.iter().any(|event| {
+                matches!(
+                    &event.kind,
+                    EventKind::PromptConfigureResult(data) if data.operation_id == pending_operation
+                )
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("superseded remote configure must settle after release");
+
+    let member_env = other
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&member_env, &["local"], "local");
+    let before = model.member_requests().len();
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut other, member, "verify current local target").await;
+    let final_events = session_events(&server, member).await;
+    let tools = tool_results(&final_events);
+    assert!(
+        tools
+            .last()
+            .is_some_and(|result| !result.1 && result.2.contains("LOCAL_MARKER")),
+        "member must execute on current local target: {tools:?}"
+    );
+    let latest_prompt = |source: &str| {
+        final_events.iter().rev().find_map(|event| {
+            let EventKind::PromptChanged(data) = &event.kind else {
+                return None;
+            };
+            data.changes.iter().rev().find_map(|change| match change {
+                dim_agent_types::PromptChange::Set { entry } if entry.source == source => {
+                    Some((event.sequence, Some(entry.body.clone())))
+                }
+                dim_agent_types::PromptChange::Revoke { source: name, .. } if name == source => {
+                    Some((event.sequence, None))
+                }
+                _ => None,
+            })
+        })
+    };
+    let (env_seq, active_env) = latest_prompt(dim_agent_capabilities::prompt_sources::ENVIRONMENT)
+        .expect("environment prompt entry");
+    let active_env = active_env.expect("environment entry must be active after detach");
+    assert!(
+        env_seq > before_detach_seq,
+        "ENVIRONMENT must be refreshed after detach: seq {env_seq} <= {before_detach_seq}"
+    );
+    assert!(
+        !active_env.contains("worker-a")
+            && active_env.contains(&home.local_dir().display().to_string()),
+        "active environment must be local-only after detach: {active_env}"
+    );
+    let (rule_seq, active_rule) =
+        latest_prompt(dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS)
+            .expect("project instructions entry");
+    let active_rule = active_rule.expect("project instructions must be active after detach");
+    assert!(
+        rule_seq > before_detach_seq,
+        "PROJECT_INSTRUCTIONS must be refreshed after detach: seq {rule_seq} <= {before_detach_seq}"
+    );
+    let request = &model.member_requests()[before];
+    assert!(
+        active_rule.contains("LOCAL_RULE_AFTER_DETACH")
+            && request.contains("LOCAL_RULE_AFTER_DETACH")
+            && !request.contains("STALLED_REMOTE_RULE"),
+        "member must converge to rewritten local rule without stale remote rule: {request}"
+    );
+
+    backing.dispose().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_parent_switch_reply_returns_current_state_not_older_than_notice() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    std::fs::write(home.local_dir().join("AGENTS.md"), "LATE_REPLY_LOCAL").unwrap();
+    std::fs::write(home.worker_a().join("AGENTS.md"), "LATE_REPLY_REMOTE").unwrap();
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 0).await;
+    let mut first = Client::connect(&server).await;
+    let mut other = Client::connect(&server).await;
+    let reply = first
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    for id in [&lead, member] {
+        let reply = other.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let update = first
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId": lead,
+                "expectedVersion": 0,
+                "projectInstructions": "off",
+                "userInstructions": "off"
+            }),
+        )
+        .await;
+    assert!(update.get("error").is_none(), "{update}");
+
+    let mut attach = Box::pin(first.rpc(
+        "session.env.attach",
+        json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+    ));
+    tokio::select! {
+        reply = &mut attach => panic!("no blocked read before reply: {reply}"),
+        arrived = tokio::time::timeout(WAIT_TIMEOUT, gate.arrived()) => arrived.unwrap(),
+    }
+    let mut held = dim_app_server::storage::timeline_testing::hold_publication(
+        member,
+        "main",
+        "prompt/configure-request",
+    );
+    let mut undo = Box::pin(other.rpc(
+        "session.env.set_default",
+        json!({"sessionId": lead, "target": "local"}),
+    ));
+    tokio::select! {
+        reply = &mut undo => panic!("no member publication: {reply}"),
+        arrived = tokio::time::timeout(WAIT_TIMEOUT, held.arrived()) => arrived.unwrap(),
+    }
+    let older = tokio::time::timeout(WAIT_TIMEOUT, attach).await.unwrap();
+    held.release();
+    drop(held);
+    let newer = tokio::time::timeout(WAIT_TIMEOUT, undo).await.unwrap();
+
+    assert_environments(&newer, &["local", "worker-a"], "local");
+    assert_environments(&older, &["local", "worker-a"], "local");
+    assert_eq!(older["result"]["outcome"], "adopted", "{older}");
+    let seen = first
+        .notices
+        .iter()
+        .find(|msg| {
+            msg["method"] == "session.notice"
+                && msg["params"]["sessionId"] == lead
+                && msg["params"]["source"] == "SessionEnvironments"
+                && msg["params"]["data"]["version"] == newer["result"]["version"]
+                && msg["params"]["data"]["defaultEnv"] == "local"
+        })
+        .expect(
+            "first socket must have received the newer environment notice before its own reply",
+        );
+    let observed = seen["params"]["data"]["version"].as_u64().unwrap();
+    let returned = older["result"]["version"].as_u64().unwrap();
+    assert!(
+        returned >= observed,
+        "late parent reply v{returned} must not be older than notice v{observed}: {older}"
+    );
+
+    gate.release();
+    backing.dispose().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct MockExternalApprovalState {
+    turn_started: tokio::sync::Notify,
+    send_first: tokio::sync::Notify,
+    recorded_envs: Mutex<Vec<String>>,
+    approvals: Mutex<Vec<dim_agent_capabilities::external_agent::RequestApprovalReply>>,
+    first_env: Option<String>,
+    send_second_after_first: bool,
+    hold_before_first: bool,
+}
+
+async fn mount_mock_external_approval_driver(
+    server: &RunningServer,
+    client: &mut Client,
+    first_env: Option<String>,
+    send_second_after_first: bool,
+    hold_before_first: bool,
+) -> (FiberView, Arc<MockExternalApprovalState>) {
+    use dim_agent_capabilities::external_agent::{
+        CommitBatchReply, CommitBatchRequest, DescribeReply, ExternalAgentError,
+        ExternalApprovalDecision, ExternalStepFact, PROTOCOL_VERSION, RequestApprovalReply,
+        RequestApprovalRequest, SERVICE_EXTERNAL_TURN_SINK, SessionCloseReply, TurnOutcome,
+        TurnRunReply, TurnRunRequest,
+    };
+    use dim_agent_types::ApprovalCallData;
+    use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, TypeKey};
+    use rutis_bridge::session::{
+        HostDispatch, Reply as BridgeReply, Value as BridgeValue, call_service, host_key,
+    };
+
+    let state = Arc::new(MockExternalApprovalState {
+        turn_started: tokio::sync::Notify::new(),
+        send_first: tokio::sync::Notify::new(),
+        recorded_envs: Mutex::new(Vec::new()),
+        approvals: Mutex::new(Vec::new()),
+        first_env,
+        send_second_after_first,
+        hold_before_first,
+    });
+
+    struct MockDriverService {
+        ctx: rutis::Ctx,
+        state: Arc<MockExternalApprovalState>,
+    }
+
+    impl HostDispatch for MockDriverService {
+        fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
+            let ctx = self.ctx.clone();
+            let state = self.state.clone();
+            match method {
+                "describe" => {
+                    let reply = DescribeReply {
+                        driver_id: "mock".into(),
+                        display_name: "Mock Driver".into(),
+                        description: "Mock external driver for environment approval tests".into(),
+                        protocol_version: PROTOCOL_VERSION,
+                        config_domains: Vec::new(),
+                        multi_root_cwd: false,
+                        subagents: false,
+                        prior_history: false,
+                    };
+                    let value = serde_json::to_value(&reply).unwrap();
+                    Ok(BridgeValue::future(async move { Ok(value.into()) }))
+                }
+                "sessionClose" => {
+                    let value = serde_json::to_value(SessionCloseReply {}).unwrap();
+                    Ok(BridgeValue::future(async move { Ok(value.into()) }))
+                }
+                "turnRun" => {
+                    let items = args.list()?;
+                    let raw = items.into_iter().next().unwrap().json()?;
+                    let req: TurnRunRequest = serde_json::from_value(raw).map_err(|error| {
+                        rutis_bridge::exports::failure(
+                            "ExternalAgentError",
+                            "invalid_input",
+                            error.to_string(),
+                            None,
+                        )
+                    })?;
+                    state
+                        .recorded_envs
+                        .lock()
+                        .unwrap()
+                        .push(req.execution.env.clone());
+                    Ok(BridgeValue::future(async move {
+                        if state.hold_before_first {
+                            state.turn_started.notify_one();
+                            state.send_first.notified().await;
+                        }
+                        let first: RequestApprovalReply = call_service(
+                            &ctx,
+                            SERVICE_EXTERNAL_TURN_SINK,
+                            "requestApproval",
+                            (RequestApprovalRequest {
+                                turn_id: req.turn_id.clone(),
+                                call: ApprovalCallData {
+                                    name: "shell".into(),
+                                    input: serde_json::Map::from_iter([(
+                                        "command".into(),
+                                        json!("echo hi"),
+                                    )]),
+                                },
+                                reason: "Run echo command".into(),
+                                env: state.first_env.clone(),
+                            },),
+                        )
+                        .await?;
+                        state.approvals.lock().unwrap().push(first.clone());
+                        if state.send_second_after_first
+                            && first.decision == ExternalApprovalDecision::Deny
+                        {
+                            let second: RequestApprovalReply = call_service(
+                                &ctx,
+                                SERVICE_EXTERNAL_TURN_SINK,
+                                "requestApproval",
+                                (RequestApprovalRequest {
+                                    turn_id: req.turn_id.clone(),
+                                    call: ApprovalCallData {
+                                        name: "shell".into(),
+                                        input: serde_json::Map::from_iter([(
+                                            "command".into(),
+                                            json!("echo second"),
+                                        )]),
+                                    },
+                                    reason: "Run second echo command".into(),
+                                    env: None,
+                                },),
+                            )
+                            .await?;
+                            state.approvals.lock().unwrap().push(second);
+                        }
+                        let summary = match first.decision {
+                            ExternalApprovalDecision::Allow => "approved",
+                            ExternalApprovalDecision::Deny => "denied",
+                        };
+                        let _: CommitBatchReply = call_service(
+                            &ctx,
+                            SERVICE_EXTERNAL_TURN_SINK,
+                            "commitBatch",
+                            (CommitBatchRequest {
+                                turn_id: req.turn_id.clone(),
+                                events: vec![ExternalStepFact::Text {
+                                    delta: format!("approval:{summary}"),
+                                }],
+                            },),
+                        )
+                        .await?;
+                        let value = serde_json::to_value(TurnRunReply {
+                            outcome: TurnOutcome::Completed,
+                            resume_token: None,
+                        })
+                        .unwrap();
+                        Ok(value.into())
+                    }))
+                }
+                other => {
+                    let error = ExternalAgentError::Unsupported {
+                        message: format!("unknown method {other}"),
+                    };
+                    let data = serde_json::to_value(&error).ok();
+                    Err(rutis_bridge::exports::failure(
+                        "ExternalAgentError",
+                        error.code(),
+                        error.to_string(),
+                        data,
+                    ))
+                }
+            }
+        }
+    }
+
+    struct MockDriverPlugin(Arc<MockExternalApprovalState>);
+
+    impl DynPlugin for MockDriverPlugin {
+        fn name(&self) -> &str {
+            "mock-external-approval-driver"
+        }
+
+        fn injects(&self) -> Vec<TypeKey> {
+            Vec::new()
+        }
+
+        fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+            let state = self.0.clone();
+            Box::pin(async move {
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key("externalAgent@mock"),
+                    Arc::new(MockDriverService {
+                        ctx: ctx.clone(),
+                        state,
+                    }),
+                )?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    let plugin_view = server.root().plugin(MockDriverPlugin(state.clone()));
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            let list = client.rpc("agent.list", json!({})).await;
+            assert!(list.get("error").is_none(), "{list}");
+            if list["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["agentId"] == "external:mock")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("external driver published");
+    (plugin_view, state)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_member_local_approval_is_denied_after_parent_detaches_local() {
+    use dim_agent_capabilities::external_agent::ExternalApprovalDecision;
+
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    let model = TeamScriptedModel::new(
+        vec![
+            vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "agentId": "external:mock",
+                    "prompt": "run shell"
+                }),
+            )],
+            vec![],
+        ],
+        vec![],
+    );
+    let server = launch_server_with_collaboration(&home, model.clone()).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let (plugin_view, state) =
+        mount_mock_external_approval_driver(&server, &mut client, None, true, false).await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [{"target": "local", "cwd": home.local_dir()}, "worker-a"],
+                "defaultEnv": "local",
+                "tools": ["exec", "agent", "member_approval_allow", "member_approval_reject"],
+                "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+            }),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": lead, "branchId": "main", "text": "delegate"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !model.member_approval_waiting() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pending member approval reached parent");
+    let results = tool_results(&session_events(&server, &lead).await);
+    let (agent, member) = delivered_member(results.last().unwrap());
+    assert_eq!(agent, "external:mock");
+    assert_eq!(state.recorded_envs.lock().unwrap().as_slice(), ["local"]);
+
+    let detached = client
+        .rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "local"}),
+        )
+        .await;
+    assert_environments(&detached, &["worker-a"], "worker-a");
+    let current = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&current, &["worker-a"], "worker-a");
+
+    model.release_member_approval();
+    let approval = client
+        .next_notice(|notice| {
+            notice["method"] == "approval.request"
+                && notice["params"]["call"]["name"] == "member_approval_allow"
+        })
+        .await;
+    assert_eq!(
+        approval["params"]["env"], "local",
+        "leader approval must display the pinned local target even after detach: {approval}"
+    );
+    let answer = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": lead,
+                "branchId": "main",
+                "requestId": approval["params"]["requestId"],
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+
+    let member_events = session_events(&server, &member).await;
+    let request_event = member_events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ApprovalRequest(data) => Some(data),
+            _ => None,
+        })
+        .expect("member approval request event");
+    assert_eq!(
+        request_event.env.as_deref(),
+        Some("local"),
+        "recorded approval request must bind the pinned execution target: {request_event:?}"
+    );
+    let responded_allow = member_events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::ApprovalRespond(data)
+                if data.approval_id == request_event.approval_id
+                    && data.decision == dim_agent_types::ApprovalDecision::Allow
+        )
+    });
+    assert!(
+        responded_allow,
+        "member timeline must preserve the user's Allow decision: {member_events:?}"
+    );
+    let cancelled_after_allow = member_events.iter().find_map(|event| match &event.kind {
+        EventKind::ApprovalCancelled(data) if data.approval_id == request_event.approval_id => {
+            Some(data.reason.as_str())
+        }
+        _ => None,
+    });
+    assert!(
+        cancelled_after_allow.is_some_and(|reason| reason.contains("local")),
+        "member timeline must distinguish post-Allow environment denial via ApprovalCancelled: {member_events:?}"
+    );
+
+    let approvals = state.approvals.lock().unwrap().clone();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, plugin_view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(approvals.len(), 2, "{approvals:?}");
+    for (idx, reply) in approvals.iter().enumerate() {
+        assert_eq!(
+            reply.decision,
+            ExternalApprovalDecision::Deny,
+            "approval #{idx} must be denied after local was detached: {reply:?}"
+        );
+        assert!(
+            reply
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("local")),
+            "approval #{idx} denial reason must name local: {reply:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_member_local_approval_is_allowed_after_parent_only_changes_default() {
+    use dim_agent_capabilities::external_agent::ExternalApprovalDecision;
+
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    let model = TeamScriptedModel::new(
+        vec![
+            vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "agentId": "external:mock",
+                    "prompt": "run shell"
+                }),
+            )],
+            vec![],
+        ],
+        vec![],
+    );
+    let server = launch_server_with_collaboration(&home, model.clone()).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let (plugin_view, state) =
+        mount_mock_external_approval_driver(&server, &mut client, None, false, true).await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [{"target": "local", "cwd": home.local_dir()}, "worker-a"],
+                "defaultEnv": "local",
+                "tools": ["exec", "agent", "member_approval_allow", "member_approval_reject"],
+                "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+            }),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": lead, "branchId": "main", "text": "delegate"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    tokio::time::timeout(WAIT_TIMEOUT, state.turn_started.notified())
+        .await
+        .expect("external member turn started on local");
+    let switched = client
+        .rpc(
+            "session.env.set_default",
+            json!({"sessionId": lead, "target": "worker-a"}),
+        )
+        .await;
+    assert_environments(&switched, &["local", "worker-a"], "worker-a");
+    state.send_first.notify_one();
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !model.member_approval_waiting() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pending member approval reached parent");
+    let results = tool_results(&session_events(&server, &lead).await);
+    let (agent, member) = delivered_member(results.last().unwrap());
+    assert_eq!(agent, "external:mock");
+    assert_eq!(state.recorded_envs.lock().unwrap().as_slice(), ["local"]);
+
+    let current = client
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&current, &["local", "worker-a"], "worker-a");
+
+    let mut member_client = Client::connect(&server).await;
+    let member_attached = member_client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(member_attached.get("error").is_none(), "{member_attached}");
+    let displayed_approval = member_client
+        .next_notice(|notice| notice["method"] == "approval.request")
+        .await;
+    assert_eq!(
+        displayed_approval["params"]["env"], "local",
+        "displayed member approval notice must show the pinned local target after default switch: {displayed_approval}"
+    );
+    drop(member_client);
+
+    model.release_member_approval();
+    let approval = client
+        .next_notice(|notice| {
+            notice["method"] == "approval.request"
+                && notice["params"]["call"]["name"] == "member_approval_allow"
+        })
+        .await;
+    assert_eq!(
+        approval["params"]["env"], "local",
+        "leader approval request must carry the member's pinned local target even after parent switched default to worker-a: {approval}"
+    );
+    let mut late_parent = Client::connect(&server).await;
+    let reattached = late_parent
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(reattached.get("error").is_none(), "{reattached}");
+    let replayed = late_parent
+        .next_notice(|notice| {
+            notice["method"] == "approval.request"
+                && notice["params"]["call"]["name"] == "member_approval_allow"
+        })
+        .await;
+    assert_eq!(
+        replayed["params"]["env"], "local",
+        "replayed leader approval request must carry the pinned local target: {replayed}"
+    );
+    drop(late_parent);
+    let detail = client
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({
+                "sessionId": lead,
+                "branchId": "main",
+                "requestId": approval["params"]["requestId"]
+            }),
+        )
+        .await;
+    assert_eq!(detail["result"]["state"], "pending", "{detail}");
+    assert_eq!(
+        detail["result"]["descriptor"]["call"]["name"], "shell",
+        "{detail}"
+    );
+    let answer = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": lead,
+                "branchId": "main",
+                "requestId": approval["params"]["requestId"],
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+
+    let member_events = session_events(&server, &member).await;
+    let recorded_env = member_events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ApprovalRequest(data) => Some(data.env.clone()),
+            _ => None,
+        })
+        .expect("recorded member approval request");
+    assert_eq!(
+        recorded_env.as_deref(),
+        Some("local"),
+        "recorded ApprovalRequest must bind local when driver omits env during a default switch"
+    );
+
+    let approvals = state.approvals.lock().unwrap().clone();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, plugin_view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(
+        approvals[0].decision,
+        ExternalApprovalDecision::Allow,
+        "local approval must still be allowed when only the default changed: {:?}",
+        approvals[0]
+    );
+    assert_eq!(approvals[0].reason, None, "{:?}", approvals[0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_and_empty_prompt_sources_omit_non_member_environments_while_members_inherit_parent()
+{
+    for empty_sources in [false, true] {
+        let home = Home::new();
+        let model = TeamScriptedModel::new(
+            vec![vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "profile": {
+                        "name": "scout",
+                        "description": "fixed/empty prompt assembly inheritance fixture",
+                        "systemPrompt": "fixed/empty prompt assembly inheritance fixture",
+                        "tools": []
+                    },
+                    "prompt": "check inherited environments"
+                }),
+            )]],
+            vec![vec![]],
+        );
+
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        if empty_sources {
+            dim_agent_capabilities::prompt_sources::install_empty(&mut builder);
+            builder.session_value(Arc::new(
+                dim_agent_capabilities::permission::PermissionRules::empty(),
+            ));
+            defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
+        } else {
+            defaults::install(&mut builder);
+        }
+        defaults::mock_model_hosts_with_model(
+            &mut builder,
+            HistoryRenderer::default(),
+            model.clone(),
+        );
+        defaults::tool_host(&mut builder, Arc::new(defaults::NoTools));
+        dim_app_server::collaboration::install(&mut builder);
+        let config = ServerConfig {
+            unix_path: Some(home.0.join("app.sock")),
+            file_roots: vec![home.0.clone()],
+            ..Default::default()
+        };
+        let server = serve(builder, config).await.unwrap();
+        let (remote_view, remote_task) =
+            mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a())
+                .await;
+        let mut client = Client::connect(&server).await;
+
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "envs": ["worker-a"],
+                    "defaultEnv": "worker-a",
+                    "tools": ["agent"],
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        assert!(created.get("error").is_none(), "{created}");
+        let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        model.bind_leader(&lead);
+        let attached = client
+            .rpc("session.attach", json!({"sessionId": lead}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+
+        let parent_env = client
+            .rpc("session.env.get", json!({"sessionId": lead}))
+            .await;
+        assert_eq!(
+            parent_env["error"]["data"]["appError"], "environments_unavailable",
+            "ordinary non-member session must not provide SessionEnvironments (empty_sources={empty_sources}): {parent_env}"
+        );
+
+        run_turn(&mut client, &lead, "delegate").await;
+        wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+        let results = tool_results(&session_events(&server, &lead).await);
+        let (_, member) = delivered_member(results.last().unwrap());
+
+        let member_env = client
+            .rpc("session.env.get", json!({"sessionId": member}))
+            .await;
+        assert_environments(&member_env, &["worker-a"], "worker-a");
+
+        drop(client);
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, remote_view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, remote_task).await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_member_approval_rejects_conflicting_target_without_prompting() {
+    use dim_agent_capabilities::external_agent::ExternalApprovalDecision;
+
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    let model = TeamScriptedModel::new(
+        vec![
+            vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "agentId": "external:mock",
+                    "prompt": "run shell"
+                }),
+            )],
+            vec![],
+        ],
+        vec![],
+    );
+    let server = launch_server_with_collaboration(&home, model.clone()).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let (plugin_view, state) = mount_mock_external_approval_driver(
+        &server,
+        &mut client,
+        Some("worker-a".into()),
+        false,
+        false,
+    )
+    .await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [{"target": "local", "cwd": home.local_dir()}, "worker-a"],
+                "defaultEnv": "local",
+                "tools": ["exec", "agent", "member_approval_allow", "member_approval_reject"],
+                "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+            }),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+
+    run_turn(&mut client, &lead, "delegate").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let results = tool_results(&session_events(&server, &lead).await);
+    let (agent, member) = delivered_member(results.last().unwrap());
+    assert_eq!(agent, "external:mock");
+    assert_eq!(state.recorded_envs.lock().unwrap().as_slice(), ["local"]);
+
+    let member_events = session_events(&server, &member).await;
+    assert!(
+        member_events
+            .iter()
+            .all(|event| !matches!(event.kind, EventKind::ApprovalRequest(_))),
+        "conflicting approval target must be denied before recording a prompt: {member_events:?}"
+    );
+    let approvals = state.approvals.lock().unwrap().clone();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, plugin_view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(approvals[0].decision, ExternalApprovalDecision::Deny);
+    assert!(
+        approvals[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("worker-a") && reason.contains("local")),
+        "conflict denial reason must name both targets: {:?}",
+        approvals[0]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_attach_expected_cwd_matches_parent_default_across_residency_and_invalid_parent() {
+    let home = Home::new();
+    let dir_a = home.local_dir();
+    let dir_b = home.0.join("local-b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![vec![(
+            "agent",
+            json!({
+                "action": "request",
+                "profile": {
+                    "name": "scout",
+                    "description": "attach expectedCwd fixture",
+                    "systemPrompt": "attach expectedCwd fixture",
+                    "tools": []
+                },
+                "prompt": "prepare member"
+            }),
+        )]],
+        vec![vec![]],
+    );
+
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": dir_a,
+                "tools": ["agent"],
+                "permissionPolicy": {"preset": "full-access"}
+            }),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    run_turn(&mut client, &lead, "create member").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let results = tool_results(&session_events(&server, &lead).await);
+    let (_, member) = delivered_member(results.last().unwrap());
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+
+    let moved = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "local", "cwd": dir_b}),
+        )
+        .await;
+    assert!(moved.get("error").is_none(), "{moved}");
+    assert!(
+        server.has_session_slot(&member),
+        "member must still be loaded for the hot attach check"
+    );
+
+    let mut probe = Client::connect(&server).await;
+    let hot_a = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_a}),
+        )
+        .await;
+    assert!(
+        hot_a.get("error").is_some(),
+        "loaded member attach with stale cwd A must fail: {hot_a}"
+    );
+    let hot_b = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_b}),
+        )
+        .await;
+    assert!(
+        hot_b.get("error").is_none(),
+        "loaded member attach with parent default cwd B must succeed: {hot_b}"
+    );
+    assert_eq!(
+        hot_b["result"]["cwd"],
+        json!(dir_b),
+        "loaded member attach reply must report parent default cwd B: {hot_b}"
+    );
+    let hot_unchecked = probe
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(
+        hot_unchecked.get("error").is_none(),
+        "loaded member attach without expectedCwd must succeed: {hot_unchecked}"
+    );
+    assert_eq!(
+        hot_unchecked["result"]["cwd"],
+        json!(dir_b),
+        "loaded member attach without expectedCwd must report parent default cwd B: {hot_unchecked}"
+    );
+    let idle = probe
+        .rpc(
+            "session.idle",
+            json!({"sessionId": member, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+    let detached = probe
+        .rpc("session.detach", json!({"sessionId": member}))
+        .await;
+    assert!(detached.get("error").is_none(), "{detached}");
+    drop(probe);
+
+    wait_until_unloaded(&server, &member).await;
+    assert!(
+        !server.has_session_slot(&member),
+        "member must unload before the idle-unloaded attach check"
+    );
+
+    let mut probe = Client::connect(&server).await;
+    let cold_a = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_a}),
+        )
+        .await;
+    assert!(
+        cold_a.get("error").is_some(),
+        "idle-unloaded member attach with stale cwd A must fail: {cold_a}"
+    );
+    assert_eq!(
+        hot_a["error"], cold_a["error"],
+        "hot and idle-unloaded attach errors must match for stale cwd A"
+    );
+    let cold_b = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_b}),
+        )
+        .await;
+    assert!(
+        cold_b.get("error").is_none(),
+        "idle-unloaded member attach with parent default cwd B must succeed: {cold_b}"
+    );
+    assert_eq!(
+        cold_b["result"]["cwd"],
+        json!(dir_b),
+        "idle-unloaded member attach reply must report parent default cwd B: {cold_b}"
+    );
+    assert_eq!(
+        hot_b["result"]["cwd"], cold_b["result"]["cwd"],
+        "loaded and idle-unloaded attach replies must report the same cwd"
+    );
+    drop(probe);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let mut probe = Client::connect(&server).await;
+    let restart_a = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_a}),
+        )
+        .await;
+    assert!(
+        restart_a.get("error").is_some(),
+        "restarted member attach with stale cwd A must fail: {restart_a}"
+    );
+    let restart_b = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_b}),
+        )
+        .await;
+    assert!(
+        restart_b.get("error").is_none(),
+        "restarted member attach with parent default cwd B must succeed: {restart_b}"
+    );
+    assert_eq!(
+        restart_b["result"]["cwd"],
+        json!(dir_b),
+        "restarted member attach reply must report parent default cwd B: {restart_b}"
+    );
+    assert_eq!(
+        hot_b["result"]["cwd"], restart_b["result"]["cwd"],
+        "loaded and restarted attach replies must report the same cwd"
+    );
+    drop(probe);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute(
+            "UPDATE agent_sessions SET config = json_set(config, '$.environments', json(?2)) \
+             WHERE session_id = ?1",
+            rusqlite::params![&lead, r#"{"envs":{},"defaultEnv":"worker-a"}"#],
+        )
+        .unwrap();
+
+    let server = launch_stored_server(&home, model, database, None).await;
+    let mut probe = Client::connect(&server).await;
+    let invalid_cold_a = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_a}),
+        )
+        .await;
+    assert!(
+        invalid_cold_a.get("error").is_some(),
+        "cold attach with invalid parent must reject expectedCwd A: {invalid_cold_a}"
+    );
+    let invalid_cold_b = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_b}),
+        )
+        .await;
+    assert!(
+        invalid_cold_b.get("error").is_some(),
+        "cold attach with invalid parent must reject expectedCwd B: {invalid_cold_b}"
+    );
+    let invalid_open = probe
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(
+        invalid_open.get("error").is_none(),
+        "attach without expectedCwd must still open invalid-parent member: {invalid_open}"
+    );
+    assert!(server.has_session_slot(&member));
+    let invalid_hot_a = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_a}),
+        )
+        .await;
+    assert!(
+        invalid_hot_a.get("error").is_some(),
+        "hot attach with invalid parent must reject expectedCwd A: {invalid_hot_a}"
+    );
+    let invalid_hot_b = probe
+        .rpc(
+            "session.attach",
+            json!({"sessionId": member, "expectedCwd": dir_b}),
+        )
+        .await;
+    assert!(
+        invalid_hot_b.get("error").is_some(),
+        "hot attach with invalid parent must reject expectedCwd B: {invalid_hot_b}"
+    );
+    assert_eq!(
+        invalid_hot_a["error"], invalid_cold_a["error"],
+        "hot and cold attach errors must match for invalid parent"
+    );
+    drop(probe);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_approval_reports_locked_target_across_builtin_and_restarted_reuse() {
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    std::fs::write(home.local_dir().join("marker.txt"), "LOCAL_MARKER").unwrap();
+    std::fs::write(home.worker_a().join("marker.txt"), "A_MARKER").unwrap();
+    std::fs::write(home.worker_b().join("marker.txt"), "B_MARKER").unwrap();
+    let database = home.0.join("sessions.sqlite");
+    let model = TeamScriptedModel::new(
+        vec![
+            vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "profile": {
+                        "name": "scout",
+                        "description": "builtin approval target fixture",
+                        "systemPrompt": "builtin approval target fixture",
+                        "tools": ["exec"]
+                    },
+                    "prompt": "check worker-a"
+                }),
+            )],
+            vec![],
+        ],
+        vec![vec![("exec", json!({"command": "cat marker.txt"}))]],
+    );
+
+    let server = launch_stored_server(&home, model.clone(), database.clone(), None).await;
+    let (view_a, task_a) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "tools": ["exec", "agent", "member_approval_allow", "member_approval_reject"],
+                "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+            }),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let attached_a = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached_a, &["local", "worker-a"], "worker-a");
+
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": lead, "branchId": "main", "text": "delegate on worker-a"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !model.member_approval_waiting() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first member approval reached parent");
+    model.release_member_approval();
+    let first_approval = client
+        .next_notice(|notice| {
+            notice["method"] == "approval.request"
+                && notice["params"]["call"]["name"] == "member_approval_allow"
+        })
+        .await;
+    assert_eq!(
+        first_approval["params"]["env"], "worker-a",
+        "leader approval for built-in member exec must carry worker-a: {first_approval}"
+    );
+    let answer = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": lead,
+                "branchId": "main",
+                "requestId": first_approval["params"]["requestId"],
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let results = tool_results(&session_events(&server, &lead).await);
+    let delivered = results
+        .iter()
+        .find(|result| result.2.contains("\"status\":\"running\""))
+        .expect("delivered member");
+    let (member_agent, member) = delivered_member(delivered);
+    let first_member_results = member_tool_results(&server, &member).await;
+    assert!(
+        first_member_results
+            .last()
+            .is_some_and(|result| !result.1 && result.2.contains("A_MARKER")),
+        "first member exec must run on worker-a: {first_member_results:?}"
+    );
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    drop(client);
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let model = TeamScriptedModel::new(
+        vec![
+            vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "agentId": member_agent,
+                    "sessionId": member,
+                    "prompt": "check worker-b"
+                }),
+            )],
+            vec![],
+        ],
+        vec![vec![("exec", json!({"command": "cat marker.txt"}))]],
+    );
+    model.bind_leader(&lead);
+    let server = launch_stored_server(&home, model.clone(), database, None).await;
+    let (view_a, task_a) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let (view_b, task_b) =
+        mount_remote_with_home(&server, "worker-b", vec![home.worker_b()], home.worker_b()).await;
+    let mut client = Client::connect(&server).await;
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let attached_b = client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId": lead, "target": "worker-b", "makeDefault": true}),
+        )
+        .await;
+    assert_environments(&attached_b, &["local", "worker-a", "worker-b"], "worker-b");
+
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": lead, "branchId": "main", "text": "reuse member on worker-b"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !model.member_approval_waiting() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reused member approval reached parent after restart");
+    model.release_member_approval();
+    let second_approval = client
+        .next_notice(|notice| {
+            notice["method"] == "approval.request"
+                && notice["params"]["call"]["name"] == "member_approval_allow"
+        })
+        .await;
+    assert_eq!(
+        second_approval["params"]["env"], "worker-b",
+        "leader approval after restart and parent switch must carry worker-b: {second_approval}"
+    );
+    let answer = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": lead,
+                "branchId": "main",
+                "requestId": second_approval["params"]["requestId"],
+                "decision": "allow"
+            }),
+        )
+        .await;
+    assert!(answer.get("error").is_none(), "{answer}");
+    wait_for_delegation_reports(&live_session(&server, &lead), 2).await;
+    let second_member_results = member_tool_results(&server, &member).await;
+    assert!(
+        second_member_results
+            .last()
+            .is_some_and(|result| !result.1 && result.2.contains("B_MARKER")),
+        "reused member exec after restart must run on worker-b: {second_member_results:?}"
+    );
+    drop(client);
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_b.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_b).await;
     server.shutdown();
     server.join().await.unwrap();
 }

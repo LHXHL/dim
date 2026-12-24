@@ -4,7 +4,7 @@ pub fn tool_line(descriptor: &MemberApprovalDescriptorView) -> String {
     format!("Tool: {}", descriptor.call.name)
 }
 
-pub fn lines(descriptor: &MemberApprovalDescriptorView) -> Vec<String> {
+pub fn lines(descriptor: &MemberApprovalDescriptorView, env: Option<&str>) -> Vec<String> {
     let member = &descriptor.member;
     let mut lines = vec![
         format!(
@@ -12,9 +12,12 @@ pub fn lines(descriptor: &MemberApprovalDescriptorView) -> Vec<String> {
             member.agent_id, member.session_id
         ),
         format!("Member branch: {}", member.branch_id),
-        tool_line(descriptor),
-        format!("Member reason: {}", descriptor.reason),
     ];
+    if let Some(env) = env {
+        lines.push(format!("Target environment: {env}"));
+    }
+    lines.push(tool_line(descriptor));
+    lines.push(format!("Member reason: {}", descriptor.reason));
     lines.extend(
         serde_json::to_string_pretty(&descriptor.call.input)
             .expect("tool input serializes")
