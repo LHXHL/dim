@@ -1,4 +1,7 @@
-use crate::model::session::{Command, DeleteOutcome, SessionItem, SessionsScope, stored_title};
+use crate::model::session::{
+    ActiveSessionItem, ActiveSessionsError, Command, DeleteOutcome, SessionItem, SessionsScope,
+    stored_title,
+};
 use crate::sanitize::safe_line;
 use crate::ui::i18n::{t, tf};
 use crate::ui::list_panel::{Event, Item, ListPanel};
@@ -10,21 +13,37 @@ use std::time::{Duration, Instant};
 
 pub(crate) const HINT: &str =
     "Enter open · Ctrl+X delete · Ctrl+S scope · Ctrl+R refresh · Esc close";
+const LIVE_HINT: &str = "Enter attach · Ctrl+R refresh · Esc back";
+const LIVE_NOW_ID: &str = "__live_now__";
 const TITLE_WORKSPACE: &str = "Sessions · This workspace";
 const TITLE_REPOSITORY: &str = "Sessions · This repository";
 const TITLE_ALL: &str = "Sessions · All workspaces";
 const EMPTY_WORKSPACE: &str = "No saved sessions in this workspace. Ctrl+S shows more.";
 const EMPTY_OTHER: &str = "No saved sessions yet.";
+const LIVE_EMPTY: &str = "No sessions are running on this computer.";
+const LIVE_UNAVAILABLE: &str = "Live sessions are not available on this server version.";
 
 struct DeleteTarget {
     id: String,
     name: String,
 }
 
+enum ActiveState {
+    Loading,
+    Loaded(Vec<ActiveSessionItem>),
+    Unsupported,
+    Failed(String),
+}
+
 pub struct SessionsPanel {
     pub(super) id: uuid::Uuid,
     list: ListPanel,
+    live: Option<Box<ListPanel>>,
+    current_session_id: Option<String>,
     request_id: Option<String>,
+    active_request_id: Option<String>,
+    active_due: bool,
+    active_state: ActiveState,
     paged: Option<bool>,
     due: Option<Instant>,
     append: bool,
@@ -33,6 +52,7 @@ pub struct SessionsPanel {
     scope: SessionsScope,
     repository: Option<Vec<String>>,
     names: std::collections::HashMap<String, (String, bool)>,
+    last_items_empty: bool,
     confirming: Option<DeleteTarget>,
     busy: bool,
 }
@@ -41,7 +61,12 @@ impl SessionsPanel {
     pub fn new(show_acp: bool) -> Self {
         Self {
             id: uuid::Uuid::new_v4(),
+            live: None,
+            current_session_id: None,
             request_id: None,
+            active_request_id: None,
+            active_due: true,
+            active_state: ActiveState::Loading,
             paged: None,
             due: Some(Instant::now()),
             append: false,
@@ -50,6 +75,7 @@ impl SessionsPanel {
             scope: SessionsScope::Local(None),
             repository: None,
             names: std::collections::HashMap::new(),
+            last_items_empty: false,
             confirming: None,
             busy: false,
             list: ListPanel::new(
@@ -63,19 +89,71 @@ impl SessionsPanel {
         }
     }
 
+    pub fn with_current_session(mut self, session_id: Option<String>) -> Self {
+        self.current_session_id = session_id;
+        self
+    }
+
+    fn empty_text_key(&self) -> &'static str {
+        match &self.scope {
+            SessionsScope::Local(None) => EMPTY_WORKSPACE,
+            SessionsScope::Local(Some(workspaces)) if workspaces.len() > 1 => EMPTY_OTHER,
+            SessionsScope::Local(Some(_)) => EMPTY_WORKSPACE,
+            SessionsScope::All => EMPTY_OTHER,
+        }
+    }
+
+    fn live_row_label(&self) -> String {
+        match &self.active_state {
+            ActiveState::Loaded(items) => {
+                tf("Live now ({count})", &[("count", &items.len().to_string())])
+            }
+            ActiveState::Loading | ActiveState::Unsupported | ActiveState::Failed(_) => {
+                t("Live now").to_owned()
+            }
+        }
+    }
+
+    fn sync_empty_notes(&mut self) {
+        if self.last_items_empty && self.list.query().trim().is_empty() {
+            self.list
+                .set_notes(vec![t(self.empty_text_key()).to_owned()]);
+        } else {
+            self.list.set_notes(Vec::new());
+        }
+    }
+
+    fn catalog_rows(&self, items: Vec<SessionItem>) -> (Vec<Item>, Option<String>) {
+        let first_session = items.first().map(|item| item.id.clone());
+        let mut rows = session_rows(items, self.names_workspaces());
+        let show_live = self.list.query().trim().is_empty() || self.paged == Some(false);
+        if show_live {
+            let mut entry = Item::new(LIVE_NOW_ID, self.live_row_label(), "");
+            entry.search = "live now".into();
+            rows.insert(0, entry);
+        }
+        (rows, first_session)
+    }
+
     pub fn set_items(&mut self, items: Result<Vec<SessionItem>, String>) {
         if self.paged.is_none() {
             self.paged = Some(false);
         }
-        let workspaces = self.names_workspaces();
-        let rows = match items {
+        match items {
             Ok(items) => {
+                self.last_items_empty = items.is_empty();
                 self.names = item_names(&items);
-                Ok(session_rows(items, workspaces))
+                let (rows, first_session) = self.catalog_rows(items);
+                let preselect = first_session.or_else(|| Some(LIVE_NOW_ID.to_owned()));
+                self.sync_empty_notes();
+                self.list.set_items(Ok(rows), preselect.as_deref());
             }
-            Err(error) => Err(error),
-        };
-        self.list.set_items(rows, None);
+            Err(error) => {
+                self.last_items_empty = false;
+                self.list.set_notes(Vec::new());
+                self.list.set_items(Err(error), None);
+            }
+        }
     }
 
     pub fn page(
@@ -94,41 +172,156 @@ impl SessionsPanel {
             Ok((items, next_cursor)) => {
                 self.next_cursor = next_cursor;
                 let names = item_names(&items);
-                let rows = session_rows(items, self.names_workspaces());
                 if self.append {
+                    let rows = session_rows(items, self.names_workspaces());
                     self.names.extend(names);
                     self.list.append_items(rows);
                 } else {
                     let selected = self.list.selected_id();
+                    self.last_items_empty = items.is_empty();
                     self.names = names;
-                    self.list.set_items(Ok(rows), selected.as_deref());
+                    let (rows, first_session) = self.catalog_rows(items);
+                    let preselect = selected
+                        .or(first_session)
+                        .or_else(|| Some(LIVE_NOW_ID.to_owned()));
+                    self.sync_empty_notes();
+                    self.list.set_items(Ok(rows), preselect.as_deref());
                 }
             }
             Err(error) => self.set_items(Err(error)),
         }
     }
 
+    pub fn active_sessions(
+        &mut self,
+        id: &str,
+        result: Result<Vec<ActiveSessionItem>, ActiveSessionsError>,
+    ) {
+        if self.active_request_id.as_deref() != Some(id) {
+            return;
+        }
+        self.active_request_id = None;
+        self.active_state = match result {
+            Ok(mut items) => {
+                sort_active_items(&mut items);
+                ActiveState::Loaded(items)
+            }
+            Err(ActiveSessionsError::Unsupported) => ActiveState::Unsupported,
+            Err(ActiveSessionsError::Failed(error)) => ActiveState::Failed(error),
+        };
+        self.list.set_label(LIVE_NOW_ID, self.live_row_label());
+        if self.live.is_some() {
+            self.sync_live_list();
+        }
+    }
+
+    fn open_live(&mut self) {
+        let mut live = ListPanel::new(
+            "Live now",
+            t(LIVE_HINT),
+            "Loading live sessions...",
+            LIVE_EMPTY,
+            "No matching sessions.",
+            true,
+        )
+        .without_filter();
+        live.loading();
+        self.live = Some(Box::new(live));
+        self.sync_live_list();
+        self.active_request_id = None;
+        self.active_due = true;
+    }
+
+    fn sync_live_list(&mut self) {
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        match &self.active_state {
+            ActiveState::Loading => {
+                live.set_title(t("Live now"));
+                live.set_empty_text(LIVE_EMPTY);
+                live.loading();
+            }
+            ActiveState::Unsupported => {
+                live.set_title(t("Live now"));
+                live.set_empty_text(LIVE_UNAVAILABLE);
+                live.set_items(Ok(Vec::new()), None);
+            }
+            ActiveState::Failed(error) => {
+                live.set_title(t("Live now"));
+                live.set_empty_text(LIVE_EMPTY);
+                live.set_items(Err(error.clone()), None);
+            }
+            ActiveState::Loaded(items) => {
+                live.set_title(tf(
+                    "Live now ({count})",
+                    &[("count", &items.len().to_string())],
+                ));
+                live.set_empty_text(LIVE_EMPTY);
+                let now = now_ms();
+                let selected = live.selected_id();
+                let rows = items
+                    .iter()
+                    .map(|session| {
+                        let base =
+                            safe_line(&session_label(session.title.as_deref(), None, &session.id));
+                        let label =
+                            if self.current_session_id.as_deref() == Some(session.id.as_str()) {
+                                format!("{base} {}", t("(current)"))
+                            } else {
+                                base
+                            };
+                        let state = if session.running {
+                            t("running")
+                        } else {
+                            t("attached")
+                        };
+                        let cwd = safe_line(&tilde(&session.cwd));
+                        let detail = match session.updated_at {
+                            Some(updated_at) => {
+                                format!("{state} · {cwd} · {}", relative_time(updated_at, now))
+                            }
+                            None => format!("{state} · {cwd}"),
+                        };
+                        let mut row = Item::new(session.id.clone(), label, detail);
+                        row.active = true;
+                        row
+                    })
+                    .collect();
+                live.set_items(Ok(rows), selected.as_deref());
+            }
+        }
+    }
+
     pub fn request(&mut self) -> Option<Command> {
-        let reset = self.due.is_some_and(|due| Instant::now() >= due);
-        if self.due.is_some() && !reset {
-            return None;
+        if self.live.is_none() {
+            let reset = self.due.is_some_and(|due| Instant::now() >= due);
+            if (self.due.is_none() || reset)
+                && (reset
+                    || (self.request_id.is_none()
+                        && self.list.near_end()
+                        && self.next_cursor.is_some()))
+            {
+                self.due = None;
+                self.append = !reset;
+                let id = uuid::Uuid::new_v4().to_string();
+                self.request_id = Some(id.clone());
+                return Some(Command::ListSessions {
+                    id,
+                    query: self.list.query().trim().to_owned(),
+                    cursor: if reset { None } else { self.next_cursor.take() },
+                    show_acp: self.show_acp,
+                    scope: self.scope.clone(),
+                });
+            }
         }
-        if !reset
-            && (self.request_id.is_some() || !self.list.near_end() || self.next_cursor.is_none())
-        {
-            return None;
+        if self.active_due && self.active_request_id.is_none() {
+            self.active_due = false;
+            let id = uuid::Uuid::new_v4().to_string();
+            self.active_request_id = Some(id.clone());
+            return Some(Command::ListActiveSessions { id });
         }
-        self.due = None;
-        self.append = !reset;
-        let id = uuid::Uuid::new_v4().to_string();
-        self.request_id = Some(id.clone());
-        Some(Command::ListSessions {
-            id,
-            query: self.list.query().trim().to_owned(),
-            cursor: if reset { None } else { self.next_cursor.take() },
-            show_acp: self.show_acp,
-            scope: self.scope.clone(),
-        })
+        None
     }
 
     pub fn repository(&mut self, launch_workspace: &str, workspaces: Vec<String>) {
@@ -144,12 +337,21 @@ impl SessionsPanel {
                 self.drop_page();
             }
             self.scope = SessionsScope::Local(Some(workspaces.clone()));
+            self.sync_empty_notes();
         }
         self.repository = Some(workspaces);
     }
 
     pub fn refresh(&mut self) {
+        if let Some(live) = &mut self.live {
+            self.active_request_id = None;
+            self.active_due = true;
+            live.loading();
+            return;
+        }
         self.drop_page();
+        self.active_request_id = None;
+        self.active_due = true;
         self.list.loading();
     }
 
@@ -161,12 +363,16 @@ impl SessionsPanel {
 
     fn filter_changed(&mut self) {
         if self.paged != Some(false) {
-            self.refresh();
+            self.drop_page();
             self.due = Some(Instant::now() + Duration::from_millis(150));
+            self.list.loading();
         }
     }
 
     pub fn paste(&mut self, text: &str) {
+        if self.live.is_some() {
+            return;
+        }
         self.list.paste(text);
         self.filter_changed();
     }
@@ -198,9 +404,21 @@ impl SessionsPanel {
         };
         self.list.set_title(t(title));
         self.list.set_empty_text(empty);
+        self.sync_empty_notes();
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {
+        if let Some(live) = &mut self.live {
+            return match live.handle_key(key) {
+                Event::None => Effect::None,
+                Event::Close => {
+                    self.live = None;
+                    Effect::None
+                }
+                Event::Pick { id, .. } => Effect::Resume(id),
+                Event::Refresh => Effect::Refresh,
+            };
+        }
         if let Some(target) = self.confirming.take() {
             self.restore_hint();
             if key.code != KeyCode::Enter {
@@ -218,10 +436,10 @@ impl SessionsPanel {
                 _ => Effect::None,
             };
         }
-        self.list.set_notes(Vec::new());
+        self.sync_empty_notes();
         if key.code == KeyCode::Char('x') && key.mods.contains(Modifiers::CTRL) {
             return match self.list.selected_id() {
-                Some(id) => {
+                Some(id) if id != LIVE_NOW_ID => {
                     let name = self
                         .names
                         .get(&id)
@@ -235,7 +453,7 @@ impl SessionsPanel {
                     self.confirming = Some(DeleteTarget { id, name });
                     Effect::None
                 }
-                None => Effect::None,
+                _ => Effect::None,
             };
         }
         if key.code == KeyCode::Char('s') && key.mods.contains(Modifiers::CTRL) {
@@ -250,6 +468,10 @@ impl SessionsPanel {
         match event {
             Event::None => Effect::None,
             Event::Close => Effect::Close,
+            Event::Pick { id, .. } if id == LIVE_NOW_ID => {
+                self.open_live();
+                Effect::None
+            }
             Event::Pick { id, .. } => {
                 if self.names.get(&id).is_some_and(|(_, closed)| *closed) {
                     self.list.set_notes(vec![tf(
@@ -283,6 +505,9 @@ impl SessionsPanel {
     }
 
     pub fn cursor(&self, width: usize) -> Option<(usize, usize)> {
+        if let Some(live) = &self.live {
+            return live.cursor(width);
+        }
         self.list.cursor(width)
     }
 
@@ -290,19 +515,47 @@ impl SessionsPanel {
         if self.busy || self.confirming.is_some() {
             return None;
         }
+        if let Some(live) = &self.live {
+            return live
+                .mouse_item(row)
+                .map(|(cells, id)| (cells, format!("{}/live/{}", self.id, id)));
+        }
         self.list
             .mouse_item(row)
-            .filter(|(_, id)| self.names.get(id).is_some_and(|(_, closed)| !closed))
+            .filter(|(_, id)| {
+                id == LIVE_NOW_ID || self.names.get(id).is_some_and(|(_, closed)| !closed)
+            })
             .map(|(cells, id)| (cells, format!("{}/{}", self.id, id)))
     }
 
     pub fn select_mouse_item(&mut self, row: usize) -> bool {
-        self.mouse_item(row).is_some() && self.list.select_mouse_item(row)
+        if self.mouse_item(row).is_none() {
+            return false;
+        }
+        if let Some(live) = &mut self.live {
+            live.select_mouse_item(row)
+        } else {
+            self.list.select_mouse_item(row)
+        }
     }
 
     pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
+        if let Some(live) = &self.live {
+            return live.render(width, rows, p);
+        }
         self.list.render(width, rows, p)
     }
+}
+
+fn sort_active_items(items: &mut [ActiveSessionItem]) {
+    items.sort_by(|left, right| match (left.updated_at, right.updated_at) {
+        (Some(left_time), Some(right_time)) => right_time
+            .cmp(&left_time)
+            .then_with(|| left.id.cmp(&right.id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
 }
 
 fn item_names(items: &[SessionItem]) -> std::collections::HashMap<String, (String, bool)> {
@@ -518,15 +771,22 @@ mod tests {
             item("two", None, Some("beta topic")),
         ]));
         let key = |code| KeyEvent::new(code, Modifiers::NONE);
+        assert_eq!(panel.list.selected_id().as_deref(), Some("one"));
         panel.handle_key(key(KeyCode::Up));
+        assert_eq!(panel.list.selected_id().as_deref(), Some(LIVE_NOW_ID));
+        panel.handle_key(key(KeyCode::Up));
+        assert_eq!(panel.list.selected_id().as_deref(), Some(LIVE_NOW_ID));
+        panel.handle_key(key(KeyCode::Down));
         assert_eq!(panel.list.selected_id().as_deref(), Some("one"));
         panel.handle_key(key(KeyCode::Down));
         assert_eq!(panel.list.selected_id().as_deref(), Some("two"));
         panel.handle_key(key(KeyCode::Down));
         assert_eq!(panel.list.selected_id().as_deref(), Some("two"));
         panel.handle_key(key(KeyCode::Up));
-        panel.handle_key(key(KeyCode::Up));
         assert_eq!(panel.list.selected_id().as_deref(), Some("one"));
+        panel.handle_key(key(KeyCode::Up));
+        panel.handle_key(key(KeyCode::Up));
+        assert_eq!(panel.list.selected_id().as_deref(), Some(LIVE_NOW_ID));
     }
 
     #[test]
@@ -857,5 +1117,169 @@ mod tests {
         assert_eq!(panel.handle_key(ctrl(KeyCode::Char('x'))), Effect::None);
         assert!(shown(&panel).contains("Fix bug"));
         assert_eq!(panel.handle_key(key(KeyCode::Esc)), Effect::Close);
+    }
+
+    fn drain_active_request(panel: &mut SessionsPanel) -> String {
+        while let Some(command) = panel.request() {
+            if let Command::ListActiveSessions { id } = command {
+                return id;
+            }
+        }
+        panic!("expected ListActiveSessions command");
+    }
+
+    #[test]
+    fn live_now_entry_opens_sublist_marks_current_refreshes_and_returns() {
+        let now = now_ms();
+        let mut panel = SessionsPanel::new(false).with_current_session(Some("s-run".into()));
+        let active_id = drain_active_request(&mut panel);
+        panel.set_items(Ok(vec![item("s-saved", Some("Saved work"), None)]));
+        panel.active_sessions(
+            &active_id,
+            Ok(vec![
+                ActiveSessionItem {
+                    id: "s-run".into(),
+                    title: Some("Deploy fix".into()),
+                    cwd: "/work/app".into(),
+                    running: true,
+                    updated_at: Some(now),
+                },
+                ActiveSessionItem {
+                    id: "s-idle".into(),
+                    title: Some("Review PR".into()),
+                    cwd: "/work/lib".into(),
+                    running: false,
+                    updated_at: Some(now.saturating_sub(120_000)),
+                },
+            ]),
+        );
+
+        let catalog_screen = shown(&panel);
+        assert!(catalog_screen.contains("Live now (2)"), "{catalog_screen}");
+
+        panel.handle_key(key(KeyCode::Up));
+        assert_eq!(panel.list.selected_id().as_deref(), Some(LIVE_NOW_ID));
+        assert_eq!(panel.handle_key(ctrl(KeyCode::Char('x'))), Effect::None);
+        assert!(!shown(&panel).contains("Delete"));
+
+        assert_eq!(panel.handle_key(key(KeyCode::Enter)), Effect::None);
+        let requery_id = drain_active_request(&mut panel);
+        let live_screen = shown(&panel);
+        assert!(live_screen.contains("Live now (2)"), "{live_screen}");
+        assert!(
+            live_screen.contains("Deploy fix (current)"),
+            "{live_screen}"
+        );
+        assert!(live_screen.contains("running"), "{live_screen}");
+        assert!(live_screen.contains("Review PR"), "{live_screen}");
+        assert!(live_screen.contains("attached"), "{live_screen}");
+        assert!(live_screen.contains("Enter attach"), "{live_screen}");
+
+        assert_eq!(panel.handle_key(ctrl(KeyCode::Char('r'))), Effect::Refresh);
+        panel.refresh();
+        let refresh_id = drain_active_request(&mut panel);
+        assert_ne!(refresh_id, requery_id);
+        panel.active_sessions(
+            &refresh_id,
+            Ok(vec![ActiveSessionItem {
+                id: "s-idle".into(),
+                title: Some("Review PR".into()),
+                cwd: "/work/lib".into(),
+                running: false,
+                updated_at: Some(now),
+            }]),
+        );
+        let refreshed = shown(&panel);
+        assert!(refreshed.contains("Live now (1)"), "{refreshed}");
+        assert_eq!(
+            panel.handle_key(key(KeyCode::Enter)),
+            Effect::Resume("s-idle".into())
+        );
+
+        assert_eq!(panel.handle_key(key(KeyCode::Esc)), Effect::None);
+        let back = shown(&panel);
+        assert!(back.contains("Live now (1)"), "{back}");
+        assert!(back.contains("Saved work"), "{back}");
+    }
+
+    #[test]
+    fn live_now_zero_and_unsupported_server_show_empty_states() {
+        let mut empty = SessionsPanel::new(false);
+        let req = drain_active_request(&mut empty);
+        empty.set_items(Ok(Vec::new()));
+        empty.active_sessions(&req, Ok(Vec::new()));
+        let screen = shown(&empty);
+        assert!(screen.contains("Live now (0)"), "{screen}");
+        assert!(screen.contains(EMPTY_WORKSPACE), "{screen}");
+        empty.handle_key(key(KeyCode::Enter));
+        let live_empty = shown(&empty);
+        assert!(live_empty.contains("Live now (0)"), "{live_empty}");
+        assert!(live_empty.contains(LIVE_EMPTY), "{live_empty}");
+
+        let mut legacy = SessionsPanel::new(false);
+        let req = drain_active_request(&mut legacy);
+        legacy.set_items(Ok(Vec::new()));
+        legacy.active_sessions(&req, Err(ActiveSessionsError::Unsupported));
+        let screen = shown(&legacy);
+        assert!(screen.contains("Live now"), "{screen}");
+        assert!(!screen.contains("Live now ("), "{screen}");
+        legacy.handle_key(key(KeyCode::Enter));
+        let unsupported = shown(&legacy);
+        assert!(unsupported.contains(LIVE_UNAVAILABLE), "{unsupported}");
+    }
+
+    #[test]
+    fn filter_typing_does_not_requery_active_sessions_until_refresh() {
+        let mut panel = SessionsPanel::new(false);
+        let initial_catalog_id = match panel.request() {
+            Some(Command::ListSessions { id, .. }) => id,
+            _ => panic!("expected initial ListSessions"),
+        };
+        let initial_active_id = match panel.request() {
+            Some(Command::ListActiveSessions { id }) => id,
+            _ => panic!("expected initial ListActiveSessions"),
+        };
+        assert!(panel.request().is_none());
+
+        panel.page(
+            &initial_catalog_id,
+            true,
+            Ok((vec![item("s1", Some("Fix parser"), None)], None)),
+        );
+        panel.active_sessions(&initial_active_id, Ok(Vec::new()));
+
+        for ch in "parser".chars() {
+            assert_eq!(panel.handle_key(key(KeyCode::Char(ch))), Effect::None);
+            assert!(
+                panel.request().is_none(),
+                "typing '{ch}' must neither emit ListActiveSessions nor bypass catalog debounce"
+            );
+        }
+        panel.paste(" bug");
+        assert!(
+            panel.request().is_none(),
+            "pasting into filter must not emit ListActiveSessions"
+        );
+
+        panel.due = Some(Instant::now());
+        assert!(matches!(
+            panel.request(),
+            Some(Command::ListSessions { ref query, .. }) if query == "parser bug"
+        ));
+        assert!(
+            panel.request().is_none(),
+            "debounced filter flush must not emit ListActiveSessions"
+        );
+
+        assert_eq!(panel.handle_key(ctrl(KeyCode::Char('r'))), Effect::Refresh);
+        panel.refresh();
+        assert!(matches!(
+            panel.request(),
+            Some(Command::ListSessions { .. })
+        ));
+        assert!(matches!(
+            panel.request(),
+            Some(Command::ListActiveSessions { .. })
+        ));
     }
 }

@@ -77,7 +77,87 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Choose a directory" => "Pilih direktori",
         "Drives" => "Drive",
         "Parent" => "Direktori induk",
-        "Start a session here" => "Mulai sesi di sini",
+        "PROJECTS" => "PROYEK",
+        "RECENT SESSIONS" => "SESI TERBARU",
+        "1 session · {time}" => "1 sesi · {time}",
+        "{count} sessions · {time}" => "{count} sesi · {time}",
+        "New session in this project" => "Sesi baru di proyek ini",
+        "Enter open · N new session · Esc back" => "Enter buka · N sesi baru · Esc kembali",
+        "Enter open · Esc back" => "Enter buka · Esc kembali",
+        "Enter open · Ctrl+S start here · Esc back" => {
+            "Enter buka · Ctrl+S mulai di sini · Esc kembali"
+        }
+        "Set TS_AUTHKEY for embedded node" => "Atur TS_AUTHKEY untuk node tertanam",
+        "No other computers found." => "Tidak ada komputer lain yang ditemukan.",
+        "Other computer: enable sharing (dimcode share enable). LAN discovery uses mDNS on the same network. For Tailscale, run dimcode share method tailscale on, dimcode share tailscale allow <node|tag>, and tag the host with tag:dim-share." => {
+            "Komputer lain: aktifkan berbagi (dimcode share enable). Penemuan LAN menggunakan mDNS pada jaringan yang sama. Untuk Tailscale, jalankan dimcode share method tailscale on, dimcode share tailscale allow <node|tag>, lalu beri tag tag:dim-share pada host."
+        }
+        "This computer: start Tailscale (tailscaled) to discover or reach Tailscale computers." => {
+            "Komputer ini: jalankan Tailscale (tailscaled) untuk menemukan atau menghubungi komputer Tailscale."
+        }
+        "This computer: sign in to Tailscale (tailscale up) to discover or reach Tailscale computers." => {
+            "Komputer ini: masuk ke Tailscale (tailscale up) untuk menemukan atau menghubungi komputer Tailscale."
+        }
+        "This computer: renew the expired Tailscale node key (tailscale up)." => {
+            "Komputer ini: perbarui kunci node Tailscale yang kedaluwarsa (tailscale up)."
+        }
+        "This computer: set TS_AUTHKEY to enroll the embedded Tailscale node, or switch backend to system." => {
+            "Komputer ini: atur TS_AUTHKEY untuk mendaftarkan node Tailscale tertanam, atau ubah backend ke system."
+        }
+        "This computer: Tailscale is ready; peers need tag:dim-share in ACLs for discovery, or use Add by address…." => {
+            "Komputer ini: Tailscale siap; peer memerlukan tag:dim-share pada ACL agar ditemukan, atau gunakan Tambah lewat alamat…."
+        }
+        "This computer: Tailscale is not running. Start Tailscale (tailscaled) or configure an embedded backend with dimcode share tailscale backend <hostname>." => {
+            "Komputer ini: Tailscale tidak berjalan. Jalankan Tailscale (tailscaled) atau atur backend tertanam dengan dimcode share tailscale backend <hostname>."
+        }
+        "This computer: Tailscale is not signed in. Run tailscale up, or set TS_AUTHKEY for an embedded node." => {
+            "Komputer ini: Tailscale belum masuk. Jalankan tailscale up, atau atur TS_AUTHKEY untuk node tertanam."
+        }
+        "This computer: Tailscale node key expired. Run tailscale up to renew it." => {
+            "Komputer ini: kunci node Tailscale kedaluwarsa. Jalankan tailscale up untuk memperbaruinya."
+        }
+        "This computer: enter the other computer's MagicDNS name instead of a raw Tailscale IPv6 address." => {
+            "Komputer ini: masukkan nama MagicDNS komputer lain, bukan alamat IPv6 Tailscale mentah."
+        }
+        "This computer: enter a Tailscale MagicDNS name or IPv4 address (for example, host.tailnet.ts.net or 100.x.y.z)." => {
+            "Komputer ini: masukkan nama MagicDNS atau alamat IPv4 Tailscale (misalnya, host.tailnet.ts.net atau 100.x.y.z)."
+        }
+        "This computer: embedded Tailscale node needs TS_AUTHKEY to sign in." => {
+            "Komputer ini: node Tailscale tertanam memerlukan TS_AUTHKEY untuk masuk."
+        }
+        "Other computer: Tailscale sharing is off. Run dimcode share enable and dimcode share method tailscale on." => {
+            "Komputer lain: berbagi Tailscale mati. Jalankan dimcode share enable dan dimcode share method tailscale on."
+        }
+        "Other computer: allow this computer with dimcode share tailscale allow <this node or tag>." => {
+            "Komputer lain: izinkan komputer ini dengan dimcode share tailscale allow <node atau tag ini>."
+        }
+        "Other computer: Tailscale host not found. Check its MagicDNS name or IPv4 address and ensure both computers are on the same tailnet." => {
+            "Komputer lain: host Tailscale tidak ditemukan. Periksa nama MagicDNS atau alamat IPv4 dan pastikan kedua komputer berada di tailnet yang sama."
+        }
+        "Other computer: could not connect over Tailscale. On the other computer, run dimcode share enable, dimcode share method tailscale on, and dimcode share tailscale allow <this node or tag>." => {
+            "Komputer lain: tidak dapat terhubung lewat Tailscale. Di komputer lain, jalankan dimcode share enable, dimcode share method tailscale on, dan dimcode share tailscale allow <node atau tag ini>."
+        }
+        "Other computer: incompatible Dim sharing version. Update dimcode on both computers." => {
+            "Komputer lain: versi berbagi Dim tidak kompatibel. Perbarui dimcode di kedua komputer."
+        }
+        "Other computer: saved computer identity changed. Press Ctrl+X on the computer to forget its pairing, then pair again." => {
+            "Komputer lain: identitas komputer yang tersimpan telah berubah. Tekan Ctrl+X pada komputer itu untuk melupakan pemasangan, lalu pasangkan lagi."
+        }
+        "Live now" => "Aktif sekarang",
+        "Live now ({count})" => "Aktif sekarang ({count})",
+        "Loading live sessions..." => "Memuat sesi aktif...",
+        "No sessions are running on this computer." => {
+            "Tidak ada sesi yang berjalan di komputer ini."
+        }
+        "No sessions are running on {name}." => "Tidak ada sesi yang berjalan di {name}.",
+        "Live sessions are not available on this server version." => {
+            "Sesi aktif tidak tersedia di versi server ini."
+        }
+        "Enter attach · Ctrl+R refresh · Esc back" => {
+            "Enter sambungkan · Ctrl+R muat ulang · Esc kembali"
+        }
+        "attached" => "terhubung",
+        "(current)" => "(saat ini)",
         "Enter a path…" => "Masukkan jalur…",
         "Computer address" => "Alamat komputer",
         "Directory path" => "Jalur direktori",

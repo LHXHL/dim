@@ -79,7 +79,85 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Choose a directory" => "Elegir un directorio",
         "Drives" => "Unidades",
         "Parent" => "Directorio superior",
-        "Start a session here" => "Iniciar una sesión aquí",
+        "PROJECTS" => "PROYECTOS",
+        "RECENT SESSIONS" => "SESIONES RECIENTES",
+        "1 session · {time}" => "1 sesión · {time}",
+        "{count} sessions · {time}" => "{count} sesiones · {time}",
+        "New session in this project" => "Nueva sesión en este proyecto",
+        "Enter open · N new session · Esc back" => "Intro abrir · N nueva sesión · Esc volver",
+        "Enter open · Esc back" => "Intro abrir · Esc volver",
+        "Enter open · Ctrl+S start here · Esc back" => {
+            "Intro abrir · Ctrl+S iniciar aquí · Esc volver"
+        }
+        "Set TS_AUTHKEY for embedded node" => "Define TS_AUTHKEY para el nodo integrado",
+        "No other computers found." => "No se encontraron otros equipos.",
+        "Other computer: enable sharing (dimcode share enable). LAN discovery uses mDNS on the same network. For Tailscale, run dimcode share method tailscale on, dimcode share tailscale allow <node|tag>, and tag the host with tag:dim-share." => {
+            "Otro equipo: habilita el uso compartido (dimcode share enable). El descubrimiento LAN usa mDNS en la misma red. Para Tailscale, ejecuta dimcode share method tailscale on, dimcode share tailscale allow <node|tag> y etiqueta el host con tag:dim-share."
+        }
+        "This computer: start Tailscale (tailscaled) to discover or reach Tailscale computers." => {
+            "Este equipo: inicia Tailscale (tailscaled) para descubrir o conectarte a equipos de Tailscale."
+        }
+        "This computer: sign in to Tailscale (tailscale up) to discover or reach Tailscale computers." => {
+            "Este equipo: inicia sesión en Tailscale (tailscale up) para descubrir o conectarte a equipos de Tailscale."
+        }
+        "This computer: renew the expired Tailscale node key (tailscale up)." => {
+            "Este equipo: renueva la clave caducada del nodo de Tailscale (tailscale up)."
+        }
+        "This computer: set TS_AUTHKEY to enroll the embedded Tailscale node, or switch backend to system." => {
+            "Este equipo: define TS_AUTHKEY para registrar el nodo integrado de Tailscale o cambia el backend a system."
+        }
+        "This computer: Tailscale is ready; peers need tag:dim-share in ACLs for discovery, or use Add by address…." => {
+            "Este equipo: Tailscale está listo; los pares necesitan tag:dim-share en sus ACL para descubrirse, o usa Añadir por dirección…."
+        }
+        "This computer: Tailscale is not running. Start Tailscale (tailscaled) or configure an embedded backend with dimcode share tailscale backend <hostname>." => {
+            "Este equipo: Tailscale no se está ejecutando. Inicia Tailscale (tailscaled) o configura un backend integrado con dimcode share tailscale backend <hostname>."
+        }
+        "This computer: Tailscale is not signed in. Run tailscale up, or set TS_AUTHKEY for an embedded node." => {
+            "Este equipo: no has iniciado sesión en Tailscale. Ejecuta tailscale up o define TS_AUTHKEY para un nodo integrado."
+        }
+        "This computer: Tailscale node key expired. Run tailscale up to renew it." => {
+            "Este equipo: la clave del nodo de Tailscale ha caducado. Ejecuta tailscale up para renovarla."
+        }
+        "This computer: enter the other computer's MagicDNS name instead of a raw Tailscale IPv6 address." => {
+            "Este equipo: introduce el nombre MagicDNS del otro equipo en lugar de una dirección IPv6 de Tailscale."
+        }
+        "This computer: enter a Tailscale MagicDNS name or IPv4 address (for example, host.tailnet.ts.net or 100.x.y.z)." => {
+            "Este equipo: introduce un nombre MagicDNS o una dirección IPv4 de Tailscale (por ejemplo, host.tailnet.ts.net o 100.x.y.z)."
+        }
+        "This computer: embedded Tailscale node needs TS_AUTHKEY to sign in." => {
+            "Este equipo: el nodo integrado de Tailscale necesita TS_AUTHKEY para iniciar sesión."
+        }
+        "Other computer: Tailscale sharing is off. Run dimcode share enable and dimcode share method tailscale on." => {
+            "Otro equipo: el uso compartido por Tailscale está desactivado. Ejecuta dimcode share enable y dimcode share method tailscale on."
+        }
+        "Other computer: allow this computer with dimcode share tailscale allow <this node or tag>." => {
+            "Otro equipo: permite este equipo con dimcode share tailscale allow <este nodo o etiqueta>."
+        }
+        "Other computer: Tailscale host not found. Check its MagicDNS name or IPv4 address and ensure both computers are on the same tailnet." => {
+            "Otro equipo: no se encontró el host de Tailscale. Comprueba su nombre MagicDNS o dirección IPv4 y que ambos equipos estén en la misma tailnet."
+        }
+        "Other computer: could not connect over Tailscale. On the other computer, run dimcode share enable, dimcode share method tailscale on, and dimcode share tailscale allow <this node or tag>." => {
+            "Otro equipo: no se pudo conectar por Tailscale. En el otro equipo, ejecuta dimcode share enable, dimcode share method tailscale on y dimcode share tailscale allow <este nodo o etiqueta>."
+        }
+        "Other computer: incompatible Dim sharing version. Update dimcode on both computers." => {
+            "Otro equipo: versión incompatible de uso compartido de Dim. Actualiza dimcode en ambos equipos."
+        }
+        "Other computer: saved computer identity changed. Press Ctrl+X on the computer to forget its pairing, then pair again." => {
+            "Otro equipo: la identidad guardada del equipo cambió. Pulsa Ctrl+X en el equipo para olvidar su vinculación y vuelve a vincularlo."
+        }
+        "Live now" => "Activas ahora",
+        "Live now ({count})" => "Activas ahora ({count})",
+        "Loading live sessions..." => "Cargando sesiones activas...",
+        "No sessions are running on this computer." => "No hay sesiones activas en este equipo.",
+        "No sessions are running on {name}." => "No hay sesiones activas en {name}.",
+        "Live sessions are not available on this server version." => {
+            "Las sesiones activas no están disponibles en esta versión del servidor."
+        }
+        "Enter attach · Ctrl+R refresh · Esc back" => {
+            "Intro conectar · Ctrl+R actualizar · Esc volver"
+        }
+        "attached" => "conectada",
+        "(current)" => "(actual)",
         "Enter a path…" => "Introducir una ruta…",
         "Computer address" => "Dirección del equipo",
         "Directory path" => "Ruta del directorio",
