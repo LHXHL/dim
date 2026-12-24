@@ -7640,14 +7640,19 @@ mod background_disconnect {
         tokio::pin!(waiting);
         tokio::select! {
             biased;
-            premature = &mut waiting => panic!("task already ended: {premature:?}"),
-            closed = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()) => closed.unwrap().unwrap(),
+            premature = &mut waiting => panic!("task ended before the disconnect: {premature:?}"),
+            _ = tokio::task::yield_now() => {}
         }
-        tokio::time::timeout(WAIT_TIMEOUT, task)
-            .await
-            .unwrap()
-            .unwrap();
-        let done = waiting.await.unwrap();
+        let (closed, done, joined) = tokio::join!(
+            tokio::time::timeout(WAIT_TIMEOUT, view.dispose()),
+            tokio::time::timeout(WAIT_TIMEOUT, &mut waiting),
+            tokio::time::timeout(WAIT_TIMEOUT, task),
+        );
+        closed.expect("dispose timed out").expect("dispose failed");
+        let done = done.expect("wait timed out").expect("wait failed");
+        joined
+            .expect("endpoint task timed out")
+            .expect("endpoint task failed");
         let text = result_text(&done.result);
         wait_exec_ended(&mut client, &task_id).await;
         assert_disconnect_text(&text, "worker-a", true);
