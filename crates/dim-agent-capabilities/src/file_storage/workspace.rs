@@ -230,6 +230,13 @@ pub(crate) async fn workspace_fs(
 ) -> Result<Arc<WorkspaceFs>, FileError> {
     let host = super::verify_pinned_boundary(storage)?;
     let locks = storage.write_locks.clone();
+    let decode_budget = storage
+        .ctx
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|ctx| ctx.get::<crate::images::ImageDecodeBudget>())
+        .unwrap_or_else(|| storage.image_decode_budget.clone());
     let requested = boundary.map(|boundary| boundary.boundary()).transpose()?;
     let effective = match (host, requested) {
         (None, None) => None,
@@ -263,7 +270,10 @@ pub(crate) async fn workspace_fs(
             } else {
                 effective_resolution_home(storage).await
             };
-            Arc::new(WorkspaceFs::with_locks(home, locks, Some(boundary)))
+            Arc::new(
+                WorkspaceFs::with_locks(home, locks, Some(boundary))
+                    .with_image_decode_budget(decode_budget),
+            )
         }
         None => {
             let home = effective_resolution_home(storage).await;
@@ -271,12 +281,16 @@ pub(crate) async fn workspace_fs(
             let mut slot = storage.workspace.lock().unwrap();
             if let Some(existing) = slot.as_ref()
                 && existing.home() == home
+                && Arc::ptr_eq(existing.image_decode_budget(), &decode_budget)
                 && existing.spelling() == spelling
             {
                 existing.clone()
             } else {
-                let created =
-                    Arc::new(WorkspaceFs::with_locks(home, locks, None).with_spelling(spelling));
+                let created = Arc::new(
+                    WorkspaceFs::with_locks(home, locks, None)
+                        .with_image_decode_budget(decode_budget)
+                        .with_spelling(spelling),
+                );
                 *slot = Some(created.clone());
                 created
             }

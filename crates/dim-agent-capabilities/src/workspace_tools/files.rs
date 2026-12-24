@@ -68,6 +68,7 @@ pub struct WorkspaceFs {
     boundary: Option<FileToolBoundary>,
     spelling: PathSpelling,
     locks: Arc<FileWriteCoordinator>,
+    image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
     #[cfg(test)]
     before_lock: Option<ResolveHook>,
     #[cfg(test)]
@@ -120,6 +121,7 @@ impl WorkspaceFs {
             spelling: PathSpelling::for_boundary(boundary.is_some()),
             boundary,
             locks,
+            image_decode_budget: Arc::default(),
             #[cfg(test)]
             before_lock: None,
             #[cfg(test)]
@@ -129,6 +131,18 @@ impl WorkspaceFs {
             #[cfg(test)]
             before_search: None,
         }
+    }
+
+    pub fn with_image_decode_budget(
+        mut self,
+        image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
+    ) -> Self {
+        self.image_decode_budget = image_decode_budget;
+        self
+    }
+
+    pub(crate) fn image_decode_budget(&self) -> &Arc<crate::images::ImageDecodeBudget> {
+        &self.image_decode_budget
     }
 
     pub(crate) fn home(&self) -> &Path {
@@ -518,6 +532,14 @@ impl FileTools {
 
     pub fn with_fs_host_resolver(mut self, resolver: FsHostResolver) -> Self {
         self.fs_host_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_image_decode_budget(
+        mut self,
+        image_decode_budget: Arc<crate::images::ImageDecodeBudget>,
+    ) -> Self {
+        self.fs = self.fs.with_image_decode_budget(image_decode_budget);
         self
     }
 
