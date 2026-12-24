@@ -27,8 +27,17 @@ fn publication_unknown() -> RpcError {
     )
 }
 
+pub(super) enum PreparedInput {
+    Ready {
+        data: InputMessageData,
+        warnings: Vec<dim_agent_types::SubmitWarning>,
+        target: dim_agent_types::ModelId,
+    },
+    AlreadyQueued(Arc<AgentEvent>),
+}
+
 impl Connection {
-    async fn submit_check(
+    pub(super) async fn submit_check(
         &self,
         rpc: &RpcService,
         session: &Session,
@@ -48,6 +57,168 @@ impl Connection {
                     RpcError::reloading()
                 }
             })
+    }
+
+    pub(super) async fn prepare_input(
+        &self,
+        rpc: &RpcService,
+        session: &Session,
+        branch: &str,
+        adopted: Option<&dim_agent_types::ModelConfiguration>,
+        mut data: InputMessageData,
+    ) -> Result<PreparedInput, RpcError> {
+        let selected = &session.config().model;
+        let (provider_id, model_id, metadata, snapshot) = match adopted {
+            Some(model) => (
+                &model.provider_id,
+                &model.model_id,
+                model.metadata.as_ref(),
+                model.capability_snapshot.as_ref(),
+            ),
+            None => (
+                &selected.provider_id,
+                &selected.model_id,
+                selected.metadata.as_ref(),
+                selected.capability_snapshot.as_ref(),
+            ),
+        };
+        if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
+            provider.scoped_connection_owner(&self.id, metadata, false)?;
+        }
+        if data
+            .user
+            .as_ref()
+            .is_some_and(UserInput::contains_runtime_thread_block)
+        {
+            return Err(RpcError::invalid(
+                "client input must not supply runtime <dim-thread> blocks",
+            ));
+        }
+        data.validate()
+            .map_err(|reason| RpcError::from(AgentError::InvalidInput(reason.into())))?;
+        if let Some(user) = &data.user {
+            let count = user
+                .content
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::Image { .. }))
+                .count();
+            if count > 20 {
+                return Err(RpcError::invalid("At most 20 images may be submitted"));
+            }
+            let mut destination = rpc
+                .config
+                .model_catalog
+                .as_ref()
+                .and_then(|models| models.image_destination(provider_id, model_id))
+                .unwrap_or_else(|| crate::provider::image_destination(provider_id, metadata));
+            let vision = snapshot.is_none_or(|snapshot| snapshot.capabilities.vision);
+            let limits = snapshot.and_then(|snapshot| snapshot.capabilities.input_limits);
+            let interrupted = || {
+                if data.submission_id.is_some() {
+                    publication_unknown()
+                } else {
+                    RpcError::reloading()
+                }
+            };
+            SessionFiles::validate_uploads(
+                rpc.ctx.get::<SessionFiles>().as_deref(),
+                session.id(),
+                &user.content,
+                &rpc.unloading,
+            )
+            .await
+            .map_err(|error| match error {
+                InputFileError::Cancelled(_) => interrupted(),
+                error => RpcError::from(error),
+            })?;
+            let image_sizes = SessionFiles::image_sizes(
+                rpc.ctx.get::<SessionFiles>().as_deref(),
+                session.id(),
+                &user.content,
+                &rpc.unloading,
+            )
+            .await
+            .map_err(|error| match error {
+                InputFileError::Cancelled(_) => interrupted(),
+                InputFileError::Invalid(message) => RpcError::invalid(message),
+                error => RpcError::from(error),
+            })?;
+            let images: Vec<(&str, u64)> = if vision {
+                image_sizes
+                    .iter()
+                    .map(|(media_type, bytes)| (media_type.as_str(), *bytes))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let check_budget = |destination| {
+                RequestImageBudget::new(limits).check_submission(&images, destination)
+            };
+            if let Err(overflow) = check_budget(destination) {
+                let admission = async {
+                    if let Some(id) = &data.submission_id
+                        && let Some(event) = self
+                            .line_ended_aware(session, branch)?
+                            .context()
+                            .lookup(id.clone())
+                            .await?
+                    {
+                        return Ok(Some(event));
+                    }
+                    if destination.protocol.is_none()
+                        && let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
+                    {
+                        destination.protocol = provider
+                            .stored_protocol(provider_id, model_id, &rpc.unloading)
+                            .await
+                            .map_err(provider_error)?;
+                        check_budget(destination)
+                            .map_err(|error| RpcError::invalid(error.to_string()))?;
+                        return Ok(None);
+                    }
+                    Err(RpcError::invalid(overflow.to_string()))
+                };
+                let event = tokio::select! {
+                    biased;
+                    _ = self.closed.cancelled() => return Err(interrupted()),
+                    _ = rpc.unloading.cancelled() => return Err(interrupted()),
+                    result = admission => result?,
+                };
+                if let Some(event) = event {
+                    return Ok(PreparedInput::AlreadyQueued(event));
+                }
+            }
+        }
+        let checked = self
+            .submit_check(
+                rpc,
+                session,
+                SubmitCheckRequest {
+                    entry: SubmitEntry::Submit,
+                    branch_id: branch.to_owned(),
+                    user: data.user.clone(),
+                    mode: data.effective_mode(),
+                    references: data.references.clone(),
+                },
+            )
+            .await?;
+        data.user = checked.user;
+        data.references = checked.references;
+        if rpc.index.is_draining() {
+            return Err(RpcError::app(
+                -32000,
+                "daemon_draining",
+                "Server is draining for shutdown",
+            ));
+        }
+        Ok(PreparedInput::Ready {
+            data,
+            warnings: checked.warnings,
+            target: dim_agent_types::ModelId {
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+            },
+        })
     }
 
     pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
@@ -101,30 +272,12 @@ impl Connection {
                 None,
             )
         };
-        let selected = &session.config().model;
-        let (provider_id, model_id, metadata, snapshot) = match &adopted {
-            Some(model) => (
-                &model.provider_id,
-                &model.model_id,
-                model.metadata.as_ref(),
-                model.capability_snapshot.as_ref(),
-            ),
-            None => (
-                &selected.provider_id,
-                &selected.model_id,
-                selected.metadata.as_ref(),
-                selected.capability_snapshot.as_ref(),
-            ),
-        };
-        if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
-            provider.scoped_connection_owner(&self.id, metadata, false)?;
-        }
         let user = params.user.or_else(|| {
             params.text.map(|text| UserInput {
                 content: vec![ContentBlock::Text { text }],
             })
         });
-        let mut data = InputMessageData {
+        let data = InputMessageData {
             submission_id: params.submission_id,
             user,
             mode: params.mode,
@@ -132,147 +285,29 @@ impl Connection {
             references: params.references.unwrap_or_default(),
             ..InputMessageData::default()
         };
-        if data
-            .user
-            .as_ref()
-            .is_some_and(UserInput::contains_runtime_thread_block)
+        let (data, checked, target) = match self
+            .prepare_input(rpc, &session, &branch, adopted.as_ref(), data)
+            .await?
         {
-            return Err(RpcError::invalid(
-                "client input must not supply runtime <dim-thread> blocks",
-            ));
-        }
-        data.validate()
-            .map_err(|reason| RpcError::from(AgentError::InvalidInput(reason.into())))?;
-        if let Some(user) = &data.user {
-            let count = user
-                .content
-                .iter()
-                .filter(|block| matches!(block, ContentBlock::Image { .. }))
-                .count();
-            if count > 20 {
-                return Err(RpcError::invalid("At most 20 images may be submitted"));
+            PreparedInput::Ready {
+                data,
+                warnings,
+                target,
+            } => (data, warnings, target),
+            PreparedInput::AlreadyQueued(event) => {
+                return Ok(Reply::Submit(SubmitResult {
+                    event: wire::ProductEvent::input_message(
+                        event,
+                        self.protocol_version(),
+                        self.web_search_input(),
+                        self.thread_ref_input(),
+                    ),
+                    warnings: Vec::new(),
+                }));
             }
-            let mut destination = rpc
-                .config
-                .model_catalog
-                .as_ref()
-                .and_then(|models| models.image_destination(provider_id, model_id))
-                .unwrap_or_else(|| crate::provider::image_destination(provider_id, metadata));
-            let vision = snapshot.is_none_or(|snapshot| snapshot.capabilities.vision);
-            let limits = snapshot.and_then(|snapshot| snapshot.capabilities.input_limits);
-            let interrupted = || {
-                if data.submission_id.is_some() {
-                    publication_unknown()
-                } else {
-                    RpcError::reloading()
-                }
-            };
-            SessionFiles::validate_uploads(
-                rpc.ctx.get::<SessionFiles>().as_deref(),
-                &params.session_id,
-                &user.content,
-                &rpc.unloading,
-            )
-            .await
-            .map_err(|error| match error {
-                InputFileError::Cancelled(_) => interrupted(),
-                error => RpcError::from(error),
-            })?;
-            let image_sizes = SessionFiles::image_sizes(
-                rpc.ctx.get::<SessionFiles>().as_deref(),
-                &params.session_id,
-                &user.content,
-                &rpc.unloading,
-            )
-            .await
-            .map_err(|error| match error {
-                InputFileError::Cancelled(_) => interrupted(),
-                InputFileError::Invalid(message) => RpcError::invalid(message),
-                error => RpcError::from(error),
-            })?;
-            let images: Vec<(&str, u64)> = if vision {
-                image_sizes
-                    .iter()
-                    .map(|(media_type, bytes)| (media_type.as_str(), *bytes))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let check_budget = |destination| {
-                RequestImageBudget::new(limits).check_submission(&images, destination)
-            };
-            if let Err(overflow) = check_budget(destination) {
-                let admission = async {
-                    if let Some(id) = &data.submission_id
-                        && let Some(event) = self
-                            .line_ended_aware(&session, &branch)?
-                            .context()
-                            .lookup(id.clone())
-                            .await?
-                    {
-                        return Ok(Some(event));
-                    }
-                    if destination.protocol.is_none()
-                        && let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
-                    {
-                        destination.protocol = provider
-                            .stored_protocol(provider_id, model_id, &rpc.unloading)
-                            .await
-                            .map_err(provider_error)?;
-                        check_budget(destination)
-                            .map_err(|error| RpcError::invalid(error.to_string()))?;
-                        return Ok(None);
-                    }
-                    Err(RpcError::invalid(overflow.to_string()))
-                };
-                let event = tokio::select! {
-                    biased;
-                    _ = self.closed.cancelled() => return Err(interrupted()),
-                    _ = rpc.unloading.cancelled() => return Err(interrupted()),
-                    result = admission => result?,
-                };
-                if let Some(event) = event {
-                    return Ok(Reply::Submit(SubmitResult {
-                        event: wire::ProductEvent::input_message(
-                            event,
-                            self.protocol_version(),
-                            self.web_search_input(),
-                            self.thread_ref_input(),
-                        ),
-                        warnings: Vec::new(),
-                    }));
-                }
-            }
-        }
-        let checked = self
-            .submit_check(
-                rpc,
-                &session,
-                SubmitCheckRequest {
-                    entry: SubmitEntry::Submit,
-                    branch_id: branch.clone(),
-                    user: data.user.clone(),
-                    mode: data.effective_mode(),
-                    references: data.references.clone(),
-                },
-            )
-            .await?;
-        data.user = checked.user;
-        data.references = checked.references;
-        let checked = checked.warnings;
-        if rpc.index.is_draining() {
-            return Err(RpcError::app(
-                -32000,
-                "daemon_draining",
-                "Server is draining for shutdown",
-            ));
-        }
+        };
         let written = if let Some((through, authorization)) = guard {
             use dim_agent_capabilities::host::{HostError, HostErrorKind};
-            let target = dim_agent_types::ModelId {
-                provider_id: provider_id.clone(),
-                model_id: model_id.clone(),
-            };
             let provider = rpc
                 .ctx
                 .get::<crate::provider::ProviderService>()
