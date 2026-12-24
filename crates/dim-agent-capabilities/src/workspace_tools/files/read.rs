@@ -154,22 +154,14 @@ pub(super) async fn op(
             });
         }
     };
-    let (cwd, home, boundary, spelling, decode_budget) = (
+    let (cwd, home, boundary, decode_budget) = (
         cwd.to_owned(),
         fs.home().to_owned(),
         fs.boundary.clone(),
-        fs.spelling(),
         fs.image_decode_budget().clone(),
     );
     let outcome = blocking(move || {
-        let path = match resolve_path(
-            &cwd,
-            &home,
-            boundary.as_ref(),
-            spelling,
-            Access::Read,
-            &input.path,
-        ) {
+        let path = match resolve_path(&cwd, &home, boundary.as_ref(), Access::Read, &input.path) {
             Ok(path) => path,
             Err(PathError::Refused(path)) => {
                 return Ok((refused(&path), path, None));

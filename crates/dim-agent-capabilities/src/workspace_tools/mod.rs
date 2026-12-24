@@ -49,7 +49,7 @@ const FILES_NAMESPACE: &str = "session.files";
 const SEARCH_METHOD: &str = "session.files.search";
 const CHANGES_METHOD: &str = "session.files.changes";
 
-pub(crate) struct ConfiguredToolBoundary(pub(crate) bool);
+pub(crate) struct ConfiguredToolBoundary(pub(crate) Option<files::FileToolBoundary>);
 
 #[derive(Debug, Clone)]
 pub struct WorkspaceToolsConfig {
@@ -96,7 +96,7 @@ impl DynPlugin for WorkspaceToolsOwner {
                 ctx.provide_as::<crate::images::ImageDecodeBudget>(Arc::default())?;
             }
             ctx.provide_as::<ConfiguredToolBoundary>(Arc::new(ConfiguredToolBoundary(
-                self.config.boundary.is_some(),
+                self.config.boundary.clone(),
             )))?;
             let config = self.config.clone();
             parts.register(ctx, PartScope::Session, "WorkspaceTools", move |mount| {
@@ -494,7 +494,7 @@ impl DynPlugin for WorkspaceToolsPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             if self.config.boundary.is_some() {
                 return Err(rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
                     "the file-tool root boundary needs handle-based path operations, which this platform does not provide".into(),
@@ -539,7 +539,6 @@ impl DynPlugin for WorkspaceToolsPlugin {
                     self.config.boundary.clone(),
                 )
                 .with_image_decode_budget(image_decode_budget.clone())
-                .with_spelling(files::local_path_spelling(ctx))
                 .with_fs_host_resolver({
                     let ctx = ctx.clone();
                     Arc::new(move |cancel: CancellationToken| {

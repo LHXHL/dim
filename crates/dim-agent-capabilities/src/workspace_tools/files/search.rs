@@ -1,8 +1,9 @@
 #[cfg(test)]
 use super::SearchHook;
 use super::{
-    Access, FileTools, NotRegular, PathSpelling, Target, TargetError, blocking, cancelled,
-    display_path, expand_tilde, failed, field, inside, js_len, lexical, succeeded, windows_path,
+    Access, FileTools, NotRegular, PathFailure, Target, TargetError, blocking, cancelled,
+    display_path, expand_tilde, failed, field, inside, join_lexical, js_len, refused,
+    resolve_bounded_path, succeeded, windows_path,
 };
 use crate::host::HostError;
 use dim_agent_types::{JsonObject, ToolResult};
@@ -152,6 +153,7 @@ pub(super) fn grep_definition() -> Value {
 
 enum SearchError {
     Input(String),
+    Refused(PathBuf),
     Search(&'static str, String),
     Cancelled,
 }
@@ -165,6 +167,7 @@ async fn run(
     match blocking(work).await? {
         Ok(result) => Ok(result),
         Err(SearchError::Input(message)) => Ok(failed(message, json!({ "code": "invalid_input" }))),
+        Err(SearchError::Refused(path)) => Ok(refused(&path)),
         Err(SearchError::Search(code, message)) => Ok(failed(message, json!({ "code": code }))),
         Err(SearchError::Cancelled) => Err(cancelled()),
     }
@@ -237,80 +240,66 @@ fn resolve_scope(
     cwd: &Path,
     home: &Path,
     boundary: Option<&super::FileToolBoundary>,
-    spelling: PathSpelling,
     path: Option<&str>,
 ) -> Result<Scope, SearchError> {
     let path = path.unwrap_or("");
     let Some(boundary) = boundary else {
-        if spelling == PathSpelling::Normalized {
-            let expanded = windows_path(path, spelling).map_err(input_error)?;
-            return resolve_unbounded(&lexical(&cwd.join(expanded)), cwd, home);
-        }
-        return resolve_legacy_unbounded(cwd, home, path);
+        let expanded = windows_path(path).map_err(input_error)?;
+        return resolve_unbounded(&join_lexical(cwd, &expanded), cwd, home);
     };
-    let expanded = expand_tilde(path, home).unwrap_or_else(|| PathBuf::from(path));
-    let absolute = lexical(&cwd.join(expanded));
-    let unreadable = || {
-        input_error(format!(
-            "Search path is missing or unreadable: {}",
-            absolute.display()
-        ))
+    let expanded = match expand_tilde(path, home) {
+        Some(path) => path,
+        None => windows_path(path).map_err(input_error)?,
     };
-    let metadata = std::fs::metadata(&absolute).map_err(|_| unreadable())?;
-    if metadata.is_file() {
-        std::fs::File::open(&absolute).map_err(|_| unreadable())?;
-        let canonical = std::fs::canonicalize(&absolute).map_err(|_| unreadable())?;
-        if !inside(boundary, &canonical, Access::Read) {
-            return Err(refused_scope(&canonical));
+    let resolved = match resolve_bounded_path(cwd, &expanded, boundary, Access::Read) {
+        Ok(path) => path,
+        Err(PathFailure::Refused(path)) => return Err(SearchError::Refused(path)),
+        Err(PathFailure::Failed { path, error }) | Err(PathFailure::Cannot { path, error }) => {
+            return Err(scope_failure(&error, &path, cwd));
         }
-        return Ok(Scope::File(canonical));
-    }
-    if !metadata.is_dir() {
-        return Err(input_error(format!(
-            "Search path is not a file or directory: {}",
-            absolute.display()
-        )));
-    }
-    std::fs::read_dir(&absolute).map_err(|_| unreadable())?;
-    let canonical = std::fs::canonicalize(&absolute).map_err(|_| unreadable())?;
-    if canonical.parent().is_none() || std::fs::canonicalize(home).ok() == Some(canonical.clone()) {
+        Err(PathFailure::Message(message)) => return Err(input_error(message)),
+    };
+    if resolved.parent().is_none() {
         return Err(input_error(
             "Open-ended searches cannot use the filesystem root or user home",
         ));
     }
-    if !inside(boundary, &canonical, Access::Read) {
-        return Err(refused_scope(&canonical));
-    }
-    Ok(Scope::Directory(canonical))
-}
-
-fn resolve_legacy_unbounded(cwd: &Path, home: &Path, path: &str) -> Result<Scope, SearchError> {
-    let absolute = lexical(&cwd.join(PathBuf::from(path)));
-    let unreadable = || {
-        input_error(format!(
-            "Search path is missing or unreadable: {}",
-            absolute.display()
-        ))
+    let target = match Target::for_read(&resolved, true) {
+        Ok(target) => target,
+        Err(TargetError::Refused) => return Err(SearchError::Refused(resolved)),
+        Err(TargetError::Io(error)) => return Err(scope_failure(&error, &resolved, cwd)),
     };
-    let metadata = std::fs::metadata(&absolute).map_err(|_| unreadable())?;
-    if metadata.is_file() {
-        std::fs::File::open(&absolute).map_err(|_| unreadable())?;
-        return Ok(Scope::File(absolute));
+    let stat = match target.stat() {
+        Ok(Some(stat)) => stat,
+        Ok(None) => {
+            return Err(scope_failure(
+                &std::io::Error::from(std::io::ErrorKind::NotFound),
+                &resolved,
+                cwd,
+            ));
+        }
+        Err(TargetError::Refused) => return Err(SearchError::Refused(resolved)),
+        Err(TargetError::Io(error)) => return Err(scope_failure(&error, &resolved, cwd)),
+    };
+    if stat.directory {
+        std::fs::read_dir(&resolved).map_err(|error| scope_failure(&error, &resolved, cwd))?;
+        if std::fs::canonicalize(home).ok() == Some(resolved.clone()) {
+            return Err(input_error(
+                "Open-ended searches cannot use the filesystem root or user home",
+            ));
+        }
+        return Ok(Scope::Directory(resolved));
     }
-    if !metadata.is_dir() {
-        return Err(input_error(format!(
-            "Search path is not a file or directory: {}",
-            absolute.display()
-        )));
+    match target.open_regular() {
+        Ok(Ok(_)) => Ok(Scope::File(resolved)),
+        Ok(Err(NotRegular)) => Err(input_error(format!(
+            "Search path is not a file or directory: {}\nSearched from: {}",
+            display_path(&resolved),
+            display_path(cwd),
+        ))),
+        Err(TargetError::Refused) => Err(SearchError::Refused(resolved)),
+        Err(TargetError::Io(error)) => Err(scope_failure(&error, &resolved, cwd)),
     }
-    std::fs::read_dir(&absolute).map_err(|_| unreadable())?;
-    let canonical = std::fs::canonicalize(&absolute).map_err(|_| unreadable())?;
-    if canonical.parent().is_none() || std::fs::canonicalize(home).ok() == Some(canonical) {
-        return Err(input_error(
-            "Open-ended searches cannot use the filesystem root or user home",
-        ));
-    }
-    Ok(Scope::Directory(absolute))
 }
 
 fn resolve_unbounded(absolute: &Path, cwd: &Path, home: &Path) -> Result<Scope, SearchError> {
@@ -364,16 +353,6 @@ pub(crate) fn scope_failure_text(error: &std::io::Error, path: &Path, cwd: &Path
         _ => format!("Search path is unreadable: {}: {error}", display_path(path)),
     };
     format!("{message}\nSearched from: {}", display_path(cwd))
-}
-
-fn refused_scope(path: &Path) -> SearchError {
-    SearchError::Search(
-        "outside_file_roots",
-        format!(
-            "Search path is outside the configured file roots: {}",
-            path.display()
-        ),
-    )
 }
 
 fn relative(root: &Path, path: &Path) -> String {
@@ -439,14 +418,13 @@ pub(super) async fn op_glob(
     input: &JsonObject,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let (cwd, home, boundary, spelling, input) = (
+    let (cwd, home, boundary, input) = (
         cwd.to_owned(),
         fs.home().to_owned(),
         fs.boundary.clone(),
-        fs.spelling(),
         input.clone(),
     );
-    run(move || run_glob(&cwd, &home, boundary.as_ref(), spelling, &input, cancel)).await
+    run(move || run_glob(&cwd, &home, boundary.as_ref(), &input, cancel)).await
 }
 
 pub(super) async fn glob(
@@ -478,7 +456,6 @@ fn run_glob(
     cwd: &Path,
     home: &Path,
     boundary: Option<&super::FileToolBoundary>,
-    spelling: PathSpelling,
     input: &JsonObject,
     cancel: CancellationToken,
 ) -> Result<ToolResult, SearchError> {
@@ -494,13 +471,7 @@ fn run_glob(
         }
     };
     let (limit, clamped) = preview_limit(field(input, "limit"))?;
-    let scope = resolve_scope(
-        cwd,
-        home,
-        boundary,
-        spelling,
-        optional_path(input)?.as_deref(),
-    )?;
+    let scope = resolve_scope(cwd, home, boundary, optional_path(input)?.as_deref())?;
     let started = Instant::now();
     let active = Active {
         cancel,
@@ -682,29 +653,17 @@ pub(super) async fn op_grep(
     input: &JsonObject,
     cancel: CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let (cwd, home, boundary, spelling, input) = (
+    let (cwd, home, boundary, input) = (
         cwd.to_owned(),
         fs.home().to_owned(),
         fs.boundary.clone(),
-        fs.spelling(),
         input.clone(),
     );
     #[cfg(test)]
     let hook = fs.before_search.clone();
     #[cfg(not(test))]
     let hook = None;
-    run(move || {
-        run_grep(
-            &cwd,
-            &home,
-            boundary.as_ref(),
-            spelling,
-            &input,
-            cancel,
-            hook,
-        )
-    })
-    .await
+    run(move || run_grep(&cwd, &home, boundary.as_ref(), &input, cancel, hook)).await
 }
 
 pub(super) async fn grep(
@@ -1040,7 +999,6 @@ fn run_grep(
     cwd: &Path,
     home: &Path,
     boundary: Option<&super::FileToolBoundary>,
-    spelling: PathSpelling,
     input: &JsonObject,
     cancel: CancellationToken,
     hook: Option<SearchHook>,
@@ -1067,7 +1025,7 @@ fn run_grep(
     let matcher = builder
         .build(&request.pattern)
         .map_err(|error| input_error(format!("Invalid regex pattern: {error}")))?;
-    let scope = resolve_scope(cwd, home, boundary, spelling, request.path.as_deref())?;
+    let scope = resolve_scope(cwd, home, boundary, request.path.as_deref())?;
     let started = Instant::now();
     let active = Active {
         cancel,

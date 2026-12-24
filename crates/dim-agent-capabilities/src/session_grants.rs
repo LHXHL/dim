@@ -50,11 +50,7 @@ pub fn sandbox_grants(grants: &[SessionGrant]) -> Vec<SandboxGrant> {
     entries
 }
 
-pub fn resolve_grant_path(
-    cwd: &Path,
-    spelling: crate::workspace_tools::files::PathSpelling,
-    path: &str,
-) -> Result<PathBuf, String> {
+pub fn resolve_grant_path(cwd: &Path, path: &str) -> Result<PathBuf, String> {
     let home = if path.starts_with('~') {
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .filter(|home| !home.is_empty())
@@ -67,7 +63,6 @@ pub fn resolve_grant_path(
         cwd,
         &home,
         None,
-        spelling,
         crate::workspace_tools::files::Access::Write,
         path,
     )

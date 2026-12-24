@@ -315,48 +315,68 @@ async fn atomic_mutations_preserve_native_security() {
     }
 
     let group = sid("S-1-5-32-545");
-    for (tool, denied) in [
-        ("write", true),
-        ("edit", true),
-        ("write", false),
-        ("edit", false),
-    ] {
-        let workspace = Workspace::new();
-        workspace.put("file", b"before\n");
-        let path = workspace.path("file");
-        let inherited = security(&path);
-        set_group(&path, group);
-        assert_ne!(
-            group_of(&security(&path)),
-            group_of(&inherited),
-            "{tool}: the target group is not the process default"
-        );
-        if denied {
-            let permissive = security(&path);
-            deny_owner_rights(&path);
+    for bounded in [false, true] {
+        for (tool, denied) in [
+            ("write", true),
+            ("edit", true),
+            ("write", false),
+            ("edit", false),
+        ] {
+            let mut workspace = Workspace::new();
+            if bounded {
+                let home = workspace.root.parent().unwrap().to_owned();
+                workspace.tools = FileTools::with_boundary(
+                    workspace.root.clone(),
+                    home.join("outputs"),
+                    dim_agent_capabilities::workspace_tools::files::FileToolBoundary {
+                        workspace: workspace.root.clone(),
+                        home,
+                        write_roots: Vec::new(),
+                        read_only_roots: Vec::new(),
+                    },
+                );
+            }
+            workspace.put("file", b"before\n");
+            let path = workspace.path("file");
+            let inherited = security(&path);
+            set_group(&path, group);
             assert_ne!(
+                group_of(&security(&path)),
+                group_of(&inherited),
+                "bounded={bounded} {tool}: the target group is not the process default"
+            );
+            if denied {
+                let permissive = security(&path);
+                deny_owner_rights(&path);
+                assert_ne!(
+                    security(&path),
+                    permissive,
+                    "bounded={bounded} {tool}: the target DACL was tightened"
+                );
+            }
+            let before = security(&path);
+            let reads = branch();
+            workspace.read(&reads, "file").await;
+            let result = workspace
+                .call(
+                    &reads,
+                    tool,
+                    json!({"path": "file", "content": "after\n", "oldText": "before", "newText": "after"}),
+                )
+                .await;
+            assert_eq!(
+                result.is_error,
+                None,
+                "bounded={bounded} {tool}: {}",
+                text(&result)
+            );
+            assert_eq!(workspace.bytes("file"), b"after\n");
+            assert_eq!(
                 security(&path),
-                permissive,
-                "{tool}: the target DACL was tightened"
+                before,
+                "bounded={bounded} {tool} kept the security descriptor"
             );
         }
-        let before = security(&path);
-        let reads = branch();
-        workspace.read(&reads, "file").await;
-        let result = workspace
-            .call(
-                &reads,
-                tool,
-                json!({"path": "file", "content": "after\n", "oldText": "before", "newText": "after"}),
-            )
-            .await;
-        assert_eq!(result.is_error, None, "{}: {}", tool, text(&result));
-        assert_eq!(workspace.bytes("file"), b"after\n");
-        assert_eq!(
-            security(&path),
-            before,
-            "{tool} kept the security descriptor"
-        );
     }
     unsafe { LocalFree(group) };
 }
@@ -3518,78 +3538,482 @@ async fn windows_search_reports_missing_and_locked_paths_separately() {
 
 #[cfg(target_os = "windows")]
 #[tokio::test]
-async fn bounded_paths_keep_the_previous_windows_spelling_rules() {
+async fn bounded_windows_path_spellings_resolve_in_every_file_tool() {
     use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
-    let workspace = Workspace::new();
+    let base = std::env::temp_dir().join(format!(
+        "dim-windows-bounded-spellings-{}",
+        uuid::Uuid::new_v4()
+    ));
+    for dir in ["workspace/sub", "home/sub", "read-only", "outside"] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    fs::write(base.join("workspace/sub/notes.txt"), b"needle\n").unwrap();
+    fs::write(base.join("home/marker.txt"), b"home-marker\n").unwrap();
+    fs::write(base.join("home/sub/marker.txt"), b"home-sub\n").unwrap();
+    fs::write(base.join("read-only/facts.txt"), b"read-only-facts\n").unwrap();
+    let base = base.canonicalize().unwrap();
+    let workspace = base.join("workspace");
+    let home = base.join("home");
+    let read_only = base.join("read-only");
+    let tools = FileTools::with_boundary(
+        workspace.clone(),
+        base.join("outputs"),
+        FileToolBoundary {
+            workspace: workspace.clone(),
+            home: home.clone(),
+            write_roots: Vec::new(),
+            read_only_roots: vec![read_only.clone()],
+        },
+    );
     let reads = branch();
-    let root = workspace.root.to_string_lossy();
+    let exec = |name: &str, input: Value| {
+        let tools = &tools;
+        let reads = &reads;
+        let name = name.to_owned();
+        async move {
+            tools
+                .execute(
+                    &ToolCall {
+                        id: "bounded-windows".into(),
+                        name,
+                        input: input.as_object().unwrap().clone(),
+                    },
+                    reads,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let root = workspace.to_string_lossy();
     let canonical = root.strip_prefix(r"\\?\").unwrap();
     assert!(
         canonical.as_bytes().get(1) == Some(&b':'),
         "the Windows path fixture needs a drive-backed temp directory, got {root}"
     );
-    let drive = &canonical[..1];
-    let letter = drive.to_ascii_lowercase();
-    let spelling = format!("/cygdrive/{letter}\\work\\notes.txt");
-    let home = workspace.root.parent().unwrap().to_path_buf();
+    let drive = canonical;
+    let drive_forward = drive.replace('\\', "/");
+    let drive_lower = drive_forward.to_ascii_lowercase();
+    let letter = drive[..1].to_ascii_lowercase();
+    let cygdrive = format!("/cygdrive/{letter}{}", &drive_forward[2..]);
+    let cygdrive_mixed = format!("/cygdrive/{letter}{}", &drive[2..]);
+    let file_spellings = [
+        "sub/notes.txt".to_owned(),
+        format!(r"{drive}\sub\notes.txt"),
+        format!("{drive_forward}/sub/notes.txt"),
+        format!("{drive_lower}/sub/notes.txt"),
+        format!(r"{root}\sub\notes.txt"),
+        format!(r"\\?\{drive_forward}/sub/notes.txt"),
+        format!(r"\\?\{drive_forward}\sub\notes.txt"),
+        format!("/{drive_forward}/sub/notes.txt"),
+        format!("{cygdrive}/sub/notes.txt"),
+        format!(r"{cygdrive_mixed}\sub/notes.txt"),
+        format!(r"{drive}\sub/notes.txt"),
+    ];
+    for spelling in &file_spellings {
+        let read = exec("read", json!({ "path": spelling })).await;
+        assert_eq!(read.is_error, None, "{spelling}: {read:?}");
+        assert!(
+            text(&read).contains("needle"),
+            "{spelling}: {}",
+            text(&read)
+        );
+        let edited = exec(
+            "edit",
+            json!({ "path": spelling, "oldText": "needle", "newText": "needles" }),
+        )
+        .await;
+        assert_eq!(edited.is_error, None, "{spelling}: {edited:?}");
+        let reverted = exec(
+            "edit",
+            json!({ "path": spelling, "oldText": "needles", "newText": "needle" }),
+        )
+        .await;
+        assert_eq!(reverted.is_error, None, "{spelling}: {reverted:?}");
+        let written = exec("write", json!({ "path": spelling, "content": "written\n" })).await;
+        assert_eq!(written.is_error, None, "{spelling}: {written:?}");
+        assert_eq!(
+            fs::read(workspace.join("sub/notes.txt")).unwrap(),
+            b"written\n",
+            "{spelling} must have rewritten the fixture file"
+        );
+        let grep = exec("grep", json!({ "pattern": "written", "path": spelling })).await;
+        assert_eq!(grep.is_error, None, "{spelling}: {grep:?}");
+        assert!(
+            text(&grep).contains("written"),
+            "{spelling}: {}",
+            text(&grep)
+        );
+        let glob = exec("glob", json!({ "pattern": "*.txt", "path": spelling })).await;
+        assert_eq!(glob.is_error, None, "{spelling}: {glob:?}");
+        assert!(
+            text(&glob).contains("notes.txt"),
+            "{spelling}: {}",
+            text(&glob)
+        );
+        let restored = exec("write", json!({ "path": spelling, "content": "needle\n" })).await;
+        assert_eq!(restored.is_error, None, "{spelling}: {restored:?}");
+    }
+    let dir_spellings = [
+        "sub".to_owned(),
+        format!(r"{drive}\sub"),
+        format!(r"{root}\sub"),
+        format!(r"\\?\{drive_forward}/sub"),
+        format!("/{drive_forward}/sub"),
+        format!("{cygdrive}/sub"),
+        format!(r"{cygdrive_mixed}\sub"),
+    ];
+    for spelling in &dir_spellings {
+        let glob = exec("glob", json!({ "pattern": "*.txt", "path": spelling })).await;
+        assert_eq!(glob.is_error, None, "{spelling}: {glob:?}");
+        assert!(
+            text(&glob).contains("notes.txt"),
+            "{spelling}: {}",
+            text(&glob)
+        );
+        let grep = exec("grep", json!({ "pattern": "needle", "path": spelling })).await;
+        assert_eq!(grep.is_error, None, "{spelling}: {grep:?}");
+        assert!(
+            text(&grep).contains("needle"),
+            "{spelling}: {}",
+            text(&grep)
+        );
+    }
+    let created = exec(
+        "write",
+        json!({ "path": "nested/dir/created.txt", "content": "created\n" }),
+    )
+    .await;
+    assert_eq!(created.is_error, None, "{created:?}");
+    assert_eq!(
+        fs::read(workspace.join("nested/dir/created.txt")).unwrap(),
+        b"created\n"
+    );
+    let home_read = exec("read", json!({ "path": "~/marker.txt" })).await;
+    assert_eq!(home_read.is_error, None, "{home_read:?}");
+    assert!(text(&home_read).contains("home-marker"));
+    let home_glob = exec("glob", json!({ "pattern": "*.txt", "path": "~/sub" })).await;
+    assert_eq!(home_glob.is_error, None, "{home_glob:?}");
+    assert!(text(&home_glob).contains("marker.txt"));
+    let ro_read = exec("read", json!({ "path": read_only.join("facts.txt") })).await;
+    assert_eq!(ro_read.is_error, None, "{ro_read:?}");
+    assert!(text(&ro_read).contains("read-only-facts"));
+    for (tool, input) in [
+        ("write", json!({ "path": "~/made.txt", "content": "x\n" })),
+        (
+            "edit",
+            json!({ "path": "~/marker.txt", "oldText": "home-marker", "newText": "x" }),
+        ),
+        (
+            "write",
+            json!({ "path": read_only.join("made.txt"), "content": "x\n" }),
+        ),
+        (
+            "edit",
+            json!({ "path": read_only.join("facts.txt"), "oldText": "read-only-facts", "newText": "x" }),
+        ),
+    ] {
+        let denied = exec(tool, input).await;
+        assert_eq!(code(&denied), "outside_file_roots", "{tool}: {denied:?}");
+    }
+    let drive_prefix = &canonical[..2];
+    for path in [
+        format!("{drive_prefix}relative"),
+        format!(r"\\?\{drive_prefix}relative"),
+    ] {
+        for tool in ["read", "edit", "write", "glob", "grep"] {
+            let input = match tool {
+                "read" => json!({ "path": path }),
+                "edit" => json!({ "path": path, "oldText": "needle", "newText": "needles" }),
+                "write" => json!({ "path": path, "content": "needle\n" }),
+                "glob" => json!({ "pattern": "*.txt", "path": path }),
+                "grep" => json!({ "pattern": "needle", "path": path }),
+                _ => unreachable!(),
+            };
+            let result = exec(tool, input).await;
+            assert_eq!(code(&result), "invalid_input", "{tool} {path}");
+            assert!(
+                text(&result).contains("Drive-relative path is not supported"),
+                "{tool} {path}: {}",
+                text(&result)
+            );
+        }
+    }
+    fs::remove_dir_all(&base).unwrap();
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn bounded_windows_refuses_outside_and_escaping_junctions_uniformly() {
+    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let base = std::env::temp_dir().join(format!(
+        "dim-windows-bounded-roots-{}",
+        uuid::Uuid::new_v4()
+    ));
+    for dir in ["workspace", "home", "outside/temp_target"] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    fs::write(base.join("workspace/notes.txt"), b"needle\n").unwrap();
+    fs::write(base.join("workspace/locked.txt"), b"needle\n").unwrap();
+    fs::write(base.join("outside/secret.txt"), b"outside-secret\n").unwrap();
+    fs::write(base.join("outside/locked.txt"), b"outside-locked\n").unwrap();
+    let base = base.canonicalize().unwrap();
+    let workspace = base.join("workspace");
+    let home = base.join("home");
+    let outside = base.join("outside");
+    let make_junction = |link: &Path, target: &Path| {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(displayed(link))
+            .arg(displayed(target))
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed for {}", link.display());
+    };
+    let junction_out = workspace.join("junction_out");
+    let junction_dangling = workspace.join("junction_dangling");
+    let temp_target = outside.join("temp_target");
+    make_junction(&junction_out, &outside);
+    make_junction(&junction_dangling, &temp_target);
+    fs::remove_dir(&temp_target).unwrap();
+
     let tools = FileTools::with_boundary(
-        workspace.root.clone(),
-        home.join("outputs"),
+        workspace.clone(),
+        base.join("outputs"),
         FileToolBoundary {
-            workspace: workspace.root.clone(),
-            home: home.clone(),
+            workspace: workspace.clone(),
+            home,
             write_roots: Vec::new(),
             read_only_roots: Vec::new(),
         },
     );
-    let expected = format!(r"\\?\{drive}:\cygdrive\{letter}\work\notes.txt");
-    let read = tools
-        .execute(
-            &ToolCall {
-                id: "bounded".into(),
-                name: "read".into(),
-                input: json!({ "path": spelling }).as_object().unwrap().clone(),
-            },
-            &reads,
-            CancellationToken::new(),
-        )
-        .await
+    let reads = branch();
+    let exec = |name: &str, input: Value| {
+        let tools = &tools;
+        let reads = &reads;
+        let name = name.to_owned();
+        async move {
+            tools
+                .execute(
+                    &ToolCall {
+                        id: "bounded-windows-roots".into(),
+                        name,
+                        input: input.as_object().unwrap().clone(),
+                    },
+                    reads,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let in_lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(workspace.join("locked.txt"))
         .unwrap();
-    assert_eq!(code(&read), "outside_file_roots", "{}", text(&read));
-    assert_eq!(
-        text(&read),
-        format!("Path is outside the configured file roots: {expected}")
+    let out_lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(outside.join("locked.txt"))
+        .unwrap();
+
+    for tool in ["grep", "glob"] {
+        let search_input = |path: &str| {
+            if tool == "grep" {
+                json!({ "pattern": "needle", "path": path })
+            } else {
+                json!({ "pattern": "*.txt", "path": path })
+            }
+        };
+        let missing = exec(tool, search_input("ghost.txt")).await;
+        assert_eq!(code(&missing), "file_not_found", "{tool} ghost.txt");
+        assert!(
+            !text(&missing).contains(r"\\?\")
+                && text(&missing).contains("Searched from: ")
+                && text(&missing).contains(&displayed(&workspace)),
+            "{tool}: {}",
+            text(&missing)
+        );
+        let locked = exec(tool, search_input("locked.txt")).await;
+        assert_eq!(code(&locked), "read_error", "{tool} locked.txt");
+        assert!(
+            text(&locked).contains("Search path is unreadable:")
+                && text(&locked).contains("Searched from:")
+                && !text(&locked).contains(r"\\?\"),
+            "{tool}: {}",
+            text(&locked)
+        );
+        let wildcard = exec(
+            tool,
+            search_input(&format!(r"{}\*.txt", displayed(&workspace))),
+        )
+        .await;
+        assert_eq!(code(&wildcard), "invalid_input", "{tool} wildcard");
+        assert!(
+            text(&wildcard).contains("Search path is not a valid path:")
+                && text(&wildcard).contains("Searched from:"),
+            "{tool}: {}",
+            text(&wildcard)
+        );
+        for child_path in [
+            "notes.txt/child".to_owned(),
+            format!(r"{}\notes.txt\child", displayed(&workspace)),
+        ] {
+            let not_dir = exec(tool, search_input(&child_path)).await;
+            assert_eq!(
+                code(&not_dir),
+                "read_error",
+                "{tool} {child_path}: {not_dir:?}"
+            );
+            assert!(
+                text(&not_dir).contains("Search path is unreadable:")
+                    && text(&not_dir).contains("Searched from:")
+                    && !text(&not_dir).contains(r"\\?\")
+                    && !text(&not_dir).contains("outside the configured file roots"),
+                "{tool} {child_path}: {}",
+                text(&not_dir)
+            );
+        }
+    }
+
+    for child_path in [
+        "notes.txt/child".to_owned(),
+        format!(r"{}\notes.txt\child", displayed(&workspace)),
+    ] {
+        for (tool, input) in [
+            ("read", json!({ "path": child_path })),
+            (
+                "edit",
+                json!({ "path": child_path, "oldText": "needle", "newText": "changed" }),
+            ),
+            (
+                "write",
+                json!({ "path": child_path, "content": "changed\n" }),
+            ),
+        ] {
+            let result = exec(tool, input).await;
+            assert_eq!(
+                code(&result),
+                "invalid_input",
+                "{tool} {child_path}: {result:?}"
+            );
+            assert!(
+                text(&result).contains("Failed to resolve")
+                    && !text(&result).contains("outside the configured file roots"),
+                "{tool} {child_path}: {}",
+                text(&result)
+            );
+        }
+    }
+
+    let walk_glob = exec("glob", json!({ "pattern": "*.txt", "path": "." })).await;
+    assert_eq!(walk_glob.is_error, None, "{walk_glob:?}");
+    assert!(
+        text(&walk_glob).contains("notes.txt"),
+        "{}",
+        text(&walk_glob)
     );
     assert!(
-        !text(&read).contains(&format!(r"{drive}:\work")),
-        "{}",
-        text(&read)
+        !text(&walk_glob).contains("secret.txt"),
+        "glob must not list files across an escaping junction: {}",
+        text(&walk_glob)
     );
-    let grep = tools
-        .execute(
-            &ToolCall {
-                id: "bounded".into(),
-                name: "grep".into(),
-                input: json!({ "pattern": "needle", "path": spelling })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            },
-            &reads,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(code(&grep), "invalid_input", "{}", text(&grep));
-    assert_eq!(
-        text(&grep),
-        format!("Search path is missing or unreadable: {expected}")
-    );
+    let walk_grep = exec("grep", json!({ "pattern": "outside-secret", "path": "." })).await;
+    assert_eq!(walk_grep.is_error, None, "{walk_grep:?}");
     assert!(
-        !text(&grep).contains(&format!(r"{drive}:\work")),
-        "{}",
-        text(&grep)
+        !text(&walk_grep).contains("outside-secret"),
+        "grep must not read files across an escaping junction: {}",
+        text(&walk_grep)
     );
+
+    let all_five = |path: &str| {
+        [
+            ("read", json!({ "path": path })),
+            (
+                "edit",
+                json!({ "path": path, "oldText": "outside", "newText": "changed" }),
+            ),
+            ("write", json!({ "path": path, "content": "changed\n" })),
+            ("grep", json!({ "pattern": "outside", "path": path })),
+            ("glob", json!({ "pattern": "*.txt", "path": path })),
+        ]
+    };
+
+    for path in [
+        "../outside/secret.txt",
+        "../outside/secret.txt/child",
+        "../outside/ghost.txt",
+        "../outside/locked.txt",
+        "../outside/*.txt",
+        "junction_out/secret.txt",
+        "junction_out/secret.txt/child",
+        "junction_out/ghost.txt",
+        "junction_out/locked.txt",
+        "junction_dangling/file.txt",
+    ] {
+        let mut messages = Vec::new();
+        for (tool, input) in all_five(path) {
+            let result = exec(tool, input).await;
+            assert_eq!(
+                code(&result),
+                "outside_file_roots",
+                "{tool} {path}: {}",
+                text(&result)
+            );
+            assert!(
+                text(&result).starts_with("Path is outside the configured file roots: "),
+                "{tool} {path}: {}",
+                text(&result)
+            );
+            messages.push(text(&result).to_owned());
+        }
+        for message in &messages[1..] {
+            assert_eq!(message, &messages[0], "{path}");
+        }
+    }
+
+    let probe = outside.join("probe.txt");
+    let mut probe_messages = Vec::new();
+    for state in ["missing", "exists", "locked"] {
+        let _guard = match state {
+            "missing" => None,
+            "exists" => {
+                fs::write(&probe, b"outside-probe\n").unwrap();
+                None
+            }
+            "locked" => Some(
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&probe)
+                    .unwrap(),
+            ),
+            _ => unreachable!(),
+        };
+        for (tool, input) in all_five("../outside/probe.txt") {
+            let result = exec(tool, input).await;
+            assert_eq!(
+                code(&result),
+                "outside_file_roots",
+                "{state} {tool}: {}",
+                text(&result)
+            );
+            probe_messages.push(text(&result).to_owned());
+        }
+    }
+    for message in &probe_messages[1..] {
+        assert_eq!(message, &probe_messages[0]);
+    }
+
+    drop(in_lock);
+    drop(out_lock);
+    let _ = fs::remove_dir(&junction_out);
+    let _ = fs::remove_dir(&junction_dangling);
+    fs::remove_dir_all(&base).unwrap();
 }
 
 #[cfg(unix)]
@@ -3681,95 +4105,269 @@ async fn unbounded_search_outcomes_follow_the_resolution_table() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bounded_search_failures_keep_the_previous_release_messages() {
+async fn bounded_search_and_outside_refusal_follow_the_resolution_table() {
     use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
     use std::os::unix::fs::PermissionsExt;
-    let root = std::env::temp_dir().join(format!("dim-bounded-messages-{}", uuid::Uuid::new_v4()));
-    for dir in ["workspace/priv", "home"] {
+    let root = std::env::temp_dir().join(format!("dim-bounded-table-{}", uuid::Uuid::new_v4()));
+    for dir in [
+        "workspace/sub",
+        "workspace/priv",
+        "home",
+        "read-only/priv",
+        "outside/priv",
+    ] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
     fs::write(root.join("workspace/notes.txt"), "needle\n").unwrap();
+    fs::write(root.join("workspace/sub/leaf.txt"), "needle\n").unwrap();
     fs::write(root.join("workspace/denied.txt"), "needle\n").unwrap();
     fs::write(root.join("workspace/priv/a.txt"), "needle\n").unwrap();
-    fs::set_permissions(
-        root.join("workspace/denied.txt"),
-        fs::Permissions::from_mode(0o000),
-    )
-    .unwrap();
-    fs::set_permissions(
-        root.join("workspace/priv"),
-        fs::Permissions::from_mode(0o000),
-    )
-    .unwrap();
+    fs::write(root.join("home/marker.txt"), "home-marker\n").unwrap();
+    fs::write(root.join("read-only/facts.txt"), "needle\n").unwrap();
+    fs::write(root.join("read-only/priv/a.txt"), "needle\n").unwrap();
+    fs::write(root.join("outside/secret.txt"), "needle\n").unwrap();
+    fs::write(root.join("outside/priv/a.txt"), "needle\n").unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(root.join("workspace/fifo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (from, to) in [
+        ("loop", "loop"),
+        ("link_in_ok", "notes.txt"),
+        ("link_in_missing", "ghost.txt"),
+        ("link_out", "../outside"),
+        ("dir_link_out", "../outside"),
+        ("link_out_dangling", "../outside/ghost.txt"),
+        ("link_bounce", "../outside/bounce_back"),
+    ] {
+        std::os::unix::fs::symlink(to, root.join("workspace").join(from)).unwrap();
+    }
+    std::os::unix::fs::symlink("loop", root.join("outside/loop")).unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", root.join("outside/link_to_etc")).unwrap();
+    std::os::unix::fs::symlink("../workspace/link_bounce", root.join("outside/bounce_back"))
+        .unwrap();
+    for path in [
+        "workspace/denied.txt",
+        "workspace/priv",
+        "read-only/priv",
+        "outside/priv",
+    ] {
+        fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o000)).unwrap();
+    }
     let root = root.canonicalize().unwrap();
     let workspace = root.join("workspace");
+    let home = root.join("home");
+    let read_only = root.join("read-only");
+    let outside = root.join("outside");
     let tools = FileTools::with_boundary(
         workspace.clone(),
         workspace.join("out"),
         FileToolBoundary {
             workspace: workspace.clone(),
-            home: root.join("home"),
+            home: home.clone(),
             write_roots: Vec::new(),
-            read_only_roots: Vec::new(),
+            read_only_roots: vec![read_only.clone()],
         },
     );
     let reads = branch();
-    let unreadable = |path: &str| {
-        format!(
-            "Search path is missing or unreadable: {}",
-            workspace.join(path).display()
-        )
-    };
-    let found = tools
-        .execute(
-            &ToolCall {
-                id: "bounded".into(),
-                name: "grep".into(),
-                input: json!({ "pattern": "needle", "path": "notes.txt" })
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            },
-            &reads,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(found.is_error, None, "{}", text(&found));
-    for (name, path) in [
-        ("grep", "ghost.txt"),
-        ("grep", "gone/mid/leaf.txt"),
-        ("glob", "ghost.txt"),
-        ("glob", "gone/mid/leaf.txt"),
-        ("grep", "denied.txt"),
-        ("glob", "priv/a.txt"),
-    ] {
-        let denied = path == "denied.txt" || path == "priv/a.txt";
-        if denied && fs::read(workspace.join(path)).is_ok() {
-            continue;
+    let exec = |name: &str, input: Value| {
+        let tools = &tools;
+        let reads = &reads;
+        let name = name.to_owned();
+        async move {
+            tools
+                .execute(
+                    &ToolCall {
+                        id: "bounded-table".into(),
+                        name,
+                        input: input.as_object().unwrap().clone(),
+                    },
+                    reads,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
         }
-        let input = if name == "grep" {
-            json!({ "pattern": "needle", "path": path })
-        } else {
-            json!({ "pattern": "*.txt", "path": path })
+    };
+
+    let in_root_cases: &[(&str, Option<&str>)] = &[
+        ("notes.txt", None),
+        ("sub", None),
+        ("link_in_ok", None),
+        ("ghost.txt", Some("file_not_found")),
+        ("gone/mid/leaf.txt", Some("file_not_found")),
+        ("link_in_missing", Some("file_not_found")),
+        ("denied.txt", Some("permission_denied")),
+        ("priv/a.txt", Some("permission_denied")),
+        ("notes.txt/child", Some("read_error")),
+        ("loop", Some("read_error")),
+        ("fifo", Some("invalid_input")),
+        ("bad\0name.txt", Some("invalid_input")),
+        ("~", Some("invalid_input")),
+        ("../read-only/facts.txt", None),
+        ("../read-only/missing.txt", Some("file_not_found")),
+        ("../read-only/priv/a.txt", Some("permission_denied")),
+    ];
+    for (path, expected) in in_root_cases {
+        let expected = match expected {
+            Some("permission_denied") if fs::read(workspace.join(path)).is_ok() => None,
+            other => *other,
         };
-        let result = tools
-            .execute(
-                &ToolCall {
-                    id: "bounded".into(),
-                    name: name.into(),
-                    input: input.as_object().unwrap().clone(),
-                },
-                &reads,
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(code(&result), "invalid_input", "{name} {path}");
-        assert_eq!(text(&result), unreadable(path), "{name} {path}");
-        assert!(!text(&result).contains("Searched from:"), "{name} {path}");
+        let mut texts = Vec::new();
+        for tool in ["grep", "glob"] {
+            let input = if tool == "grep" {
+                json!({ "pattern": "needle", "path": path })
+            } else {
+                json!({ "pattern": "*.txt", "path": path })
+            };
+            let result = exec(tool, input).await;
+            match expected {
+                Some(expected_code) => {
+                    assert_eq!(
+                        code(&result),
+                        expected_code,
+                        "{tool} {path}: {}",
+                        text(&result)
+                    );
+                    if *path != "~" {
+                        assert!(
+                            text(&result)
+                                .contains(&format!("Searched from: {}", workspace.display())),
+                            "{tool} {path}: {}",
+                            text(&result)
+                        );
+                    }
+                    texts.push(text(&result).to_owned());
+                }
+                None => assert_eq!(result.is_error, None, "{tool} {path}: {}", text(&result)),
+            }
+        }
+        if texts.len() == 2 {
+            assert_eq!(texts[0], texts[1], "{path}");
+        }
     }
-    fs::set_permissions(workspace.join("priv"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let all_five = |path: &str| {
+        [
+            ("read", json!({ "path": path })),
+            (
+                "edit",
+                json!({ "path": path, "oldText": "needle", "newText": "changed" }),
+            ),
+            ("write", json!({ "path": path, "content": "changed\n" })),
+            ("grep", json!({ "pattern": "needle", "path": path })),
+            ("glob", json!({ "pattern": "*.txt", "path": path })),
+        ]
+    };
+
+    for path in [
+        "../outside",
+        "../outside/secret.txt",
+        "../outside/ghost.txt",
+        "../outside/priv/a.txt",
+        "../outside/secret.txt/child",
+        "../outside/loop",
+        "../outside/link_to_etc",
+        "link_out/secret.txt",
+        "link_out/ghost.txt",
+        "link_out/priv/a.txt",
+        "link_out/secret.txt/child",
+        "link_out/loop",
+        "link_out_dangling",
+        "link_bounce",
+        "dir_link_out/../ghost2.txt",
+        "/",
+    ] {
+        let mut messages = Vec::new();
+        for (tool, input) in all_five(path) {
+            let result = exec(tool, input).await;
+            assert_eq!(
+                code(&result),
+                "outside_file_roots",
+                "{tool} {path}: {}",
+                text(&result)
+            );
+            assert!(
+                text(&result).starts_with("Path is outside the configured file roots: "),
+                "{tool} {path}: {}",
+                text(&result)
+            );
+            assert!(
+                !text(&result).contains("/etc/passwd"),
+                "{tool} {path} must not leak symlink target outside roots: {}",
+                text(&result)
+            );
+            messages.push(text(&result).to_owned());
+        }
+        for message in &messages[1..] {
+            assert_eq!(message, &messages[0], "{path}");
+        }
+    }
+
+    let probe = outside.join("probe.txt");
+    let mut probe_messages = Vec::new();
+    for state in ["missing", "exists", "denied", "symlink_out"] {
+        let _ = fs::remove_file(&probe);
+        match state {
+            "missing" => {}
+            "exists" => fs::write(&probe, "needle\n").unwrap(),
+            "denied" => {
+                fs::write(&probe, "needle\n").unwrap();
+                fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            "symlink_out" => std::os::unix::fs::symlink("/etc/passwd", &probe).unwrap(),
+            _ => unreachable!(),
+        }
+        for (tool, input) in all_five("../outside/probe.txt") {
+            let result = exec(tool, input).await;
+            assert_eq!(
+                code(&result),
+                "outside_file_roots",
+                "{state} {tool}: {}",
+                text(&result)
+            );
+            probe_messages.push(text(&result).to_owned());
+        }
+    }
+    for message in &probe_messages[1..] {
+        assert_eq!(message, &probe_messages[0]);
+    }
+
+    for path in [
+        "../read-only/facts.txt",
+        "../read-only/missing.txt",
+        "../read-only/priv/a.txt",
+        "~/marker.txt",
+        "~/missing.txt",
+    ] {
+        for (tool, input) in [
+            ("write", json!({ "path": path, "content": "x\n" })),
+            (
+                "edit",
+                json!({ "path": path, "oldText": "needle", "newText": "x" }),
+            ),
+        ] {
+            let result = exec(tool, input).await;
+            assert_eq!(
+                code(&result),
+                "outside_file_roots",
+                "{tool} {path}: {}",
+                text(&result)
+            );
+        }
+    }
+
+    for path in [
+        "workspace/denied.txt",
+        "workspace/priv",
+        "read-only/priv",
+        "outside/priv",
+    ] {
+        let _ = fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o755));
+    }
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -5480,8 +6078,18 @@ async fn session_search_failures_keep_the_tool_diagnostics_across_presets() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bounded_sessions_keep_the_previous_permission_failure_text() {
+async fn bounded_sessions_classify_in_root_failures_and_refuse_outside_uniformly() {
+    use std::os::unix::fs::PermissionsExt;
     let (root, workspace) = fixture("bounded");
+    std::fs::create_dir_all(root.join("outside/priv")).unwrap();
+    std::fs::write(root.join("outside/secret.txt"), "needle").unwrap();
+    std::fs::write(root.join("outside/priv/a.txt"), "needle").unwrap();
+    std::os::unix::fs::symlink("../outside", workspace.join("link_out")).unwrap();
+    std::fs::set_permissions(
+        root.join("outside/priv"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
     let boundary = FileToolBoundary {
         workspace: workspace.clone(),
         home: workspace.clone(),
@@ -5518,22 +6126,16 @@ async fn bounded_sessions_keep_the_previous_permission_failure_text() {
             Some(with_vanish),
         ),
     ] {
-        bounded_keeps_previous_text(&root, &workspace, platform, tools, storage, name).await;
+        bounded_session_diagnostics(&root, &workspace, platform, tools, storage, name).await;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            workspace.join("priv"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+    for dir in [workspace.join("priv"), root.join("outside/priv")] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(unix)]
-async fn bounded_keeps_previous_text(
+async fn bounded_session_diagnostics(
     root: &Path,
     workspace: &Path,
     platform: HostPlatform,
@@ -5566,15 +6168,37 @@ async fn bounded_keeps_previous_text(
             let result = after.into_iter().last().unwrap();
             let label = format!("{name}: {tool} {path} ({description})");
             assert!(
-                text(&result).starts_with("Failed to resolve "),
+                text(&result).contains("Searched from:"),
                 "{label}: {result:?}"
             );
             assert!(
-                !text(&result).contains("Searched from:"),
+                !text(&result).contains("Failed to resolve"),
                 "{label}: {result:?}"
             );
             assert!(result.structured_content.is_none(), "{label}: {result:?}");
         }
+    }
+    for outside_path in [
+        "../outside/secret.txt",
+        "../outside/ghost.txt",
+        "../outside/priv/a.txt",
+        "link_out/secret.txt",
+        "link_out/priv/a.txt",
+    ] {
+        let input = input("grep", outside_path);
+        let before = results(&session).await.len();
+        session
+            .submit(format!("tool:grep {input}"), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let after = results(&session).await;
+        assert_eq!(after.len(), before + 1);
+        let result = after.into_iter().last().unwrap();
+        assert!(
+            text(&result).starts_with("Path is outside the configured file roots: "),
+            "{name}: grep {outside_path}: {result:?}"
+        );
     }
     session.close().await.unwrap();
     if tools.is_some() {
@@ -5601,8 +6225,8 @@ async fn bounded_keeps_previous_text(
                 "{name}: grep {path} ({description}) still fails inside the roots: {result:?}"
             );
             assert!(
-                !text(&result).contains("Searched from:"),
-                "{name}: grep {path} ({description}) keeps the bounded text: {}",
+                text(&result).contains("Searched from:"),
+                "{name}: grep {path} ({description}) classifies in-root failure: {}",
                 text(&result)
             );
         }
@@ -5698,19 +6322,22 @@ async fn bounded_windows_session_resolves_the_same_target_for_approval_and_execu
     let drive = &stripped[..1];
     let letter = drive.to_ascii_lowercase();
     let tail = stripped[2..].trim_start_matches('\\');
-    let base_tail = stripped[2..]
-        .trim_start_matches('\\')
-        .strip_suffix("\\workspace")
-        .expect("the workspace sits directly under the fixture root");
-    let mixed_root = PathBuf::from(format!(r"{drive}:\cygdrive\{letter}\{base_tail}"));
+    let stripped_forward = stripped.replace('\\', "/");
     let boundary = FileToolBoundary {
         workspace: workspace.clone(),
         home: base.join("home"),
         write_roots: Vec::new(),
-        read_only_roots: vec![readonly.clone(), mixed_root],
+        read_only_roots: vec![readonly.clone()],
     };
     let platform = testing::with_strict_boundary(testing::platform_with(facts(&workspace)));
-    let agent = agent(&base, &workspace, platform, None, Some(boundary)).await;
+    let agent = agent(
+        &base,
+        &workspace,
+        platform,
+        Some(boundary.clone()),
+        Some(boundary),
+    )
+    .await;
     let session = agent
         .create_session(
             SessionConfig {
@@ -5750,80 +6377,554 @@ async fn bounded_windows_session_resolves_the_same_target_for_approval_and_execu
     assert!(listing.contains("facts.txt"), "{listing}");
     assert!(!listing.contains("notes.txt"), "{listing}");
 
-    let outside_display = outside.to_string_lossy().into_owned();
-    let approvals_before = approvals(&session).await;
-    let before = results(&session).await.len();
-    session
-        .submit(
-            format!(
-                "tool:glob {}",
-                json!({ "pattern": "*.txt", "path": outside_display })
-            ),
-            InputMode::Queue,
-            "main",
-        )
-        .await
-        .unwrap();
-    session.idle("main").await.unwrap();
-    assert_eq!(
-        approvals(&session).await,
-        approvals_before,
-        "a target outside every root is refused without asking"
-    );
-    let settled = results(&session).await;
-    assert_eq!(
-        settled.len(),
-        before + 1,
-        "the refusal settles exactly once"
-    );
-    let result = settled.into_iter().last().unwrap();
+    let readonly_file = readonly.join("facts.txt").to_string_lossy().into_owned();
+    let (request, read_result) = submit_and_approve(
+        &session,
+        &approval,
+        &mut requested,
+        "read",
+        json!({ "path": readonly_file }),
+    )
+    .await;
     assert!(
-        text(&result).contains("File access facts could not be read"),
+        request.reason.contains(&readonly_file),
+        "the read-only file approval names its target: {request:?}"
+    );
+    assert_ne!(read_result.is_error, Some(true), "{read_result:?}");
+    assert!(
+        text(&read_result).contains("facts"),
         "{}",
-        text(&result)
-    );
-    assert!(
-        text(&result).contains(&outside_display),
-        "{}",
-        text(&result)
-    );
-    assert!(
-        result.structured_content.is_none(),
-        "the refusal carries no structured tool result: {result:?}"
+        text(&read_result)
     );
 
-    let spelling = format!("/cygdrive/{letter}\\{tail}\\notes.txt");
-    let expected = format!(r"\\?\{drive}:\cygdrive\{letter}\{tail}\notes.txt");
-    for tool in ["read", "glob"] {
-        let input = if tool == "read" {
-            json!({ "path": spelling })
-        } else {
-            json!({ "pattern": "*.txt", "path": spelling })
-        };
-        let (request, result) =
-            submit_and_approve(&session, &approval, &mut requested, tool, input).await;
-        assert!(
-            request.reason.contains(&expected),
-            "{tool} approval names the executed target: {request:?}"
+    for outside_target in [
+        outside.to_string_lossy().into_owned(),
+        outside.join("ghost.txt").to_string_lossy().into_owned(),
+    ] {
+        let approvals_before = approvals(&session).await;
+        let before = results(&session).await.len();
+        session
+            .submit(
+                format!(
+                    "tool:glob {}",
+                    json!({ "pattern": "*.txt", "path": outside_target })
+                ),
+                InputMode::Queue,
+                "main",
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert_eq!(
+            approvals(&session).await,
+            approvals_before,
+            "a target outside every root is refused without asking"
+        );
+        let settled = results(&session).await;
+        assert_eq!(
+            settled.len(),
+            before + 1,
+            "the refusal settles exactly once"
+        );
+        let result = settled.into_iter().last().unwrap();
+        assert_eq!(
+            text(&result),
+            format!("Path is outside the configured file roots: {outside_target}")
         );
         assert!(
-            text(&result).contains(&expected),
-            "{tool}: {} (expected the path {expected})",
+            result.structured_content.is_none(),
+            "the refusal carries no structured tool result: {result:?}"
+        );
+    }
+
+    for spelling in [
+        format!("/cygdrive/{letter}\\{tail}\\notes.txt"),
+        format!(r"\\?\{stripped_forward}/notes.txt"),
+        format!("/{stripped_forward}/notes.txt"),
+    ] {
+        for tool in ["read", "glob"] {
+            let input = if tool == "read" {
+                json!({ "path": spelling })
+            } else {
+                json!({ "pattern": "*.txt", "path": spelling })
+            };
+            let approvals_before = approvals(&session).await;
+            let before = results(&session).await.len();
+            session
+                .submit(format!("tool:{tool} {input}"), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+            assert_eq!(
+                approvals(&session).await,
+                approvals_before,
+                "{tool} {spelling} resolves inside workspace without asking"
+            );
+            let settled = results(&session).await;
+            assert_eq!(settled.len(), before + 1);
+            let result = settled.into_iter().last().unwrap();
+            assert_ne!(result.is_error, Some(true), "{tool} {spelling}: {result:?}");
+            if tool == "read" {
+                assert!(
+                    text(&result).contains("needle"),
+                    "{spelling}: {}",
+                    text(&result)
+                );
+            } else {
+                assert!(
+                    text(&result).contains("notes.txt"),
+                    "{spelling}: {}",
+                    text(&result)
+                );
+            }
+        }
+    }
+
+    let child_under_file = format!(r"{stripped}\notes.txt\child");
+    for (tool, input) in [
+        ("read", json!({ "path": child_under_file })),
+        (
+            "glob",
+            json!({ "pattern": "*.txt", "path": child_under_file }),
+        ),
+    ] {
+        let approvals_before = approvals(&session).await;
+        let before = results(&session).await.len();
+        session
+            .submit(format!("tool:{tool} {input}"), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert_eq!(
+            approvals(&session).await,
+            approvals_before,
+            "{tool} {child_under_file} fails without asking"
+        );
+        let settled = results(&session).await;
+        assert_eq!(settled.len(), before + 1);
+        let result = settled.into_iter().last().unwrap();
+        assert!(
+            !text(&result).contains("outside the configured file roots"),
+            "{tool} {child_under_file}: {}",
             text(&result)
         );
-        if tool == "read" {
-            assert_eq!(
-                text(&result),
-                format!("Path is outside the configured file roots: {expected}")
+        if tool == "glob" {
+            assert!(
+                text(&result).contains("Search path is unreadable:")
+                    && text(&result).contains("Searched from:")
+                    && !text(&result).contains(r"\\?\"),
+                "{tool} {child_under_file}: {}",
+                text(&result)
             );
         } else {
             assert!(
-                text(&result).starts_with("Search path is missing or unreadable: "),
-                "{tool}: {} (expected the path {expected})",
+                text(&result).contains("Failed to resolve"),
+                "{tool} {child_under_file}: {}",
                 text(&result)
             );
         }
     }
     session.close().await.unwrap();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_file_tools_reject_children_of_in_root_files_without_outside_refusal() {
+    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+
+    let root = std::env::temp_dir().join(format!("dim-bounded-not-dir-{}", uuid::Uuid::new_v4()));
+    for dir in ["workspace", "home", "read-only", "outside"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("workspace/notes.txt"), "needle\n").unwrap();
+    fs::write(root.join("read-only/facts.txt"), "needle\n").unwrap();
+    fs::write(root.join("outside/secret.txt"), "needle\n").unwrap();
+    let root = root.canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let home = root.join("home");
+    let read_only = root.join("read-only");
+    let boundary = FileToolBoundary {
+        workspace: workspace.clone(),
+        home: home.clone(),
+        write_roots: Vec::new(),
+        read_only_roots: vec![read_only],
+    };
+    let tools =
+        FileTools::with_boundary(workspace.clone(), workspace.join("out"), boundary.clone());
+    let reads = branch();
+    let exec = |name: &str, input: Value| {
+        let tools = &tools;
+        let reads = &reads;
+        let name = name.to_owned();
+        async move {
+            tools
+                .execute(
+                    &ToolCall {
+                        id: "bounded-not-dir".into(),
+                        name,
+                        input: input.as_object().unwrap().clone(),
+                    },
+                    reads,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    for path in ["notes.txt/child", "notes.txt/child/grandchild"] {
+        for (tool, input) in [
+            ("grep", json!({ "pattern": "needle", "path": path })),
+            ("glob", json!({ "pattern": "*.txt", "path": path })),
+        ] {
+            let result = exec(tool, input).await;
+            assert_eq!(code(&result), "read_error", "{tool} {path}: {result:?}");
+            assert!(
+                text(&result).contains("Search path is unreadable:")
+                    && text(&result).contains("Searched from:")
+                    && !text(&result).contains("outside the configured file roots"),
+                "{tool} {path}: {}",
+                text(&result)
+            );
+        }
+        for (tool, input) in [
+            ("read", json!({ "path": path })),
+            (
+                "edit",
+                json!({ "path": path, "oldText": "needle", "newText": "changed" }),
+            ),
+            ("write", json!({ "path": path, "content": "changed\n" })),
+        ] {
+            let result = exec(tool, input).await;
+            assert_eq!(code(&result), "invalid_input", "{tool} {path}: {result:?}");
+            assert!(
+                text(&result).contains("Failed to resolve")
+                    && !text(&result).contains("outside the configured file roots"),
+                "{tool} {path}: {}",
+                text(&result)
+            );
+        }
+    }
+
+    for (tool, input, expected_code) in [
+        (
+            "grep",
+            json!({ "pattern": "needle", "path": "../read-only/facts.txt/child" }),
+            "read_error",
+        ),
+        (
+            "glob",
+            json!({ "pattern": "*.txt", "path": "../read-only/facts.txt/child" }),
+            "read_error",
+        ),
+        (
+            "read",
+            json!({ "path": "../read-only/facts.txt/child" }),
+            "invalid_input",
+        ),
+        (
+            "edit",
+            json!({ "path": "../read-only/facts.txt/child", "oldText": "needle", "newText": "x" }),
+            "outside_file_roots",
+        ),
+        (
+            "write",
+            json!({ "path": "../read-only/facts.txt/child", "content": "x\n" }),
+            "outside_file_roots",
+        ),
+    ] {
+        let result = exec(tool, input).await;
+        assert_eq!(code(&result), expected_code, "{tool}: {result:?}");
+    }
+
+    for (tool, input) in [
+        (
+            "grep",
+            json!({ "pattern": "needle", "path": "../outside/secret.txt/child" }),
+        ),
+        (
+            "glob",
+            json!({ "pattern": "*.txt", "path": "../outside/secret.txt/child" }),
+        ),
+        ("read", json!({ "path": "../outside/secret.txt/child" })),
+        (
+            "edit",
+            json!({ "path": "../outside/secret.txt/child", "oldText": "needle", "newText": "x" }),
+        ),
+        (
+            "write",
+            json!({ "path": "../outside/secret.txt/child", "content": "x\n" }),
+        ),
+    ] {
+        let result = exec(tool, input).await;
+        assert_eq!(code(&result), "outside_file_roots", "{tool}: {result:?}");
+    }
+
+    let agent = agent(
+        &root,
+        &workspace,
+        testing::with_strict_boundary(testing::platform_with(facts(&workspace))),
+        Some(boundary.clone()),
+        Some(boundary),
+    )
+    .await;
+    for preset in [
+        PermissionPreset::WorkspaceWrite,
+        PermissionPreset::FullAccess,
+    ] {
+        let session = agent
+            .create_session(
+                SessionConfig {
+                    cwd: workspace.to_string_lossy().into_owned(),
+                    tools: Some(vec![
+                        "grep".into(),
+                        "glob".into(),
+                        "read".into(),
+                        "edit".into(),
+                        "write".into(),
+                    ]),
+                    permission_policy: PermissionPolicy {
+                        preset,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        for (tool, input) in [
+            (
+                "grep",
+                json!({ "pattern": "needle", "path": "notes.txt/child" }),
+            ),
+            (
+                "glob",
+                json!({ "pattern": "*.txt", "path": "notes.txt/child" }),
+            ),
+            ("read", json!({ "path": "notes.txt/child" })),
+            (
+                "edit",
+                json!({ "path": "notes.txt/child", "oldText": "needle", "newText": "changed" }),
+            ),
+            (
+                "write",
+                json!({ "path": "notes.txt/child", "content": "changed\n" }),
+            ),
+        ] {
+            let before = results(&session).await.len();
+            session
+                .submit(format!("tool:{tool} {input}"), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+            let after = results(&session).await;
+            assert_eq!(after.len(), before + 1, "{preset:?} {tool}");
+            let result = after.into_iter().last().unwrap();
+            assert!(
+                !text(&result).contains("outside the configured file roots"),
+                "{preset:?} {tool}: {}",
+                text(&result)
+            );
+            if matches!(tool, "grep" | "glob") {
+                assert!(
+                    text(&result).contains("Search path is unreadable:")
+                        && text(&result).contains("Searched from:"),
+                    "{preset:?} {tool}: {}",
+                    text(&result)
+                );
+                if preset == PermissionPreset::FullAccess {
+                    assert_eq!(code(&result), "read_error", "{preset:?} {tool}: {result:?}");
+                }
+            } else {
+                assert!(
+                    text(&result).contains("Failed to resolve"),
+                    "{preset:?} {tool}: {}",
+                    text(&result)
+                );
+                if preset == PermissionPreset::FullAccess && tool == "read" {
+                    assert_eq!(
+                        code(&result),
+                        "invalid_input",
+                        "{preset:?} {tool}: {result:?}"
+                    );
+                }
+            }
+        }
+        session.close().await.unwrap();
+    }
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bounded_file_tools_allow_case_variant_in_root_paths_and_refuse_outside_ones() {
+    use dim_agent_capabilities::workspace_tools::files::FileToolBoundary;
+
+    fn flip_ascii_case(path: &Path) -> PathBuf {
+        let text = path.to_string_lossy();
+        let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        let flipped: String = stripped
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else if ch.is_ascii_uppercase() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        PathBuf::from(flipped)
+    }
+
+    let root = std::env::temp_dir().join(format!("dim-bounded-case-{}", uuid::Uuid::new_v4()));
+    for dir in ["WorkSpace/SrcDir", "HomeDir", "OutSide"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("WorkSpace/SrcDir/NoteFile.txt"), "needle\n").unwrap();
+    fs::write(root.join("OutSide/SecretFile.txt"), "secret\n").unwrap();
+    let root = root.canonicalize().unwrap();
+    let workspace = root.join("WorkSpace");
+    let home = root.join("HomeDir");
+    let outside = root.join("OutSide");
+    let flipped_workspace = flip_ascii_case(&workspace);
+    if fs::symlink_metadata(&flipped_workspace).is_err() {
+        fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    assert_ne!(
+        flipped_workspace, workspace,
+        "test fixture path must contain ASCII letters so case flipping changes spelling"
+    );
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        outside.join("SecretFile.txt"),
+        workspace.join("EscapeLink.txt"),
+    )
+    .unwrap();
+
+    let boundary = FileToolBoundary {
+        workspace: workspace.clone(),
+        home: home.clone(),
+        write_roots: Vec::new(),
+        read_only_roots: Vec::new(),
+    };
+    let tools = FileTools::with_boundary(workspace.clone(), workspace.join("out"), boundary);
+    let reads = branch();
+    let exec = |name: &str, input: Value| {
+        let tools = &tools;
+        let reads = &reads;
+        let name = name.to_owned();
+        async move {
+            tools
+                .execute(
+                    &ToolCall {
+                        id: "bounded-case".into(),
+                        name,
+                        input: input.as_object().unwrap().clone(),
+                    },
+                    reads,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    let flipped_dir = flip_ascii_case(&workspace.join("SrcDir"));
+    let flipped_file = flip_ascii_case(&workspace.join("SrcDir/NoteFile.txt"));
+    let flipped_new_file = flipped_dir.join("NewSub/CreatedFile.txt");
+    let flipped_outside_file = flip_ascii_case(&outside.join("SecretFile.txt"));
+    let flipped_outside_dir = flip_ascii_case(&outside);
+
+    let read_res = exec("read", json!({ "path": flipped_file })).await;
+    assert_ne!(read_res.is_error, Some(true), "read: {read_res:?}");
+    assert!(text(&read_res).contains("needle"), "read: {read_res:?}");
+
+    let grep_res = exec("grep", json!({ "pattern": "needle", "path": flipped_dir })).await;
+    assert_ne!(grep_res.is_error, Some(true), "grep: {grep_res:?}");
+    assert!(
+        text(&grep_res).contains("NoteFile.txt"),
+        "grep: {grep_res:?}"
+    );
+
+    let glob_res = exec("glob", json!({ "pattern": "*.txt", "path": flipped_dir })).await;
+    assert_ne!(glob_res.is_error, Some(true), "glob: {glob_res:?}");
+    assert!(
+        text(&glob_res).contains("NoteFile.txt"),
+        "glob: {glob_res:?}"
+    );
+
+    let write_res = exec(
+        "write",
+        json!({ "path": flipped_new_file, "content": "created\n" }),
+    )
+    .await;
+    assert_ne!(write_res.is_error, Some(true), "write: {write_res:?}");
+    assert_eq!(
+        fs::read_to_string(workspace.join("SrcDir/NewSub/CreatedFile.txt")).unwrap(),
+        "created\n"
+    );
+
+    let edit_res = exec(
+        "edit",
+        json!({
+            "path": flipped_file,
+            "oldText": "needle",
+            "newText": "updated"
+        }),
+    )
+    .await;
+    assert_ne!(edit_res.is_error, Some(true), "edit: {edit_res:?}");
+    assert_eq!(
+        fs::read_to_string(workspace.join("SrcDir/NoteFile.txt")).unwrap(),
+        "updated\n"
+    );
+
+    for (tool, input) in [
+        ("read", json!({ "path": flipped_outside_file })),
+        (
+            "grep",
+            json!({ "pattern": "secret", "path": flipped_outside_dir }),
+        ),
+        (
+            "glob",
+            json!({ "pattern": "*.txt", "path": flipped_outside_dir }),
+        ),
+        (
+            "write",
+            json!({ "path": flipped_outside_dir.join("new.txt"), "content": "nope\n" }),
+        ),
+        (
+            "edit",
+            json!({
+                "path": flipped_outside_file,
+                "oldText": "secret",
+                "newText": "nope"
+            }),
+        ),
+    ] {
+        let result = exec(tool, input).await;
+        assert_eq!(
+            code(&result),
+            "outside_file_roots",
+            "outside {tool}: {result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let flipped_escape = flip_ascii_case(&workspace.join("EscapeLink.txt"));
+        let escape_res = exec("read", json!({ "path": flipped_escape })).await;
+        assert_eq!(
+            code(&escape_res),
+            "outside_file_roots",
+            "escape symlink: {escape_res:?}"
+        );
+    }
+
+    fs::remove_dir_all(&root).unwrap();
 }

@@ -16,8 +16,8 @@ use windows_sys::{
             FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
             FILE_OPEN_REPARSE_POINT, FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
             FILE_RENAME_INFORMATION, FILE_RENAME_POSIX_SEMANTICS, FILE_RENAME_REPLACE_IF_EXISTS,
-            FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, FileRenameInformationEx,
-            NtCreateFile, NtSetInformationFile, NtSetSecurityObject,
+            FILE_SYNCHRONOUS_IO_NONALERT, FILE_WRITE_THROUGH, FileRenameInformation,
+            FileRenameInformationEx, NtCreateFile, NtSetInformationFile, NtSetSecurityObject,
         },
     },
     Win32::{
@@ -226,6 +226,341 @@ pub(super) fn directories(parent: &File) -> io::Result<(File, File)> {
     let temporary = directory(&locks, OsStr::new(TEMPORARY_DIRECTORY))?;
     Ok((locks, temporary))
 }
+pub(crate) enum WorkspaceOpenError {
+    Refused,
+    Io(io::Error),
+}
+
+fn invalid_component_error(error: FileStorageError) -> WorkspaceOpenError {
+    WorkspaceOpenError::Io(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        error.to_string(),
+    ))
+}
+
+fn open_dir_step(
+    parent: Option<&File>,
+    name: &OsStr,
+    access: u32,
+    disposition: u32,
+) -> std::result::Result<File, WorkspaceOpenError> {
+    let request_access = if disposition == FILE_CREATE {
+        access | DELETE
+    } else {
+        access
+    };
+    let file = create(
+        parent,
+        name,
+        request_access,
+        disposition,
+        FILE_DIRECTORY_FILE,
+        null_mut(),
+    )
+    .map_err(WorkspaceOpenError::Io)?;
+    let metadata = match file.metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return Err(WorkspaceOpenError::Io(if disposition == FILE_CREATE {
+                cleanup_created(&file, error)
+            } else {
+                error
+            }));
+        }
+    };
+    // SAFETY: `file` is a valid owned OS handle for the duration of the call.
+    let is_disk = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || !metadata.is_dir()
+        || !is_disk
+    {
+        if disposition == FILE_CREATE {
+            let _ = delete(&file);
+        }
+        return Err(WorkspaceOpenError::Refused);
+    }
+    Ok(file)
+}
+
+pub(crate) fn open_parent_directory(
+    parent: &Path,
+    create_missing: bool,
+    read_control: bool,
+) -> std::result::Result<File, WorkspaceOpenError> {
+    let mut components = parent.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return Err(WorkspaceOpenError::Refused);
+    };
+    let mut nt_path = OsString::from("\\??\\");
+    match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+            nt_path.push(format!("{}:\\", char::from(drive)));
+        }
+        Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+            nt_path.push("UNC\\");
+            nt_path.push(server);
+            nt_path.push("\\");
+            nt_path.push(share);
+            nt_path.push("\\");
+        }
+        _ => return Err(WorkspaceOpenError::Refused),
+    }
+    let mut parts = Vec::new();
+    for component in components {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                validate_component(name).map_err(invalid_component_error)?;
+                parts.push(name);
+            }
+            _ => return Err(WorkspaceOpenError::Refused),
+        }
+    }
+    let traverse_access = FILE_TRAVERSE | FILE_READ_ATTRIBUTES;
+    let final_access = if read_control {
+        traverse_access | READ_CONTROL
+    } else {
+        traverse_access
+    };
+    let root_access = if parts.is_empty() {
+        final_access
+    } else {
+        traverse_access
+    };
+    let mut dir = open_dir_step(None, &nt_path, root_access, FILE_OPEN)?;
+    for (index, part) in parts.iter().enumerate() {
+        let access = if index + 1 == parts.len() {
+            final_access
+        } else {
+            traverse_access
+        };
+        dir = match open_dir_step(Some(&dir), part, access, FILE_OPEN) {
+            Ok(next) => next,
+            Err(WorkspaceOpenError::Io(error))
+                if create_missing && error.kind() == io::ErrorKind::NotFound =>
+            {
+                match open_dir_step(Some(&dir), part, access, FILE_CREATE) {
+                    Ok(next) => next,
+                    Err(WorkspaceOpenError::Io(error))
+                        if error.kind() == io::ErrorKind::AlreadyExists =>
+                    {
+                        open_dir_step(Some(&dir), part, access, FILE_OPEN)?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(dir)
+}
+
+pub(crate) fn stat_relative(
+    dir: &File,
+    name: &OsStr,
+) -> std::result::Result<Option<(bool, u64)>, WorkspaceOpenError> {
+    validate_component(name).map_err(invalid_component_error)?;
+    let entry = match create(
+        Some(dir),
+        name,
+        FILE_READ_ATTRIBUTES,
+        FILE_OPEN,
+        0,
+        null_mut(),
+    ) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(WorkspaceOpenError::Io(error)),
+    };
+    let metadata = entry.metadata().map_err(WorkspaceOpenError::Io)?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(WorkspaceOpenError::Refused);
+    }
+    Ok(Some((metadata.is_dir(), metadata.len())))
+}
+
+pub(crate) fn open_read_relative(
+    dir: &File,
+    name: &OsStr,
+) -> std::result::Result<std::result::Result<File, ()>, WorkspaceOpenError> {
+    validate_component(name).map_err(invalid_component_error)?;
+    let file = create(Some(dir), name, FILE_GENERIC_READ, FILE_OPEN, 0, null_mut())
+        .map_err(WorkspaceOpenError::Io)?;
+    let metadata = file.metadata().map_err(WorkspaceOpenError::Io)?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(WorkspaceOpenError::Refused);
+    }
+    // SAFETY: `file` is a valid owned OS handle for the duration of the call.
+    let is_disk = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK;
+    Ok(if metadata.is_file() && is_disk {
+        Ok(file)
+    } else {
+        Err(())
+    })
+}
+
+pub(crate) fn open_write_relative(
+    dir: &File,
+    name: &OsStr,
+) -> std::result::Result<File, WorkspaceOpenError> {
+    validate_component(name).map_err(invalid_component_error)?;
+    let file = create(
+        Some(dir),
+        name,
+        FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+        FILE_OPEN,
+        0,
+        null_mut(),
+    )
+    .map_err(WorkspaceOpenError::Io)?;
+    let metadata = file.metadata().map_err(WorkspaceOpenError::Io)?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(WorkspaceOpenError::Refused);
+    }
+    // SAFETY: `file` is a valid owned OS handle for the duration of the call.
+    let is_disk = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK;
+    if !metadata.is_file() || !is_disk {
+        return Err(WorkspaceOpenError::Refused);
+    }
+    Ok(file)
+}
+
+pub(crate) fn create_staged_relative(
+    dir: &File,
+    staged_name: &OsStr,
+    target_name: &OsStr,
+) -> std::result::Result<File, WorkspaceOpenError> {
+    validate_component(staged_name).map_err(invalid_component_error)?;
+    validate_component(target_name).map_err(invalid_component_error)?;
+    let _ = stat_relative(dir, target_name)?;
+    create_temp(
+        dir,
+        &staged_name.to_os_string(),
+        dir,
+        &target_name.to_os_string(),
+        None,
+    )
+    .map_err(WorkspaceOpenError::Io)
+}
+
+pub(crate) fn staged_owned_relative(dir: &File, name: &OsStr, file: &File) -> bool {
+    if deleted(file).unwrap_or(true) {
+        return false;
+    }
+    let Ok(entry) = create(
+        Some(dir),
+        name,
+        FILE_READ_ATTRIBUTES,
+        FILE_OPEN,
+        0,
+        null_mut(),
+    ) else {
+        return false;
+    };
+    let Ok(metadata) = entry.metadata() else {
+        return false;
+    };
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        && metadata.is_file()
+        && same_identity(&entry, file).unwrap_or(false)
+}
+
+pub(crate) fn remove_staged_relative(dir: &File, name: &OsStr) {
+    let _ = remove(dir, name);
+}
+
+fn rename_no_replace(file: &File, target_parent: &File, target: &OsStr) -> io::Result<()> {
+    let name: Vec<u16> = target.encode_wide().collect();
+    let bytes = size_of::<FILE_RENAME_INFORMATION>() + name.len() * 2;
+    let set_info = |flags_or_replace: Option<u32>, class: i32| {
+        let mut buffer = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let rename = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: `buffer` is sized and aligned for `FILE_RENAME_INFORMATION` plus `name`,
+        // and `file` and `target_parent` are valid owned handles for the duration of the call.
+        unsafe {
+            match flags_or_replace {
+                Some(flags) => (*rename).Anonymous.Flags = flags,
+                None => (*rename).Anonymous.ReplaceIfExists = false,
+            }
+            (*rename).RootDirectory = target_parent.as_raw_handle();
+            (*rename).FileNameLength = (name.len() * 2) as u32;
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                buffer
+                    .as_mut_ptr()
+                    .cast::<u8>()
+                    .add(offset_of!(FILE_RENAME_INFORMATION, FileName))
+                    .cast(),
+                name.len(),
+            );
+            nt_result(NtSetInformationFile(
+                file.as_raw_handle(),
+                &mut status,
+                rename.cast(),
+                bytes as u32,
+                class,
+            ))
+        }
+    };
+    match set_info(Some(FILE_RENAME_POSIX_SEMANTICS), FileRenameInformationEx) {
+        Err(error)
+            if matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(
+                    ERROR_INVALID_PARAMETER
+                        | ERROR_INVALID_LEVEL
+                        | ERROR_NOT_SUPPORTED
+                        | ERROR_INVALID_FUNCTION
+                )
+            ) =>
+        {
+            set_info(None, FileRenameInformation)
+        }
+        result => result,
+    }
+}
+
+pub(crate) fn install_relative(
+    dir: &File,
+    file: &File,
+    target_name: &OsStr,
+    existing: bool,
+) -> std::result::Result<(), WorkspaceOpenError> {
+    validate_component(target_name).map_err(invalid_component_error)?;
+    if existing {
+        replace(
+            file,
+            dir,
+            &OsString::new(),
+            dir,
+            &target_name.to_os_string(),
+        )
+        .map_err(WorkspaceOpenError::Io)
+    } else {
+        rename_no_replace(file, dir, target_name).map_err(WorkspaceOpenError::Io)
+    }
+}
+
+pub(crate) fn final_regular_relative(dir: &File, name: &OsStr) -> bool {
+    let Ok(entry) = create(
+        Some(dir),
+        name,
+        FILE_READ_ATTRIBUTES,
+        FILE_OPEN,
+        0,
+        null_mut(),
+    ) else {
+        return false;
+    };
+    let Ok(metadata) = entry.metadata() else {
+        return false;
+    };
+    // SAFETY: `entry` is a valid owned OS handle for the duration of the call.
+    let is_disk = unsafe { GetFileType(entry.as_raw_handle()) } == FILE_TYPE_DISK;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 && metadata.is_file() && is_disk
+}
+
 pub(crate) fn open_root(path: &Path) -> Result<File> {
     if !path.is_absolute() {
         return Err(FileStorageError::InvalidPath(
