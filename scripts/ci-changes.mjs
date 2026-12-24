@@ -9,8 +9,9 @@ const cargoManifest=/(?:^|\/)Cargo\.toml$/;
 // product files behind crates/dim-agent-capabilities/tests/file_storage_flow.rs,
 // tests/host_platform_windows_flow.rs, tests/workspace_files.rs and
 // crates/dim-app-server/tests/named_pipe_flow.rs, the workspace write path in
-// crates/dim-agent-capabilities/src/workspace_tools/files.rs, files/edit.rs and files/write.rs,
-// the worktree removal refusal in crates/dim-app-server/src/worktrees.rs and its
+// crates/dim-agent-capabilities/src/workspace_tools/files.rs, files/edit.rs,
+// files/read.rs, files/search.rs and files/write.rs, the worktree removal refusal
+// in crates/dim-app-server/src/worktrees.rs and its
 // flow in crates/dim-app-server/tests/worktree_removal_flow.rs, the test targets
 // that include them, and the runner that selects them. A file
 // missing here still reaches the Windows step on the daily sweep, so add it when
@@ -22,7 +23,9 @@ const cargoManifest=/(?:^|\/)Cargo\.toml$/;
 // never runs, the daily sweep included.
 const windowsNative=[
   /^crates\/dim-agent-capabilities\/src\/(?:file_storage\.rs|file_storage\/|host_platform\.rs|host_platform\/)/,
-  /^crates\/dim-agent-capabilities\/src\/workspace_tools\/files(?:\.rs|\/(?:edit|write)\.rs)$/,
+  /^crates\/dim-agent-capabilities\/src\/workspace_tools\/files(?:\.rs|\/(?:edit|read|search|write)\.rs)$/,
+  /^crates\/dim-agent-capabilities\/src\/(?:permission|session_grants)\.rs$/,
+  /^crates\/dim-agent-capabilities\/src\/workspace_tools\/(?:mod|resource_request)\.rs$/,
   /^crates\/dim-agent-capabilities\/tests\/(?:capabilities_flow|file_storage_flow|host_platform_windows_flow|workspace_files)\.rs$/,
   /^crates\/dim-app-server\/src\/(?:lib|transport|pipe_client|cli|worktrees)\.rs$/,
   /^crates\/dim-app-server\/src\/storage\/(?:migrate|timeline)\.rs$/,

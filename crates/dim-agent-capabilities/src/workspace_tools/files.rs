@@ -7,6 +7,7 @@ mod codec;
 mod edit;
 mod read;
 mod search;
+pub(crate) use search::scope_failure_text;
 mod write;
 
 pub use read::WorkspaceReadReply;
@@ -65,6 +66,7 @@ fn creation_umask() -> Option<u32> {
 pub struct WorkspaceFs {
     home: PathBuf,
     boundary: Option<FileToolBoundary>,
+    spelling: PathSpelling,
     locks: Arc<FileWriteCoordinator>,
     #[cfg(test)]
     before_lock: Option<ResolveHook>,
@@ -99,6 +101,15 @@ impl WorkspaceFs {
         self.boundary.as_ref()
     }
 
+    pub(crate) fn spelling(&self) -> PathSpelling {
+        self.spelling
+    }
+
+    pub(crate) fn with_spelling(mut self, spelling: PathSpelling) -> Self {
+        self.spelling = spelling;
+        self
+    }
+
     pub fn with_locks(
         home: PathBuf,
         locks: Arc<FileWriteCoordinator>,
@@ -106,6 +117,7 @@ impl WorkspaceFs {
     ) -> Self {
         Self {
             home,
+            spelling: PathSpelling::for_boundary(boundary.is_some()),
             boundary,
             locks,
             #[cfg(test)]
@@ -494,6 +506,11 @@ impl FileTools {
         }
     }
 
+    pub(crate) fn with_spelling(mut self, spelling: PathSpelling) -> Self {
+        self.fs = self.fs.with_spelling(spelling);
+        self
+    }
+
     pub fn with_fs_host(mut self, fs_host: Option<FsHost>) -> Self {
         self.fs_host = fs_host;
         self
@@ -547,7 +564,8 @@ impl FileTools {
             self.home().to_owned(),
             input_path.to_owned(),
         );
-        blocking(move || resolve_path(&cwd, &home, None, Access::Write, &path))
+        let spelling = self.spelling();
+        blocking(move || resolve_path(&cwd, &home, None, spelling, Access::Write, &path))
             .await
             .map_err(|error| PathError::Message(error.to_string()))?
     }
@@ -704,19 +722,66 @@ pub(crate) fn resolve_path(
     cwd: &Path,
     home: &Path,
     boundary: Option<&FileToolBoundary>,
+    spelling: PathSpelling,
     access: Access,
     input: &str,
 ) -> Result<PathBuf, PathError> {
+    resolve_path_failure(cwd, home, boundary, spelling, access, input).map_err(|failure| {
+        match failure {
+            PathFailure::Refused(path) => PathError::Refused(path),
+            failure => PathError::Message(failure.to_string()),
+        }
+    })
+}
+
+pub(crate) enum PathFailure {
+    Refused(PathBuf),
+    Failed {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    Cannot {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    Message(String),
+}
+impl std::fmt::Display for PathFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(path) => write!(
+                formatter,
+                "Path is outside the configured file roots: {}",
+                path.display()
+            ),
+            Self::Failed { path, error } => {
+                write!(formatter, "Failed to resolve {}: {error}", path.display())
+            }
+            Self::Cannot { path, .. } => write!(formatter, "Cannot resolve {}", path.display()),
+            Self::Message(message) => formatter.write_str(message),
+        }
+    }
+}
+
+pub(crate) fn resolve_path_failure(
+    cwd: &Path,
+    home: &Path,
+    boundary: Option<&FileToolBoundary>,
+    spelling: PathSpelling,
+    access: Access,
+    input: &str,
+) -> Result<PathBuf, PathFailure> {
+    debug_assert!(boundary.is_none() || spelling == PathSpelling::Legacy);
     let expanded = match expand_tilde(input, home) {
         Some(path) => path,
-        None => windows_path(input)?,
+        None => windows_path(input, spelling).map_err(PathFailure::Message)?,
     };
-    match canonical_prefix(lexical(&cwd.join(expanded))) {
+    match canonical_prefix_typed(lexical(&cwd.join(expanded))) {
         Ok(path) if boundary.is_some_and(|boundary| !inside(boundary, &path, access)) => {
-            Err(PathError::Refused(path))
+            Err(PathFailure::Refused(path))
         }
         Ok(path) => Ok(path),
-        Err(message) => Err(PathError::Message(message)),
+        Err(error) => Err(error),
     }
 }
 
@@ -887,18 +952,112 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-#[cfg(windows)]
-fn windows_path(input: &str) -> Result<PathBuf, String> {
-    let corrected = if let Some(rest) = input.strip_prefix("/cygdrive/")
+#[cfg(any(test, windows))]
+fn normalize_windows_path(input: &str) -> String {
+    if let Some(rest) = input.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest
+            .strip_prefix(r"UNC\")
+            .or_else(|| rest.strip_prefix("UNC/"))
+        {
+            return format!(r"\\?\UNC\{}", unc.replace('/', "\\"));
+        }
+        if let [drive, b':', b'\\' | b'/', ..] = rest.as_bytes()
+            && drive.is_ascii_alphabetic()
+        {
+            return format!(r"\\?\{}:\{}", *drive as char, rest[3..].replace('/', "\\"));
+        }
+        return input.to_owned();
+    }
+    if let Some(rest) = input.strip_prefix("/cygdrive/")
         && let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic)
-        && (rest.len() == 1 || rest.as_bytes()[1] == b'/')
+        && (rest.len() == 1 || matches!(rest.as_bytes()[1], b'/' | b'\\'))
     {
         let tail = rest.get(2..).unwrap_or("");
-        format!(
+        return format!(
             "{}:\\{}",
             drive.to_ascii_uppercase(),
             tail.replace('/', "\\")
-        )
+        );
+    }
+    if input.len() >= 3
+        && input.as_bytes()[0] == b'/'
+        && input.as_bytes()[1].is_ascii_alphabetic()
+        && input.as_bytes()[2] == b':'
+    {
+        return format!("{}{}", &input[1..3], input[3..].replace('/', "\\"));
+    }
+    input.to_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSpelling {
+    Normalized,
+    Legacy,
+}
+impl PathSpelling {
+    pub(crate) fn for_boundary(bounded: bool) -> Self {
+        if bounded {
+            Self::Legacy
+        } else {
+            Self::Normalized
+        }
+    }
+}
+
+pub fn local_path_spelling(ctx: &rutis::Ctx) -> PathSpelling {
+    let platform = ctx
+        .get::<crate::host_platform::HostPlatform>()
+        .is_some_and(|platform| platform.has_strict_boundary());
+    let storage = ctx
+        .get::<crate::file_storage::FileStorage>()
+        .is_some_and(|storage| crate::file_storage::has_pinned_boundary(&storage));
+    let tools = ctx
+        .get::<crate::workspace_tools::ConfiguredToolBoundary>()
+        .is_some_and(|boundary| boundary.0);
+    PathSpelling::for_boundary(platform || storage || tools)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_path(input: &str, spelling: PathSpelling) -> Result<PathBuf, String> {
+    if spelling == PathSpelling::Legacy {
+        return legacy_windows_path(input);
+    }
+    let corrected = normalize_windows_path(input);
+    let tail = corrected.strip_prefix(r"\\?\").unwrap_or(&corrected);
+    let bytes = tail.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || !matches!(bytes[2], b'\\' | b'/'))
+    {
+        return Err(format!(
+            "Drive-relative path is not supported: {input}. Use an absolute path such as C:\\dir\\file."
+        ));
+    }
+    Ok(PathBuf::from(corrected))
+}
+#[cfg(not(windows))]
+pub(crate) fn windows_path(input: &str, _spelling: PathSpelling) -> Result<PathBuf, String> {
+    Ok(PathBuf::from(input))
+}
+
+#[cfg(windows)]
+fn legacy_windows_path(input: &str) -> Result<PathBuf, String> {
+    let corrected = if let Some(rest) = input.strip_prefix("/cygdrive/") {
+        if let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic) {
+            if rest.len() == 1 || rest.as_bytes()[1] == b'/' {
+                let tail = rest.get(2..).unwrap_or("");
+                format!(
+                    "{}:\\{}",
+                    drive.to_ascii_uppercase(),
+                    tail.replace('/', "\\")
+                )
+            } else {
+                input.to_owned()
+            }
+        } else {
+            input.to_owned()
+        }
     } else if input.len() >= 3
         && input.as_bytes()[0] == b'/'
         && input.as_bytes()[1].is_ascii_alphabetic()
@@ -916,9 +1075,32 @@ fn windows_path(input: &str) -> Result<PathBuf, String> {
     }
     Ok(path)
 }
-#[cfg(not(windows))]
-fn windows_path(input: &str) -> Result<PathBuf, String> {
-    Ok(PathBuf::from(input))
+
+#[cfg(any(test, windows))]
+fn display_text(text: &str) -> String {
+    if let Some(tail) = text.strip_prefix(r"\\?\") {
+        if let Some(unc) = tail.strip_prefix(r"UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if matches!(
+            tail.as_bytes(),
+            [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+        ) {
+            return tail.to_owned();
+        }
+    }
+    text.to_owned()
+}
+
+fn display_path(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        display_text(&path.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        path.display().to_string()
+    }
 }
 
 fn lexical(path: &Path) -> PathBuf {
@@ -938,10 +1120,13 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 pub fn canonical_prefix(path: PathBuf) -> Result<PathBuf, String> {
+    canonical_prefix_typed(path).map_err(|failure| failure.to_string())
+}
+fn canonical_prefix_typed(path: PathBuf) -> Result<PathBuf, PathFailure> {
     let mut existing = path.as_path();
     let mut missing = Vec::new();
     loop {
-        match std::fs::canonicalize(existing) {
+        let error = match std::fs::canonicalize(existing) {
             Ok(mut canonical) => {
                 canonical.extend(missing.iter().rev());
                 return Ok(canonical);
@@ -949,15 +1134,25 @@ pub fn canonical_prefix(path: PathBuf) -> Result<PathBuf, String> {
             Err(error)
                 if error.kind() == std::io::ErrorKind::NotFound
                     && std::fs::symlink_metadata(existing)
-                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
-            Err(error) => return Err(format!("Failed to resolve {}: {error}", existing.display())),
-        }
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                error
+            }
+            Err(error) => {
+                return Err(PathFailure::Failed {
+                    path: existing.to_owned(),
+                    error,
+                });
+            }
+        };
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
                 missing.push(name.to_owned());
                 existing = parent;
             }
-            _ => return Err(format!("Cannot resolve {}", path.display())),
+            _ => {
+                return Err(PathFailure::Cannot { path, error });
+            }
         }
     }
 }
@@ -3355,5 +3550,85 @@ mod bounded_search_tests {
             "{structured:?}"
         );
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod path_format_tests {
+    use super::{display_text, normalize_windows_path};
+
+    #[test]
+    fn normalize_windows_path_accepts_every_absolute_spelling() {
+        assert_eq!(
+            normalize_windows_path(r"\\?\D:\work\app\src\a.rs"),
+            r"\\?\D:\work\app\src\a.rs"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\D:\work\app/src/a.rs"),
+            r"\\?\D:\work\app\src\a.rs"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\D:/work/app"),
+            r"\\?\D:\work\app"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC\server\share\dir"),
+            r"\\?\UNC\server\share\dir"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC\server\share/dir"),
+            r"\\?\UNC\server\share\dir"
+        );
+        assert_eq!(normalize_windows_path(r"/D:/work/app"), r"D:\work\app");
+        assert_eq!(normalize_windows_path(r"/D:\work/app"), r"D:\work\app");
+        assert_eq!(
+            normalize_windows_path(r"/cygdrive/d/work/app"),
+            r"D:\work\app"
+        );
+        assert_eq!(
+            normalize_windows_path(r"/cygdrive/d\work/app"),
+            r"D:\work\app"
+        );
+        assert_eq!(
+            normalize_windows_path(r"/cygdrive/d\work\app"),
+            r"D:\work\app"
+        );
+        assert_eq!(normalize_windows_path("src/a.rs"), "src/a.rs");
+    }
+
+    #[test]
+    fn normalize_windows_path_fixes_separators_at_the_unc_boundary() {
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC/server/share/目录/notes.txt"),
+            r"\\?\UNC\server\share\目录\notes.txt"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC/server\share/dir"),
+            r"\\?\UNC\server\share\dir"
+        );
+    }
+
+    #[test]
+    fn normalize_windows_path_leaves_other_forms_alone() {
+        assert_eq!(normalize_windows_path(r"\\?\D:rel"), r"\\?\D:rel");
+        assert_eq!(
+            normalize_windows_path(r"\\?\Volume{abc}\x"),
+            r"\\?\Volume{abc}\x"
+        );
+        assert_eq!(normalize_windows_path(r"\\?\D:"), r"\\?\D:");
+    }
+
+    #[test]
+    fn display_text_strips_only_drive_and_unc_prefixes() {
+        assert_eq!(
+            display_text(r"\\?\D:\work\app\src\a.rs"),
+            r"D:\work\app\src\a.rs"
+        );
+        assert_eq!(
+            display_text(r"\\?\UNC\server\share\dir"),
+            r"\\server\share\dir"
+        );
+        assert_eq!(display_text(r"\\?\Volume{abc}\x"), r"\\?\Volume{abc}\x");
+        assert_eq!(display_text(r"D:\work\app"), r"D:\work\app");
     }
 }
