@@ -335,7 +335,9 @@ pub fn run_with(
     let filter = std::env::var("RUST_LOG")
         .map(tracing_subscriber::EnvFilter::new)
         .unwrap_or_else(|_| {
-            tracing_subscriber::EnvFilter::new("error,dim_app_server=warn,dim_agent_aimux=warn")
+            tracing_subscriber::EnvFilter::new(
+                "error,dim_app_server=warn,dim_agent_aimux=warn,dim_codemode=warn",
+            )
         });
     tracing_subscriber::fmt()
         .with_env_filter(filter)

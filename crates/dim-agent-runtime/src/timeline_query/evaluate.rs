@@ -652,6 +652,7 @@ pub fn evaluate_timeline_query_with_filter<'a>(
     residual_filter: Option<&'a QueryFilter>,
     page: Option<&QueryPage>,
 ) -> Result<QueryResult> {
+    query.validate(page)?;
     if stored.len() != scope.segments.len() {
         return Err(AgentError::Storage(
             "incomplete Timeline query scope".into(),

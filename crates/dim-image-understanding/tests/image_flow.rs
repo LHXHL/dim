@@ -214,6 +214,71 @@ impl ToolDriver for ReadImage {
     }
 }
 
+struct ReadStoredImage;
+impl ToolDriver for ReadStoredImage {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![ToolDefinition {
+            risk: Some("session".into()),
+            ..definition(
+                "read-stored",
+                "Return a stored file as the image result.",
+                json!({"type":"object", "properties":{"fileId":{"type":"string"}}, "required":["fileId"], "additionalProperties":false}),
+            )
+        }]
+    }
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            let file_id = call
+                .input
+                .get("fileId")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            Ok(ToolResult {
+                content: ToolContent::Blocks(vec![ToolContentBlock::Image {
+                    source: ImageSource {
+                        source_type: ImageSourceType::File,
+                        file_id: Some(file_id),
+                        data: None,
+                        media_type: "image/png".into(),
+                        url: None,
+                    },
+                }]),
+                ..ToolResult::text("")
+            })
+        })
+    }
+}
+
+struct FixtureTools {
+    read_image: ReadImage,
+    read_stored: ReadStoredImage,
+}
+impl ToolDriver for FixtureTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions = self.read_image.definitions();
+        definitions.extend(self.read_stored.definitions());
+        definitions
+    }
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        if call.name == "read-stored" {
+            self.read_stored.execute(call, context, cancel)
+        } else {
+            self.read_image.execute(call, context, cancel)
+        }
+    }
+}
+
 type Tools = Arc<Mutex<HashMap<String, Arc<ToolRegistry>>>>;
 type Histories = Arc<Mutex<HashMap<(String, String), Arc<Timeline>>>>;
 struct CaptureHistory {
@@ -415,7 +480,13 @@ impl Fixture {
             HistoryRenderer::default(),
             script.clone(),
         );
-        defaults::tool_host(&mut builder, Arc::new(ReadImage));
+        defaults::tool_host(
+            &mut builder,
+            Arc::new(FixtureTools {
+                read_image: ReadImage,
+                read_stored: ReadStoredImage,
+            }),
+        );
         names::register::<dim_modality::ModalityAdapterService>(builder.catalog_mut(), None);
         dim_agent_runtime::names::register::<dim_modality::ModalityTargets>(
             builder.catalog_mut(),
@@ -584,7 +655,11 @@ impl Fixture {
             .create_session(
                 SessionConfig {
                     cwd: self.home.to_string_lossy().into_owned(),
-                    tools: Some(vec!["read".into(), "image_understand".into()]),
+                    tools: Some(vec![
+                        "read".into(),
+                        "image_understand".into(),
+                        "read-stored".into(),
+                    ]),
                     ..Default::default()
                 },
                 Default::default(),
@@ -1898,5 +1973,468 @@ async fn an_answer_in_flight_is_not_shared_with_a_route_that_cannot_take_the_ima
     );
     gate.cancel();
     assert_eq!(text(&first.await.unwrap()), "answer from routed");
+    fixture.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_image_becomes_known_to_the_image_tool_on_the_same_branch() {
+    use base64::Engine;
+    let fixture = Fixture::new().await;
+    let session = fixture.session().await;
+    fixture.configure(Some("beta")).await;
+    let files = fixture.server.service::<SessionFiles>().unwrap();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    let stored = files
+        .0
+        .put(
+            session.id().into(),
+            "a.png".into(),
+            png.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let gif = base64::engine::general_purpose::STANDARD
+        .decode(GIF)
+        .unwrap();
+    files
+        .0
+        .put(
+            session.id().into(),
+            "b.gif".into(),
+            gif,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let input = |source: ImageSource| InputMessageData {
+        user: Some(UserInput {
+            content: vec![ContentBlock::Image { source }],
+        }),
+        ..Default::default()
+    };
+    session
+        .input(
+            input(ImageSource {
+                source_type: ImageSourceType::File,
+                file_id: Some(stored.file_id.clone()),
+                data: None,
+                media_type: "image/png".into(),
+                ..image()
+            }),
+            "main",
+        )
+        .await
+        .unwrap();
+    idle(&session, "main").await;
+    let b = files
+        .0
+        .put(
+            session.id().into(),
+            "b.gif".into(),
+            base64::engine::general_purpose::STANDARD
+                .decode(GIF)
+                .unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    session
+        .input(
+            input(ImageSource {
+                source_type: ImageSourceType::File,
+                file_id: Some(b.file_id),
+                data: None,
+                media_type: "image/gif".into(),
+                ..image()
+            }),
+            "main",
+        )
+        .await
+        .unwrap();
+    idle(&session, "main").await;
+    std::fs::remove_dir_all(stored.path.parent().unwrap()).unwrap();
+    assert_eq!(
+        text(
+            &fixture
+                .ask(
+                    &session,
+                    "main",
+                    "ask-b",
+                    json!({"image":gif_reference(),"question":"What is visible?"}),
+                )
+                .await
+        ),
+        "answer from beta",
+        "the remaining image is understood while one file is lost"
+    );
+    let unknown = fixture
+        .ask(
+            &session,
+            "main",
+            "ask-a",
+            json!({"image":REFERENCE,"question":"What is visible?"}),
+        )
+        .await;
+    assert!(
+        text(&unknown).starts_with("image_reference_unknown"),
+        "{}",
+        text(&unknown)
+    );
+    std::fs::create_dir_all(stored.path.parent().unwrap()).unwrap();
+    std::fs::write(&stored.path, png).unwrap();
+    assert_eq!(
+        text(
+            &fixture
+                .ask(
+                    &session,
+                    "main",
+                    "ask-a-again",
+                    json!({"image":REFERENCE,"question":"What is visible?"}),
+                )
+                .await
+        ),
+        "answer from beta",
+        "the restored image is understood again on the same branch"
+    );
+    fixture.close().await;
+}
+
+fn stored_reference(bytes: &[u8]) -> String {
+    use base64::Engine;
+    dim_agent_capabilities::images::image_reference(&ImageSource {
+        source_type: ImageSourceType::Base64,
+        media_type: "image/png".into(),
+        data: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        url: None,
+        file_id: None,
+    })
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_image_is_known_to_a_child_branch_without_rewinding_the_index_scan() {
+    let fixture = Fixture::new().await;
+    let session = fixture.session().await;
+    fixture.configure(Some("beta")).await;
+    let files = fixture.server.service::<SessionFiles>().unwrap();
+    let (a, bytes_a) = stored_png(&files, session.id(), "a.png", 1).await;
+    let (b, bytes_b) = stored_png(&files, session.id(), "b.png", 2).await;
+    let (t, bytes_t) = stored_png(&files, session.id(), "t.png", 3).await;
+    let (c, _bytes_c) = stored_png(&files, session.id(), "c.png", 4).await;
+    let input = |source: ImageSource| InputMessageData {
+        user: Some(UserInput {
+            content: vec![ContentBlock::Image { source }],
+        }),
+        ..Default::default()
+    };
+    let stored_source = |stored: &StoredSessionFile| ImageSource {
+        source_type: ImageSourceType::File,
+        file_id: Some(stored.file_id.clone()),
+        data: None,
+        media_type: "image/png".into(),
+        url: None,
+    };
+    for turn in 0..5 {
+        session
+            .input(
+                InputMessageData {
+                    user: Some(UserInput {
+                        content: vec![ContentBlock::Text {
+                            text: format!("parent {turn}"),
+                        }],
+                    }),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        idle(&session, "main").await;
+    }
+    session
+        .input(input(stored_source(&a)), "main")
+        .await
+        .unwrap();
+    idle(&session, "main").await;
+    session
+        .input(input(stored_source(&b)), "main")
+        .await
+        .unwrap();
+    idle(&session, "main").await;
+    fixture
+        .script
+        .push(&[("read-stored", "t", json!({"fileId": t.file_id}))]);
+    session
+        .submit("read-stored".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    idle(&session, "main").await;
+    session
+        .input(input(stored_source(&c)), "main")
+        .await
+        .unwrap();
+    idle(&session, "main").await;
+    let child = session
+        .branch(
+            "main".into(),
+            session.sequence("main").unwrap(),
+            BranchOptions {
+                prompt: "child".into(),
+                source: BranchSource::Host {
+                    operation_id: "fixture".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    idle(&session, &child).await;
+    std::fs::remove_dir_all(a.path.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(t.path.parent().unwrap()).unwrap();
+    assert_eq!(
+        text(
+            &fixture
+                .ask(
+                    &session,
+                    &child,
+                    "child-b-1",
+                    json!({"image": stored_reference(&bytes_b), "question": "What is visible?"}),
+                )
+                .await
+        ),
+        "answer from beta",
+        "the child understands the intact image while other files are lost"
+    );
+    assert_eq!(
+        text(
+            &fixture
+                .ask(
+                    &session,
+                    &child,
+                    "child-b-2",
+                    json!({"image": stored_reference(&bytes_b), "question": "And now?"}),
+                )
+                .await
+        ),
+        "answer from beta",
+        "the later question never rescans the lost entries of the inherited history"
+    );
+    std::fs::create_dir_all(a.path.parent().unwrap()).unwrap();
+    std::fs::write(&a.path, &bytes_a).unwrap();
+    std::fs::create_dir_all(t.path.parent().unwrap()).unwrap();
+    std::fs::write(&t.path, &bytes_t).unwrap();
+    assert_eq!(
+        text(
+            &fixture
+                .ask(
+                    &session,
+                    &child,
+                    "child-a",
+                    json!({"image": stored_reference(&bytes_a), "question": "What is visible?"}),
+                )
+                .await
+        ),
+        "answer from beta",
+        "the restored user image is understood on the child without a new event"
+    );
+    assert_eq!(
+        text(
+            &fixture
+                .ask(
+                    &session,
+                    &child,
+                    "child-t",
+                    json!({"image": stored_reference(&bytes_t), "question": "What is visible?"}),
+                )
+                .await
+        ),
+        "answer from beta",
+        "the restored tool-result image is understood on the child without a new event"
+    );
+    fixture.close().await;
+}
+
+async fn stored_png(
+    files: &SessionFiles,
+    session: &str,
+    name: &str,
+    tail: u8,
+) -> (StoredSessionFile, Vec<u8>) {
+    use base64::Engine;
+    let mut bytes = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    bytes.push(tail);
+    let stored = files
+        .0
+        .put(
+            session.into(),
+            name.into(),
+            bytes.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    (stored, bytes)
+}
+
+fn assert_image_pixels(fixture: &Fixture, index: usize, bytes: &[u8]) {
+    use base64::Engine;
+    let requests = fixture.script.auxiliary.lock().unwrap();
+    let parts = requests[index]["messages"][1]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parts[0]["type"], "image_url");
+    assert_eq!(
+        parts[0]["image_url"]["url"],
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        ),
+        "the tool receives the stored pixels"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_run_answers_from_its_index_without_rescanning_and_with_the_stored_pixels() {
+    let fixture = Fixture::new().await;
+    let session = fixture.session().await;
+    fixture.configure(Some("beta")).await;
+    let files = fixture.server.service::<SessionFiles>().unwrap();
+    let (a, bytes_a) = stored_png(&files, session.id(), "a.png", 1).await;
+    let (b, bytes_b) = stored_png(&files, session.id(), "b.png", 2).await;
+    let (t, bytes_t) = stored_png(&files, session.id(), "t.png", 3).await;
+    let (c, _bytes_c) = stored_png(&files, session.id(), "c.png", 4).await;
+    let input = |source: ImageSource| InputMessageData {
+        user: Some(UserInput {
+            content: vec![ContentBlock::Image { source }],
+        }),
+        ..Default::default()
+    };
+    let stored_source = |stored: &StoredSessionFile| ImageSource {
+        source_type: ImageSourceType::File,
+        file_id: Some(stored.file_id.clone()),
+        data: None,
+        media_type: "image/png".into(),
+        url: None,
+    };
+    for turn in 0..5 {
+        session
+            .input(
+                InputMessageData {
+                    user: Some(UserInput {
+                        content: vec![ContentBlock::Text {
+                            text: format!("parent {turn}"),
+                        }],
+                    }),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        idle(&session, "main").await;
+    }
+    session
+        .input(input(stored_source(&a)), "main")
+        .await
+        .unwrap();
+    idle(&session, "main").await;
+    session
+        .input(input(stored_source(&b)), "main")
+        .await
+        .unwrap();
+    idle(&session, "main").await;
+    fixture
+        .script
+        .push(&[("read-stored", "t", json!({"fileId": t.file_id}))]);
+    session
+        .submit("read-stored".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    idle(&session, "main").await;
+    session
+        .input(input(stored_source(&c)), "main")
+        .await
+        .unwrap();
+    idle(&session, "main").await;
+    let child = session
+        .branch(
+            "main".into(),
+            session.sequence("main").unwrap(),
+            BranchOptions {
+                prompt: "child".into(),
+                source: BranchSource::Host {
+                    operation_id: "fixture".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    idle(&session, &child).await;
+    let (registry, _root, adoption) = fixture.adopt(&session);
+    let run = |id: &str, input: Value| {
+        registry.run(
+            RunCall {
+                adoption: adoption.clone(),
+                call: ToolCall {
+                    id: id.into(),
+                    name: "image_understand".into(),
+                    input: input.as_object().unwrap().clone(),
+                },
+                caller: ToolExecutionContext {
+                    branch_id: child.clone(),
+                    request_id: "fixture".into(),
+                    turn_id: "fixture".into(),
+                    env_cwd: None,
+                },
+            },
+            dim_agent_capabilities::host::cancelled_on(&CancellationToken::new()),
+        )
+    };
+    std::fs::remove_dir_all(a.path.parent().unwrap()).unwrap();
+    std::fs::remove_dir_all(t.path.parent().unwrap()).unwrap();
+    let first = run(
+        "child-one",
+        json!({"image": stored_reference(&bytes_b), "question": "What is visible?"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text(&first), "answer from beta");
+    assert_image_pixels(&fixture, 0, &bytes_b);
+    std::fs::remove_file(&c.path).unwrap();
+    std::fs::create_dir(&c.path).unwrap();
+    let second = run(
+        "child-two",
+        json!({"image": stored_reference(&bytes_b), "question": "And now?"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text(&second), "answer from beta");
+    assert_image_pixels(&fixture, 1, &bytes_b);
+    std::fs::create_dir_all(a.path.parent().unwrap()).unwrap();
+    std::fs::write(&a.path, &bytes_a).unwrap();
+    std::fs::create_dir_all(t.path.parent().unwrap()).unwrap();
+    std::fs::write(&t.path, &bytes_t).unwrap();
+    let third = run(
+        "child-a",
+        json!({"image": stored_reference(&bytes_a), "question": "What is visible?"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text(&third), "answer from beta");
+    assert_image_pixels(&fixture, 2, &bytes_a);
+    let fourth = run(
+        "child-t",
+        json!({"image": stored_reference(&bytes_t), "question": "What is visible?"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(text(&fourth), "answer from beta");
+    assert_image_pixels(&fixture, 3, &bytes_t);
     fixture.close().await;
 }

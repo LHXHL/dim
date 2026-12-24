@@ -3402,3 +3402,556 @@ async fn resume_after_offline_tool_change_emits_dim_state_once() {
     session_c.close().await.unwrap();
     host_c.close().await.unwrap();
 }
+
+async fn wait_for_nested_tool_call(session: &Session, parent_call_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let events = branch_events(session, "main", ..).await.unwrap();
+        if events.iter().any(|event| {
+            event.parent_call_id.as_deref() == Some(parent_call_id)
+                && matches!(&event.kind, EventKind::ToolCall(_))
+        }) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for nested child call of {parent_call_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_than_two_sessions_run_concurrently_without_blocking_a_third_session() {
+    let defaults = CodeModeConfig::default();
+    assert!(
+        defaults.max_programs > 2,
+        "default process cap must allow more than two concurrent programs"
+    );
+    assert_eq!(defaults.max_programs_per_session, 2);
+    assert_eq!(defaults.max_total_memory_bytes, 2 * 1024 * 1024 * 1024);
+
+    let fixture = Fixture::new().await;
+    let session_a = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+    let session_b = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+    let session_c = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_slow_a",
+        json!({ "code": r#"await tools.call("slow", {millis: 5000}); return "a";"# }),
+    )]);
+    session_a
+        .submit("slow a".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    wait_for_nested_tool_call(&session_a, "c_slow_a").await;
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_slow_b",
+        json!({ "code": r#"await tools.call("slow", {millis: 5000}); return "b";"# }),
+    )]);
+    session_b
+        .submit("slow b".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    wait_for_nested_tool_call(&session_b, "c_slow_b").await;
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_fast_c",
+        json!({ "code": r#"return "fast-c";"# }),
+    )]);
+    session_c
+        .submit("fast c".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+
+    let fast_result = tokio::time::timeout(Duration::from_secs(2), result(&session_c, "c_fast_c"))
+        .await
+        .expect("a third session must complete while two other sessions run slow programs");
+    assert_ne!(fast_result.is_error, Some(true), "{}", text(&fast_result));
+    assert_eq!(text(&fast_result), "\"fast-c\"");
+
+    session_a.stop("main", "user".into()).await.unwrap();
+    session_b.stop("main", "user".into()).await.unwrap();
+    let _ = result(&session_a, "c_slow_a").await;
+    let _ = result(&session_b, "c_slow_b").await;
+
+    session_c.close().await.unwrap();
+    session_b.close().await.unwrap();
+    session_a.close().await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_session_hitting_its_per_session_limit_does_not_block_another_session() {
+    let fixture = Fixture::with_config(CodeModeConfig {
+        max_programs: 4,
+        max_programs_per_session: 2,
+        ..Default::default()
+    })
+    .await;
+    let session_a = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+    let session_b = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_a1",
+        json!({ "code": r#"await tools.call("slow", {millis: 5000}); return "a1";"# }),
+    )]);
+    session_a
+        .submit(
+            "hold first slot in session a".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    wait_for_nested_tool_call(&session_a, "c_a1").await;
+
+    let slots = fixture.slots();
+    let (a2_entered_tx, a2_entered_rx) = tokio::sync::oneshot::channel();
+    let (a2_release_tx, a2_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder_a2 = {
+        let slots = slots.clone();
+        let session_id = session_a.id().to_owned();
+        tokio::spawn(async move {
+            CodeModeSlots::run_for_session(
+                &slots,
+                &session_id,
+                CancellationToken::new(),
+                move |_| async move {
+                    let _ = a2_entered_tx.send(());
+                    let _ = a2_release_rx.await;
+                    "a2"
+                },
+            )
+            .await
+        })
+    };
+    a2_entered_rx.await.unwrap();
+
+    let face_a = session_a
+        .line("main")
+        .unwrap()
+        .service::<CodeModeLine>()
+        .unwrap();
+    let blocked_req = RunProgram {
+        outer_call_id: "c_a3".into(),
+        code: "return 1;".into(),
+        context: ToolExecutionContext {
+            turn_id: "t1".into(),
+            request_id: "r1".into(),
+            branch_id: "main".into(),
+            env_cwd: None,
+        },
+    };
+    let blocked =
+        tokio::time::timeout(Duration::from_millis(40), face_a.run(blocked_req.clone())).await;
+    assert!(
+        blocked.is_err(),
+        "a third concurrent program in the same session must wait for its per-session limit"
+    );
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_fast_b",
+        json!({ "code": r#"return "fast-b";"# }),
+    )]);
+    session_b
+        .submit("fast b".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let fast_b = tokio::time::timeout(Duration::from_secs(2), result(&session_b, "c_fast_b"))
+        .await
+        .expect("another session must run even when one session hits its per-session cap");
+    assert_ne!(fast_b.is_error, Some(true), "{}", text(&fast_b));
+    assert_eq!(text(&fast_b), "\"fast-b\"");
+
+    let _ = a2_release_tx.send(());
+    assert_eq!(holder_a2.await.unwrap().unwrap(), "a2");
+    let unblocked = tokio::time::timeout(Duration::from_secs(2), face_a.run(blocked_req))
+        .await
+        .expect("releasing a per-session slot must unblock the waiting session")
+        .unwrap();
+    assert_eq!(unblocked.is_error, Some(true));
+
+    session_a.stop("main", "user".into()).await.unwrap();
+    let _ = result(&session_a, "c_a1").await;
+
+    session_b.close().await.unwrap();
+    session_a.close().await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_memory_budget_bounds_concurrent_programs_and_reclaims_on_completion() {
+    let fixture = Fixture::with_config(CodeModeConfig {
+        max_memory_bytes: 8 * 1024 * 1024,
+        max_total_memory_bytes: 10 * 1024 * 1024,
+        ..Default::default()
+    })
+    .await;
+    let session_a = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+    let session_b = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+    let session_c = fixture
+        .session_with_tools(
+            vec!["codemode".into(), "slow".into()],
+            false,
+            PermissionPolicy::default(),
+        )
+        .await;
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_mem_a",
+        json!({
+            "code": r#"const buf = new Uint8Array(6 * 1024 * 1024); buf[0] = 7; await tools.call("slow", {millis: 5000}); return buf[0];"#
+        }),
+    )]);
+    session_a
+        .submit("hold memory".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    wait_for_nested_tool_call(&session_a, "c_mem_a").await;
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_mem_b",
+        json!({
+            "code": r#"const buf = new Uint8Array(6 * 1024 * 1024); buf[0] = 9; return buf[0];"#
+        }),
+    )]);
+    session_b
+        .submit("exceed shared memory".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let exceeded = result(&session_b, "c_mem_b").await;
+    assert_eq!(
+        exceeded.is_error,
+        Some(true),
+        "concurrent programs must fail cleanly when combined allocations exceed max_total_memory_bytes: {}",
+        text(&exceeded)
+    );
+
+    session_a.stop("main", "user".into()).await.unwrap();
+    let _ = result(&session_a, "c_mem_a").await;
+
+    fixture.model.push(&[(
+        "codemode",
+        "c_mem_c",
+        json!({
+            "code": r#"const buf = new Uint8Array(6 * 1024 * 1024); buf[0] = 11; return buf[0];"#
+        }),
+    )]);
+    session_c
+        .submit("reclaimed memory".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let reclaimed = result(&session_c, "c_mem_c").await;
+    assert_ne!(
+        reclaimed.is_error,
+        Some(true),
+        "memory must be reclaimed after completed programs drop: {}",
+        text(&reclaimed)
+    );
+    assert_eq!(text(&reclaimed), "11");
+
+    session_c.close().await.unwrap();
+    session_b.close().await.unwrap();
+    session_a.close().await.unwrap();
+    fixture.shutdown().await;
+}
+
+#[derive(Debug, Default)]
+struct CapturedEvent {
+    level: Option<tracing::Level>,
+    fields: std::collections::HashMap<String, String>,
+}
+
+struct EventRecorder {
+    events: Arc<Mutex<Vec<CapturedEvent>>>,
+}
+
+impl tracing::field::Visit for CapturedEvent {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.fields
+            .insert(field.name().to_owned(), value.to_string());
+    }
+
+    fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
+        self.fields
+            .insert(field.name().to_owned(), value.to_string());
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.fields
+            .insert(field.name().to_owned(), value.to_owned());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.fields
+            .insert(field.name().to_owned(), format!("{value:?}"));
+    }
+}
+
+impl tracing::Subscriber for EventRecorder {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut captured = CapturedEvent {
+            level: Some(*event.metadata().level()),
+            fields: std::collections::HashMap::new(),
+        };
+        event.record(&mut captured);
+        self.events.lock().unwrap().push(captured);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+struct GlobalWarnInterest;
+
+impl tracing::Subscriber for GlobalWarnInterest {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn register_callsite(
+        &self,
+        metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        if self.enabled(metadata) {
+            tracing::subscriber::Interest::sometimes()
+        } else {
+            tracing::subscriber::Interest::never()
+        }
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, _event: &tracing::Event<'_>) {}
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn install_test_logger() {
+    static INSTALL: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INSTALL.get_or_init(|| {
+        let _ = tracing::subscriber::set_global_default(GlobalWarnInterest);
+    });
+}
+
+#[tokio::test]
+async fn slot_waits_emit_structured_warnings_and_fast_acquires_stay_silent() {
+    install_test_logger();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let _guard = tracing::subscriber::set_default(EventRecorder {
+        events: events.clone(),
+    });
+    tracing::callsite::rebuild_interest_cache();
+
+    let fixture = Fixture::with_config(CodeModeConfig {
+        max_programs: 2,
+        max_programs_per_session: 1,
+        ..Default::default()
+    })
+    .await;
+    let slots = fixture.slots();
+
+    let fast = CodeModeSlots::run_for_session(
+        &slots,
+        "session-fast",
+        CancellationToken::new(),
+        |_| async { "immediate" },
+    )
+    .await
+    .unwrap();
+    assert_eq!(fast, "immediate");
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "immediate slot acquisition must not emit wait warnings"
+    );
+
+    let (a_entered_tx, a_entered_rx) = tokio::sync::oneshot::channel();
+    let (a_release_tx, a_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder_a = {
+        let slots = slots.clone();
+        tokio::spawn(async move {
+            CodeModeSlots::run_for_session(
+                &slots,
+                "session-a",
+                CancellationToken::new(),
+                move |_| async move {
+                    let _ = a_entered_tx.send(());
+                    let _ = a_release_rx.await;
+                    "a1"
+                },
+            )
+            .await
+        })
+    };
+    a_entered_rx.await.unwrap();
+
+    let waiter_a = {
+        let slots = slots.clone();
+        tokio::spawn(async move {
+            CodeModeSlots::run_for_session(
+                &slots,
+                "session-a",
+                CancellationToken::new(),
+                |_| async { "a2" },
+            )
+            .await
+        })
+    };
+
+    let (b_entered_tx, b_entered_rx) = tokio::sync::oneshot::channel();
+    let (b_release_tx, b_release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder_b = {
+        let slots = slots.clone();
+        tokio::spawn(async move {
+            CodeModeSlots::run_for_session(
+                &slots,
+                "session-b",
+                CancellationToken::new(),
+                move |_| async move {
+                    let _ = b_entered_tx.send(());
+                    let _ = b_release_rx.await;
+                    "b1"
+                },
+            )
+            .await
+        })
+    };
+    b_entered_rx.await.unwrap();
+
+    let cancel_c = CancellationToken::new();
+    let waiter_c = {
+        let slots = slots.clone();
+        let cancel = cancel_c.clone();
+        tokio::spawn(async move {
+            CodeModeSlots::run_for_session(&slots, "session-c", cancel, |_| async { "c1" }).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    cancel_c.cancel();
+    assert!(matches!(
+        waiter_c.await.unwrap(),
+        Err(CodeModeSlotsError::Cancelled { .. })
+    ));
+
+    let dropped_d = tokio::time::timeout(
+        Duration::from_millis(20),
+        CodeModeSlots::run_for_session(&slots, "session-d", CancellationToken::new(), |_| async {
+            "d1"
+        }),
+    )
+    .await;
+    assert!(dropped_d.is_err());
+
+    let _ = a_release_tx.send(());
+    assert_eq!(holder_a.await.unwrap().unwrap(), "a1");
+    assert_eq!(waiter_a.await.unwrap().unwrap(), "a2");
+
+    let _ = b_release_tx.send(());
+    assert_eq!(holder_b.await.unwrap().unwrap(), "b1");
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    {
+        let recorded = events.lock().unwrap();
+        let has_warning = |session_id: &str, scope: &str, outcome: &str| {
+            recorded.iter().any(|event| {
+                event.level == Some(tracing::Level::WARN)
+                    && event.fields.get("session_id").map(String::as_str) == Some(session_id)
+                    && event.fields.get("scope").map(String::as_str) == Some(scope)
+                    && event.fields.get("outcome").map(String::as_str) == Some(outcome)
+                    && event
+                        .fields
+                        .get("waited_ms")
+                        .and_then(|value| value.parse::<u128>().ok())
+                        .is_some()
+            })
+        };
+
+        assert!(
+            has_warning("session-a", "session", "acquired"),
+            "expected per-session acquired wait warning, got: {recorded:?}"
+        );
+        assert!(
+            has_warning("session-c", "process", "cancelled"),
+            "expected process cancelled wait warning, got: {recorded:?}"
+        );
+        assert!(
+            has_warning("session-d", "process", "dropped"),
+            "expected process dropped wait warning, got: {recorded:?}"
+        );
+    }
+
+    fixture.shutdown().await;
+}

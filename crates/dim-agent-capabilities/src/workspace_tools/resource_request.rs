@@ -103,9 +103,11 @@ pub(super) async fn execute(
         .map(|entry| PathBuf::from(&entry.cwd))
         .unwrap_or_else(|| tools.cwd.clone());
     let raw_path = request.path.clone();
-    let resolved = tokio::task::spawn_blocking(move || resolve_grant_path(&local_cwd, &raw_path))
-        .await
-        .map_err(|error| HostError::failed(format!("grant path task failed: {error}")))?;
+    let spelling = crate::workspace_tools::files::local_path_spelling(&tools.ctx);
+    let resolved =
+        tokio::task::spawn_blocking(move || resolve_grant_path(&local_cwd, spelling, &raw_path))
+            .await
+            .map_err(|error| HostError::failed(format!("grant path task failed: {error}")))?;
     let resolved = match resolved {
         Ok(path) => path,
         Err(reason) => return Ok(ToolResult::error(reason)),

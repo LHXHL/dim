@@ -10,6 +10,7 @@ use dim_agent_types::{
 };
 use std::num::NonZeroU64;
 
+#[derive(Debug, Clone)]
 pub(super) struct ImageLocation {
     event: String,
     result: Option<usize>,
@@ -22,6 +23,7 @@ pub(super) struct Index {
     pub images: HashMap<String, ImageLocation>,
     pub answers: HashMap<ReuseKey, (String, usize)>,
     calls: HashMap<(String, String), Input>,
+    missing: Vec<(ImageLocation, ImageSource)>,
 }
 
 fn query(
@@ -62,7 +64,55 @@ async fn source(
     }
 }
 
+pub(super) async fn index_source(
+    images: &mut HashMap<String, ImageLocation>,
+    pending_missing: &mut Vec<(ImageLocation, ImageSource)>,
+    owner: &ImageUnderstanding,
+    cancel: &CancellationToken,
+    image: &ImageSource,
+    location: ImageLocation,
+) -> Result<(), HostError> {
+    match source(owner, image, cancel).await {
+        Ok(image) => {
+            if let Some(reference) = image_reference(&image) {
+                images.insert(reference, location);
+            }
+        }
+        Err(HostError::Failed {
+            kind: HostErrorKind::FileMissing,
+            ..
+        }) => pending_missing.push((location, image.clone())),
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 impl Index {
+    pub async fn resolve_missing(
+        &mut self,
+        owner: &ImageUnderstanding,
+        cancel: &CancellationToken,
+    ) -> Result<(), HostError> {
+        let mut index = 0;
+        while index < self.missing.len() {
+            let (location, image) = self.missing[index].clone();
+            match source(owner, &image, cancel).await {
+                Ok(image) => {
+                    self.missing.remove(index);
+                    if let Some(reference) = image_reference(&image) {
+                        self.images.insert(reference, location);
+                    }
+                }
+                Err(HostError::Failed {
+                    kind: HostErrorKind::FileMissing,
+                    ..
+                }) => index += 1,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     pub async fn update(
         &mut self,
         owner: &ImageUnderstanding,
@@ -102,6 +152,7 @@ impl Index {
                 sequence: through + 1,
             });
         }
+        let mut pending_missing = Vec::new();
         loop {
             let reply = owner
                 .tree
@@ -116,18 +167,20 @@ impl Index {
                     EventKind::InputMessage(data) => {
                         if let Some(user) = &data.user {
                             for (block, content) in user.content.iter().enumerate() {
-                                if let ContentBlock::Image { source: image } = content
-                                    && let Some(reference) =
-                                        image_reference(&source(owner, image, cancel).await?)
-                                {
-                                    self.images.insert(
-                                        reference,
+                                if let ContentBlock::Image { source: image } = content {
+                                    index_source(
+                                        &mut self.images,
+                                        &mut pending_missing,
+                                        owner,
+                                        cancel,
+                                        image,
                                         ImageLocation {
                                             event: item.event.id.clone(),
                                             result: None,
                                             block,
                                         },
-                                    );
+                                    )
+                                    .await?;
                                 }
                             }
                         }
@@ -148,18 +201,20 @@ impl Index {
                         for (result, returned) in data.results.iter().enumerate() {
                             if let ToolContent::Blocks(blocks) = &returned.result.content {
                                 for (block, content) in blocks.iter().enumerate() {
-                                    if let ToolContentBlock::Image { source: image } = content
-                                        && let Some(reference) =
-                                            image_reference(&source(owner, image, cancel).await?)
-                                    {
-                                        self.images.insert(
-                                            reference,
+                                    if let ToolContentBlock::Image { source: image } = content {
+                                        index_source(
+                                            &mut self.images,
+                                            &mut pending_missing,
+                                            owner,
+                                            cancel,
+                                            image,
                                             ImageLocation {
                                                 event: item.event.id.clone(),
                                                 result: Some(result),
                                                 block,
                                             },
-                                        );
+                                        )
+                                        .await?;
                                     }
                                 }
                             }
@@ -212,6 +267,7 @@ impl Index {
             };
             request.page.as_mut().unwrap().after = Some(next);
         }
+        self.missing.extend(pending_missing);
         self.through = Some(head);
         Ok(head)
     }

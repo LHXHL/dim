@@ -148,6 +148,7 @@ impl DynPlugin for SessionGrantsPlugin {
                 }))),
             )?;
             let owner = store.clone();
+            let spelling_ctx = ctx.clone();
             SessionMethods::register_handler(
                 &methods,
                 ctx,
@@ -166,11 +167,16 @@ impl DynPlugin for SessionGrantsPlugin {
                     let platform = platform.clone();
                     let session_id = session_id.clone();
                     let cwd = cwd.clone();
+                    let spelling_ctx = spelling_ctx.clone();
                     Box::pin(async move {
+                        let spelling =
+                            dim_agent_capabilities::workspace_tools::files::local_path_spelling(
+                                &spelling_ctx,
+                            );
                         match method.as_str() {
                             "session.grants.add" => {
                                 let p: AddGrant = params(value)?;
-                                let path = resolve(&cwd, p.path).await?;
+                                let path = resolve(&cwd, spelling, p.path).await?;
                                 if p.mode == GrantMode::Write
                                     && let Some(platform) = &platform
                                 {
@@ -200,7 +206,7 @@ impl DynPlugin for SessionGrantsPlugin {
                             }
                             "session.grants.remove" => {
                                 let p: RemoveGrant = params(value)?;
-                                let path = resolve(&cwd, p.path).await?;
+                                let path = resolve(&cwd, spelling, p.path).await?;
                                 store
                                     .remove_grant(&session_id, path)
                                     .await
@@ -249,9 +255,13 @@ fn is_modality_task_dir(protected_homes: &[String], path: &std::path::Path) -> b
         })
 }
 
-async fn resolve(cwd: &std::path::Path, path: String) -> Result<PathBuf, RpcError> {
+async fn resolve(
+    cwd: &std::path::Path,
+    spelling: dim_agent_capabilities::workspace_tools::files::PathSpelling,
+    path: String,
+) -> Result<PathBuf, RpcError> {
     let cwd = cwd.to_path_buf();
-    tokio::task::spawn_blocking(move || resolve_grant_path(&cwd, &path))
+    tokio::task::spawn_blocking(move || resolve_grant_path(&cwd, spelling, &path))
         .await
         .map_err(|error| {
             RpcError::app(

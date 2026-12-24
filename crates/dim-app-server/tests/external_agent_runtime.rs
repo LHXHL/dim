@@ -1464,6 +1464,34 @@ async fn discovery_management_access_and_unload_isolation() {
     assert_ok(&list_after);
     assert_eq!(list_after["result"]["entries"][0]["enabled"], false);
 
+    let get_managed = local
+        .rpc("agent.get", json!({ "agentId": "external:mock" }))
+        .await;
+    assert_ok(&get_managed);
+    assert_eq!(get_managed["result"]["agentId"], "external:mock");
+    assert!(get_managed["result"]["driver"].is_object());
+
+    let update_managed = local
+        .rpc(
+            "agent.update",
+            json!({
+                "agentId": "external:mock",
+                "profile": {
+                    "name": "Mutated",
+                    "description": "",
+                    "systemPrompt": "",
+                    "tools": []
+                }
+            }),
+        )
+        .await;
+    assert_eq!(app_error(&update_managed), "agent_driver_managed");
+
+    let delete_managed = local
+        .rpc("agent.delete", json!({ "agentId": "external:mock" }))
+        .await;
+    assert_eq!(app_error(&delete_managed), "agent_driver_managed");
+
     let close_managed = local
         .rpc("agent.close", json!({ "agentId": "external:mock" }))
         .await;

@@ -5,7 +5,6 @@ import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, read
   rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { buildPlatform, checkArchitecture } from './native-binary.mjs';
-import { readStoreFormats } from './store-formats.mjs';
 
 const [binaryDirectory, destination, version, sourceCommit, ...rest] = process.argv.slice(2);
 const usage = 'Usage: node scripts/stage-release.mjs BIN_DIR DESTINATION VERSION SOURCE_COMMIT --plugins DIR --rust-notices FILE [--account] [--sharing DIR]';
@@ -33,7 +32,11 @@ const productVersion = readFileSync(path.join(repo, 'Cargo.toml'), 'utf8').match
 assert.equal(version, productVersion, 'Version must match Cargo workspace');
 assert.equal(version, JSON.parse(readFileSync(path.join(repo, 'npm/package.json'))).version, 'Version must match npm wrapper');
 const storage = readFileSync(path.join(repo, 'crates/dim-app-server/src/storage/sqlite.rs'), 'utf8');
-const storeFormats = readStoreFormats(storage);
+const storeFormat = storage.match(/^pub const FORMAT: u32 = (\d+);/m);
+assert(storeFormat !== null, 'Could not read the native store format');
+const oldestUpdaterStoreFormat = 13;
+const storeFormats = Array.from({ length: Number(storeFormat[1]) - oldestUpdaterStoreFormat + 1 },
+  (_, index) => oldestUpdaterStoreFormat + index);
 const output = path.resolve(destination);
 assert(!existsSync(output), 'Destination already exists');
 const digest = (data) => createHash('sha256').update(data).digest('hex');

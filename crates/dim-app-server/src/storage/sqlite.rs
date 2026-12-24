@@ -2060,26 +2060,6 @@ impl SqliteStorage {
             migrated,
         ))
     }
-    pub fn stored_format(path: &Path) -> Result<Option<u32>> {
-        if !path.try_exists().map_err(storage)? {
-            return Ok(None);
-        }
-        let connection = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(storage)?;
-        connection.execute_batch("BEGIN").map_err(storage)?;
-        if schema(&connection)?.is_empty() {
-            return Ok(None);
-        }
-        let format = single_marker(&markers(&connection)?)
-            .and_then(|marker| u32::try_from(marker).ok())
-            .filter(|format| *format > 0)
-            .ok_or_else(|| storage(format!("Invalid native store format at {}", path.display())))?;
-        Ok(Some(format))
-    }
-
     pub fn open_read_only(path: PathBuf) -> Result<(Arc<Self>, u32)> {
         if super::migrate::has_pending_cutover(&path)
             || path

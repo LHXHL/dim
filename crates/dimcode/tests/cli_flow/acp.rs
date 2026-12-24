@@ -13,6 +13,8 @@ const METHODS: &[&str] = &[
     "session.list",
 ];
 
+const UNAVAILABLE_IMAGE: &str = "[Image omitted: the stored file could not be read.]";
+
 fn event(sequence: u64, id: &str, kind: &str, name: &str, data: Value) -> Value {
     json!({"id":id,"sequence":sequence,"create_at":1,"type":kind,"name":name,"data":data})
 }
@@ -5936,6 +5938,397 @@ fn acp_load_materializes_user_and_tool_file_images_in_order() {
     assert_eq!(tool["content"][1]["content"], user[1]["content"]);
     peer.close();
     daemon.join().unwrap();
+}
+
+#[test]
+fn acp_load_replaces_an_unreadable_image_and_replays_the_rest() {
+    let home = Home::new();
+    let cwd = home.0.clone();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(METHODS);
+        let attach = wire.read("session.attach");
+        assert_eq!(attach["params"]["sessionId"], "saved");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        let source = |id| json!({"type":"file","mediaType":"image/png","fileId":id});
+        wire.reply(&history, json!({"events":[
+            event(1,"input","input","message",json!({"user":{"content":[{"type":"text","text":"before"},{"type":"image","source":source("lost-image")},{"type":"text","text":"after"}]},"mode":"queue"})),
+            event(2,"start","turn","start",json!({"turn_id":"turn"})),
+            event(3,"consumed","input","consumed",json!({"input_id":"input"})),
+            event(4,"result","step","tool-result",json!({"turn_id":"turn","request_id":"request","results":[{"call_id":"call","result":{"content":[{"type":"text","text":"caption"},{"type":"image","source":source("tool-image")}]}}]}))
+        ],"through":4,"nextAfter":4,"done":true}));
+        let lost = wire.read("attachment.read");
+        assert_eq!(
+            lost["params"],
+            json!({"sessionId":"saved","fileId":"lost-image","offset":0})
+        );
+        wire.send(json!({"jsonrpc":"2.0","id":lost["id"],"error":{"code":-32000,"message":"Session file is missing: /private/dim-home/files/lost-image","data":{"appError":"storage_failed"}}}));
+        for (offset, data) in [(0, "aW1hZ2U="), (5, "")] {
+            let read = wire.read("attachment.read");
+            assert_eq!(
+                read["params"],
+                json!({"sessionId":"saved","fileId":"tool-image","offset":offset})
+            );
+            wire.reply(&read, json!({"data":data,"eof":data.is_empty()}));
+        }
+        let attach = wire.read("session.attach");
+        assert_eq!(attach["params"]["sessionId"], "other");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[
+            event(1,"other","input","message",json!({"user":{"content":[{"type":"text","text":"elsewhere"}]},"mode":"queue"})),
+            event(2,"other-consumed","input","consumed",json!({"input_id":"other"}))
+        ],"through":2,"nextAfter":2,"done":true}));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(
+        2,
+        "session/load",
+        json!({"sessionId":"saved","cwd":cwd,"mcpServers":[]}),
+    );
+    let loaded = peer.response(2);
+    assert!(loaded.get("error").is_none(), "{loaded}");
+    let updates: Vec<_> = peer
+        .updates
+        .iter()
+        .map(|frame| frame["params"]["update"].clone())
+        .collect();
+    let user: Vec<_> = updates
+        .iter()
+        .filter(|update| update["sessionUpdate"] == "user_message_chunk")
+        .collect();
+    assert_eq!(user.len(), 3, "{user:?}");
+    assert_eq!(user[0]["content"]["text"], "before");
+    assert_eq!(user[1]["content"]["text"], UNAVAILABLE_IMAGE);
+    assert_eq!(user[2]["content"]["text"], "after");
+    assert_eq!(
+        user.iter()
+            .map(|update| update["messageId"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("input"); 3],
+        "every block of the message, an unreadable image included, keeps its input: {user:?}"
+    );
+    assert!(
+        user.iter()
+            .all(|update| !update.to_string().contains("/private/dim-home")),
+        "no storage detail from the failed read reaches the client: {user:?}"
+    );
+    let tool = updates
+        .iter()
+        .find(|update| update["sessionUpdate"] == "tool_call_update")
+        .expect("the tool result after the unreadable image is still replayed");
+    assert_eq!(tool["content"][0]["content"]["text"], "caption");
+    assert_eq!(
+        tool["content"][1]["content"],
+        json!({"type":"image","mimeType":"image/png","data":"aW1hZ2U="}),
+        "a readable image is sent unchanged, as inline data without its file id"
+    );
+    peer.send(
+        3,
+        "session/load",
+        json!({"sessionId":"other","cwd":cwd,"mcpServers":[]}),
+    );
+    let other = peer.response(3);
+    assert!(other.get("error").is_none(), "{other}");
+    assert!(
+        peer.updates.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            update["sessionUpdate"] == "user_message_chunk"
+                && update["content"]["text"] == "elsewhere"
+        }),
+        "another Session on the same connection still loads: {:?}",
+        peer.updates
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_history_paging_replaces_an_unreadable_image() {
+    let home = Home::new();
+    let cwd = home.0.clone();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(METHODS);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        let earlier = wire.read("session.history");
+        assert_eq!(
+            earlier["params"],
+            json!({"sessionId":"session","branchId":"main","limit":2,"through":8,"before":8})
+        );
+        wire.reply(&earlier, json!({"events":[
+            event(6,"older","input","message",json!({"user":{"content":[{"type":"text","text":"older"},{"type":"image","source":{"type":"file","mediaType":"image/png","fileId":"lost-image"}}]},"mode":"queue"})),
+            event(7,"older-consumed","input","consumed",json!({"input_id":"older"}))
+        ],"through":8,"nextBefore":3,"nextAfter":8,"done":true}));
+        let lost = wire.read("attachment.read");
+        assert_eq!(
+            lost["params"],
+            json!({"sessionId":"session","fileId":"lost-image","offset":0})
+        );
+        wire.send(json!({"jsonrpc":"2.0","id":lost["id"],"error":{"code":-32000,"message":"Session file is missing","data":{"appError":"storage_failed"}}}));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "_lody/session/history/read",
+        json!({"sessionId":"session","version":2,"through":8,"before":8,"limit":2}),
+    );
+    let page = peer.response(3);
+    assert!(page.get("error").is_none(), "{page}");
+    assert_eq!(
+        page["result"],
+        json!({"through":8,"before":3,"complete":false})
+    );
+    assert!(
+        peer.updates.iter().any(|frame| {
+            let update = &frame["params"]["update"];
+            update["sessionUpdate"] == "user_message_chunk"
+                && update["content"]["text"] == UNAVAILABLE_IMAGE
+        }),
+        "the unreadable image in an older page becomes a note: {:?}",
+        peer.updates
+    );
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_live_updates_replace_an_unreadable_image() {
+    let home = Home::new();
+    let cwd = home.0.clone();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(METHODS);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        let fact = |wire: &mut Wire, value: Value| {
+            wire.notice(
+                "session.event",
+                json!({"sessionId":"session","branchId":"main","event":value}),
+            )
+        };
+        fact(
+            wire,
+            event(9, "start", "turn", "start", json!({"turn_id":"turn"})),
+        );
+        fact(
+            wire,
+            event(10, "input", "input", "message", json!({"user":{"content":[
+                {"type":"text","text":"look"},
+                {"type":"image","source":{"type":"file","mediaType":"image/png","fileId":"lost-image"}}
+            ]},"mode":"queue"})),
+        );
+        fact(
+            wire,
+            event(
+                11,
+                "input-consumed",
+                "input",
+                "consumed",
+                json!({"input_id":"input"}),
+            ),
+        );
+        let lost = wire.read("attachment.read");
+        assert_eq!(
+            lost["params"],
+            json!({"sessionId":"session","fileId":"lost-image","offset":0})
+        );
+        wire.send(json!({"jsonrpc":"2.0","id":lost["id"],"error":{"code":-32000,"message":"Session file is missing","data":{"appError":"storage_failed"}}}));
+        fact(
+            wire,
+            event(
+                12,
+                "after",
+                "step",
+                "text",
+                json!({"turn_id":"turn","request_id":"model","delta":"still here"}),
+            ),
+        );
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}));
+    peer.response(2);
+    let note = peer.wait_update("the note for the unreadable image", &|frame| {
+        let update = &frame["params"]["update"];
+        update["sessionUpdate"] == "user_message_chunk"
+            && update["content"]["text"] == UNAVAILABLE_IMAGE
+    });
+    assert_eq!(
+        note["params"]["update"]["content"]["text"],
+        UNAVAILABLE_IMAGE
+    );
+    let after = peer.wait_update("the update after the note", &|frame| {
+        let update = &frame["params"]["update"];
+        update["sessionUpdate"] == "agent_message_chunk"
+            && update["content"]["text"] == "still here"
+    });
+    assert_eq!(after["params"]["update"]["content"]["text"], "still here");
+    peer.close();
+    daemon.join().unwrap();
+}
+
+fn until_eof(mut output: BufReader<std::process::ChildStdout>) -> Vec<Value> {
+    let deadline = Instant::now() + PATIENCE;
+    let mut frames = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "the ACP connection outlived the image read failure: {frames:?}"
+        );
+        let mut fd = libc::pollfd {
+            fd: output.get_ref().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut fd, 1, remaining.as_millis() as i32) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted,
+                "ACP poll failed: {error}"
+            );
+            continue;
+        }
+        assert!(
+            ready > 0,
+            "the ACP connection stayed open after a lost image read"
+        );
+        let mut line = String::new();
+        if output.read_line(&mut line).unwrap() == 0 {
+            return frames;
+        }
+        frames.push(serde_json::from_str(&line).expect("stdout must contain only ACP"));
+    }
+}
+
+fn image_read_failure_ends_the_connection(reply: Option<Value>, failure: &str) {
+    let home = Home::new();
+    let cwd = home.0.clone();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(METHODS);
+        wire.created();
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, json!({}));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        let submit = wire.read("session.submit");
+        assert_eq!(submit["params"]["sessionId"], "session");
+        let fact = |wire: &mut Wire, value: Value| {
+            wire.notice(
+                "session.event",
+                json!({"sessionId":"session","branchId":"main","event":value}),
+            )
+        };
+        fact(
+            wire,
+            event(
+                9,
+                "input",
+                "input",
+                "message",
+                json!({"user":{"content":[
+                {"type":"text","text":"look"},
+                {"type":"image","source":{"type":"file","mediaType":"image/png","fileId":"image"}}
+            ]},"mode":"queue"}),
+            ),
+        );
+        fact(
+            wire,
+            event(
+                10,
+                "consumed",
+                "input",
+                "consumed",
+                json!({"input_id":"input"}),
+            ),
+        );
+        let read = wire.read("attachment.read");
+        assert_eq!(
+            read["params"],
+            json!({"sessionId":"session","fileId":"image","offset":0})
+        );
+        let Some(error) = reply else {
+            return;
+        };
+        wire.send(json!({"jsonrpc":"2.0","id":read["id"],"error":error}));
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}));
+    peer.response(2);
+    peer.send(
+        3,
+        "session/prompt",
+        json!({"sessionId":"session","prompt":[{"type":"text","text":"look"}]}),
+    );
+    let Peer {
+        child,
+        input,
+        output,
+        updates,
+        ..
+    } = peer;
+    let frames = until_eof(output);
+    let failed = wait(child);
+    drop(input);
+    let note = |frames: &[Value]| {
+        frames
+            .iter()
+            .any(|frame| frame.to_string().contains("Image omitted"))
+    };
+    assert!(
+        !note(&frames) && !note(&updates),
+        "a closed Session, a cancelled read or a lost App Server is not a missing image: {frames:?} {updates:?}"
+    );
+    let stderr = String::from_utf8_lossy(&failed.stderr).into_owned();
+    assert!(
+        !failed.status.success(),
+        "the connection ends as it does today: {stderr}"
+    );
+    assert!(stderr.contains(failure), "{stderr}");
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_image_read_errors_that_are_not_a_lost_file_end_the_connection() {
+    image_read_failure_ends_the_connection(
+        Some(
+            json!({"code":-32000,"message":"session is closed","data":{"appError":"session_closed"}}),
+        ),
+        "session is closed",
+    );
+    image_read_failure_ends_the_connection(
+        Some(
+            json!({"code":-32000,"message":"Server service is reloading; retry","data":{"appError":"service_reloading"}}),
+        ),
+        "Server service is reloading",
+    );
+    image_read_failure_ends_the_connection(None, "App Server connection is unavailable");
 }
 
 #[test]

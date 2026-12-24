@@ -136,6 +136,30 @@ impl From<dim_agent_runtime::RouteError> for RpcError {
     }
 }
 
+impl From<crate::host::InputFileError> for RpcError {
+    fn from(error: crate::host::InputFileError) -> Self {
+        match error {
+            crate::host::InputFileError::Missing {
+                file_id,
+                image: true,
+            } => Self::wire(-32603, format!("Session image file is missing: {file_id}")),
+            crate::host::InputFileError::Missing {
+                file_id,
+                image: false,
+            } => Self::wire(-32603, format!("Session file is missing: {file_id}")),
+            crate::host::InputFileError::Storage(message) => {
+                Self::from(AgentError::Storage(message))
+            }
+            crate::host::InputFileError::Invalid(message) => {
+                Self::from(AgentError::InvalidInput(message))
+            }
+            crate::host::InputFileError::Cancelled(message) => {
+                Self::from(AgentError::Cancelled(message))
+            }
+        }
+    }
+}
+
 impl From<AgentError> for RpcError {
     fn from(error: AgentError) -> Self {
         Self::from_agent(error, false)

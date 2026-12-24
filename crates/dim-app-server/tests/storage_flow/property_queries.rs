@@ -3611,7 +3611,7 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
             .await
             .unwrap();
     }
-    let mixed: Vec<Value> = vec![
+    let scalar_mixed: Vec<Value> = vec![
         json!("alpha"),
         json!(1),
         json!(1.0),
@@ -3624,15 +3624,16 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
         json!(false),
         json!(""),
         json!("ünïcode"),
-        json!([1, 2]),
-        json!({"a": 1}),
         json!(9007199254740993i64),
         json!(9007199254740992.0),
         json!(0),
         json!(-0.0),
     ];
+    let mut stored_tags = scalar_mixed.clone();
+    stored_tags.push(json!([1, 2]));
+    stored_tags.push(json!({"a": 1}));
     let mut records = Vec::new();
-    for value in &mixed {
+    for value in &stored_tags {
         let sequence = records.len() as u64 + 1;
         records.push(record(
             sequence,
@@ -3717,7 +3718,7 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
         in_list("data.tag", vec![json!(true)]),
         in_list("data.tag", vec![json!("1")]),
         in_list("data.tag", vec![json!(null)]),
-        in_list("data.tag", mixed.clone()),
+        in_list("data.tag", scalar_mixed.clone()),
         in_list("data.tag", vec![json!("alpha"), json!("alpha")]),
         in_list("data.tag", Vec::new()),
         in_list("data.tag", vec![json!(null), json!("alpha")]),
@@ -3730,19 +3731,16 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
             ],
         },
         QueryFilter::Or {
-            conditions: mixed.iter().map(|v| eq("data.tag", v.clone())).collect(),
+            conditions: scalar_mixed
+                .iter()
+                .map(|v| eq("data.tag", v.clone()))
+                .collect(),
         },
-        in_list("data.tag", vec![json!([1, 2])]),
-        in_list("data.tag", vec![json!({"a": 1})]),
-        in_list("data.tag", vec![json!([1, 2]), json!({"a": 1})]),
         QueryFilter::Not {
             condition: Box::new(in_list("data.tag", vec![json!("alpha"), json!(1)])),
         },
         QueryFilter::Not {
             condition: Box::new(in_list("data.tag", vec![json!(null)])),
-        },
-        QueryFilter::Not {
-            condition: Box::new(in_list("data.tag", vec![json!([1, 2])])),
         },
         QueryFilter::Not {
             condition: Box::new(in_list("kind", vec![json!("probe/saved")])),
@@ -3852,6 +3850,35 @@ async fn membership_lists_match_the_memory_store_for_every_value_type_and_size()
                 let Some(after) = actual.next else { break };
                 paging.as_mut().unwrap().after = Some(after);
             }
+        }
+    }
+    for invalid_filter in [
+        in_list("data.tag", vec![json!([1, 2])]),
+        in_list("data.tag", vec![json!({"a": 1})]),
+        in_list("data.tag", vec![json!([1, 2]), json!({"a": 1})]),
+        QueryFilter::Not {
+            condition: Box::new(in_list("data.tag", vec![json!([1, 2])])),
+        },
+    ] {
+        let query = QuerySpec {
+            filter: Some(invalid_filter),
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        };
+        for (name, storage) in [
+            ("sqlite", &*store as &dyn TimelineStore),
+            ("memory", &memory),
+        ] {
+            let error = storage
+                .query(&range, &query, Some(&page(50)))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, AgentError::InvalidInput(message) if message == "membership values must be scalars"),
+                "{name}: structured membership literal must be rejected, got {error:?}"
+            );
         }
     }
     store.close().await.unwrap();
@@ -4080,6 +4107,303 @@ async fn incomplete_query_tails_are_rejected_in_sqlite_and_memory() {
             );
         }
     }
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_queries_are_rejected_in_sqlite_and_memory() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    let records = vec![
+        record(
+            1,
+            EventKind::Extension(
+                ExtensionEvent::new("property", "item", json!({"key": 1, "text": "alpha"}))
+                    .unwrap(),
+            ),
+        ),
+        record(
+            2,
+            EventKind::Extension(
+                ExtensionEvent::new("property", "item", json!({"key": 2, "text": "beta"})).unwrap(),
+            ),
+        ),
+    ];
+    sqlite
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(&sqlite, key("properties", "main"), records.clone())
+        .await
+        .unwrap();
+    memory
+        .create_session("properties", &SessionConfig::default())
+        .await
+        .unwrap();
+    memory
+        .append(key("properties", "main"), records, Box::new(|r| r.unwrap()))
+        .unwrap();
+
+    let query_scope = scope(2);
+    let some_page = page(10);
+    let invalid_cases: Vec<(&str, QuerySpec, Option<QueryPage>, &str)> = vec![
+        (
+            "events without page",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            None,
+            "row queries require a page; scalar queries do not accept one",
+        ),
+        (
+            "fields without page",
+            fields(&["data.key"]),
+            None,
+            "row queries require a page; scalar queries do not accept one",
+        ),
+        (
+            "field-ordered events without page",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![QueryOrder {
+                    key: QueryOrderKey::Field {
+                        path: "data.key".into(),
+                    },
+                    direction: TimelineQueryDirection::Ascending,
+                }],
+            },
+            None,
+            "row queries require a page; scalar queries do not accept one",
+        ),
+        (
+            "grouped count without page",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Count,
+                group_by: vec!["data.key".into()],
+                pick: None,
+                order_by: vec![],
+            },
+            None,
+            "row queries require a page; scalar queries do not accept one",
+        ),
+        (
+            "scalar count with page",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Count,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(some_page.clone()),
+            "row queries require a page; scalar queries do not accept one",
+        ),
+        (
+            "scalar exists with page",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Exists,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(some_page.clone()),
+            "row queries require a page; scalar queries do not accept one",
+        ),
+        (
+            "scalar characters with page",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Characters {
+                    field: "data.text".into(),
+                },
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(some_page.clone()),
+            "row queries require a page; scalar queries do not accept one",
+        ),
+        (
+            "count with pick",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Count,
+                group_by: vec![],
+                pick: Some(QueryPick::First),
+                order_by: vec![],
+            },
+            None,
+            "count and exists do not accept pick",
+        ),
+        (
+            "exists with pick",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Exists,
+                group_by: vec![],
+                pick: Some(QueryPick::Last),
+                order_by: vec![],
+            },
+            None,
+            "count and exists do not accept pick",
+        ),
+        (
+            "grouped fields without pick",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Fields {
+                    fields: vec!["data.key".into()],
+                },
+                group_by: vec!["data.key".into()],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(some_page.clone()),
+            "groups require count or an event pick",
+        ),
+        (
+            "grouped exists",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Exists,
+                group_by: vec!["data.key".into()],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(some_page.clone()),
+            "groups require count or an event pick",
+        ),
+        (
+            "scalar count with ordering",
+            QuerySpec {
+                filter: None,
+                select: QuerySelect::Count,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![QueryOrder {
+                    key: QueryOrderKey::Count,
+                    direction: TimelineQueryDirection::Ascending,
+                }],
+            },
+            None,
+            "scalar queries do not accept ordering",
+        ),
+        (
+            "outer operand outside related filter",
+            QuerySpec {
+                filter: Some(QueryFilter::Present {
+                    value: QueryOperand::Outer { path: "id".into() },
+                }),
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(some_page.clone()),
+            "outer fields require a related query",
+        ),
+        (
+            "element operand outside array filter",
+            QuerySpec {
+                filter: Some(QueryFilter::Present {
+                    value: QueryOperand::Element { path: "id".into() },
+                }),
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(some_page.clone()),
+            "element fields require an array condition",
+        ),
+        (
+            "invalid root field name",
+            fields(&["unknown"]),
+            Some(some_page.clone()),
+            "a property must name an event field or position",
+        ),
+        (
+            "invalid array index",
+            fields(&["data.items[-1]"]),
+            Some(some_page.clone()),
+            "an array index must be a decimal integer from 0 to 2147483647",
+        ),
+    ];
+
+    let backends: [(&str, &dyn TimelineStore); 2] =
+        [("sqlite", sqlite.as_ref()), ("memory", &memory)];
+    for (label, query, page, expected_message) in &invalid_cases {
+        let validated = query.validate(page.as_ref()).unwrap_err();
+        assert!(
+            matches!(&validated, AgentError::InvalidInput(message) if message == expected_message),
+            "{label}: QuerySpec::validate returned {validated}"
+        );
+        for (name, store) in backends {
+            let error = store
+                .query(&query_scope, query, page.as_ref())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&error, AgentError::InvalidInput(message) if message == expected_message),
+                "{name} ({label}): expected InvalidInput({expected_message:?}), got {error:?}"
+            );
+        }
+    }
+
+    for (name, store) in backends {
+        let events = store
+            .query(
+                &query_scope,
+                &QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                Some(&some_page),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(events.result, dim_agent_runtime::QueryOutput::Events { ref events } if events.len() == 2),
+            "{name}: valid paged event query should return both events"
+        );
+        let count = store
+            .query(
+                &query_scope,
+                &QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Count,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                count.result,
+                dim_agent_runtime::QueryOutput::Count { count: 2 }
+            ),
+            "{name}: valid scalar count query should return 2"
+        );
+    }
+
     sqlite.close().await.unwrap();
     db.close().await.unwrap();
 }
