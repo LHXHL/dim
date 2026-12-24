@@ -59,8 +59,6 @@ struct Inner {
     transports: Mutex<Vec<String>>,
     accepted: Mutex<HashMap<String, (String, u64)>>,
     missing: Mutex<std::collections::HashSet<String>>,
-    default_failures: Mutex<HashMap<String, &'static str>>,
-    default_once: Mutex<HashMap<String, &'static str>>,
     defaults: AtomicUsize,
     lookups: AtomicUsize,
     sequence: AtomicU64,
@@ -82,8 +80,6 @@ impl Default for FakeSessions {
                 transports: Mutex::new(Vec::new()),
                 accepted: Mutex::new(HashMap::new()),
                 missing: Mutex::new(std::collections::HashSet::new()),
-                default_failures: Mutex::new(HashMap::new()),
-                default_once: Mutex::new(HashMap::new()),
                 defaults: AtomicUsize::new(0),
                 lookups: AtomicUsize::new(0),
                 sequence: AtomicU64::new(0),
@@ -109,20 +105,6 @@ impl FakeSessions {
     }
     pub fn accept(&self, session: &str) {
         self.inner.failures.lock().unwrap().remove(session);
-    }
-    pub fn fail_default(&self, session: &str, code: &'static str) {
-        self.inner
-            .default_failures
-            .lock()
-            .unwrap()
-            .insert(session.to_owned(), code);
-    }
-    pub fn fail_default_once(&self, session: &str, code: &'static str) {
-        self.inner
-            .default_once
-            .lock()
-            .unwrap()
-            .insert(session.to_owned(), code);
     }
     pub fn deleted(&self, session: &str) {
         self.inner
@@ -233,26 +215,11 @@ impl SessionsTestBackend for FakeSessions {
         let session = request.session_id;
         let failure = self
             .inner
-            .default_once
+            .missing
             .lock()
             .unwrap()
-            .remove(&session)
-            .or_else(|| {
-                self.inner
-                    .default_failures
-                    .lock()
-                    .unwrap()
-                    .get(&session)
-                    .copied()
-            })
-            .or_else(|| {
-                self.inner
-                    .missing
-                    .lock()
-                    .unwrap()
-                    .contains(&session)
-                    .then_some("session_closed")
-            });
+            .contains(&session)
+            .then_some("session_closed");
         Box::pin(async move {
             if let Some(code) = failure {
                 Err(fixture_error(

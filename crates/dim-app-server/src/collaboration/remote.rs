@@ -104,7 +104,7 @@ impl PeerMemberService {
                 agent_id: host.agent_id.clone(),
                 name: profile.name.clone(),
                 description: profile.description.clone(),
-                profile,
+                profile: profile.into(),
             });
         }
         Ok(MemberReply::Catalog { agents })

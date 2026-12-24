@@ -3297,7 +3297,7 @@ export type MemberCall =
   | { op: "read"; leaderSessionId: string; agentId: string; sessionId: string; query: MemberReadQuery }
   | { op: "close"; leaderSessionId: string; agentId: string; sessionId: string }
 
-export type AgentProfile = {
+export type MemberProfile = {
   name: string
   description: string
   systemPrompt?: string
@@ -3309,7 +3309,7 @@ export type MemberCatalogEntry = {
   agentId: string
   name: string
   description: string
-  profile: AgentProfile
+  profile: MemberProfile
 }
 
 export type MemberStatus = "working" | "idle" | "closed"
@@ -4154,12 +4154,6 @@ export type EventHubError =
   | { code: "ambiguous"; message: string }
   | { code: "publication_unknown"; message: string }
 
-export type ToTarget = {
-  sessionId: string
-  branchId?: string | null
-  mode?: InputMode | null
-}
-
 export type PublishRequest = {
   source: string
   type: string
@@ -4167,7 +4161,6 @@ export type PublishRequest = {
   title?: string | null
   body: string
   attributes?: Record<string, string>
-  to?: ToTarget[]
 }
 
 export type GoneCode = "branch_missing" | "branch_ended"
@@ -4186,7 +4179,7 @@ export type FailedCode =
 export type Delivery2 =
   | { status: "delivered"; sessionId: string; branchId: string; subscriptionIds: string[]; inputId: string; sequence: number | bigint; truncated?: boolean | null; repeated?: boolean | null }
   | { status: "gone"; sessionId: string; branchId: string; subscriptionIds: string[]; code: GoneCode }
-  | { status: "failed"; sessionId: string; branchId?: string | null; subscriptionIds: string[]; code: FailedCode; message: string }
+  | { status: "failed"; sessionId: string; branchId: string; subscriptionIds: string[]; code: FailedCode; message: string }
 
 export type Receipt = {
   eventId: string

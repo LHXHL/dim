@@ -460,7 +460,6 @@ pub fn im_event(id: &str) -> PublishRequest {
         attributes: [("channel".to_owned(), "general".to_owned())]
             .into_iter()
             .collect(),
-        to: Vec::new(),
     }
 }
 

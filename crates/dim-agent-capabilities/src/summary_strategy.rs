@@ -4,7 +4,7 @@ use crate::{
     model_provider::invoke_with_recovery,
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
 };
-use dim_agent_runtime::Names;
+use dim_agent_runtime::{Names, SessionScope};
 use dim_agent_types::*;
 use futures_util::StreamExt;
 use rutis::Ctx;
@@ -104,6 +104,7 @@ const SUMMARY_ENTRY: &str = r#"<dim-summary>: a record of earlier parts of this 
 
 pub struct ProductSummaryStrategyPlugin {
     host: Key<CompactionStrategyHost>,
+    scope: Key<SessionScope>,
     model: Key<ModelHost>,
     resolver: Key<ProviderConnectionResolver>,
     guide: Key<GuideEntries>,
@@ -114,6 +115,7 @@ impl ProductSummaryStrategyPlugin {
     pub fn new(names: &Names<'_>, config: ProductSummaryStrategyConfig) -> rutis::Result<Self> {
         Ok(Self {
             host: names.key()?,
+            scope: names.key()?,
             model: names.key()?,
             resolver: names.key()?,
             guide: names.key()?,
@@ -131,6 +133,7 @@ impl DynPlugin for ProductSummaryStrategyPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         vec![
+            self.scope.erase(),
             self.model.erase(),
             self.resolver.erase(),
             self.guide.erase(),
@@ -174,7 +177,10 @@ impl DynPlugin for ProductSummaryStrategyPlugin {
                     }
                 }
             }
-            let strategy = SummaryStrategy::new(host, resolver, config);
+            let strategy = SummaryStrategy {
+                session_id: Some(ctx.require_at(&self.scope)?.session_id()),
+                ..SummaryStrategy::new(host, resolver, config)
+            };
             ctx.provide_at(
                 self.host.clone(),
                 Arc::new(CompactionStrategyHost(Some(Arc::new(strategy)))),
@@ -185,6 +191,7 @@ impl DynPlugin for ProductSummaryStrategyPlugin {
 }
 
 pub struct SummaryStrategy {
+    session_id: Option<String>,
     host: Arc<ModelHost>,
     resolver: Arc<ProviderConnectionResolver>,
     reasoning: SummaryReasoning,
@@ -313,6 +320,7 @@ impl SummaryStrategy {
         config: ProductSummaryStrategyConfig,
     ) -> Self {
         Self {
+            session_id: None,
             host,
             resolver,
             reasoning: config.reasoning,
@@ -407,7 +415,11 @@ impl SummaryStrategy {
         cancel: &CancellationToken,
         system: &str,
     ) -> Result<Option<String>, HostError> {
-        let request = Arc::new(summary_request(input, system, earlier, chunk));
+        let mut request = summary_request(input, system, earlier, chunk);
+        if let Some(id) = &self.session_id {
+            request.metadata.get_or_insert_default().session_id = Some(id.clone());
+        }
+        let request = Arc::new(request);
         let resolved = self
             .resolver
             .0

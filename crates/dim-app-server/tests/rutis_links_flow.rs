@@ -119,6 +119,24 @@ impl Client {
         client
     }
 
+    async fn connect_with_features(server: &RunningServer, features: &[&str]) -> Self {
+        let stream = UnixStream::connect(server.unix_path.as_ref().unwrap())
+            .await
+            .expect("connect unix socket");
+        let mut client = Self {
+            stream: BufReader::new(stream),
+            id: 0,
+        };
+        let hello = client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 4, "clientKind": "other", "features": features}),
+            )
+            .await;
+        assert!(hello.get("error").is_none(), "hello failed: {hello}");
+        client
+    }
+
     async fn rpc(&mut self, method: &str, params: Value) -> Value {
         self.id += 1;
         let target_id = self.id;
@@ -1968,6 +1986,7 @@ async fn cross_app_server_members_over_rutis_bridge_link_and_recursion_guard() {
         |cfg| {
             cfg.peer_id = Some("app-b".into());
             cfg.expose_env = Some("peer-b".into());
+            cfg.session_defaults.skills = Some(Vec::new());
         },
     )
     .await;
@@ -1978,6 +1997,27 @@ async fn cross_app_server_members_over_rutis_bridge_link_and_recursion_guard() {
         members_b.registered().is_empty(),
         "host B must never mount its own locally exposed collaborationMember service: {:?}",
         members_b.registered()
+    );
+    let mut client_b =
+        Client::connect_with_features(&server_b, &["session.host_config.skills"]).await;
+    let skilled = client_b
+        .rpc(
+            "agent.create",
+            json!({"profile":{"name":"skilled","description":"Uses docs","skills":["docs-style"]}}),
+        )
+        .await;
+    assert!(
+        skilled.get("error").is_none(),
+        "create skilled agent: {skilled}"
+    );
+    let skilled_agent_id = skilled["result"]["agentId"].as_str().unwrap().to_owned();
+    let skilled_detail = client_b
+        .rpc("agent.get", json!({"agentId": skilled_agent_id}))
+        .await;
+    assert_eq!(
+        skilled_detail["result"]["profile"]["skills"],
+        json!(["docs-style"]),
+        "{skilled_detail}"
     );
 
     let server_a = start_server_with_model(&a_base, &a_work, Arc::new(EchoModel), |cfg| {
@@ -2016,28 +2056,112 @@ async fn cross_app_server_members_over_rutis_bridge_link_and_recursion_guard() {
     let leader_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let leader_session = server_a.agent().unwrap().get_session(&leader_id).unwrap();
 
+    let catalog: Value = call_service::<Value>(
+        server_a.root(),
+        "collaborationMember@peer-b",
+        "call",
+        (MemberCall::Catalog {
+            leader_session_id: leader_id.clone(),
+        },),
+    )
+    .await
+    .expect("server B catalog reply");
+    #[allow(dead_code, reason = "the mirror only has to decode the reply")]
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+    enum OldReply {
+        Catalog { agents: Vec<OldEntry> },
+    }
+    #[allow(dead_code, reason = "the mirror only has to decode the reply")]
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct OldEntry {
+        agent_id: String,
+        name: String,
+        description: String,
+        profile: OldProfile,
+    }
+    #[allow(dead_code, reason = "the mirror only has to decode the reply")]
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct OldProfile {
+        name: String,
+        description: String,
+        #[serde(default)]
+        system_prompt: String,
+        #[serde(default)]
+        tools: Option<Vec<String>>,
+        #[serde(default)]
+        model: Option<dim_agent_types::ModelId>,
+    }
+    assert!(
+        catalog["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["profile"].get("skills").is_none()),
+        "{catalog}"
+    );
+    let agents = match serde_json::from_value::<OldReply>(catalog)
+        .expect("an alpha.39 decoder reads server B's catalog")
+    {
+        OldReply::Catalog { agents } => agents,
+    };
+    assert_eq!(agents.len(), 2);
+    assert!(agents.iter().any(|entry| entry.name == "default"));
+    assert!(agents.iter().any(|entry| entry.name == "skilled"));
+
     submit_agent_tool(&mut client_a, &leader_id, json!({ "action": "list" })).await;
     let events = leader_events(&leader_session).await;
     let (is_err, list_text) = tool_result_texts(&events).pop().unwrap();
     assert!(!is_err, "agent(list) failed: {list_text}");
     let list_json: Value = serde_json::from_str(&list_text).unwrap();
-    let remote_agent_id = list_json["agents"]
+    let remote_agents: Vec<&Value> = list_json["agents"]
         .as_array()
         .unwrap()
         .iter()
-        .find_map(|entry| {
-            let id = entry["agentId"].as_str()?;
-            id.starts_with("external-agent:peer-b:")
-                .then(|| id.to_owned())
+        .filter(|entry| {
+            entry["agentId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("external-agent:peer-b:"))
         })
-        .unwrap_or_else(|| panic!("missing remote peer-b agent in list: {list_json}"));
+        .collect();
+    let remote_default_id = remote_agents
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some("default"))
+        .and_then(|entry| entry["agentId"].as_str())
+        .unwrap_or_else(|| panic!("missing remote default agent in list: {list_json}"))
+        .to_owned();
+    let remote_skilled_id = remote_agents
+        .iter()
+        .find(|entry| entry["name"].as_str() == Some("skilled"))
+        .and_then(|entry| entry["agentId"].as_str())
+        .unwrap_or_else(|| panic!("missing remote skilled agent in list: {list_json}"))
+        .to_owned();
+    assert_eq!(
+        remote_skilled_id,
+        format!("external-agent:peer-b:{skilled_agent_id}")
+    );
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({"action":"inspect","agentId":remote_skilled_id.clone()}),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, inspect_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(inspect) failed: {inspect_text}");
+    let inspect: Value = serde_json::from_str(&inspect_text).unwrap();
+    assert!(inspect["profile"].get("skills").is_none(), "{inspect}");
+    let _: OldProfile = serde_json::from_value(inspect["profile"].clone())
+        .expect("an alpha.39 decoder reads the remote profile");
 
     submit_agent_tool(
         &mut client_a,
         &leader_id,
         json!({
             "action": "request",
-            "agentId": remote_agent_id,
+            "agentId": remote_default_id,
             "prompt": "analyze-workstation",
         }),
     )
@@ -2069,6 +2193,11 @@ async fn cross_app_server_members_over_rutis_bridge_link_and_recursion_guard() {
         !remote_session.config().interactive,
         "remote member on B must run non-interactively (fail-closed approvals)"
     );
+    assert_eq!(
+        remote_session.config().skills,
+        Some(Vec::new()),
+        "the remote member takes the host's empty Skill default"
+    );
 
     submit_agent_tool(
         &mut client_a,
@@ -2084,11 +2213,53 @@ async fn cross_app_server_members_over_rutis_bridge_link_and_recursion_guard() {
         "agent(result) did not return remote report from A's local timeline: {readback}"
     );
 
+    submit_agent_tool(
+        &mut client_a,
+        &leader_id,
+        json!({
+            "action": "request",
+            "agentId": remote_skilled_id,
+            "prompt": "analyze-workstation",
+        }),
+    )
+    .await;
+    let events = leader_events(&leader_session).await;
+    let (is_err, req_text) = tool_result_texts(&events).pop().unwrap();
+    assert!(!is_err, "agent(request) failed: {req_text}");
+    let op_id = last_collaboration_request_op(&events);
+    let (_, skilled_session_id, outcome, _) =
+        wait_collaboration_result(&leader_session, &op_id).await;
+    assert_eq!(outcome, CollaborationOutcome::Completed);
+    let started: Value = serde_json::from_str(&req_text).unwrap();
+    assert_eq!(
+        started["sessionId"].as_str(),
+        Some(skilled_session_id.as_str()),
+        "{started}"
+    );
+    assert_eq!(
+        started["agentId"].as_str(),
+        Some(format!("external-agent:peer-b:{skilled_agent_id}").as_str()),
+        "{started}"
+    );
+    let skilled_config = client_b
+        .rpc(
+            "session.host_config.get",
+            json!({"sessionId": skilled_session_id}),
+        )
+        .await;
+    assert!(skilled_config.get("error").is_none(), "{skilled_config}");
+    assert_eq!(
+        skilled_config["result"]["skills"],
+        json!(["docs-style"]),
+        "the remote member takes exactly the creating Agent's selection: {skilled_config}"
+    );
+
     let _ = session_a_fiber.dispose().await;
     let _ = session_b_fiber.dispose().await;
     wait_member_namespace(&members_a, "external-agent:peer-b", false).await;
 
     drop(client_a);
+    drop(client_b);
     server_a.shutdown();
     server_b.shutdown();
     server_a.join().await.unwrap();

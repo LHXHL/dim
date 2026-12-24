@@ -6,7 +6,7 @@ use crate::ui::i18n::{t, tf};
 use crate::ui::line_input::LineInput;
 use crate::ui::prompts::Effect;
 use crate::ui::providers_panel::{action_row, field_room, input_row};
-use crate::ui::render::panel::{IDLE_MARKER, SELECTED_MARKER, bordered, visible_width};
+use crate::ui::render::panel::{IDLE_MARKER, SELECTED_MARKER, bordered, visible_width, wrap_words};
 use crate::ui::rows::title_plain;
 use crate::ui::terminal::{KeyCode, KeyEvent, Modifiers};
 use crate::ui::text::{display_width as width_of, truncate_cells, wrap_cells};
@@ -1124,16 +1124,23 @@ impl OauthView {
             ));
         }
         if let Some(error) = &self.error {
-            content.push(format!(
-                "{IDLE_MARKER}{}",
-                fg(
-                    &truncate_cells(
-                        &tf("Error: {error}", &[("error", error)]),
-                        inner.saturating_sub(2)
-                    ),
-                    &p.danger
-                )
-            ));
+            let message = tf("Error: {error}", &[("error", error)]);
+            let room = inner.saturating_sub(2);
+            let lines = if self.chatgpt_panel() && self.phase == Phase::Error {
+                let available = height.saturating_sub(content.len() + 4).max(1);
+                let mut lines = wrap_words(&message, room);
+                if lines.len() > available {
+                    lines.truncate(available);
+                    let last = &mut lines[available - 1];
+                    *last = truncate_cells(&format!("{last}…"), room);
+                }
+                lines
+            } else {
+                vec![truncate_cells(&message, room)]
+            };
+            for line in lines {
+                content.push(format!("{IDLE_MARKER}{}", fg(&line, &p.danger)));
+            }
         }
         content.push(String::new());
         let hint = if shortened && self.focus == Focus::Link {
@@ -1332,6 +1339,18 @@ mod tests {
         assert!(!start.device);
         assert!(start.migrate_legacy);
         assert_eq!(start.namespace, crate::login::CHATGPT_NAMESPACE);
+        codex.event(start.attempt, OauthEvent::Exchanging);
+        codex.event(start.attempt, OauthEvent::Done(Err(Some(
+            "ChatGPT token exchange timed out. Check your network and sign in again. (RPC -32000, account_unavailable)".into(),
+        ))));
+        let panel = codex.render(48, 16, &palette());
+        assert!(
+            panel
+                .iter()
+                .any(|line| line.contains("account_unavailable"))
+        );
+        assert!(panel.iter().all(|line| visible_width(line) <= 48));
+        assert!(codex.render(48, 8, &palette()).len() <= 8);
         let mut google = described(
             "google-ai-ultra",
             crate::login::GOOGLE_NAMESPACE,

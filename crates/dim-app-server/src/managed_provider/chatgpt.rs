@@ -13,7 +13,7 @@ use dim_agent_capabilities::{
     file_storage::{Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest},
     host::ModelProtocol,
 };
-use openid::{Discovery, TokenReply, has_plan, receive};
+use openid::{Discovery, Failure, TokenReply, has_plan, receive};
 use reqwest::{Client, StatusCode};
 use rutis::Ctx;
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ const SCOPES: &str =
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(600);
 const PROFILE_LIMIT: usize = 32;
 
-type Result<T> = std::result::Result<T, ManagedError>;
+type Result<T, E = ManagedError> = std::result::Result<T, E>;
 
 pub(super) fn descriptor() -> ProviderDescriptor {
     ProviderDescriptor {
@@ -523,7 +523,9 @@ impl ChatGpt {
                 let store = Store::new();
                 match self.commit(None, &store).await {
                     Ok(()) => store,
-                    Err(ManagedError::StorageError) => self.read(cancel).await?.unwrap_or(store),
+                    Err(ManagedError::StorageError) => {
+                        self.read(cancel).await?.ok_or(ManagedError::StorageError)?
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -639,7 +641,7 @@ impl ChatGpt {
         Ok(())
     }
 
-    pub(super) async fn complete(&self, id: Uuid, callback: &str) -> Result<AccountSnapshot> {
+    async fn complete(&self, id: Uuid, callback: &str) -> Result<AccountSnapshot, Failure> {
         let callback = Url::parse(callback).map_err(|_| ManagedError::InvalidCallback)?;
         let (pending, cancel, code, issued) = {
             let mut attempts = self.attempts.lock().unwrap();
@@ -658,9 +660,9 @@ impl ChatGpt {
                             .message
                             .into(),
                     };
-                    return Err(ManagedError::PlanNotGranted);
+                    return Err(ManagedError::PlanNotGranted.into());
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             };
             (
                 attempt.pending.take().unwrap(),
@@ -678,7 +680,7 @@ impl ChatGpt {
                     account: account.clone(),
                 },
                 Err(error) => LoginState::Failed {
-                    error: super::ManagedProviderError::from(*error).message.into(),
+                    error: error.message(),
                 },
             };
         }
@@ -691,16 +693,18 @@ impl ChatGpt {
         code: &str,
         client_id: String,
         cancel: &CancellationToken,
-    ) -> Result<AccountSnapshot> {
+    ) -> Result<AccountSnapshot, Failure> {
         let _queue = self.queue.lock().await;
         let mut state = self.read(cancel).await?.ok_or(ManagedError::InvalidStore)?;
         if state.revision() != pending.revision {
-            return Err(ManagedError::AccountChanged);
+            return Err(ManagedError::AccountChanged.into());
         }
         let mut expected = Some(state.revision());
         if pending.profile_id.is_none() {
             match state.pending_client_id.as_ref() {
-                Some(other) if other != &client_id => return Err(ManagedError::AccountChanged),
+                Some(other) if other != &client_id => {
+                    return Err(ManagedError::AccountChanged.into());
+                }
                 Some(_) => {}
                 None => {
                     state.pending_client_id = Some(client_id.clone());
@@ -712,6 +716,7 @@ impl ChatGpt {
         let resource = self.resource();
         let client = self.client().await?;
         let response: TokenReply = receive(
+            "token exchange",
             client.post(self.token_url()).form(&[
                 ("grant_type", "authorization_code"),
                 ("client_id", &client_id),
@@ -730,7 +735,7 @@ impl ChatGpt {
         let identity = self.identity(id_token, &client_id, &pending.nonce).await?;
         let grant = response.grant()?;
         if cancel.is_cancelled() {
-            return Err(ManagedError::Cancelled);
+            return Err(ManagedError::Cancelled.into());
         }
         let id = match pending.profile_id {
             Some(id) => {
@@ -740,7 +745,7 @@ impl ChatGpt {
                     .find(|p| p.id == id)
                     .ok_or(ManagedError::AccountChanged)?;
                 if profile.subject != identity.sub || profile.client_id != client_id {
-                    return Err(ManagedError::IdentityRejected);
+                    return Err(ManagedError::IdentityRejected.into());
                 }
                 profile.email = identity.email;
                 profile.name = identity.name;
@@ -749,7 +754,7 @@ impl ChatGpt {
             }
             None => {
                 if state.profiles.iter().any(|p| p.client_id == client_id) {
-                    return Err(ManagedError::AccountChanged);
+                    return Err(ManagedError::AccountChanged.into());
                 }
                 let id = Uuid::new_v4();
                 state.profiles.push(Profile {
@@ -792,7 +797,11 @@ impl ChatGpt {
 
     async fn revoke(&self, client_id: &str, refresh: &str) -> Result<()> {
         let client = self.client().await?;
-        let endpoint = &self.discovery().await?.revocation_endpoint;
+        let endpoint = &self
+            .discovery()
+            .await
+            .map_err(|e| e.kind())?
+            .revocation_endpoint;
         for delay in [None, Some(Duration::from_millis(250))] {
             if let Some(delay) = delay {
                 tokio::time::sleep(delay).await;
@@ -821,13 +830,15 @@ impl ChatGpt {
     ) -> Result<ManagedCatalog> {
         let (account, access) = self.token(None, cancel).await?;
         let list: ModelList = receive(
+            "model discovery",
             self.client()
                 .await?
                 .get(self.api.join("models").unwrap())
                 .bearer_auth(access),
             8 * 1024 * 1024,
         )
-        .await?;
+        .await
+        .map_err(|e| e.kind())?;
         let mut ids = HashSet::new();
         let mut models = Vec::new();
         for model in list
@@ -972,6 +983,7 @@ impl ChatGpt {
         let client = self.client().await?;
         let resource = self.resource();
         let response: Result<TokenReply> = receive(
+            "token refresh",
             client.post(self.token_url()).form(&[
                 ("grant_type", "refresh_token"),
                 ("client_id", client_id.as_str()),
@@ -980,7 +992,8 @@ impl ChatGpt {
             ]),
             64 * 1024,
         )
-        .await;
+        .await
+        .map_err(|e| e.kind());
         let answer = match response.and_then(TokenReply::grant) {
             Ok(grant) => {
                 let access = grant.access.clone();

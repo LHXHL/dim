@@ -1,4 +1,5 @@
-use super::{ChatGpt, NAMESPACE};
+use super::{ChatGpt, Failure, NAMESPACE};
+use dim_agent_capabilities::methods::RpcError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -29,6 +30,13 @@ struct Select {
 #[serde(rename_all = "camelCase")]
 struct Logout {
     revocation_confirmed: bool,
+}
+
+impl From<Failure> for RpcError {
+    fn from(failure: Failure) -> Self {
+        let code = super::super::ManagedProviderError::from(failure.kind()).code;
+        Self::app(-32000, code, failure.message())
+    }
 }
 
 pub(in crate::managed_provider) fn provide(
@@ -97,17 +105,12 @@ pub(in crate::managed_provider) fn provide(
                             owner
                                 .begin(&p.redirect_uri, p.profile_id, p.migrate_legacy, cancel)
                                 .await
-                                .map_err(|e| error(e.into()))?,
+                                .map_err(Failure::from)?,
                         )
                     }
                     "account.chatgpt.login.browser.complete" => {
                         let p: Complete = params(value)?;
-                        reply(
-                            owner
-                                .complete(p.attempt_id, &p.callback_url)
-                                .await
-                                .map_err(|e| error(e.into()))?,
-                        )
+                        reply(owner.complete(p.attempt_id, &p.callback_url).await?)
                     }
                     "account.chatgpt.login.status" => {
                         let p: LoginAttempt = params(value)?;

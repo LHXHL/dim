@@ -742,6 +742,20 @@ async fn custom_agent_crud_persists_protects_and_preserves_existing_sessions() {
         },
     };
 
+    fn stored_skills(store: &Store, session: &str) -> Option<Vec<String>> {
+        let connection = store.connection();
+        let config: String = connection
+            .query_row(
+                "SELECT config FROM agent_sessions WHERE session_id=?1",
+                [session],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<dim_agent_runtime::SessionConfig>(&config)
+            .unwrap()
+            .skills
+    }
+
     let store = Store::new();
     let launch_recording = |model: Arc<RecordingModel>, mut config: ServerConfig| async move {
         let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -822,6 +836,7 @@ async fn custom_agent_crud_persists_protects_and_preserves_existing_sessions() {
         "description": "Checks diffs",
         "systemPrompt": "Initial review prompt.",
         "tools": ["echo"],
+        "skills": ["docs-style"],
         "model": {"providerId": "mock", "modelId": "v1"}
     });
     let created = client
@@ -881,6 +896,22 @@ async fn custom_agent_crud_persists_protects_and_preserves_existing_sessions() {
         .await;
     assert_eq!(duplicate_tools["error"]["code"], -32602);
 
+    let duplicate_skills = client
+        .rpc(
+            "agent.update",
+            json!({
+                "agentId": agent_id,
+                "profile": {
+                    "name": "Bad",
+                    "description": "",
+                    "systemPrompt": "",
+                    "skills": ["docs-style", "docs-style"]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(duplicate_skills["error"]["code"], -32602);
+
     let cwd = std::env::temp_dir();
     let existing_session = client
         .rpc("session.create", json!({"cwd": cwd, "agentId": agent_id}))
@@ -916,12 +947,17 @@ async fn custom_agent_crud_persists_protects_and_preserves_existing_sessions() {
     );
     assert_eq!(tools_before, vec!["echo".to_string()]);
     assert_eq!(model_before, "v1");
+    assert_eq!(
+        stored_skills(&store, &existing_sid),
+        Some(vec!["docs-style".to_string()])
+    );
 
     let updated_profile = json!({
         "name": "Auditor",
         "description": "Deep audit",
         "systemPrompt": "Updated audit prompt.",
         "tools": ["wait"],
+        "skills": ["release-ops"],
         "model": {"providerId": "mock", "modelId": "v2"}
     });
     let updated = client
@@ -973,6 +1009,10 @@ async fn custom_agent_crud_persists_protects_and_preserves_existing_sessions() {
     );
     assert_eq!(tools_existing, vec!["echo".to_string()]);
     assert_eq!(model_existing, "v1");
+    assert_eq!(
+        stored_skills(&store, &existing_sid),
+        Some(vec!["docs-style".to_string()])
+    );
 
     let new_session = client
         .rpc("session.create", json!({"cwd": cwd, "agentId": agent_id}))
@@ -1009,6 +1049,10 @@ async fn custom_agent_crud_persists_protects_and_preserves_existing_sessions() {
     );
     assert_eq!(tools_new, vec!["wait".to_string()]);
     assert_eq!(model_new, "v2");
+    assert_eq!(
+        stored_skills(&store, &new_sid),
+        Some(vec!["release-ops".to_string()])
+    );
 
     let default_session = client.rpc("session.create", json!({"cwd": cwd})).await;
     assert_ok(&default_session);
@@ -1024,6 +1068,7 @@ async fn custom_agent_crud_persists_protects_and_preserves_existing_sessions() {
         .await;
     assert_ok(&adopted);
     assert_eq!(adopted["result"]["outcome"], "adopted");
+    assert_eq!(stored_skills(&store, &default_sid), None);
     assert_ok(
         &client
             .rpc(

@@ -554,6 +554,7 @@ impl Native {
                     description: String::new(),
                     system_prompt: String::new(),
                     tools: None,
+                    skills: None,
                     model: None,
                 };
                 tx.execute(
@@ -583,6 +584,7 @@ impl Native {
         let profile: AgentProfile = serde_json::from_str(&profile).map_err(failure)?;
         config.system_prompt = profile.system_prompt;
         config.tools = profile.tools;
+        config.skills = profile.skills;
         if let Some(model) = legacy.and_then(|data| data.model.as_ref()) {
             config.model.provider_id = model.provider_id.clone();
             config.model.model_id = model.model_id.clone();

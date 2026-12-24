@@ -286,6 +286,156 @@ async fn chatgpt_plan_registration_rotation_restart_and_revocation() {
     registration(true).await;
 }
 
+#[tokio::test]
+async fn chatgpt_browser_failures_identify_the_step_without_exposing_credentials() {
+    use dim_agent_capabilities::methods::RpcError;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(FileStoragePlugin::new(vec![
+        home.path().canonicalize().unwrap(),
+    ]))
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fixture = OpenAiFixture {
+        issuer: format!("http://{}", listener.local_addr().unwrap()),
+        nonce: Default::default(),
+        requests: Default::default(),
+    };
+    let mut owner = ChatGpt::new(root.get::<FileStorage>().unwrap(), root.clone(), 0).unwrap();
+    let config = Arc::get_mut(&mut owner).unwrap();
+    config.issuer = Url::parse(&fixture.issuer).unwrap();
+    config.api = config.issuer.join("/v1/").unwrap();
+    const REQUEST_ID: &str = "req_0123456789abcdef0123456789abcdef";
+    let endpoints = Router::new()
+        .route(
+            "/api/accounts/oauth/token",
+            post(|state: State<OpenAiFixture>, body: Bytes| async move {
+                let params: HashMap<_, _> = url::form_urlencoded::parse(&body).collect();
+                match params["code"].as_ref() {
+                    "slow-code" => std::future::pending().await,
+                    "rejected-code" => (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error":"invalid_grant"})),
+                    )
+                        .into_response(),
+                    "private-code" => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [("x-request-id", REQUEST_ID)],
+                        "private-body",
+                    )
+                        .into_response(),
+                    _ => tokens(state, body).await,
+                }
+            }),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(|State(state): State<OpenAiFixture>| async move {
+                if state.requests.lock().unwrap().len() == 1 {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [("x-request-id", "Bearer private-header")],
+                    )
+                        .into_response();
+                }
+                Json(
+                    json!({"issuer": state.issuer, "jwks_uri": format!("{}/keys", state.issuer),
+                "revocation_endpoint": format!("{}/revoke", state.issuer)}),
+                )
+                .into_response()
+            }),
+        )
+        .route("/keys", get(|| async { "private-invalid-json" }))
+        .with_state(fixture);
+    let serve = tokio::spawn(async move { axum::serve(listener, endpoints).await.unwrap() });
+    let stop = CancellationToken::new();
+    let redirect = "http://127.0.0.1:19455/auth/callback";
+    for (code, kind, detail) in [
+        (
+            "private-code",
+            "account_unavailable",
+            "token exchange failed (HTTP 429",
+        ),
+        (
+            "rejected-code",
+            "account_required",
+            "rejected the authorization code",
+        ),
+        (
+            "fixture-code",
+            "account_unavailable",
+            "OpenID discovery failed (HTTP 503",
+        ),
+        (
+            "fixture-code",
+            "account_invalid_response",
+            "JWKS) returned an invalid response",
+        ),
+        (
+            "slow-code",
+            "account_unavailable",
+            "token exchange timed out",
+        ),
+    ] {
+        if code == "slow-code" {
+            Arc::get_mut(&mut owner).unwrap().client = OnceCell::from(
+                Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_millis(100))
+                    .build()
+                    .unwrap(),
+            );
+        }
+        let BeginReply::Browser(login) = owner.begin(redirect, None, false, &stop).await.unwrap()
+        else {
+            panic!("expected browser login");
+        };
+        let id = Uuid::parse_str(&login.attempt_id).unwrap();
+        let params: HashMap<_, _> = Url::parse(&login.authorization_url)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect();
+        let callback = format!(
+            "{redirect}?state={}&code={code}&client_id=oaiapp_fixture",
+            params["state"]
+        );
+        let rpc = RpcError::from(owner.complete(id, &callback).await.unwrap_err());
+        assert_eq!(rpc.code, -32000);
+        assert_eq!(rpc.data.unwrap().app_error, kind);
+        assert!(rpc.message.contains(detail), "{}", rpc.message);
+        assert_eq!(rpc.message.contains(REQUEST_ID), code == "private-code");
+        for secret in [
+            "private-",
+            code,
+            redirect,
+            &params["state"],
+            "first-access",
+            "first-refresh",
+        ] {
+            assert!(!rpc.message.contains(secret));
+        }
+        assert!(
+            matches!(owner.attempt_status(id).unwrap(), LoginState::Failed { error } if error == rpc.message)
+        );
+        assert!(owner.status(&stop).await.unwrap().account.is_none());
+    }
+    let path = home.path().join("chatgpt-account.json");
+    std::fs::rename(&path, home.path().join("pending.json")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let Err(error) = owner.begin(redirect, None, false, &stop).await else {
+        panic!("a directory cannot store the ChatGPT account");
+    };
+    let rpc = RpcError::from(Failure::from(error));
+    assert!(rpc.message.contains("file permissions"));
+    assert!(!rpc.message.contains(home.path().to_str().unwrap()));
+    owner.close().await;
+    root.shutdown().await.unwrap();
+    serve.abort();
+}
+
 async fn registration(migrate_legacy: bool) {
     let home = tempfile::tempdir().unwrap();
     let root = rutis::Ctx::root().unwrap();
@@ -371,7 +521,7 @@ async fn registration(migrate_legacy: bool) {
     owner.cancel(cancelled).unwrap();
     assert!(matches!(
         owner.complete(cancelled, redirect).await,
-        Err(ManagedError::AttemptClosed)
+        Err(Failure::Account(ManagedError::AttemptClosed))
     ));
     assert!(!owner.legacy_codex_hidden(&stop).await.unwrap());
     let BeginReply::Browser(sign_in) = owner
@@ -400,7 +550,7 @@ async fn registration(migrate_legacy: bool) {
                 &format!("{redirect}?state=wrong&code=fixture-code&client_id=oaiapp_fixture")
             )
             .await,
-        Err(ManagedError::InvalidCallback)
+        Err(Failure::Account(ManagedError::InvalidCallback))
     ));
     assert!(fixture.requests.lock().unwrap().is_empty());
     assert!(!owner.legacy_codex_hidden(&stop).await.unwrap());

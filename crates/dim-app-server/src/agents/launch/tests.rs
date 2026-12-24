@@ -53,6 +53,16 @@ fn create_fingerprints_are_canonical_and_hash_connection_secrets() {
     for secret in ["secret-key", "secret-token", "second", "first"] {
         assert!(!first.contains(secret), "{secret} leaked into {first}");
     }
+    assert!(!first.contains("\"skills\""), "{first}");
+    let mut selected = create_request("/workspace/one", &[("X-B", "second"), ("X-A", "first")]);
+    selected.skills = Some(vec!["docs-style".into()]);
+    let with_skills =
+        crate::connection::create_launch_fingerprint(&selected, PROTOCOL_VERSION).unwrap();
+    assert_ne!(with_skills, first);
+    assert!(
+        with_skills.contains("\"skills\":[\"docs-style\"]"),
+        "{with_skills}"
+    );
     let mut changed = one;
     changed.cwd = "/workspace/two".into();
     assert_ne!(

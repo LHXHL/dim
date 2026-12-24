@@ -11,6 +11,7 @@ import type {
   Settings,
   SourceDeclaration,
   ToolRegistry,
+  AgentProfile,
 } from '../../npm/plugin.js';
 
 const greeter = (greeting: string) => definePlugin({
@@ -129,6 +130,13 @@ const webSettings: SourceDeclaration = {
 };
 
 const neverCancel = () => new Promise<void>(() => {});
+
+const profileOmitted: AgentProfile = { name: 'agent', description: '' };
+const profileEmpty: AgentProfile = { name: 'agent', description: '', skills: [] };
+const profileSelected: AgentProfile = { name: 'agent', description: '', skills: ['docs-style'] };
+// @ts-expect-error Rust optional_non_null rejects an explicit null.
+const profileNull: AgentProfile = { name: 'agent', description: '', skills: null };
+void [profileOmitted, profileEmpty, profileSelected, profileNull];
 
 export const settingsOwner = definePlugin({
   name: 'Web',

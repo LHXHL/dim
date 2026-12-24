@@ -6838,6 +6838,7 @@ async fn owned_session_creation_and_plugin_shutdown_keep_one_resource_owner() {
                 description: String::new(),
                 system_prompt: String::new(),
                 tools: Some(vec![]),
+                skills: None,
                 model: None,
             })
             .unwrap()],
@@ -12738,9 +12739,323 @@ async fn sqlite_upgrades_main_v66_to_v67_keeping_sessions_grants_and_denial_reas
 }
 
 #[tokio::test]
-async fn sqlite_upgrades_v67_to_v68_and_persists_auto_review_facts() {
+async fn sqlite_upgrades_v68_to_v70_and_preserves_agent_and_session_skill_selections() {
     let dir = tempfile::Builder::new()
-        .prefix("dim-v67-v68-")
+        .prefix("dim-v68-v70-skills-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("native.sqlite");
+    let first = SqliteStorage::open(db_path.clone()).unwrap();
+    first.close().await.unwrap();
+
+    let selected = AgentProfile {
+        name: "selected".into(),
+        description: "selected Agent".into(),
+        system_prompt: String::new(),
+        tools: Some(vec![]),
+        skills: Some(vec!["docs-style".into()]),
+        model: None,
+    };
+    let empty = AgentProfile {
+        name: "empty".into(),
+        description: "empty Agent".into(),
+        system_prompt: String::new(),
+        tools: Some(vec![]),
+        skills: Some(vec![]),
+        model: None,
+    };
+    let selected_config = SessionConfig {
+        cwd: "/tmp/selected".into(),
+        skills: Some(vec!["docs-style".into()]),
+        ..SessionConfig::default()
+    };
+    let empty_config = SessionConfig {
+        cwd: "/tmp/empty".into(),
+        skills: Some(vec![]),
+        ..SessionConfig::default()
+    };
+    let selected_profile = serde_json::to_string(&selected).unwrap();
+    let empty_profile = serde_json::to_string(&empty).unwrap();
+    let selected_config_text = serde_json::to_string(&selected_config).unwrap();
+    let empty_config_text = serde_json::to_string(&empty_config).unwrap();
+    {
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO agents(agent_id, profile, is_default) VALUES (?1, ?2, 1)",
+                params!["selected", selected_profile],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agents(agent_id, profile, is_default) VALUES (?1, ?2, 0)",
+                params!["empty", empty_profile],
+            )
+            .unwrap();
+        for (session, config, agent) in [
+            ("selected-session", &selected_config_text, "selected"),
+            ("empty-session", &empty_config_text, "empty"),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO agent_sessions(session_id, config, created_at_ms, origin) VALUES (?1, ?2, 1, 'client')",
+                    params![session, config],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO session_owners(session_id, agent_id, protocol_version) VALUES (?1, ?2, 4)",
+                    params![session, agent],
+                )
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 PRAGMA legacy_alter_table=ON;
+                 DROP INDEX IF EXISTS agent_sessions_by_leader;
+                 ALTER TABLE agent_sessions RENAME TO agent_sessions_v70;
+                 CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+                 INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v70;
+                 DROP TABLE agent_sessions_v70;
+                 CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
+                 PRAGMA legacy_alter_table=OFF;
+                 DROP TABLE agent_store_format;
+                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 68));
+                 INSERT INTO agent_store_format VALUES (68);
+                 PRAGMA foreign_keys=ON;",
+            )
+            .unwrap();
+    }
+
+    let upgraded = SqliteStorage::open(db_path.clone()).unwrap();
+    let marker: i64 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        marker >= 70,
+        "the v68 upgrade must write at least v70: {marker}"
+    );
+    assert_eq!(marker, i64::from(STORE_FORMAT));
+    upgraded.close().await.unwrap();
+
+    let read = || {
+        let connection = Connection::open(&db_path).unwrap();
+        let profile = |id: &str| {
+            let text: String = connection
+                .query_row(
+                    "SELECT profile FROM agents WHERE agent_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<AgentProfile>(&text).unwrap()
+        };
+        let config = |id: &str| {
+            let text: String = connection
+                .query_row(
+                    "SELECT config FROM agent_sessions WHERE session_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            serde_json::from_str::<SessionConfig>(&text).unwrap()
+        };
+        (
+            profile("selected"),
+            profile("empty"),
+            config("selected-session"),
+            config("empty-session"),
+        )
+    };
+    let (selected_after, empty_after, selected_config_after, empty_config_after) = read();
+    assert_eq!(selected_after.skills, selected.skills);
+    assert_eq!(empty_after.skills, empty.skills);
+    assert_eq!(selected_config_after.skills, selected_config.skills);
+    assert_eq!(empty_config_after.skills, empty_config.skills);
+
+    let reopened = SqliteStorage::open(db_path.clone()).unwrap();
+    reopened.close().await.unwrap();
+    let (selected_reopened, empty_reopened, selected_config_reopened, empty_config_reopened) =
+        read();
+    assert_eq!(selected_reopened.skills, selected.skills);
+    assert_eq!(empty_reopened.skills, empty.skills);
+    assert_eq!(selected_config_reopened.skills, selected_config.skills);
+    assert_eq!(empty_config_reopened.skills, empty_config.skills);
+
+    let before_profile: String = Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT profile FROM agents WHERE agent_id='selected'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let before_config: String = Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT config FROM agent_sessions WHERE session_id='selected-session'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let future = STORE_FORMAT + 1;
+    Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(&format!(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    let refused = SqliteStorage::open(db_path.clone())
+        .err()
+        .expect("a newer SQLite marker must be refused");
+    assert!(
+        refused.to_string().contains("unsupported SQLite schema"),
+        "{refused}"
+    );
+    let refused_read_only = SqliteStorage::open_read_only(db_path.clone())
+        .err()
+        .expect("a newer SQLite marker must be refused read-only");
+    assert!(
+        refused_read_only
+            .to_string()
+            .contains("unsupported Timeline storage format"),
+        "{refused_read_only}"
+    );
+    assert!(
+        !refused_read_only
+            .to_string()
+            .contains("session_read_failed"),
+        "{refused_read_only}"
+    );
+    let after = SqliteStorage::open(db_path.clone());
+    assert!(after.is_err(), "a newer SQLite marker must stay refused");
+    let after_profile: String = Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT profile FROM agents WHERE agent_id='selected'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let after_config: String = Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT config FROM agent_sessions WHERE session_id='selected-session'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(before_profile, after_profile);
+    assert_eq!(before_config, after_config);
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_v69_to_v70_and_preserves_archived_skill_selections() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v69-v70-archived-skills-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("native.sqlite");
+    let first = SqliteStorage::open(db_path.clone()).unwrap();
+    first.close().await.unwrap();
+
+    let selected = AgentProfile {
+        name: "archived-selected".into(),
+        description: "archived selected Agent".into(),
+        system_prompt: String::new(),
+        tools: Some(vec![]),
+        skills: Some(vec!["docs-style".into()]),
+        model: None,
+    };
+    let selected_config = SessionConfig {
+        cwd: "/tmp/archived-selected".into(),
+        skills: Some(vec!["docs-style".into()]),
+        ..SessionConfig::default()
+    };
+    {
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute(
+                "INSERT INTO agents(agent_id, profile, is_default) VALUES ('archived-selected', ?1, 1)",
+                [serde_json::to_string(&selected).unwrap()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agent_sessions(session_id, config, created_at_ms, origin, archived_at_ms) VALUES ('archived-session', ?1, 1, 'client', 1700000000000)",
+                [serde_json::to_string(&selected_config).unwrap()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_owners(session_id, agent_id, protocol_version) VALUES ('archived-session', 'archived-selected', 4)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE agent_store_format;
+                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 69));
+                 INSERT INTO agent_store_format VALUES (69);",
+            )
+            .unwrap();
+    }
+
+    let upgraded = SqliteStorage::open(db_path.clone()).unwrap();
+    let marker: i64 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        marker >= 70,
+        "the v69 upgrade must write at least v70: {marker}"
+    );
+    assert_eq!(marker, i64::from(STORE_FORMAT));
+    upgraded.close().await.unwrap();
+
+    let reopened = SqliteStorage::open(db_path.clone()).unwrap();
+    reopened.close().await.unwrap();
+    let connection = Connection::open(&db_path).unwrap();
+    let profile: String = connection
+        .query_row(
+            "SELECT profile FROM agents WHERE agent_id='archived-selected'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let config: String = connection
+        .query_row(
+            "SELECT config FROM agent_sessions WHERE session_id='archived-session'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let archived_at: Option<i64> = connection
+        .query_row(
+            "SELECT archived_at_ms FROM agent_sessions WHERE session_id='archived-session'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let profile: AgentProfile = serde_json::from_str(&profile).unwrap();
+    let config: SessionConfig = serde_json::from_str(&config).unwrap();
+    assert_eq!(profile.skills, selected.skills);
+    assert_eq!(config.skills, selected_config.skills);
+    assert_eq!(archived_at, Some(1_700_000_000_000));
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_v67_to_v70_and_persists_auto_review_facts() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v67-v70-")
         .tempdir()
         .unwrap();
     let db_path = dir.path().join("native.sqlite");
@@ -12788,6 +13103,10 @@ async fn sqlite_upgrades_v67_to_v68_and_persists_auto_review_facts() {
             row.get(0)
         })
         .unwrap();
+    assert!(
+        version >= 70,
+        "the v67 upgrade must write at least v70: {version}"
+    );
     assert_eq!(version, STORE_FORMAT);
     let upgraded_store = SqliteTimelineStore::new(upgraded.clone());
     let perm = dim_agent_types::PermissionChangedData {
@@ -12848,7 +13167,7 @@ async fn sqlite_upgrades_v67_to_v68_and_persists_auto_review_facts() {
     }
     let refused = SqliteStorage::open(db_path.clone())
         .err()
-        .expect("future v69 store must be rejected up front");
+        .expect("future v71 store must be rejected up front");
     let message = refused.to_string();
     assert!(message.contains("unsupported SQLite schema"), "{message}");
     let note = read_startup_note(&db_path);
@@ -12862,9 +13181,9 @@ async fn sqlite_upgrades_v67_to_v68_and_persists_auto_review_facts() {
 }
 
 #[tokio::test]
-async fn sqlite_upgrades_v68_to_v69_and_persists_session_archive_column() {
+async fn sqlite_upgrades_v68_to_v70_and_persists_session_archive_column() {
     let dir = tempfile::Builder::new()
-        .prefix("dim-v68-v69-")
+        .prefix("dim-v68-v70-")
         .tempdir()
         .unwrap();
     let db_path = dir.path().join("native.sqlite");
@@ -12904,6 +13223,10 @@ async fn sqlite_upgrades_v68_to_v69_and_persists_session_archive_column() {
             row.get(0)
         })
         .unwrap();
+    assert!(
+        version >= 70,
+        "the v68 archive upgrade must write at least v70: {version}"
+    );
     assert_eq!(version, STORE_FORMAT);
     let initial: Option<i64> = conn
         .query_row(

@@ -1609,6 +1609,252 @@ async fn restore_upgrades_main_v66_backup_keeping_grants_denial_reason_and_indep
 }
 
 #[tokio::test]
+async fn restore_upgrades_v68_and_v69_backups_with_agent_and_session_skill_selections() {
+    use dim_agent_types::AgentProfile;
+    use dim_app_server::storage::{STORE_FORMAT, SqliteStorage, backup_store, restore_store};
+    use sha2::{Digest, Sha256};
+
+    let home = Home::new();
+    let store = Store::mount(&home, true).await;
+    store.session("v68-selected").await;
+    store.consumer.shutdown().await.unwrap();
+    store.root.shutdown().await.unwrap();
+    drop(store);
+
+    let selected = AgentProfile {
+        name: "selected".into(),
+        description: "selected Agent".into(),
+        system_prompt: String::new(),
+        tools: Some(vec![]),
+        skills: Some(vec!["docs-style".into()]),
+        model: None,
+    };
+    let empty = AgentProfile {
+        name: "empty".into(),
+        description: "empty Agent".into(),
+        system_prompt: String::new(),
+        tools: Some(vec![]),
+        skills: Some(vec![]),
+        model: None,
+    };
+    let selected_config = SessionConfig {
+        cwd: "/tmp/selected".into(),
+        skills: Some(vec!["docs-style".into()]),
+        ..SessionConfig::default()
+    };
+    let empty_config = SessionConfig {
+        cwd: "/tmp/empty".into(),
+        skills: Some(vec![]),
+        ..SessionConfig::default()
+    };
+    {
+        let connection = Connection::open(home.database()).unwrap();
+        connection
+            .execute(
+                "INSERT INTO agents(agent_id, profile, is_default) VALUES ('selected', ?1, 0)",
+                [serde_json::to_string(&selected).unwrap()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agents(agent_id, profile, is_default) VALUES ('empty', ?1, 0)",
+                [serde_json::to_string(&empty).unwrap()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE agent_sessions SET config=?1 WHERE session_id='v68-selected'",
+                [serde_json::to_string(&selected_config).unwrap()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO agent_sessions(session_id, config, created_at_ms, origin) VALUES ('v68-empty', ?1, 1, 'client')",
+                [serde_json::to_string(&empty_config).unwrap()],
+            )
+            .unwrap();
+        for (session, agent) in [("v68-selected", "selected"), ("v68-empty", "empty")] {
+            connection
+                .execute(
+                    "INSERT INTO session_owners(session_id, agent_id, protocol_version) VALUES (?1, ?2, 4)",
+                    rusqlite::params![session, agent],
+                )
+                .unwrap();
+        }
+    }
+
+    let archive = home.0.join("v68-archive");
+    backup_store(home.database(), archive.clone()).unwrap();
+    {
+        let db_path = archive.join("database.sqlite");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 PRAGMA legacy_alter_table=ON;
+                 DROP INDEX IF EXISTS agent_sessions_by_leader;
+                 ALTER TABLE agent_sessions RENAME TO agent_sessions_v70;
+                 CREATE TABLE agent_sessions (session_id TEXT NOT NULL PRIMARY KEY, config TEXT NOT NULL, created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0), leader_session_id TEXT REFERENCES agent_sessions(session_id), origin TEXT NOT NULL DEFAULT 'unknown' CHECK (origin IN ('client', 'acp', 'internal', 'unknown', 'automation')));
+                 INSERT INTO agent_sessions SELECT session_id, config, created_at_ms, leader_session_id, origin FROM agent_sessions_v70;
+                 DROP TABLE agent_sessions_v70;
+                 CREATE INDEX agent_sessions_by_leader ON agent_sessions(leader_session_id);
+                 PRAGMA legacy_alter_table=OFF;
+                 DROP TABLE agent_store_format;
+                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 68));
+                 INSERT INTO agent_store_format VALUES (68);
+                 PRAGMA foreign_keys=ON;",
+            )
+            .unwrap();
+        drop(connection);
+        let bytes = std::fs::read(&db_path).unwrap();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let manifest_path = archive.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["store_format"] = serde_json::json!(68);
+        manifest["database"]["bytes"] = serde_json::json!(bytes.len() as u64);
+        manifest["database"]["sha256"] = serde_json::json!(sha);
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+
+    let archive_manifest_before = std::fs::read(archive.join("manifest.json")).unwrap();
+    let archive_db_before = std::fs::read(archive.join("database.sqlite")).unwrap();
+    let restored_parent = Home::new();
+    let restored_home = Home(restored_parent.0.join("restored-v68"));
+    restore_store(archive.clone(), restored_home.0.clone()).unwrap();
+    assert_eq!(
+        std::fs::read(archive.join("manifest.json")).unwrap(),
+        archive_manifest_before
+    );
+    assert_eq!(
+        std::fs::read(archive.join("database.sqlite")).unwrap(),
+        archive_db_before
+    );
+
+    let restored = Store::mount(&restored_home, true).await;
+    let marker: i64 = Connection::open(restored_home.database())
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        marker >= 70,
+        "the v68 backup upgrade must write at least v70: {marker}"
+    );
+    assert_eq!(marker, i64::from(STORE_FORMAT));
+    restored.consumer.shutdown().await.unwrap();
+    restored.root.shutdown().await.unwrap();
+    drop(restored);
+
+    let upgraded = SqliteStorage::open(restored_home.database()).unwrap();
+    upgraded.close().await.unwrap();
+    let connection = Connection::open(restored_home.database()).unwrap();
+    let profile = |id: &str| {
+        let text: String = connection
+            .query_row(
+                "SELECT profile FROM agents WHERE agent_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<AgentProfile>(&text).unwrap()
+    };
+    let config = |id: &str| {
+        let text: String = connection
+            .query_row(
+                "SELECT config FROM agent_sessions WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str::<SessionConfig>(&text).unwrap()
+    };
+    assert_eq!(profile("selected").skills, selected.skills);
+    assert_eq!(profile("empty").skills, empty.skills);
+    assert_eq!(config("v68-selected").skills, selected_config.skills);
+    assert_eq!(config("v68-empty").skills, empty_config.skills);
+
+    Connection::open(home.database())
+        .unwrap()
+        .execute(
+            "UPDATE agent_sessions SET archived_at_ms=1700000000000 WHERE session_id='v68-selected'",
+            [],
+        )
+        .unwrap();
+    let archive_v69 = home.0.join("v69-archive");
+    backup_store(home.database(), archive_v69.clone()).unwrap();
+    {
+        let db_path = archive_v69.join("database.sqlite");
+        let connection = Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE agent_store_format;
+                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 69));
+                 INSERT INTO agent_store_format VALUES (69);",
+            )
+            .unwrap();
+        drop(connection);
+        let bytes = std::fs::read(&db_path).unwrap();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let manifest_path = archive_v69.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["store_format"] = serde_json::json!(69);
+        manifest["database"]["bytes"] = serde_json::json!(bytes.len() as u64);
+        manifest["database"]["sha256"] = serde_json::json!(sha);
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    }
+    let restored_parent_v69 = Home::new();
+    let restored_home_v69 = Home(restored_parent_v69.0.join("restored-v69"));
+    restore_store(archive_v69, restored_home_v69.0.clone()).unwrap();
+    let restored_v69 = Store::mount(&restored_home_v69, true).await;
+    let marker_v69: i64 = Connection::open(restored_home_v69.database())
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        marker_v69 >= 70,
+        "the v69 backup upgrade must write at least v70: {marker_v69}"
+    );
+    assert_eq!(marker_v69, i64::from(STORE_FORMAT));
+    restored_v69.consumer.shutdown().await.unwrap();
+    restored_v69.root.shutdown().await.unwrap();
+    drop(restored_v69);
+    let upgraded_v69 = SqliteStorage::open(restored_home_v69.database()).unwrap();
+    upgraded_v69.close().await.unwrap();
+    let connection_v69 = Connection::open(restored_home_v69.database()).unwrap();
+    let profile_text: String = connection_v69
+        .query_row(
+            "SELECT profile FROM agents WHERE agent_id='selected'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let config_text: String = connection_v69
+        .query_row(
+            "SELECT config FROM agent_sessions WHERE session_id='v68-selected'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let archived_at: Option<i64> = connection_v69
+        .query_row(
+            "SELECT archived_at_ms FROM agent_sessions WHERE session_id='v68-selected'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let profile_v69: AgentProfile = serde_json::from_str(&profile_text).unwrap();
+    let config_v69: SessionConfig = serde_json::from_str(&config_text).unwrap();
+    assert_eq!(profile_v69.skills, selected.skills);
+    assert_eq!(config_v69.skills, selected_config.skills);
+    assert_eq!(archived_at, Some(1_700_000_000_000));
+}
+
+#[tokio::test]
 async fn restore_upgrades_v67_backup_and_persists_auto_review_facts() {
     use dim_agent_runtime::{StoredEvent, TimelineKey, testing::store_events};
     use dim_agent_types::{

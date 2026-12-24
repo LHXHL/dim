@@ -452,6 +452,7 @@ pub const WEB_SETTINGS_SOURCES: &[&str] = &["model-log", "execution", "sandbox"]
 
 pub const HOST_INSTRUCTIONS_FEATURE: &str = "session.host_config.instructions";
 pub const HOST_INSTRUCTIONS_UPDATE_FEATURE: &str = "session.host_config.update.instructions";
+pub const HOST_SKILLS_FEATURE: &str = "session.host_config.skills";
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 12] = [
     "session.host_config.get",
@@ -558,6 +559,8 @@ pub struct HostConfigResult {
     pub project_instructions: Option<dim_agent_runtime::InstructionMode>,
     #[serde(rename = "userInstructions", skip_serializing_if = "Option::is_none")]
     pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -775,6 +778,8 @@ pub struct Create {
     pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub tools: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub skills: Option<Vec<String>>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub permission_policy: Option<PermissionPolicy>,
     #[serde(default, deserialize_with = "optional_non_null")]

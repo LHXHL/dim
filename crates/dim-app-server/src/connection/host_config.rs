@@ -119,6 +119,7 @@ async fn read(
 fn reply(
     snapshot: Snapshot,
     instructions: Option<dim_agent_runtime::InstructionSources>,
+    skills: Option<Vec<String>>,
 ) -> HostConfigResult {
     HostConfigResult {
         version: snapshot.version,
@@ -126,17 +127,21 @@ fn reply(
         append_system_prompt: snapshot.settings.append_system_prompt,
         project_instructions: instructions.map(|m| m.project_instructions),
         user_instructions: instructions.map(|m| m.user_instructions),
+        skills,
     }
 }
 
 pub(super) async fn get(
     index: &AgentIndex,
     session: &Session,
-    negotiated: bool,
+    instructions: bool,
+    skills: bool,
 ) -> Result<HostConfigResult, RpcError> {
     let snapshot = read(index, session, None, None).await?;
-    let instructions = negotiated.then(|| snapshot.effective_instructions(session.config()));
-    Ok(reply(snapshot, instructions))
+    let config = session.config();
+    let effective = instructions.then(|| snapshot.effective_instructions(config));
+    let selected = if skills { config.skills.clone() } else { None };
+    Ok(reply(snapshot, effective, selected))
 }
 
 pub(super) async fn update(
@@ -181,7 +186,7 @@ pub(super) async fn update(
     .await
     .map(|snapshot| {
         let instructions = negotiated.then(|| snapshot.effective_instructions(config));
-        reply(snapshot, instructions)
+        reply(snapshot, instructions, None)
     })
     .map_err(|error| match error {
         UpdateError::Conflict { current } => conflict(current),

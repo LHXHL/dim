@@ -23,8 +23,7 @@ pub use catalog::{SourceReport, TypeReport};
 pub use error::EventHubError;
 pub use model::{
     DeclareRequest, ListSubscriptionsRequest, Origin, PublishRequest, SourcesReply, SubscribeReply,
-    SubscribeRequest, SubscribeTarget, SubscriptionsReply, ToTarget, TypeDeclaration,
-    UnsubscribeRequest,
+    SubscribeRequest, SubscribeTarget, SubscriptionsReply, TypeDeclaration, UnsubscribeRequest,
 };
 pub use publish::{Delivery, FailedCode, GoneCode, Receipt};
 pub use state::InstanceState;

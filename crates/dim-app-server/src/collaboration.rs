@@ -1448,6 +1448,7 @@ impl CollaborationSession {
                         session_id,
                     },
                     (None, None, Some(profile)) => {
+                        let profile: AgentProfile = profile.into();
                         if let Err(error) = self.collaboration.index.check_profile(&profile) {
                             return Ok(refusal(
                                 Refusal::InvalidInput,
@@ -4364,6 +4365,31 @@ struct CancelParams {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TemporaryProfile {
+    name: String,
+    description: String,
+    #[serde(default)]
+    system_prompt: String,
+    #[serde(default)]
+    tools: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "crate::protocol::optional_non_null")]
+    model: Option<dim_agent_types::ModelId>,
+}
+impl From<TemporaryProfile> for AgentProfile {
+    fn from(profile: TemporaryProfile) -> Self {
+        Self {
+            name: profile.name,
+            description: profile.description,
+            system_prompt: profile.system_prompt,
+            tools: profile.tools,
+            skills: None,
+            model: profile.model,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(
     tag = "action",
     rename_all = "lowercase",
@@ -4380,7 +4406,7 @@ enum Input {
         title: Option<String>,
         agent_id: Option<String>,
         session_id: Option<String>,
-        profile: Option<AgentProfile>,
+        profile: Option<TemporaryProfile>,
     },
     Cancel {
         agent_id: String,
@@ -5288,6 +5314,102 @@ async fn restore(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_temporary_profile_rejects_a_skill_selection() {
+        let rejected = serde_json::from_value::<Input>(json!({
+            "action": "request",
+            "prompt": "work",
+            "profile": {"name": "worker", "description": "", "skills": []}
+        }))
+        .err()
+        .expect("a temporary profile with skills is rejected");
+        assert!(
+            rejected.to_string().contains("unknown field `skills`"),
+            "{rejected}"
+        );
+    }
+
+    #[test]
+    fn a_temporary_member_request_decodes_with_the_old_profile_shape() {
+        let input = serde_json::from_value::<Input>(json!({
+            "action": "request",
+            "prompt": "work",
+            "profile": {"name": "worker", "description": ""}
+        }))
+        .unwrap();
+        let Input::Request {
+            profile: Some(profile),
+            ..
+        } = input
+        else {
+            panic!("a temporary profile request");
+        };
+        let profile: AgentProfile = profile.into();
+        assert_eq!(profile.skills, None);
+        let data = CollaborationRequestData {
+            turn_id: "turn".into(),
+            request_id: "request".into(),
+            call_id: "call".into(),
+            target: CollaborationTarget::Temporary { profile },
+            prompt: "work".into(),
+            title: None,
+        };
+        let raw = serde_json::to_value(&data).unwrap();
+        assert!(raw["target"]["profile"].get("skills").is_none(), "{raw}");
+
+        #[allow(
+            dead_code,
+            reason = "the strict mirror only has to decode the event shape"
+        )]
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldRequest {
+            turn_id: String,
+            request_id: String,
+            call_id: String,
+            target: OldTarget,
+            prompt: String,
+            #[serde(default)]
+            title: Option<String>,
+        }
+        #[allow(
+            dead_code,
+            reason = "the strict mirror only has to decode the event shape"
+        )]
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+        enum OldTarget {
+            Agent {
+                agent_id: String,
+            },
+            Temporary {
+                profile: OldProfile,
+            },
+            Member {
+                agent_id: String,
+                session_id: String,
+            },
+        }
+        #[allow(
+            dead_code,
+            reason = "the strict mirror only has to decode the event shape"
+        )]
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct OldProfile {
+            name: String,
+            description: String,
+            #[serde(default)]
+            system_prompt: String,
+            #[serde(default)]
+            tools: Option<Vec<String>>,
+            #[serde(default, deserialize_with = "crate::protocol::optional_non_null")]
+            model: Option<dim_agent_types::ModelId>,
+        }
+        serde_json::from_value::<OldRequest>(raw)
+            .expect("an older client decodes a temporary request written now");
+    }
 
     #[test]
     fn a_cancellation_is_named_by_the_decision_that_asked_for_it() {
