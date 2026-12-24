@@ -11962,12 +11962,14 @@ async fn cancelling_parent_switch_returns_promptly_while_member_refresh_is_slow(
 struct MockExternalApprovalState {
     recorded_envs: Mutex<Vec<String>>,
     approvals: Mutex<Vec<dim_agent_capabilities::external_agent::RequestApprovalReply>>,
+    first_env: Option<String>,
     send_second_after_first: bool,
 }
 
 async fn mount_mock_external_approval_driver(
     server: &RunningServer,
     client: &mut Client,
+    first_env: Option<String>,
     send_second_after_first: bool,
 ) -> (FiberView, Arc<MockExternalApprovalState>) {
     use dim_agent_capabilities::external_agent::{
@@ -11985,6 +11987,7 @@ async fn mount_mock_external_approval_driver(
     let state = Arc::new(MockExternalApprovalState {
         recorded_envs: Mutex::new(Vec::new()),
         approvals: Mutex::new(Vec::new()),
+        first_env,
         send_second_after_first,
     });
 
@@ -12047,7 +12050,7 @@ async fn mount_mock_external_approval_driver(
                                     )]),
                                 },
                                 reason: "Run echo command".into(),
-                                env: Some("local".into()),
+                                env: state.first_env.clone(),
                             },),
                         )
                         .await?;
@@ -12187,7 +12190,7 @@ async fn external_member_local_approval_is_denied_after_parent_detaches_local() 
         mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
     let mut client = Client::connect(&server).await;
     let (plugin_view, state) =
-        mount_mock_external_approval_driver(&server, &mut client, true).await;
+        mount_mock_external_approval_driver(&server, &mut client, None, true).await;
 
     let created = client
         .rpc(
@@ -12260,6 +12263,42 @@ async fn external_member_local_approval_is_denied_after_parent_detaches_local() 
     assert!(answer.get("error").is_none(), "{answer}");
     wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
 
+    let member_events = session_events(&server, &member).await;
+    let request_event = member_events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ApprovalRequest(data) => Some(data),
+            _ => None,
+        })
+        .expect("member approval request event");
+    assert_eq!(
+        request_event.env.as_deref(),
+        Some("local"),
+        "recorded approval request must bind the pinned execution target: {request_event:?}"
+    );
+    let responded_allow = member_events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            EventKind::ApprovalRespond(data)
+                if data.approval_id == request_event.approval_id
+                    && data.decision == dim_agent_types::ApprovalDecision::Allow
+        )
+    });
+    assert!(
+        responded_allow,
+        "member timeline must preserve the user's Allow decision: {member_events:?}"
+    );
+    let cancelled_after_allow = member_events.iter().find_map(|event| match &event.kind {
+        EventKind::ApprovalCancelled(data) if data.approval_id == request_event.approval_id => {
+            Some(data.reason.as_str())
+        }
+        _ => None,
+    });
+    assert!(
+        cancelled_after_allow.is_some_and(|reason| reason.contains("local")),
+        "member timeline must distinguish post-Allow environment denial via ApprovalCancelled: {member_events:?}"
+    );
+
     let approvals = state.approvals.lock().unwrap().clone();
     let _ = tokio::time::timeout(WAIT_TIMEOUT, plugin_view.dispose()).await;
     let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
@@ -12309,7 +12348,7 @@ async fn external_member_local_approval_is_allowed_after_parent_only_changes_def
         mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
     let mut client = Client::connect(&server).await;
     let (plugin_view, state) =
-        mount_mock_external_approval_driver(&server, &mut client, false).await;
+        mount_mock_external_approval_driver(&server, &mut client, None, false).await;
 
     let created = client
         .rpc(
@@ -12361,6 +12400,20 @@ async fn external_member_local_approval_is_allowed_after_parent_only_changes_def
         .await;
     assert_environments(&current, &["local", "worker-a"], "worker-a");
 
+    let mut member_client = Client::connect(&server).await;
+    let member_attached = member_client
+        .rpc("session.attach", json!({"sessionId": member}))
+        .await;
+    assert!(member_attached.get("error").is_none(), "{member_attached}");
+    let displayed_approval = member_client
+        .next_notice(|notice| notice["method"] == "approval.request")
+        .await;
+    assert_eq!(
+        displayed_approval["params"]["env"], "local",
+        "displayed member approval notice must show the pinned local target after default switch: {displayed_approval}"
+    );
+    drop(member_client);
+
     model.release_member_approval();
     let approval = client
         .next_notice(|notice| {
@@ -12381,6 +12434,20 @@ async fn external_member_local_approval_is_allowed_after_parent_only_changes_def
         .await;
     assert!(answer.get("error").is_none(), "{answer}");
     wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+
+    let member_events = session_events(&server, &member).await;
+    let recorded_env = member_events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ApprovalRequest(data) => Some(data.env.clone()),
+            _ => None,
+        })
+        .expect("recorded member approval request");
+    assert_eq!(
+        recorded_env.as_deref(),
+        Some("local"),
+        "recorded ApprovalRequest must bind local when driver omits env during a default switch"
+    );
 
     let approvals = state.approvals.lock().unwrap().clone();
     let _ = tokio::time::timeout(WAIT_TIMEOUT, plugin_view.dispose()).await;
@@ -12492,6 +12559,87 @@ async fn fixed_and_empty_prompt_sources_omit_non_member_environments_while_membe
         server.shutdown();
         server.join().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_member_approval_rejects_conflicting_target_without_prompting() {
+    use dim_agent_capabilities::external_agent::ExternalApprovalDecision;
+
+    let home = Home::new();
+    std::fs::create_dir_all(home.0.join("user")).unwrap();
+    let model = TeamScriptedModel::new(
+        vec![
+            vec![(
+                "agent",
+                json!({
+                    "action": "request",
+                    "agentId": "external:mock",
+                    "prompt": "run shell"
+                }),
+            )],
+            vec![],
+        ],
+        vec![],
+    );
+    let server = launch_server_with_collaboration(&home, model.clone()).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let (plugin_view, state) =
+        mount_mock_external_approval_driver(&server, &mut client, Some("worker-a".into()), false)
+            .await;
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [{"target": "local", "cwd": home.local_dir()}, "worker-a"],
+                "defaultEnv": "local",
+                "tools": ["exec", "agent", "member_approval_allow", "member_approval_reject"],
+                "permissionPolicy": {"preset": "workspace-write", "allowedTools": ["agent"]}
+            }),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    model.bind_leader(&lead);
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+
+    run_turn(&mut client, &lead, "delegate").await;
+    wait_for_delegation_reports(&live_session(&server, &lead), 1).await;
+    let results = tool_results(&session_events(&server, &lead).await);
+    let (agent, member) = delivered_member(results.last().unwrap());
+    assert_eq!(agent, "external:mock");
+    assert_eq!(state.recorded_envs.lock().unwrap().as_slice(), ["local"]);
+
+    let member_events = session_events(&server, &member).await;
+    assert!(
+        member_events
+            .iter()
+            .all(|event| !matches!(event.kind, EventKind::ApprovalRequest(_))),
+        "conflicting approval target must be denied before recording a prompt: {member_events:?}"
+    );
+    let approvals = state.approvals.lock().unwrap().clone();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, plugin_view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(approvals[0].decision, ExternalApprovalDecision::Deny);
+    assert!(
+        approvals[0]
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("worker-a") && reason.contains("local")),
+        "conflict denial reason must name both targets: {:?}",
+        approvals[0]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

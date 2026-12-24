@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
-use dim_agent_capabilities::approval::{AdmitError, Approval, PromptRequest};
+use dim_agent_capabilities::approval::{AdmitError, Approval, PromptRequest, prompt_with_recheck};
 use dim_agent_capabilities::environment::{SessionEnvironments, managed_parent};
 use dim_agent_capabilities::external_agent::{
     CommitBatchReply, CommitBatchRequest, EmitProgressReply, EmitProgressRequest,
@@ -156,19 +156,42 @@ impl ActiveTurn {
         self.admission_closed.store(true, Ordering::Release);
     }
 
-    fn denied_environment(&self, requested_env: Option<&str>) -> Option<String> {
+    fn check_managed_target(&self, target: &str) -> Result<(), String> {
+        let Some(environments) = self.environments.as_deref() else {
+            return Ok(());
+        };
+        if managed_parent(environments).is_none() {
+            return Ok(());
+        }
+        environments
+            .get()
+            .resolve(Some(target))
+            .map(|_| ())
+            .map_err(|error| {
+                format!(
+                    "environment `{target}` is no longer available in the parent session: {error}"
+                )
+            })
+    }
+
+    fn resolve_managed_approval_target(
+        &self,
+        requested_env: Option<&str>,
+    ) -> Option<Result<String, String>> {
         let environments = self.environments.as_deref()?;
         managed_parent(environments)?;
-        let target = requested_env
+        if let Some(requested) = requested_env
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or(self.execution_env.as_str());
-        let Err(error) = environments.get().resolve(Some(target)) else {
-            return None;
-        };
-        Some(format!(
-            "environment `{target}` is no longer available in the parent session: {error}"
-        ))
+            && requested != self.execution_env
+        {
+            return Some(Err(format!(
+                "approval target `{requested}` conflicts with the turn's execution environment `{}`",
+                self.execution_env
+            )));
+        }
+        let target = self.execution_env.clone();
+        Some(self.check_managed_target(&target).map(|()| target))
     }
 
     pub(crate) async fn wait_callbacks_drained(&self) {
@@ -509,13 +532,17 @@ impl ExternalTurnSink {
                 message: "approval reason must not be empty".into(),
             });
         }
-        if let Some(reason) = turn.denied_environment(request.env.as_deref()) {
-            return Ok(RequestApprovalReply {
-                decision: ExternalApprovalDecision::Deny,
-                reason: Some(reason),
-            });
-        }
-        let requested_env = request.env.clone();
+        let (canonical_env, managed_target) =
+            match turn.resolve_managed_approval_target(request.env.as_deref()) {
+                Some(Ok(target)) => (Some(target.clone()), Some(target)),
+                Some(Err(reason)) => {
+                    return Ok(RequestApprovalReply {
+                        decision: ExternalApprovalDecision::Deny,
+                        reason: Some(reason),
+                    });
+                }
+                None => (request.env, None),
+            };
         let cancel = turn.cancel.child_token();
         let prompt = PromptRequest {
             call: request.call,
@@ -526,21 +553,22 @@ impl ExternalTurnSink {
             },
             reason: request.reason,
             risk: None,
-            env: request.env,
+            env: canonical_env,
         };
-        match turn.approval.prompt(prompt, cancelled_on(&cancel)).await {
-            Ok(()) => {
-                if let Some(reason) = turn.denied_environment(requested_env.as_deref()) {
-                    return Ok(RequestApprovalReply {
-                        decision: ExternalApprovalDecision::Deny,
-                        reason: Some(reason),
-                    });
-                }
-                Ok(RequestApprovalReply {
-                    decision: ExternalApprovalDecision::Allow,
-                    reason: None,
+        let outcome = match managed_target {
+            Some(target) => {
+                prompt_with_recheck(&turn.approval, prompt, cancelled_on(&cancel), || {
+                    turn.check_managed_target(&target).err()
                 })
+                .await
             }
+            None => turn.approval.prompt(prompt, cancelled_on(&cancel)).await,
+        };
+        match outcome {
+            Ok(()) => Ok(RequestApprovalReply {
+                decision: ExternalApprovalDecision::Allow,
+                reason: None,
+            }),
             Err(AdmitError::Denied { reason }) => Ok(RequestApprovalReply {
                 decision: ExternalApprovalDecision::Deny,
                 reason: Some(reason),
