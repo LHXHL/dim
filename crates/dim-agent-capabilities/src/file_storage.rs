@@ -1418,8 +1418,13 @@ fn default_resolution_home() -> PathBuf {
     crate::host_platform::process_home()
 }
 
-pub(crate) fn has_pinned_boundary(storage: &FileStorage) -> bool {
-    storage.workspace_boundary.lock().unwrap().is_some()
+pub(crate) fn pinned_boundary(storage: &FileStorage) -> Option<FileToolBoundary> {
+    storage
+        .workspace_boundary
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|pinned| pinned.boundary.clone())
 }
 
 pub(crate) fn verify_pinned_boundary(

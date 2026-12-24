@@ -10,7 +10,7 @@ use crate::{
     workspace_tools::{
         REQUEST_RESOURCE_ACCESS_TOOL,
         files::{
-            Access, PathFailure, PathSpelling, canonical_prefix, local_path_spelling,
+            Access, PathFailure, canonical_prefix, local_boundary, resolve_bounded_path,
             resolve_path_failure, scope_failure_text, windows_path,
         },
         is_human_required_tool, resource_request,
@@ -562,10 +562,9 @@ impl Permission {
                 "Approval call has no grantable path",
             ));
         };
-        let spelling = local_path_spelling(&self.ctx);
         let task = tokio::task::spawn_blocking(move || {
             let workspace = canonical_prefix(local_cwd.clone()).unwrap_or(local_cwd);
-            let resolved = resolve_grant_path(&workspace, spelling, &raw_path)?;
+            let resolved = resolve_grant_path(&workspace, &raw_path)?;
             Ok::<_, String>((workspace, resolved))
         });
         let resolved = tokio::select! {
@@ -1213,10 +1212,9 @@ impl Permission {
             })
             .unwrap_or_else(|| self.cwd.clone());
         let raw_path = request.path.clone();
-        let spelling = local_path_spelling(&self.ctx);
         let resolved_task = tokio::task::spawn_blocking(move || {
             let workspace_root = canonical_prefix(cwd.clone()).unwrap_or(cwd);
-            let resolved = resolve_grant_path(&workspace_root, spelling, &raw_path)?;
+            let resolved = resolve_grant_path(&workspace_root, &raw_path)?;
             Ok::<_, String>((workspace_root, resolved))
         });
         let (workspace_root, resolved) = tokio::select! {
@@ -1351,27 +1349,36 @@ impl Permission {
                 .unwrap_or_else(|| self.cwd.clone()),
             path.to_owned(),
         );
-        let spelling = local_path_spelling(&self.ctx);
-        let search =
-            matches!(call.name.as_str(), "grep" | "glob") && spelling == PathSpelling::Normalized;
+        let boundary = local_boundary(&self.ctx);
+        let access = if category == PermissionRisk::WriteFilesystem {
+            Access::Write
+        } else {
+            Access::Read
+        };
+        let search = matches!(call.name.as_str(), "grep" | "glob");
         let target = tokio::task::spawn_blocking(move || {
             let workspace = std::fs::canonicalize(&cwd).map_err(|error| {
                 format!("Failed to resolve workspace {}: {error}", cwd.display())
             })?;
-            let target: Result<PathBuf, String> = match &home {
-                Some(home) => {
-                    match resolve_path_failure(&cwd, home, None, spelling, Access::Write, &path) {
-                        Ok(target) => Ok(target),
-                        Err(PathFailure::Failed { path, error })
-                        | Err(PathFailure::Cannot { path, error })
-                            if search =>
-                        {
-                            Err(scope_failure_text(&error, &path, &cwd))
-                        }
-                        Err(failure) => Err(failure.to_string()),
-                    }
+            let format_failure = |failure: PathFailure| match failure {
+                PathFailure::Failed { path, error } | PathFailure::Cannot { path, error }
+                    if search =>
+                {
+                    scope_failure_text(&error, &path, &cwd)
                 }
-                None => windows_path(&path, spelling).and_then(canonical_prefix),
+                failure => failure.to_string(),
+            };
+            let target: Result<PathBuf, String> = match &home {
+                Some(home) => resolve_path_failure(&cwd, home, boundary.as_ref(), access, &path)
+                    .map_err(format_failure),
+                None => match windows_path(&path) {
+                    Ok(expanded) => match boundary.as_ref() {
+                        Some(boundary) => resolve_bounded_path(&cwd, &expanded, boundary, access)
+                            .map_err(format_failure),
+                        None => canonical_prefix(expanded),
+                    },
+                    Err(message) => Err(message),
+                },
             };
             target.map(|target| (workspace, target))
         });

@@ -23,7 +23,8 @@ use dim_agent_types::{JsonObject, ToolCall, ToolDefinition, ToolEffect, ToolResu
 use serde_json::{Value, json};
 use sha2::Digest;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    ffi::OsString,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -66,7 +67,6 @@ fn creation_umask() -> Option<u32> {
 pub struct WorkspaceFs {
     home: PathBuf,
     boundary: Option<FileToolBoundary>,
-    spelling: PathSpelling,
     locks: Arc<FileWriteCoordinator>,
     #[cfg(test)]
     before_lock: Option<ResolveHook>,
@@ -101,15 +101,6 @@ impl WorkspaceFs {
         self.boundary.as_ref()
     }
 
-    pub(crate) fn spelling(&self) -> PathSpelling {
-        self.spelling
-    }
-
-    pub(crate) fn with_spelling(mut self, spelling: PathSpelling) -> Self {
-        self.spelling = spelling;
-        self
-    }
-
     pub fn with_locks(
         home: PathBuf,
         locks: Arc<FileWriteCoordinator>,
@@ -117,7 +108,6 @@ impl WorkspaceFs {
     ) -> Self {
         Self {
             home,
-            spelling: PathSpelling::for_boundary(boundary.is_some()),
             boundary,
             locks,
             #[cfg(test)]
@@ -506,11 +496,6 @@ impl FileTools {
         }
     }
 
-    pub(crate) fn with_spelling(mut self, spelling: PathSpelling) -> Self {
-        self.fs = self.fs.with_spelling(spelling);
-        self
-    }
-
     pub fn with_fs_host(mut self, fs_host: Option<FsHost>) -> Self {
         self.fs_host = fs_host;
         self
@@ -564,8 +549,7 @@ impl FileTools {
             self.home().to_owned(),
             input_path.to_owned(),
         );
-        let spelling = self.spelling();
-        blocking(move || resolve_path(&cwd, &home, None, spelling, Access::Write, &path))
+        blocking(move || resolve_path(&cwd, &home, None, Access::Write, &path))
             .await
             .map_err(|error| PathError::Message(error.to_string()))?
     }
@@ -722,15 +706,12 @@ pub(crate) fn resolve_path(
     cwd: &Path,
     home: &Path,
     boundary: Option<&FileToolBoundary>,
-    spelling: PathSpelling,
     access: Access,
     input: &str,
 ) -> Result<PathBuf, PathError> {
-    resolve_path_failure(cwd, home, boundary, spelling, access, input).map_err(|failure| {
-        match failure {
-            PathFailure::Refused(path) => PathError::Refused(path),
-            failure => PathError::Message(failure.to_string()),
-        }
+    resolve_path_failure(cwd, home, boundary, access, input).map_err(|failure| match failure {
+        PathFailure::Refused(path) => PathError::Refused(path),
+        failure => PathError::Message(failure.to_string()),
     })
 }
 
@@ -767,21 +748,16 @@ pub(crate) fn resolve_path_failure(
     cwd: &Path,
     home: &Path,
     boundary: Option<&FileToolBoundary>,
-    spelling: PathSpelling,
     access: Access,
     input: &str,
 ) -> Result<PathBuf, PathFailure> {
-    debug_assert!(boundary.is_none() || spelling == PathSpelling::Legacy);
     let expanded = match expand_tilde(input, home) {
         Some(path) => path,
-        None => windows_path(input, spelling).map_err(PathFailure::Message)?,
+        None => windows_path(input).map_err(PathFailure::Message)?,
     };
-    match canonical_prefix_typed(lexical(&cwd.join(expanded))) {
-        Ok(path) if boundary.is_some_and(|boundary| !inside(boundary, &path, access)) => {
-            Err(PathFailure::Refused(path))
-        }
-        Ok(path) => Ok(path),
-        Err(error) => Err(error),
+    match boundary {
+        Some(boundary) => resolve_bounded_path(cwd, &expanded, boundary, access),
+        None => canonical_prefix_typed(join_lexical(cwd, &expanded)),
     }
 }
 
@@ -989,39 +965,27 @@ fn normalize_windows_path(input: &str) -> String {
     input.to_owned()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PathSpelling {
-    Normalized,
-    Legacy,
-}
-impl PathSpelling {
-    pub(crate) fn for_boundary(bounded: bool) -> Self {
-        if bounded {
-            Self::Legacy
-        } else {
-            Self::Normalized
-        }
-    }
-}
-
-pub fn local_path_spelling(ctx: &rutis::Ctx) -> PathSpelling {
-    let platform = ctx
-        .get::<crate::host_platform::HostPlatform>()
-        .is_some_and(|platform| platform.has_strict_boundary());
+pub(crate) fn local_boundary(ctx: &rutis::Ctx) -> Option<FileToolBoundary> {
     let storage = ctx
         .get::<crate::file_storage::FileStorage>()
-        .is_some_and(|storage| crate::file_storage::has_pinned_boundary(&storage));
+        .and_then(|storage| crate::file_storage::pinned_boundary(&storage));
     let tools = ctx
         .get::<crate::workspace_tools::ConfiguredToolBoundary>()
-        .is_some_and(|boundary| boundary.0);
-    PathSpelling::for_boundary(platform || storage || tools)
+        .and_then(|configured| configured.0.clone())
+        .map(|boundary| boundary.canonicalize().unwrap_or(boundary));
+    match (storage, tools) {
+        (Some(host), Some(tools)) => {
+            crate::file_storage::workspace::intersect_boundaries(&host, &tools)
+                .ok()
+                .or(Some(host))
+        }
+        (Some(boundary), None) | (None, Some(boundary)) => Some(boundary),
+        (None, None) => None,
+    }
 }
 
 #[cfg(windows)]
-pub(crate) fn windows_path(input: &str, spelling: PathSpelling) -> Result<PathBuf, String> {
-    if spelling == PathSpelling::Legacy {
-        return legacy_windows_path(input);
-    }
+pub(crate) fn windows_path(input: &str) -> Result<PathBuf, String> {
     let corrected = normalize_windows_path(input);
     let tail = corrected.strip_prefix(r"\\?\").unwrap_or(&corrected);
     let bytes = tail.as_bytes();
@@ -1037,43 +1001,8 @@ pub(crate) fn windows_path(input: &str, spelling: PathSpelling) -> Result<PathBu
     Ok(PathBuf::from(corrected))
 }
 #[cfg(not(windows))]
-pub(crate) fn windows_path(input: &str, _spelling: PathSpelling) -> Result<PathBuf, String> {
+pub(crate) fn windows_path(input: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(input))
-}
-
-#[cfg(windows)]
-fn legacy_windows_path(input: &str) -> Result<PathBuf, String> {
-    let corrected = if let Some(rest) = input.strip_prefix("/cygdrive/") {
-        if let Some(drive) = rest.chars().next().filter(char::is_ascii_alphabetic) {
-            if rest.len() == 1 || rest.as_bytes()[1] == b'/' {
-                let tail = rest.get(2..).unwrap_or("");
-                format!(
-                    "{}:\\{}",
-                    drive.to_ascii_uppercase(),
-                    tail.replace('/', "\\")
-                )
-            } else {
-                input.to_owned()
-            }
-        } else {
-            input.to_owned()
-        }
-    } else if input.len() >= 3
-        && input.as_bytes()[0] == b'/'
-        && input.as_bytes()[1].is_ascii_alphabetic()
-        && input.as_bytes()[2] == b':'
-    {
-        format!("{}{}", &input[1..3], input[3..].replace('/', "\\"))
-    } else {
-        input.to_owned()
-    };
-    let path = PathBuf::from(corrected);
-    if matches!(path.components().next(), Some(Component::Prefix(_))) && !path.has_root() {
-        return Err(format!(
-            "Drive-relative path is not supported: {input}. Use an absolute path such as C:\\dir\\file."
-        ));
-    }
-    Ok(path)
 }
 
 #[cfg(any(test, windows))]
@@ -1103,20 +1032,379 @@ fn display_path(path: &Path) -> String {
     }
 }
 
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+const MAX_SYMLINK_HOPS: usize = 40;
+
+enum PathStep {
+    CurDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+#[cfg(windows)]
+fn normalize_prefix_root(
+    prefix: std::path::PrefixComponent<'_>,
+    normalize_verbatim: bool,
+) -> PathBuf {
+    use std::path::Prefix;
+    if normalize_verbatim {
+        match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                return PathBuf::from(format!(r"\\?\{}:\", char::from(drive).to_ascii_uppercase()));
+            }
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                let mut root = OsString::from(r"\\?\UNC\");
+                root.push(server);
+                root.push(r"\");
+                root.push(share);
+                root.push(r"\");
+                return PathBuf::from(root);
+            }
+            _ => {}
+        }
+    }
+    let mut root = PathBuf::from(prefix.as_os_str());
+    root.push(std::path::MAIN_SEPARATOR_STR);
+    root
+}
+
+#[cfg(windows)]
+fn push_normal_steps(name: &std::ffi::OsStr, steps: &mut VecDeque<PathStep>) {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = name.encode_wide().collect();
+    for segment in wide.split(|unit| *unit == u16::from(b'/') || *unit == u16::from(b'\\')) {
+        if segment.is_empty() {
+            continue;
+        }
+        if segment == [u16::from(b'.')] {
+            steps.push_back(PathStep::CurDir);
+        } else if segment == [u16::from(b'.'), u16::from(b'.')] {
+            steps.push_back(PathStep::ParentDir);
+        } else {
+            steps.push_back(PathStep::Normal(OsString::from_wide(segment)));
+        }
+    }
+}
+
+fn split_path(
+    path: &Path,
+    normalize_verbatim: bool,
+) -> (Option<PathBuf>, bool, VecDeque<PathStep>) {
+    let mut root = None;
+    let mut has_root_dir = false;
+    let mut steps = VecDeque::new();
     for component in path.components() {
         match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
+            #[cfg(windows)]
+            Component::Prefix(prefix) => {
+                root = Some(normalize_prefix_root(prefix, normalize_verbatim));
+            }
+            #[cfg(not(windows))]
+            Component::Prefix(_) => {
+                let _ = normalize_verbatim;
+            }
+            Component::RootDir => {
+                has_root_dir = true;
+                #[cfg(not(windows))]
+                if root.is_none() {
+                    root = Some(PathBuf::from("/"));
+                }
+            }
+            Component::CurDir => steps.push_back(PathStep::CurDir),
+            Component::ParentDir => steps.push_back(PathStep::ParentDir),
+            Component::Normal(name) => {
+                #[cfg(windows)]
+                push_normal_steps(name, &mut steps);
+                #[cfg(not(windows))]
+                steps.push_back(PathStep::Normal(name.to_owned()));
+            }
+        }
+    }
+    (root, has_root_dir, steps)
+}
+
+fn combine_base(
+    cwd: &Path,
+    expanded: &Path,
+    normalize_verbatim: bool,
+) -> (PathBuf, VecDeque<PathStep>) {
+    let (exp_root, exp_has_root, exp_steps) = split_path(expanded, normalize_verbatim);
+    if let Some(root) = exp_root {
+        return (root, exp_steps);
+    }
+    if exp_has_root {
+        #[cfg(windows)]
+        {
+            let (cwd_root, _, _) = split_path(cwd, normalize_verbatim);
+            return (cwd_root.unwrap_or_else(|| PathBuf::from(r"\")), exp_steps);
+        }
+        #[cfg(not(windows))]
+        return (PathBuf::from("/"), exp_steps);
+    }
+    let (cwd_root, _, mut cwd_steps) = split_path(cwd, normalize_verbatim);
+    cwd_steps.extend(exp_steps);
+    (
+        cwd_root.unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR_STR)),
+        cwd_steps,
+    )
+}
+
+pub(crate) fn join_lexical(cwd: &Path, expanded: &Path) -> PathBuf {
+    let (mut out, steps) = combine_base(cwd, expanded, false);
+    for step in steps {
+        match step {
+            PathStep::CurDir => {}
+            PathStep::ParentDir => {
                 if matches!(out.components().next_back(), Some(Component::Normal(_))) {
                     out.pop();
                 }
             }
-            other => out.push(other),
+            PathStep::Normal(name) => out.push(name),
         }
     }
     out
+}
+
+fn append_remaining(base: &Path, pending: &VecDeque<PathStep>) -> PathBuf {
+    let mut out = base.to_path_buf();
+    for step in pending {
+        match step {
+            PathStep::CurDir => {}
+            PathStep::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            PathStep::Normal(name) => out.push(name),
+        }
+    }
+    out
+}
+
+fn is_reparse_or_symlink(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+fn read_link_target(link: &Path) -> std::io::Result<PathBuf> {
+    let target = std::fs::read_link(link)?;
+    #[cfg(windows)]
+    {
+        if let Some(text) = target.to_str() {
+            if let Some(rest) = text.strip_prefix(r"\??\") {
+                let converted = format!(r"\\?\{rest}");
+                return Ok(PathBuf::from(normalize_windows_path(&converted)));
+            }
+            return Ok(PathBuf::from(normalize_windows_path(text)));
+        }
+    }
+    Ok(target)
+}
+
+fn symlink_loop_error() -> std::io::Error {
+    #[cfg(unix)]
+    {
+        std::io::Error::from_raw_os_error(libc::ELOOP)
+    }
+    #[cfg(windows)]
+    {
+        std::io::Error::from_raw_os_error(
+            windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME as i32,
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::io::Error::new(
+            std::io::ErrorKind::FilesystemLoop,
+            "too many levels of symbolic links",
+        )
+    }
+}
+
+fn not_a_directory_error() -> std::io::Error {
+    #[cfg(unix)]
+    {
+        std::io::Error::from_raw_os_error(libc::ENOTDIR)
+    }
+    #[cfg(windows)]
+    {
+        std::io::Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_DIRECTORY as i32)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::io::Error::new(std::io::ErrorKind::NotADirectory, "not a directory")
+    }
+}
+
+pub(crate) fn resolve_bounded_path(
+    cwd: &Path,
+    expanded: &Path,
+    boundary: &FileToolBoundary,
+    access: Access,
+) -> Result<PathBuf, PathFailure> {
+    let (mut current, mut pending) = combine_base(cwd, expanded, true);
+    let mut hops = 0usize;
+    let mut last_is_file = false;
+    let mut entered_root = inside(boundary, &current, access);
+    let mut escaped_from_inside = false;
+    let mut outside_anchor: Option<PathBuf> = None;
+
+    while let Some(step) = pending.pop_front() {
+        match step {
+            PathStep::CurDir => {
+                if last_is_file {
+                    let full = append_remaining(&current, &pending);
+                    if !inside(boundary, &current, access) {
+                        return Err(PathFailure::Refused(outside_anchor.unwrap_or(full)));
+                    }
+                    return Err(PathFailure::Failed {
+                        path: full,
+                        error: not_a_directory_error(),
+                    });
+                }
+            }
+            PathStep::ParentDir => {
+                if last_is_file {
+                    let full = append_remaining(&current, &pending);
+                    if !inside(boundary, &current, access) {
+                        return Err(PathFailure::Refused(outside_anchor.unwrap_or(full)));
+                    }
+                    return Err(PathFailure::Failed {
+                        path: full,
+                        error: not_a_directory_error(),
+                    });
+                }
+                if matches!(current.components().next_back(), Some(Component::Normal(_))) {
+                    current.pop();
+                }
+                last_is_file = false;
+            }
+            PathStep::Normal(name) => {
+                let candidate = current.join(&name);
+                if last_is_file && !inside(boundary, &current, access) {
+                    let full = append_remaining(&candidate, &pending);
+                    return Err(PathFailure::Refused(outside_anchor.unwrap_or(full)));
+                }
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(metadata) => {
+                        if is_reparse_or_symlink(&metadata) {
+                            hops += 1;
+                            if hops > MAX_SYMLINK_HOPS {
+                                let full = append_remaining(&candidate, &pending);
+                                if escaped_from_inside || !inside(boundary, &candidate, access) {
+                                    return Err(PathFailure::Refused(
+                                        outside_anchor.unwrap_or(full),
+                                    ));
+                                }
+                                return Err(PathFailure::Failed {
+                                    path: full,
+                                    error: symlink_loop_error(),
+                                });
+                            }
+                            if !inside(boundary, &candidate, access) {
+                                if entered_root {
+                                    escaped_from_inside = true;
+                                }
+                                outside_anchor
+                                    .get_or_insert_with(|| append_remaining(&candidate, &pending));
+                            }
+                            match read_link_target(&candidate) {
+                                Ok(target) => {
+                                    let (target_root, target_has_root, target_steps) =
+                                        split_path(&target, true);
+                                    if let Some(root) = target_root {
+                                        current = root;
+                                    } else if target_has_root {
+                                        #[cfg(windows)]
+                                        {
+                                            let (current_root, _, _) = split_path(&current, true);
+                                            current =
+                                                current_root.unwrap_or_else(|| PathBuf::from(r"\"));
+                                        }
+                                        #[cfg(not(windows))]
+                                        {
+                                            current = PathBuf::from("/");
+                                        }
+                                    }
+                                    for part in target_steps.into_iter().rev() {
+                                        pending.push_front(part);
+                                    }
+                                    last_is_file = false;
+                                }
+                                Err(error) => {
+                                    let full = append_remaining(&candidate, &pending);
+                                    if cfg!(windows) || !inside(boundary, &candidate, access) {
+                                        return Err(PathFailure::Refused(
+                                            outside_anchor.unwrap_or(full),
+                                        ));
+                                    }
+                                    return Err(PathFailure::Failed { path: full, error });
+                                }
+                            }
+                        } else {
+                            #[cfg(windows)]
+                            {
+                                current = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                current = candidate;
+                            }
+                            last_is_file = !metadata.is_dir();
+                            if inside(boundary, &current, access) {
+                                entered_root = true;
+                                if !escaped_from_inside {
+                                    outside_anchor = None;
+                                }
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        if pending
+                            .iter()
+                            .any(|step| matches!(step, PathStep::ParentDir))
+                        {
+                            if !inside(boundary, &candidate, access) {
+                                return Err(PathFailure::Refused(
+                                    outside_anchor.unwrap_or(candidate),
+                                ));
+                            }
+                            return Err(PathFailure::Failed {
+                                path: candidate,
+                                error,
+                            });
+                        }
+                        let missing = append_remaining(&candidate, &pending);
+                        if !inside(boundary, &missing, access) {
+                            return Err(PathFailure::Refused(outside_anchor.unwrap_or(missing)));
+                        }
+                        return Ok(missing);
+                    }
+                    Err(error) => {
+                        let full = append_remaining(&candidate, &pending);
+                        if !inside(boundary, &candidate, access) {
+                            return Err(PathFailure::Refused(outside_anchor.unwrap_or(full)));
+                        }
+                        return Err(PathFailure::Failed { path: full, error });
+                    }
+                }
+            }
+        }
+    }
+
+    if !inside(boundary, &current, access) {
+        return Err(PathFailure::Refused(outside_anchor.unwrap_or(current)));
+    }
+    Ok(current)
 }
 
 pub fn canonical_prefix(path: PathBuf) -> Result<PathBuf, String> {
@@ -1211,7 +1499,13 @@ pub fn read_workspace_image(
     {
         return None;
     }
-    let file = Target::for_read(&root.join(relative), true)
+    let mut joined = root;
+    for part in relative.components() {
+        if let Component::Normal(name) = part {
+            joined.push(name);
+        }
+    }
+    let file = Target::for_read(&joined, true)
         .ok()?
         .open_regular()
         .ok()?
@@ -1273,11 +1567,11 @@ impl From<std::io::Error> for TargetError {
 
 pub(crate) enum Target {
     Path(PathBuf),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     Handle(Parent),
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) struct Parent {
     path: PathBuf,
     dir: std::fs::File,
@@ -1563,11 +1857,100 @@ impl Parent {
     }
 }
 
+#[cfg(windows)]
+impl From<crate::file_storage::windows::WorkspaceOpenError> for TargetError {
+    fn from(error: crate::file_storage::windows::WorkspaceOpenError) -> Self {
+        match error {
+            crate::file_storage::windows::WorkspaceOpenError::Refused => Self::Refused,
+            crate::file_storage::windows::WorkspaceOpenError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Parent {
+    fn open(path: &Path, create: bool, read_control: bool) -> Result<Self, TargetError> {
+        let invalid = |message| {
+            TargetError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                message,
+            ))
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| invalid("a file target names a file"))?
+            .to_owned();
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("a file target has a parent directory"))?;
+        let dir =
+            crate::file_storage::windows::open_parent_directory(parent, create, read_control)?;
+        Ok(Self {
+            path: path.to_owned(),
+            dir,
+            name,
+        })
+    }
+
+    fn stat(&self) -> Result<Option<Stat>, TargetError> {
+        Ok(
+            crate::file_storage::windows::stat_relative(&self.dir, &self.name)?.map(
+                |(directory, size_bytes)| Stat {
+                    directory,
+                    size_bytes,
+                },
+            ),
+        )
+    }
+
+    fn open_read(&self) -> Result<Result<std::fs::File, NotRegular>, TargetError> {
+        Ok(
+            crate::file_storage::windows::open_read_relative(&self.dir, &self.name)?
+                .map_err(|()| NotRegular),
+        )
+    }
+
+    fn open_write(&self) -> Result<std::fs::File, TargetError> {
+        Ok(crate::file_storage::windows::open_write_relative(
+            &self.dir, &self.name,
+        )?)
+    }
+
+    fn create_staged(&self, name: &std::ffi::OsStr) -> Result<std::fs::File, TargetError> {
+        Ok(crate::file_storage::windows::create_staged_relative(
+            &self.dir, name, &self.name,
+        )?)
+    }
+
+    fn staged_owned(&self, name: &std::ffi::OsStr, file: &std::fs::File) -> bool {
+        crate::file_storage::windows::staged_owned_relative(&self.dir, name, file)
+    }
+
+    fn remove_staged(&self, name: &std::ffi::OsStr) {
+        crate::file_storage::windows::remove_staged_relative(&self.dir, name);
+    }
+
+    fn install(
+        &self,
+        _staged: &std::ffi::OsStr,
+        file: &std::fs::File,
+        existing: bool,
+    ) -> Result<(), TargetError> {
+        Ok(crate::file_storage::windows::install_relative(
+            &self.dir, file, &self.name, existing,
+        )?)
+    }
+
+    fn final_regular(&self) -> bool {
+        crate::file_storage::windows::final_regular_relative(&self.dir, &self.name)
+    }
+}
+
 impl Target {
     pub(crate) fn path(&self) -> &Path {
         match self {
             Self::Path(path) => path,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Handle(parent) => &parent.path,
         }
     }
@@ -1590,7 +1973,11 @@ impl Target {
         {
             Ok(Self::Handle(Parent::open(path, false)?))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Ok(Self::Handle(Parent::open(path, false, false)?))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             Err(TargetError::Refused)
@@ -1609,7 +1996,11 @@ impl Target {
         {
             Ok(Self::Handle(Parent::open(path, create)?))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            Ok(Self::Handle(Parent::open(path, create, true)?))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let (_, _) = (path, create);
             Err(TargetError::Refused)
@@ -1626,7 +2017,7 @@ impl Target {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(TargetError::Io(error)),
             },
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Handle(parent) => parent.stat(),
         }
     }
@@ -1634,7 +2025,7 @@ impl Target {
     pub(crate) fn open_regular(&self) -> Result<Result<std::fs::File, NotRegular>, TargetError> {
         match self {
             Self::Path(path) => open_regular(path).map_err(TargetError::Io),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Handle(parent) => parent.open_read(),
         }
     }
@@ -1650,7 +2041,7 @@ impl Target {
                 );
                 options.write(true).open(path).map_err(TargetError::Io)
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Handle(parent) => parent.open_write(),
         }
     }
@@ -1693,7 +2084,7 @@ impl Target {
                         .map_err(TargetError::Io)
                 }
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Handle(parent) => parent.create_staged(name),
         }
     }
@@ -1701,7 +2092,7 @@ impl Target {
     pub(crate) fn staged_owned(&self, name: &std::ffi::OsStr, file: &std::fs::File) -> bool {
         match self {
             Self::Path(path) => owned_temporary(&path.with_file_name(name), file),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Handle(parent) => parent.staged_owned(name, file),
         }
     }
@@ -1711,7 +2102,7 @@ impl Target {
             Self::Path(path) => {
                 let _ = std::fs::remove_file(path.with_file_name(name));
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Handle(parent) => parent.remove_staged(name),
         }
     }
@@ -1755,9 +2146,12 @@ impl Target {
             }
             #[cfg(unix)]
             Self::Handle(parent) => parent.install(staged, existing),
+            #[cfg(windows)]
+            Self::Handle(parent) => parent.install(staged, file, existing),
         }
     }
 
+    #[cfg(unix)]
     pub(crate) fn sync_parent(&self) -> Result<(), TargetError> {
         match self {
             Self::Path(path) => {
@@ -1765,7 +2159,6 @@ impl Target {
                     .and_then(|parent| parent.sync_all())
                     .map_err(TargetError::Io)
             }
-            #[cfg(unix)]
             Self::Handle(parent) => parent.dir.sync_all().map_err(TargetError::Io),
         }
     }
@@ -1774,7 +2167,7 @@ impl Target {
         match self {
             Self::Path(path) => std::fs::symlink_metadata(path)
                 .is_ok_and(|metadata| metadata.is_file() && !metadata.is_symlink()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Handle(parent) => parent.final_regular(),
         }
     }
