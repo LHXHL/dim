@@ -211,7 +211,7 @@ impl NarrativeSource for StoredNarrativeSource {
         Ok(NarrativeBranch {
             head,
             chain,
-            replace: first.info.replace,
+            replace: false,
         })
     }
 
@@ -546,6 +546,7 @@ struct Narrative<'a> {
     own_start: usize,
     floor: usize,
     person: Person,
+    replace: bool,
 }
 
 #[cfg(feature = "testing")]
@@ -969,6 +970,7 @@ impl<'a> Narrative<'a> {
             own_start,
             floor,
             person,
+            replace,
         }
     }
 
@@ -1278,7 +1280,8 @@ impl<'a> Narrative<'a> {
         match turn.outcome {
             Some(outcome) => outcome.text(),
             None if turn.turn_id == calling_turn => "in progress",
-            None if turn.start < self.own_start => "continued on the parent line",
+            None if turn.start < self.own_start && !self.replace => "continued on the parent line",
+            None if turn.start < self.own_start => "cut off",
             None => "in progress",
         }
     }

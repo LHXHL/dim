@@ -59,6 +59,7 @@ struct Search<'a> {
     branch: Line<'a>,
     head: u64,
     chain: Vec<String>,
+    replace: bool,
     cancel: &'a CancellationToken,
     person: Person,
     reader: &'static str,
@@ -172,10 +173,12 @@ impl Search<'_> {
                     ]))
                     .await?;
                 let events: Vec<_> = records.into_iter().map(|record| record.event).collect();
-                Ok(Narrative::fold(&events, 0, events.len(), self.person)
-                    .ids
-                    .contains_key(id)
-                    .then(|| position(row, 1)))
+                Ok(
+                    Narrative::fold(&events, 0, events.len(), self.person, self.replace)
+                        .ids
+                        .contains_key(id)
+                        .then(|| position(row, 1)),
+                )
             }
             "context/compaction" => Ok((value(row, 2) == "completed").then(|| position(row, 1))),
             "branch/start" => Ok((self.chain.len() > 1
@@ -359,7 +362,8 @@ impl Search<'_> {
                     })
                     .collect();
                 let current = self.current_keys(keys).await?;
-                let mut narrative = Narrative::fold(&events, 0, events.len(), self.person);
+                let mut narrative =
+                    Narrative::fold(&events, 0, events.len(), self.person, self.replace);
                 mark_current(&mut narrative, &current, compaction.as_deref());
                 for thing in &narrative.things {
                     if !anchors.contains(events[thing.anchor].id.as_str()) {
@@ -682,6 +686,7 @@ pub(super) async fn run(
         },
         head: branch.head,
         chain: branch.chain,
+        replace: branch.replace,
         cancel,
         person,
         reader: arguments.reader,
@@ -783,7 +788,8 @@ pub(super) async fn run(
                 })
                 .collect();
             let current = search.current_keys(keys).await?;
-            let mut narrative = Narrative::fold(&events, 0, events.len(), search.person);
+            let mut narrative =
+                Narrative::fold(&events, 0, events.len(), search.person, search.replace);
             mark_current(&mut narrative, &current, current_compaction.as_deref());
             for index in narrative.matches(arguments.tool.as_deref(), &words, None) {
                 let thing = &narrative.things[index];
@@ -885,6 +891,7 @@ pub(super) async fn open(
         },
         head: branch.head,
         chain: branch.chain,
+        replace: branch.replace,
         cancel,
         person,
         reader: arguments.reader,
@@ -956,7 +963,7 @@ pub(super) async fn open(
     } else {
         None
     };
-    let mut narrative = Narrative::fold(&events, 0, events.len(), search.person);
+    let mut narrative = Narrative::fold(&events, 0, events.len(), search.person, search.replace);
     mark_current(&mut narrative, &current, compaction.as_deref());
     Ok(narrative.answer("", arguments))
 }
@@ -1096,6 +1103,7 @@ pub(super) async fn index(
         },
         head: branch.head,
         chain: branch.chain,
+        replace: branch.replace,
         cancel,
         person,
         reader: arguments.reader,
@@ -1219,8 +1227,13 @@ pub(super) async fn index(
                     if let Some(turn) = open.take() {
                         let outcome = if turn.position.branch_id != branch_id
                             && turn.turn_id != calling_turn
+                            && !search.replace
                         {
                             "continued on the parent line"
+                        } else if turn.position.branch_id != branch_id
+                            && turn.turn_id != calling_turn
+                        {
+                            "cut off"
                         } else {
                             "in progress"
                         };
@@ -1247,9 +1260,15 @@ pub(super) async fn index(
                 }
                 "branch/start" => {
                     if let Some(turn) = open.take() {
-                        push(turn.line("continued on the parent line", search.person));
+                        let outcome = if search.replace {
+                            "cut off"
+                        } else {
+                            "continued on the parent line"
+                        };
+                        push(turn.line(outcome, search.person));
                     }
                     if at.branch_id == branch_id
+                        && !search.replace
                         && let QueryValue::Value {
                             value: Value::String(parent),
                         } = &row.values[10]
@@ -1311,7 +1330,8 @@ pub(super) async fn index(
                         })
                         .collect();
                     let current = search.current_keys(keys).await?;
-                    let mut narrative = Narrative::fold(&events, 0, events.len(), search.person);
+                    let mut narrative =
+                        Narrative::fold(&events, 0, events.len(), search.person, search.replace);
                     mark_current(&mut narrative, &current, compaction.as_deref());
                     if let Some(thing) = narrative
                         .things
@@ -1331,7 +1351,11 @@ pub(super) async fn index(
     }
     if let Some(turn) = open {
         let outcome = if turn.position.branch_id != branch_id && turn.turn_id != calling_turn {
-            "continued on the parent line"
+            if search.replace {
+                "cut off"
+            } else {
+                "continued on the parent line"
+            }
         } else {
             "in progress"
         };

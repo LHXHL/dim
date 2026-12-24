@@ -293,6 +293,7 @@ struct Node {
     context: Option<Arc<BranchRuntime>>,
     ready: Ready,
     turn_end: watch::Sender<u64>,
+    replacement: Option<InputMessageData>,
     started: bool,
     owed: VecDeque<DefaultMove>,
 }
@@ -312,12 +313,14 @@ struct CreationContent<'a> {
     prompt: &'a str,
     title: Option<&'a str>,
     source: &'a BranchSource,
+    replace: bool,
 }
 struct RecordedCreation {
     prompt: String,
     title: Option<String>,
     source: BranchSource,
     creation_key: Option<String>,
+    replace: bool,
 }
 struct PendingEnd {
     sequence: u64,
@@ -442,6 +445,7 @@ impl TimelineTree {
             prompt: &line.options.prompt,
             title: line.options.title.as_deref(),
             source: &line.options.source,
+            replace: false,
         };
         let resolved = self.resolve_creation(existing, &content, &admission);
         tokio::pin!(resolved);
@@ -491,7 +495,7 @@ impl TimelineTree {
         id: String,
         source: BranchSource,
     ) -> std::result::Result<String, AgentError> {
-        self.set_default_branch(&id, source).await
+        self.set_default_branch(&id, source, None).await
     }
     pub async fn rename(
         &self,
@@ -656,8 +660,11 @@ impl TimelineTree {
             line.at,
             line.options,
             line.creation_key,
-            admission,
-            open,
+            Admit {
+                cancel: admission,
+                open,
+            },
+            First::Plain,
         );
         tokio::pin!(created);
         let created = tokio::select! {
@@ -668,7 +675,10 @@ impl TimelineTree {
             }
         };
         cancel_on_drop.disarm();
-        created
+        Ok(match created? {
+            Creation::Created(branch) | Creation::Reused(branch) => branch,
+            Creation::Moved => unreachable!("a creation without a fixed position is never moved"),
+        })
     }
     pub async fn display(
         &self,
@@ -686,6 +696,128 @@ impl TimelineTree {
         through: Option<u64>,
     ) -> std::result::Result<read::AdoptedConfiguration, AgentError> {
         read::adopted_configuration(self, id, through).await
+    }
+}
+
+pub struct ReplaceLine {
+    pub parent: String,
+    pub at: u64,
+    pub checked_at: u64,
+    pub from: String,
+    pub options: BranchOptions,
+    pub creation_key: String,
+    pub input: InputMessageData,
+}
+
+pub struct Replacement {
+    pub branch: String,
+    pub event: Arc<AgentEvent>,
+}
+
+pub enum ReplaceOutcome {
+    Created {
+        branch: String,
+        event: Arc<AgentEvent>,
+    },
+    Repeated {
+        branch: String,
+        event: Arc<AgentEvent>,
+    },
+    Moved,
+}
+
+enum Creation {
+    Created(String),
+    Reused(String),
+    Moved,
+}
+
+struct Admit {
+    cancel: CancellationToken,
+    open: Option<ToolOpen>,
+}
+
+enum First {
+    Plain,
+    Replace {
+        expected: u64,
+        input: InputMessageData,
+    },
+}
+
+pub async fn replacement(tree: &TimelineTree, creation_key: &str) -> Result<Option<Replacement>> {
+    tree.replacement(creation_key).await
+}
+
+pub async fn replace(tree: &TimelineTree, line: ReplaceLine) -> Result<ReplaceOutcome> {
+    tree.replace(line).await
+}
+
+impl TimelineTree {
+    async fn replacement(&self, creation_key: &str) -> Result<Option<Replacement>> {
+        let Some((info, ready)) = self.creation_by_key(creation_key) else {
+            return Ok(None);
+        };
+        if !info.replace {
+            return Ok(None);
+        }
+        if let Some(ready) = ready {
+            Self::await_branch(ready).await?;
+        }
+        let Some(context) = self.owned_context(&info.id) else {
+            if self.state.lock().unwrap().ended.contains_key(&info.id) {
+                return Err(AgentError::BranchEnded(info.id));
+            }
+            return Err(AgentError::UnknownBranch(info.id));
+        };
+        Self::published(context.timeline(), context.timeline().committed()).await?;
+        let Some(event) = context.face().lookup(creation_key.to_owned()).await? else {
+            return Err(AgentError::Storage(
+                "a replacement branch carries no message".into(),
+            ));
+        };
+        Ok(Some(Replacement {
+            branch: info.id,
+            event,
+        }))
+    }
+
+    async fn replace(&self, line: ReplaceLine) -> Result<ReplaceOutcome> {
+        let source = line.options.source.clone();
+        let creates = match self
+            .create_child(
+                line.parent.clone(),
+                line.at,
+                line.options,
+                Some(line.creation_key.clone()),
+                Admit {
+                    cancel: CancellationToken::new(),
+                    open: None,
+                },
+                First::Replace {
+                    expected: line.checked_at,
+                    input: line.input,
+                },
+            )
+            .await?
+        {
+            Creation::Created(_) => true,
+            Creation::Reused(_) => false,
+            Creation::Moved => return Ok(ReplaceOutcome::Moved),
+        };
+        let key = line.creation_key.clone();
+        let Some(replacement) = self.replacement(&key).await? else {
+            return Err(AgentError::Storage(
+                "a replacement branch carries no message".into(),
+            ));
+        };
+        let Replacement { branch, event } = replacement;
+        if !creates {
+            return Ok(ReplaceOutcome::Repeated { branch, event });
+        }
+        self.set_default_branch(&branch, source, Some(line.from.as_str()))
+            .await?;
+        Ok(ReplaceOutcome::Created { branch, event })
     }
 }
 fn same_creation_source(a: &BranchSource, b: &BranchSource) -> bool {
@@ -1350,6 +1482,7 @@ impl TimelineTree {
         state: &mut TreeState,
         info: TimelineInfo,
         idle_notice: IdleNotice,
+        replacement: Option<InputMessageData>,
     ) -> Result<ReadyWait> {
         if state.closing {
             return Err(AgentError::Closed("TimelineTree".into()));
@@ -1369,6 +1502,7 @@ impl TimelineTree {
                 context: None,
                 ready,
                 turn_end,
+                replacement,
                 started: false,
                 owed: VecDeque::new(),
             },
@@ -1455,18 +1589,25 @@ impl TimelineTree {
                     Opening::Resume => (EventKind::BranchResume(BranchResumeData {}), None),
                 };
                 let mut batch = vec![opening.into()];
-                if let (Some(parent), Some((timeline, cut)), Some(input)) =
-                    (&info.parent, &validate, &mut first)
-                {
+                if let (Some(parent), Some((timeline, cut))) = (&info.parent, &validate) {
                     let live = tokio::time::timeout(owner.factory.startup_timeout(), async {
-                        let roster = owner
-                            .keyed_live(parent, timeline, *cut, &roster_key())
-                            .await?;
-                        let above = owner.keyed_live(parent, timeline, *cut, &parent_key()).await?;
+                        let mut notes = (false, false, false);
+                        if first.is_some() {
+                            let roster = owner
+                                .keyed_live(parent, timeline, *cut, &roster_key())
+                                .await?;
+                            let above =
+                                owner.keyed_live(parent, timeline, *cut, &parent_key()).await?;
+                            let line = info.replace
+                                && owner
+                                    .keyed_live(parent, timeline, *cut, &line_key())
+                                    .await?;
+                            notes = (line, roster, above);
+                        }
                         inherit_operator_appends(timeline, *cut, &mut batch).await?;
-                        Ok::<_, AgentError>((roster, above))
+                        Ok::<_, AgentError>(notes)
                     });
-                    let (roster, above) = tokio::select! {
+                    let (line, roster, above) = tokio::select! {
                         result = live =>
                             result.map_err(|_| {
                                 AgentError::Build(
@@ -1475,11 +1616,27 @@ impl TimelineTree {
                             })??,
                         _ = owner.cancel.cancelled() => return Err(AgentError::Cancelled("branch creation".into())),
                     };
-                    if roster {
-                        input.blocks.push(roster_open_block(&info.id, parent));
-                    }
-                    if above {
-                        input.blocks.push(parent_open_block(parent, *cut));
+                    if let Some(input) = first.as_mut() {
+                        if info.replace {
+                            let mut retired = Vec::new();
+                            if line {
+                                retired.push(retired_line_block(&info.id));
+                            }
+                            if roster {
+                                retired.push(retired_roster_block());
+                            }
+                            if above {
+                                retired.push(retired_parent_block());
+                            }
+                            input.blocks.splice(0..0, retired);
+                        } else {
+                            if roster {
+                                input.blocks.push(roster_open_block(&info.id, parent));
+                            }
+                            if above {
+                                input.blocks.push(parent_open_block(parent, *cut));
+                            }
+                        }
                     }
                 }
                 let opened = context.timeline().append_batch(batch)?;
@@ -2242,13 +2399,24 @@ impl TimelineTree {
         }
         .inspect(|_| ())
     }
-    async fn set_default_branch(&self, id: &str, source: BranchSource) -> Result<String> {
+    async fn set_default_branch(
+        &self,
+        id: &str,
+        source: BranchSource,
+        only_from: Option<&str>,
+    ) -> Result<String> {
         let operations = self.operations.clone().lock_owned().await;
         let owner = self
             .weak
             .upgrade()
             .ok_or_else(|| AgentError::Closed("TimelineTree".into()))?;
         let admitted = self.admit()?;
+        if let Some(from) = only_from {
+            let current = self.directory().default;
+            if current != from {
+                return Ok(current);
+            }
+        }
         let (root, from) = {
             let state = self.state.lock().unwrap();
             if state.default == id {
@@ -3005,15 +3173,17 @@ impl TimelineTree {
         admission: &CancellationToken,
     ) -> Result<String> {
         let (info, ready) = existing;
-        if info.parent.as_deref() != Some(content.parent)
-            || info.branch_point != Some(content.at)
-            || info.creation_prompt.as_deref() != Some(content.prompt)
-            || info.creation_title.as_deref() != content.title
-            || info
-                .creation_source
-                .as_ref()
-                .is_none_or(|source| !same_creation_source(source, content.source))
-        {
+        let same = (info.replace && content.replace)
+            || (info.parent.as_deref() == Some(content.parent)
+                && info.branch_point == Some(content.at)
+                && info.creation_prompt.as_deref() == Some(content.prompt)
+                && info.creation_title.as_deref() == content.title
+                && info.replace == content.replace
+                && info
+                    .creation_source
+                    .as_ref()
+                    .is_some_and(|source| same_creation_source(source, content.source)));
+        if !same {
             return Err(AgentError::refused(
                 BranchRefusal::CreationConflict,
                 "the creation key was already used for a different line",
@@ -3064,6 +3234,7 @@ impl TimelineTree {
                             "data.title".into(),
                             "data.source".into(),
                             "data.creation_key".into(),
+                            "data.replace".into(),
                         ],
                     },
                     group_by: vec![],
@@ -3082,7 +3253,7 @@ impl TimelineTree {
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
         };
-        let [prompt, title, source, creation_key] = row.values.as_slice() else {
+        let [prompt, title, source, creation_key, replace] = row.values.as_slice() else {
             return Err(AgentError::Storage(
                 "branch/create carries no creation content".into(),
             ));
@@ -3108,6 +3279,12 @@ impl TimelineTree {
         };
         let title = optional_text(title)?;
         let creation_key = optional_text(creation_key)?;
+        let replace = matches!(
+            replace,
+            QueryValue::Value {
+                value: serde_json::Value::Bool(true)
+            }
+        );
         let QueryValue::Value { value: source } = source else {
             return Err(AgentError::Storage(
                 "branch/create carries no source".into(),
@@ -3121,6 +3298,7 @@ impl TimelineTree {
             title,
             source,
             creation_key,
+            replace,
         }))
     }
     fn create_child(
@@ -3129,10 +3307,15 @@ impl TimelineTree {
         at: u64,
         options: BranchOptions,
         creation_key: Option<String>,
-        admission: CancellationToken,
-        open: Option<ToolOpen>,
-    ) -> BoxFuture<'_, Result<String>> {
+        admit: Admit,
+        first: First,
+    ) -> BoxFuture<'_, Result<Creation>> {
         Box::pin(async move {
+            let (expected_head, first) = match first {
+                First::Plain => (None, None),
+                First::Replace { expected, input } => (Some(expected), Some(input)),
+            };
+            let replace = first.is_some();
             if creation_key.as_deref().is_some_and(str::is_empty) {
                 return Err(AgentError::InvalidInput(
                     "creationKey must not be empty when present".into(),
@@ -3151,10 +3334,12 @@ impl TimelineTree {
                             prompt: &options.prompt,
                             title: options.title.as_deref(),
                             source: &options.source,
+                            replace,
                         },
-                        &admission,
+                        &admit.cancel,
                     )
-                    .await;
+                    .await
+                    .map(Creation::Reused);
             }
             if self.state.lock().unwrap().ended.contains_key(&parent) {
                 return Err(AgentError::BranchEnded(parent.clone()));
@@ -3183,6 +3368,7 @@ impl TimelineTree {
                 .await?
                 .map_err(AgentError::InvalidInput)?;
             let original = BranchCreateData {
+                replace,
                 at: BranchCreateAt::Sequence { sequence: at },
                 source: options.source,
                 branch: uuid::Uuid::new_v4().to_string(),
@@ -3195,7 +3381,7 @@ impl TimelineTree {
             }
             let operations = tokio::select! {
                 operations = self.operations.clone().lock_owned() => operations,
-                _ = admission.cancelled() => {
+                _ = admit.cancel.cancelled() => {
                     return Err(AgentError::Cancelled("branch admission".into()));
                 }
             };
@@ -3224,27 +3410,32 @@ impl TimelineTree {
                             prompt: &original.prompt,
                             title: original.title.as_deref(),
                             source: &original.source,
+                            replace,
                         },
-                        &admission,
+                        &admit.cancel,
                     )
-                    .await;
+                    .await
+                    .map(Creation::Reused);
             }
             let ready = loop {
                 let mut state = self.state.lock().unwrap();
                 // Read the head before the checks: an end written after this
                 // point moves the head, so the conditional write below fails
                 // and the checks run again.
-                let head = timeline.committed();
+                let head = match expected_head {
+                    Some(expected) => expected,
+                    None => timeline.committed(),
+                };
                 if parent_context.is_closing() {
                     return Err(AgentError::Closed(parent.clone()));
                 }
                 if parent_context.ended() {
                     return Err(AgentError::BranchEnded(parent.clone()));
                 }
-                if admission.is_cancelled() {
+                if admit.cancel.is_cancelled() {
                     return Err(AgentError::Cancelled("branch admission".into()));
                 }
-                if let Some(open) = open {
+                if let Some(open) = admit.open {
                     Self::admit_open(&state, &parent, open.max_open_lines)?;
                 }
                 let mut above = Some(parent.clone());
@@ -3285,13 +3476,21 @@ impl TimelineTree {
                             .as_ref()
                             .map(|_| original.prompt.clone()),
                         creation_title: original.creation_key.as_ref().and(original.title.clone()),
+                        replace: original.replace,
                     },
-                    open.map_or(IdleNotice::Steer, |open| open.idle_notice),
+                    admit
+                        .open
+                        .map_or(IdleNotice::Steer, |open| open.idle_notice),
+                    first.clone(),
                 )?;
                 match timeline
                     .append_at(head, vec![EventKind::BranchCreate(original.clone()).into()])
                 {
                     Ok(Some(_)) => break ready,
+                    Ok(None) if expected_head.is_some() => {
+                        state.nodes.remove(&original.branch);
+                        return Ok(Creation::Moved);
+                    }
                     Ok(None) => {
                         state.nodes.remove(&original.branch);
                     }
@@ -3303,8 +3502,10 @@ impl TimelineTree {
             };
             drop(operations);
             tokio::select! {
-                result = Self::await_branch(ready) => Ok(result?.id().to_owned()),
-                _ = admission.cancelled() => Err(AgentError::Cancelled(
+                result = Self::await_branch(ready) => {
+                    Ok(Creation::Created(result?.id().to_owned()))
+                }
+                _ = admit.cancel.cancelled() => Err(AgentError::Cancelled(
                     "stopped waiting; the branch creation continues".into(),
                 )),
             }
@@ -3330,6 +3531,7 @@ impl TimelineTree {
             return Ok(());
         };
         let idle_notice = std::mem::take(&mut node.opening_idle_notice);
+        let replacement = node.replacement.take();
         let mut ancestors = timeline.ancestors();
         ancestors.push((parent.into(), point));
         self.launch(
@@ -3342,7 +3544,7 @@ impl TimelineTree {
                     parent: Some(parent.into()),
                     create_event: Some(event.sequence),
                 },
-                first: Some(first_input(parent, data, idle_notice)),
+                first: replacement.or_else(|| first_input(parent, data, idle_notice)),
             },
         );
         Ok(())
@@ -3622,8 +3824,10 @@ impl TimelineLifecycle for TimelineTree {
                         creation_source: None,
                         creation_prompt: None,
                         creation_title: None,
+                        replace: false,
                     },
                     IdleNotice::Steer,
+                    None,
                 )?;
                 self.launch(
                     &mut state,
@@ -3712,6 +3916,7 @@ impl TimelineLifecycle for TimelineTree {
                     self.step_finished().await;
                     if let Ok(Some(recorded)) = &creation {
                         next.creation_key = recorded.creation_key.clone();
+                        next.replace = recorded.replace;
                         if next.creation_key.is_some() {
                             next.creation_source = Some(recorded.source.clone());
                             next.creation_prompt = Some(recorded.prompt.clone());
@@ -3894,7 +4099,7 @@ impl TimelineLifecycle for TimelineTree {
                 };
                 let ready = {
                     let mut state = self.state.lock().unwrap();
-                    let ready = self.reserve(&mut state, next.clone(), IdleNotice::Steer)?;
+                    let ready = self.reserve(&mut state, next.clone(), IdleNotice::Steer, None)?;
                     let opening = if next.parent.is_none() && stored.sequence == 0 {
                         Opening::Start {
                             start: BranchStartData {
@@ -4227,6 +4432,7 @@ struct LineView {
     live_turn: Option<String>,
     role: Option<LineRole>,
     parent: Option<String>,
+    replace: bool,
     idle_notice: IdleNotice,
     children: BTreeMap<String, Child>,
     identity: Option<(String, bool)>,
@@ -4514,6 +4720,7 @@ impl BranchLine {
             let mut view = self.view.lock().unwrap();
             view.role = Some(role);
             view.parent = info.parent;
+            view.replace = info.replace;
             return Ok(BranchLineView {
                 role,
                 parent: view.parent.clone(),
@@ -4812,7 +5019,7 @@ impl BranchLine {
         }
         if self
             .resolved()
-            .is_some_and(|(role, _)| role == LineRole::Main)
+            .is_some_and(|(role, _, _)| role == LineRole::Main)
             && self.view.lock().unwrap().legacy_roster == LegacyRoster::Unchecked
         {
             let found = self.block(&line_key()).await?;
@@ -5178,11 +5385,11 @@ impl BranchLine {
             .and_then(|entry| entry.info.create_anchor)
             .unwrap_or(0)
     }
-    fn resolved(&self) -> Option<(LineRole, Option<String>)> {
+    fn resolved(&self) -> Option<(LineRole, Option<String>, bool)> {
         {
             let view = self.view.lock().unwrap();
             if let Some(role) = view.role {
-                return Some((role, view.parent.clone()));
+                return Some((role, view.parent.clone(), view.replace));
             }
         }
         let info = self.line()?.info;
@@ -5195,7 +5402,8 @@ impl BranchLine {
         let mut view = self.view.lock().unwrap();
         view.role = Some(role);
         view.parent = info.parent.clone();
-        Some((role, info.parent))
+        view.replace = info.replace;
+        Some((role, info.parent, info.replace))
     }
     fn want(&self, decision: Decision) {
         self.wanted.lock().unwrap().push_back(decision);
@@ -5209,7 +5417,8 @@ impl BranchLine {
         }
         let mut parent = self
             .resolved()
-            .and_then(|(_, parent)| parent)
+            .filter(|(_, _, replace)| !replace)
+            .and_then(|(_, parent, _)| parent)
             .and_then(|parent| self.tree().ok()?.turn_ends(&parent));
         let mut defaults = self.tree().ok().map(|tree| tree.default_moved.subscribe());
         loop {
@@ -5263,7 +5472,7 @@ impl BranchLine {
         }
     }
     async fn write(&self, decision: Decision) -> Result<()> {
-        let Some((role, parent)) = self.resolved() else {
+        let Some((role, parent, replace)) = self.resolved() else {
             return Ok(());
         };
         match decision {
@@ -5430,11 +5639,11 @@ impl BranchLine {
                 became_default,
                 other,
             } => {
-                self.write_move_note(role, parent.as_deref(), became_default, other)
+                self.write_move_note(role, replace, parent.as_deref(), became_default, other)
                     .await
             }
             Decision::Parent => {
-                let Some(parent) = parent.filter(|_| role != LineRole::Main) else {
+                let Some(parent) = parent.filter(|_| role != LineRole::Main && !replace) else {
                     return Ok(());
                 };
                 let Some(head) = self.tree().ok().and_then(|tree| tree.head(&parent)) else {
@@ -5660,8 +5869,13 @@ impl BranchLine {
         };
         Ok(prompt.clone())
     }
-    async fn write_load_note(&self, role: LineRole, parent: Option<&str>) -> Result<()> {
-        if !receives_note(role) {
+    async fn write_load_note(
+        &self,
+        role: LineRole,
+        replace: bool,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        if !receives_note(role, replace) {
             return Ok(());
         }
         let default = self.tree()?.directory().default;
@@ -5709,11 +5923,12 @@ impl BranchLine {
     async fn write_move_note(
         &self,
         role: LineRole,
+        replace: bool,
         parent: Option<&str>,
         became_default: bool,
         other: String,
     ) -> Result<()> {
-        if !receives_note(role) {
+        if !receives_note(role, replace) {
             return Ok(());
         }
         let block = if self.view.lock().unwrap().identity.is_none() {
@@ -5843,10 +6058,10 @@ impl BranchLine {
             .and_then(|(text, _)| default_attribute(text))
     }
     async fn reconcile(&self) -> Result<()> {
-        let Some((role, parent)) = self.resolved() else {
+        let Some((role, parent, replace)) = self.resolved() else {
             return Ok(());
         };
-        self.write_load_note(role, parent.as_deref()).await
+        self.write_load_note(role, replace, parent.as_deref()).await
     }
 }
 fn input_refusal(line: &str, error: RouteError) -> AgentError {
@@ -6037,6 +6252,10 @@ impl BranchTool {
             id: context.branch_id.clone(),
             role: branch.role,
             parent: branch.parent.clone(),
+            replace: self
+                .tree
+                .info(&context.branch_id)
+                .is_some_and(|info| info.replace),
             ending: branch.ending,
         };
         crate::context_policy::check_cancel(&cancel)?;
@@ -6279,7 +6498,7 @@ impl BranchTool {
         let Some(target) = self.line(&id) else {
             return Ok(self.not_kin());
         };
-        let cut_from = own.parent.as_deref() == Some(target.id.as_str());
+        let cut_from = !own.replace && own.parent.as_deref() == Some(target.id.as_str());
         if !cut_from && !kin(own, &target) {
             return Ok(self.not_kin());
         }
@@ -6404,17 +6623,19 @@ struct OwnLine {
     id: String,
     role: LineRole,
     parent: Option<String>,
+    replace: bool,
     ending: bool,
 }
 fn kin(own: &OwnLine, target: &TimelineInfo) -> bool {
     if own.role == LineRole::Host {
         return false;
     }
-    if own.parent.as_deref() == Some(target.id.as_str()) {
+    if target.parent.as_deref() == Some(own.id.as_str())
+        && !matches!(target.source, Some(BranchSource::User { .. }))
+    {
         return true;
     }
-    target.parent.as_deref() == Some(own.id.as_str())
-        && !matches!(target.source, Some(BranchSource::User { .. }))
+    !own.replace && own.parent.as_deref() == Some(target.id.as_str())
 }
 fn final_submission_id(line: &str, end_event: u64) -> String {
     format!("branch-final:{line}:{end_event}")
@@ -7001,11 +7222,18 @@ fn default_attribute(text: &str) -> Option<bool> {
 fn parent_key() -> String {
     "branch:parent".into()
 }
-fn receives_note(role: LineRole) -> bool {
-    !matches!(role, LineRole::Main | LineRole::Host)
+fn receives_note(role: LineRole, replace: bool) -> bool {
+    !replace && !matches!(role, LineRole::Main | LineRole::Host)
 }
 
-fn first_input(parent: &str, data: &BranchCreateData, idle_notice: IdleNotice) -> InputMessageData {
+fn first_input(
+    parent: &str,
+    data: &BranchCreateData,
+    idle_notice: IdleNotice,
+) -> Option<InputMessageData> {
+    if data.replace {
+        return None;
+    }
     let (blocks, user) = match data.source {
         BranchSource::Tool { .. } => (
             vec![tool_line_identity(
@@ -7033,12 +7261,12 @@ fn first_input(parent: &str, data: &BranchCreateData, idle_notice: IdleNotice) -
             }),
         ),
     };
-    InputMessageData {
+    Some(InputMessageData {
         blocks,
         user,
         mode: Some(InputMode::Queue),
         ..InputMessageData::default()
-    }
+    })
 }
 
 fn legacy_roster_retirement(line: &str) -> InputBlock {
@@ -7062,6 +7290,39 @@ fn roster_open_block(line: &str, parent: &str) -> InputBlock {
             ),
         ),
         roster_key(),
+    )
+}
+
+fn retired_line_block(line: &str) -> InputBlock {
+    crate::context_block::retire(
+        crate::context_block::element(
+            "dim-branch-line",
+            &[("branch", line), ("default", "false")],
+            "The note above was written for another line and no longer applies. This conversation continues from the message below.",
+        ),
+        line_key(),
+    )
+}
+
+fn retired_roster_block() -> InputBlock {
+    crate::context_block::retire(
+        crate::context_block::element(
+            "dim-branch-lines",
+            &[],
+            "The list above belongs to another line. This conversation has opened no lines of its own.",
+        ),
+        roster_key(),
+    )
+}
+
+fn retired_parent_block() -> InputBlock {
+    crate::context_block::retire(
+        crate::context_block::element(
+            "dim-branch-parent",
+            &[],
+            "The movement notices above were written for another line and no longer apply.",
+        ),
+        parent_key(),
     )
 }
 
