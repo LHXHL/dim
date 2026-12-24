@@ -4820,6 +4820,7 @@ const ON_DEMAND_NOT_SENT_TEXT: &str = "Environment `worker-a` is not connected r
 
 const ON_DEMAND_UNKNOWN_TEXT: &str = "Environment `worker-a` is not connected now. If this call was already sent, its outcome is unknown; check the result before deciding to repeat it. Do not ask the user to reconnect, do not fall back to another environment, and start it per the host's instructions.";
 const UNMARKED_OFFLINE_TEXT: &str = "Environment `worker-a` is currently offline. Do not fall back to another environment; ask the user to reconnect or switch environments.";
+const UNMARKED_DISCONNECTED_TEXT: &str = "Environment `worker-a` is currently offline. The command was already sent, so its outcome is unknown; check the result before deciding to repeat it. Do not fall back to another environment; ask the user to reconnect or switch environments.";
 const UNMARKED_OFFLINE_TEXT_WORKER_B: &str = "Environment `worker-b` is currently offline. Do not fall back to another environment; ask the user to reconnect or switch environments.";
 
 fn stored_session_config(path: &Path, session_id: &str) -> Value {
@@ -5596,7 +5597,7 @@ async fn a_dropped_exec_wait_keeps_the_base_failure_text_for_every_target() {
                 ),
                 "{text}"
             ),
-            (false, "env_offline") => assert_eq!(text, UNMARKED_OFFLINE_TEXT, "{text}"),
+            (false, "env_offline") => assert_eq!(text, UNMARKED_DISCONNECTED_TEXT, "{text}"),
             (false, "exec_wait_failed") => assert!(
                 text.starts_with(
                     "exec wait failed: remote call hostPlatform@worker-a.wait failed:"
@@ -14503,6 +14504,52 @@ mod background_disconnect {
                             "the remote environment went away".into(),
                         ));
                     }
+                    if command.starts_with("fg-wait-error-") {
+                        return Err(BridgeError::binding(
+                            "failed",
+                            "wait failed on remote".into(),
+                            None,
+                        ));
+                    }
+                    if command.starts_with("fg-cancel-") {
+                        let calls = {
+                            let mut calls = self.wait_calls.lock().unwrap();
+                            let calls = calls.entry(req.task_id.clone()).or_insert(0);
+                            *calls += 1;
+                            *calls
+                        };
+                        let started = self.wait_started.clone();
+                        let release = self.wait_release.clone();
+                        let command = command.clone();
+                        return Ok(BridgeValue::future(async move {
+                            if calls == 1 {
+                                started.notify_one();
+                                release.notified().await;
+                                return Err(BridgeError::binding(
+                                    "cancelled",
+                                    "cancelled".into(),
+                                    None,
+                                ));
+                            }
+                            if command == "fg-cancel-healthy" {
+                                return Ok(fake_wait_reply(
+                                    WaitStatus::Cancelled,
+                                    None,
+                                    output_path,
+                                ));
+                            }
+                            if command == "fg-cancel-wait-missing" {
+                                return Err(BridgeError::binding(
+                                    "task_unknown",
+                                    "unknown execution task".into(),
+                                    None,
+                                ));
+                            }
+                            Err(BridgeError::Transport(
+                                "the remote environment went away".into(),
+                            ))
+                        }));
+                    }
                     if command.starts_with("stop-unload") {
                         let calls = {
                             let mut calls = self.wait_calls.lock().unwrap();
@@ -14579,7 +14626,9 @@ mod background_disconnect {
                     let command = self.tasks.lock().unwrap()[&task_id].0.clone();
                     if matches!(
                         command.as_str(),
-                        "stop-unload-probe-pending" | "handoff-io-kill-refused"
+                        "stop-unload-probe-pending"
+                            | "handoff-io-kill-refused"
+                            | "fg-wait-error-refused"
                     ) {
                         return Err(BridgeError::binding("failed", "kill refused".into(), None));
                     }
@@ -14591,6 +14640,8 @@ mod background_disconnect {
                             | "stop-unload-probe-missing"
                             | "retain-success-cancel"
                             | "retain-success-cancel-missing"
+                            | "fg-cancel-disconnect"
+                            | "fg-wait-error-disconnect"
                     ) {
                         self.disconnected.send_replace(true);
                         return Err(BridgeError::Transport(
@@ -16116,5 +16167,414 @@ mod background_disconnect {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn handoff_registered_stop_replies_before_second_wait_finishes() {
         stop_unload_case("stop-unload-probe-pending").await;
+    }
+
+    async fn foreground_cancel_case(
+        command: &str,
+        on_demand: bool,
+    ) -> (bool, String, Option<Value>) {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": command,
+                    "title": "Foreground cancel",
+                    "env": "worker-a"
+                }),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, false).await;
+        let remote = mount_absent(&server, "worker-a", &home.worker_a().to_string_lossy()).await;
+        let mut client = Client::connect(&server).await;
+        let sid = create_session(&mut client, &home, &["local", "worker-a"]).await;
+        attach(&mut client, &sid).await;
+        if on_demand {
+            mark_on_demand(&mut client, &sid, "worker-a").await;
+        }
+        submit(&mut client, &sid, "cancel foreground").await;
+        tokio::time::timeout(WAIT_TIMEOUT, remote.wait_started.notified())
+            .await
+            .expect("foreground wait started");
+        remote.wait_release.notify_one();
+        idle(&mut client, &sid).await;
+        let result = last_tool_result(&server, &sid).await;
+        server.shutdown();
+        server.join().await.unwrap();
+        result
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn foreground_interrupt_then_disconnect_reports_unknown_outcome() {
+        for (command, on_demand) in [
+            ("fg-cancel-disconnect", false),
+            ("fg-cancel-disconnect", true),
+            ("fg-cancel-wait-disconnect", false),
+        ] {
+            let (failed, text, structured) = foreground_cancel_case(command, on_demand).await;
+            assert!(failed, "{command}: {text}");
+            assert_disconnect_text(&text, "worker-a", on_demand);
+            assert!(!text.contains("Tool execution cancelled."), "{text}");
+            let fields = structured.as_ref().expect("structured content");
+            assert_eq!(fields["code"], "env_offline", "{fields}");
+            assert_eq!(fields["env"], "worker-a", "{fields}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn foreground_interrupt_with_unconfirmed_stop_reports_unknown_outcome() {
+        let (failed, text, structured) =
+            foreground_cancel_case("fg-cancel-wait-missing", false).await;
+        assert!(failed, "{text}");
+        assert!(
+            text.contains("The command in environment `worker-a` was not confirmed to stop."),
+            "{text}"
+        );
+        assert!(text.contains("its outcome is unknown"), "{text}");
+        assert!(!text.contains("Tool execution cancelled."), "{text}");
+        let fields = structured.as_ref().expect("structured content");
+        assert_eq!(fields["code"], "exec_stop_unconfirmed", "{fields}");
+        assert_eq!(fields["env"], "worker-a", "{fields}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn foreground_interrupt_confirmed_stop_keeps_cancelled_result() {
+        let (failed, text, _) = foreground_cancel_case("fg-cancel-healthy", false).await;
+        assert!(failed, "{text}");
+        assert!(text.contains("Command cancelled."), "{text}");
+        assert!(!text.contains("its outcome is unknown"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn foreground_wait_error_reports_cleanup_stop_outcome() {
+        for (command, expected_code) in [
+            ("fg-wait-error-disconnect", "env_offline"),
+            ("fg-wait-error-refused", "exec_wait_failed"),
+            ("fg-wait-error-healthy", "exec_wait_failed"),
+        ] {
+            let home = Home::new();
+            let (model, _) = CapturingScriptedModel::new(vec![
+                vec![(
+                    "exec",
+                    json!({
+                        "command": command,
+                        "title": "Foreground wait error",
+                        "env": "worker-a"
+                    }),
+                )],
+                vec![],
+            ]);
+            let server = launch_server(&home, model, false).await;
+            let _remote =
+                mount_absent(&server, "worker-a", &home.worker_a().to_string_lossy()).await;
+            let mut client = Client::connect(&server).await;
+            let sid = create_session(&mut client, &home, &["local", "worker-a"]).await;
+            attach(&mut client, &sid).await;
+            submit(&mut client, &sid, "wait error").await;
+            idle(&mut client, &sid).await;
+            let (failed, text, structured) = last_tool_result(&server, &sid).await;
+            server.shutdown();
+            server.join().await.unwrap();
+            assert!(failed, "{command}: {text}");
+            let fields = structured.as_ref().expect("structured content");
+            assert_eq!(fields["code"], expected_code, "{command}: {fields}");
+            assert_eq!(fields["env"], "worker-a", "{command}: {fields}");
+            assert!(text.contains("exec wait failed:"), "{command}: {text}");
+            match command {
+                "fg-wait-error-disconnect" => assert_disconnect_text(&text, "worker-a", false),
+                "fg-wait-error-refused" => {
+                    assert!(
+                        text.contains(
+                            "The command in environment `worker-a` was not confirmed to stop."
+                        ),
+                        "{text}"
+                    );
+                    assert!(text.contains("its outcome is unknown"), "{text}");
+                }
+                "fg-wait-error-healthy" => {
+                    assert!(!text.contains("its outcome is unknown"), "{text}");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    async fn shell_disconnect_before_registration_case(immediate: bool, on_demand: bool) {
+        let home = Home::new();
+        let command = if immediate {
+            "sleep 30"
+        } else {
+            "mkfifo shell-gate && read value <shell-gate"
+        };
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "execute",
+                json!({
+                    "command": command,
+                    "title": "Shell background disconnect before adopt",
+                    "runInBackground": immediate,
+                    "timeoutMs": 10,
+                    "env": "worker-a"
+                }),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, true).await;
+        let (view, task) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": ["local", {"target": "worker-a", "cwd": home.worker_a(), "onDemand": on_demand}],
+                    "defaultEnv": "local",
+                    "toolMode": "shell",
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        let sid = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_owned();
+        attach(&mut client, &sid).await;
+        let remote_home = home.worker_a().parent().unwrap().to_path_buf();
+        let shell_output_dir = remote_home.join(".dim/exec").join(&sid).join("main");
+        let mut hold = hold_start(&shell_output_dir);
+        submit(&mut client, &sid, "shell disconnect before registration").await;
+        tokio::time::timeout(WAIT_TIMEOUT, hold.arrived())
+            .await
+            .expect("the shell adopt pause was reached");
+        tokio::time::timeout(WAIT_TIMEOUT, view.dispose())
+            .await
+            .expect("remote dispose timed out")
+            .expect("dispose failed");
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+        wait_offline(&mut client, "worker-a").await;
+        drop(hold);
+        idle(&mut client, &sid).await;
+        let (failed, text, structured) = last_tool_result(&server, &sid).await;
+        let events = chain_events(&live_session(&server, &sid), "main", ..)
+            .await
+            .unwrap();
+        server.shutdown();
+        server.join().await.unwrap();
+        assert!(failed, "{text}");
+        assert_disconnect_text(&text, "worker-a", on_demand);
+        let fields = structured.as_ref().expect("structured content");
+        assert_eq!(fields["code"], "env_offline", "{fields}");
+        assert_eq!(fields["env"], "worker-a", "{fields}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(&event.kind, EventKind::ExecStarted(_))),
+            "a command that disconnected before registration must not emit exec/started"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_shell_background_disconnect_before_registration_reports_unknown_outcome() {
+        shell_disconnect_before_registration_case(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_shell_foreground_overflow_disconnect_before_registration_reports_unknown_outcome()
+     {
+        shell_disconnect_before_registration_case(false, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_demand_shell_background_disconnect_before_registration_keeps_on_demand_wording() {
+        shell_disconnect_before_registration_case(true, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnected_remote_output_requests_distinguish_offline_unknown_and_deleted_file() {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": "bg-live-output",
+                    "title": "Live output disconnect",
+                    "runInBackground": true,
+                    "env": "remote-live"
+                }),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, false).await;
+        let live_root = format!("/nonexistent-live-output-{}", uuid::Uuid::new_v4());
+        let remote = mount_absent(&server, "remote-live", &live_root).await;
+        let mut client = Client::connect(&server).await;
+        let sid = create_session(&mut client, &home, &["local", "remote-live"]).await;
+        attach(&mut client, &sid).await;
+        submit(&mut client, &sid, "start live remote task").await;
+        idle(&mut client, &sid).await;
+        let live_task_id = started_task(&server, &sid, "bg-live-output").await;
+        tokio::time::timeout(WAIT_TIMEOUT, remote.view.dispose())
+            .await
+            .expect("dispose timed out")
+            .expect("dispose failed");
+        wait_offline(&mut client, "remote-live").await;
+
+        let live_output = client
+            .rpc(
+                "session.exec.output",
+                json!({"sessionId": sid, "branchId": "main", "taskId": live_task_id}),
+            )
+            .await;
+        assert_eq!(
+            live_output["error"]["data"]["appError"], "env_offline",
+            "{live_output}"
+        );
+        assert!(
+            live_output["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("remote-live"),
+            "{live_output}"
+        );
+
+        let live_page = client
+            .rpc(
+                "session.exec.output.page",
+                json!({"sessionId": sid, "branchId": "main", "taskId": live_task_id, "cursor": 0, "limit": 4096}),
+            )
+            .await;
+        assert_eq!(
+            live_page["error"]["data"]["appError"], "env_offline",
+            "{live_page}"
+        );
+        assert!(
+            live_page["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("remote-live"),
+            "{live_page}"
+        );
+
+        let unknown_output = client
+            .rpc(
+                "session.exec.output",
+                json!({"sessionId": sid, "branchId": "main", "taskId": "no-such-task"}),
+            )
+            .await;
+        assert_eq!(
+            unknown_output["error"]["data"]["appError"], "exec_task_unknown",
+            "{unknown_output}"
+        );
+        let unknown_page = client
+            .rpc(
+                "session.exec.output.page",
+                json!({"sessionId": sid, "branchId": "main", "taskId": "no-such-task", "cursor": 0, "limit": 4096}),
+            )
+            .await;
+        assert_eq!(
+            unknown_page["error"]["data"]["appError"], "exec_task_unknown",
+            "{unknown_page}"
+        );
+        remote.disconnect.send_replace(true);
+        wait_exec_ended(&mut client, &live_task_id).await;
+        idle(&mut client, &sid).await;
+
+        let (model_done, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": "printf 'line-one\\nline-two\\n'",
+                    "title": "Finished remote output",
+                    "runInBackground": true,
+                    "env": "worker-a"
+                }),
+            )],
+            vec![],
+        ]);
+        server.shutdown();
+        server.join().await.unwrap();
+
+        let server = launch_server(&home, model_done, false).await;
+        let (view_a, task_a) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+        let mut client = Client::connect(&server).await;
+        let sid = create_session(&mut client, &home, &["local", "worker-a"]).await;
+        attach(&mut client, &sid).await;
+        submit(&mut client, &sid, "finish remote background command").await;
+        idle(&mut client, &sid).await;
+        let done_task_id = started_task(&server, &sid, "printf 'line-one\\nline-two\\n'").await;
+        let events = chain_events(&live_session(&server, &sid), "main", ..)
+            .await
+            .unwrap();
+        if !events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ExecEnded(data) if data.task_id == done_task_id))
+        {
+            wait_exec_ended(&mut client, &done_task_id).await;
+        }
+        idle(&mut client, &sid).await;
+        let output_path = chain_events(&live_session(&server, &sid), "main", ..)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ExecStarted(data) if data.task_id == done_task_id => {
+                    Some(data.output_path.clone())
+                }
+                _ => None,
+            })
+            .expect("finished task output path");
+
+        let online_page = client
+            .rpc(
+                "session.exec.output.page",
+                json!({"sessionId": sid, "branchId": "main", "taskId": done_task_id, "cursor": 0, "limit": 4096}),
+            )
+            .await;
+        assert!(online_page.get("error").is_none(), "{online_page}");
+        assert_eq!(online_page["result"]["text"], "line-one\nline-two\n");
+
+        tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose())
+            .await
+            .expect("dispose timed out")
+            .expect("dispose failed");
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+        wait_offline(&mut client, "worker-a").await;
+
+        let offline_page = client
+            .rpc(
+                "session.exec.output.page",
+                json!({"sessionId": sid, "branchId": "main", "taskId": done_task_id, "cursor": 0, "limit": 4096}),
+            )
+            .await;
+        assert_eq!(
+            offline_page["error"]["data"]["appError"], "env_offline",
+            "{offline_page}"
+        );
+        assert!(
+            offline_page["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("worker-a"),
+            "{offline_page}"
+        );
+
+        let (view_b, task_b) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+        std::fs::remove_file(&output_path).expect("delete remote output file");
+        let deleted_page = client
+            .rpc(
+                "session.exec.output.page",
+                json!({"sessionId": sid, "branchId": "main", "taskId": done_task_id, "cursor": 0, "limit": 4096}),
+            )
+            .await;
+        assert_eq!(
+            deleted_page["error"]["data"]["appError"], "exec_output_unavailable",
+            "{deleted_page}"
+        );
+
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, view_b.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, task_b).await;
+        server.shutdown();
+        server.join().await.unwrap();
     }
 }
