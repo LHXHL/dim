@@ -872,6 +872,8 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         json!({"mcpServers": {"iso-mcp": {"command": "echo"}}}).to_string(),
     )
     .unwrap();
+    std::fs::write(host_home.join("host-only-marker.txt"), "host").unwrap();
+    std::fs::write(isolated_home.join("isolated-only-marker.txt"), "isolated").unwrap();
 
     let empty_output = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
         .args([
@@ -979,6 +981,20 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         "mcp.import.preview must read isolated platform home only: {preview_text}"
     );
 
+    let tilde_complete = client
+        .rpc(
+            "workspace.files.complete",
+            json!({"cwd": temp.path(), "query": "~/"}),
+        )
+        .await;
+    assert_ok(&tilde_complete);
+    let tilde_text = tilde_complete.to_string();
+    assert!(
+        tilde_text.contains("isolated-only-marker.txt")
+            && !tilde_text.contains("host-only-marker.txt"),
+        "workspace.files.complete ~/ must resolve platform_home, not host HOME: {tilde_complete}"
+    );
+
     let _ = client.rpc("daemon.shutdown", json!({"force": false})).await;
     let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
 
@@ -1017,6 +1033,56 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         }),
         "overriding platform_home must still keep host HOME/.dimcode protected: {:?}",
         info.protected_product_homes
+    );
+
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.canonicalize().unwrap();
+    let cancel = CancellationToken::new();
+    platform
+        .spawn(
+            dim_agent_capabilities::host_platform::SpawnRequest {
+                task_id: "platform-home-env".into(),
+                command: "printf '%s' \"$HOME\"".into(),
+                cwd: work.to_string_lossy().into_owned(),
+                workspace: work.to_string_lossy().into_owned(),
+                roots: vec![work.to_string_lossy().into_owned()],
+                grants: Vec::new(),
+                output_dir: work.to_string_lossy().into_owned(),
+                timeout_ms: Some(10_000),
+                confine: dim_agent_capabilities::host_platform::SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: dim_agent_capabilities::host_platform::SpawnStdin::Null,
+                stdout: dim_agent_capabilities::host_platform::StdoutSink::Capture,
+                stderr: dim_agent_capabilities::host_platform::StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            dim_agent_capabilities::host::cancelled_on(&cancel),
+        )
+        .await
+        .unwrap();
+    let reply = platform
+        .wait(
+            dim_agent_capabilities::host_platform::WaitRequest {
+                task_id: "platform-home-env".into(),
+                timeout_ms: None,
+            },
+            dim_agent_capabilities::host::cancelled_on(&cancel),
+        )
+        .await
+        .unwrap();
+    platform
+        .settle(dim_agent_capabilities::host_platform::TaskRequest {
+            task_id: "platform-home-env".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.text.as_deref(),
+        Some(canonical_isolated.to_string_lossy().as_ref()),
+        "child process $HOME must resolve to platform_home, got: {reply:?}"
     );
     server.shutdown();
     server.join().await.unwrap();

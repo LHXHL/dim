@@ -1322,13 +1322,15 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     if builder.requires_part("WorkspaceTools") {
         let projects = execution_root.or(product_root).is_some();
+        let workspace_platform_home = config.platform_home.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(workspace_files::WorkspaceFilesPlugin::new(
-                    names, projects,
-                )?))
+                Ok(Box::new(
+                    workspace_files::WorkspaceFilesPlugin::new(names, projects)?
+                        .with_platform_home(workspace_platform_home.clone()),
+                ))
             },
         )?);
     }

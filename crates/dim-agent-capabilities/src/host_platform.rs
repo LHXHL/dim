@@ -396,6 +396,7 @@ impl HostFacts {
 #[derive(Clone)]
 pub struct HostPlatform {
     home: PathBuf,
+    process_home: Option<PathBuf>,
     os: Os,
     arch: String,
     timezone: Option<String>,
@@ -969,8 +970,10 @@ impl HostPlatform {
         Self::from_facts(HostFacts::from_process(shell)?)
     }
     pub fn from_facts(facts: HostFacts) -> io::Result<Self> {
+        let process_home = native::home(&facts.env).ok();
         Ok(Self {
             home: facts.home,
+            process_home,
             os: facts.os,
             arch: facts.arch,
             timezone: facts.timezone,
@@ -993,6 +996,9 @@ impl HostPlatform {
     }
     pub(crate) fn has_strict_boundary(&self) -> bool {
         self.strict_boundary
+    }
+    pub(crate) fn process_home(&self) -> Option<&Path> {
+        self.process_home.as_deref()
     }
     fn command(spec: &ProcessSpec, stdin: Stdio) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&spec.executable);
@@ -2321,7 +2327,7 @@ pub(crate) fn protected_product_homes(platform: &HostPlatform) -> Vec<PathBuf> {
         push(dimcode_home);
     }
     push(platform.home.join(".dimcode"));
-    if let Ok(process_home) = native::home(&platform.env) {
+    if let Some(process_home) = &platform.process_home {
         push(process_home.join(".dimcode"));
     }
     homes
@@ -3031,6 +3037,16 @@ impl DynPlugin for HostPlatformPlugin {
                 && let Ok(canonical) = std::fs::canonicalize(&platform.home)
             {
                 platform.home = canonical;
+            }
+            if self.config.home.is_some() {
+                let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+                platform
+                    .env
+                    .retain(|(name, _)| !name.eq_ignore_ascii_case(key));
+                platform.env.push((
+                    OsString::from(key),
+                    platform.home.as_os_str().to_os_string(),
+                ));
             }
             platform.product_home = self.product_home.clone();
             platform.strict_boundary = self.strict_boundary;

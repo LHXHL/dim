@@ -217,50 +217,65 @@ async fn compact_sensitive_denylist(
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".config"));
 
+    let mut homes = vec![home.clone()];
+    if let Some(process_home) = platform.process_home()
+        && process_home.is_absolute()
+        && !homes.iter().any(|existing| existing == process_home)
+    {
+        homes.push(process_home.to_path_buf());
+    }
+
     let product_homes = super::protected_product_homes(platform);
     let mut candidate_dirs: Vec<PathBuf> = product_homes.clone();
-    for rel in [".ssh", ".aws", ".gnupg", ".kube", ".azure", ".terraform.d"] {
-        candidate_dirs.push(home.join(rel));
-    }
     candidate_dirs.push(xdg_config.join("gh"));
-    candidate_dirs.push(home.join(".config").join("gh"));
     candidate_dirs.push(xdg_config.join("gcloud"));
-    candidate_dirs.push(home.join(".config").join("gcloud"));
-
-    #[cfg(target_os = "macos")]
-    {
-        let app_support = home.join("Library").join("Application Support");
-        candidate_dirs.push(home.join("Library").join("Keychains"));
-        candidate_dirs.push(home.join("Library").join("Safari"));
-        for rel in [
-            "Google/Chrome",
-            "Chromium",
-            "BraveSoftware",
-            "Arc",
-            "Firefox",
-        ] {
-            candidate_dirs.push(app_support.join(rel));
+    let mut candidate_files = Vec::new();
+    for home in &homes {
+        for rel in [".ssh", ".aws", ".gnupg", ".kube", ".azure", ".terraform.d"] {
+            candidate_dirs.push(home.join(rel));
         }
+        candidate_dirs.push(home.join(".config").join("gh"));
+        candidate_dirs.push(home.join(".config").join("gcloud"));
+
+        #[cfg(target_os = "macos")]
+        {
+            let app_support = home.join("Library").join("Application Support");
+            candidate_dirs.push(home.join("Library").join("Keychains"));
+            candidate_dirs.push(home.join("Library").join("Safari"));
+            for rel in [
+                "Google/Chrome",
+                "Chromium",
+                "BraveSoftware",
+                "Arc",
+                "Firefox",
+            ] {
+                candidate_dirs.push(app_support.join(rel));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            candidate_dirs.push(home.join(".local").join("share").join("keyrings"));
+            candidate_dirs.push(home.join(".mozilla").join("firefox"));
+            for rel in ["google-chrome", "chromium", "BraveSoftware"] {
+                candidate_dirs.push(home.join(".config").join(rel));
+            }
+        }
+
+        candidate_files.extend([
+            home.join(".netrc"),
+            home.join(".git-credentials"),
+            home.join(".npmrc"),
+            home.join(".cargo").join("credentials.toml"),
+            home.join(".cargo").join("credentials"),
+            home.join(".pypirc"),
+            home.join(".docker").join("config.json"),
+            home.join(".terraformrc"),
+        ]);
     }
     #[cfg(not(target_os = "macos"))]
-    {
-        candidate_dirs.push(home.join(".local").join("share").join("keyrings"));
-        candidate_dirs.push(home.join(".mozilla").join("firefox"));
-        for rel in ["google-chrome", "chromium", "BraveSoftware"] {
-            candidate_dirs.push(xdg_config.join(rel));
-        }
+    for rel in ["google-chrome", "chromium", "BraveSoftware"] {
+        candidate_dirs.push(xdg_config.join(rel));
     }
-
-    let mut candidate_files = vec![
-        home.join(".netrc"),
-        home.join(".git-credentials"),
-        home.join(".npmrc"),
-        home.join(".cargo").join("credentials.toml"),
-        home.join(".cargo").join("credentials"),
-        home.join(".pypirc"),
-        home.join(".docker").join("config.json"),
-        home.join(".terraformrc"),
-    ];
     if let Some(docker_config) = super::env_var(env, "DOCKER_CONFIG")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
