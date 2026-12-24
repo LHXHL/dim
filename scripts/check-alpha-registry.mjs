@@ -15,30 +15,36 @@ assert(receipt && ['source', 'snapshot', 'promote', 'npm', 'mirror'].includes(mo
 assert(flag !== '--apply' || ['promote', 'mirror'].includes(mode), 'Only promotion and mirror sync write remote state');
 const state = JSON.parse(readFileSync(receipt));
 const versionChannel = (value) => {
-  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(alpha|beta)\.(0|[1-9]\d*)$/.exec(value ?? '');
-  return match?.[4];
+  const prerelease = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-(alpha|beta)\.(0|[1-9]\d*)$/.exec(value ?? '');
+  if (prerelease) return prerelease[4];
+  return /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(value ?? '') ? 'stable' : undefined;
 };
 const inferredChannel = versionChannel(state.version);
 assert(state.version === undefined || state.version === null || inferredChannel !== undefined,
-  `Expected X.Y.Z-alpha.N or X.Y.Z-beta.N: ${state.version}`);
-assert(state.channel === undefined || state.channel === 'alpha' || state.channel === 'beta',
-  `Expected channel alpha or beta: ${state.channel}`);
+  `Expected X.Y.Z, X.Y.Z-alpha.N or X.Y.Z-beta.N: ${state.version}`);
+assert(state.channel === undefined || state.channel === 'alpha' || state.channel === 'beta' || state.channel === 'stable',
+  `Expected channel alpha, beta or stable: ${state.channel}`);
 assert(state.channel === undefined || inferredChannel === undefined || state.channel === inferredChannel,
   `Receipt channel ${state.channel} disagrees with version ${state.version}`);
 const channel = state.channel ?? inferredChannel ?? 'alpha';
 const isAlpha = channel === 'alpha';
+const isStable = channel === 'stable';
 const wrapper = isAlpha ? 'dimcode-alpha' : 'dimcode';
 const otherWrapper = isAlpha ? 'dimcode' : 'dimcode-alpha';
-const stagingTag = `${channel}-staging`;
-const promotedTags = isAlpha ? ['alpha', 'latest'] : ['beta'];
-const installSpecs = isAlpha ? [wrapper, `${wrapper}@alpha`] : [`${wrapper}@beta`];
+const stagingTag = `${isStable ? 'stable' : channel}-staging`;
+const promotedTags = isAlpha ? ['alpha', 'latest'] : isStable ? ['stable', 'latest'] : ['beta'];
+const installSpecs = isAlpha ? [wrapper, `${wrapper}@alpha`]
+  : isStable ? [`${wrapper}@latest`, `${wrapper}@stable`] : [`${wrapper}@beta`];
 const expectedBins = isAlpha ? ['dima'] : ['dim', 'dimcode'];
 const names = state.npmPackages?.map(({ name }) => name)
   ?? [...Object.keys(JSON.parse(readFileSync(new URL('../npm/package.json', import.meta.url))).optionalDependencies), wrapper];
 const upstream = 'https://registry.npmjs.org';
 const registry = mode === 'mirror' ? 'https://registry.npmmirror.com' : 'https://registry.npmjs.org';
-const channelVersion = new RegExp(`^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)-${channel}\\.(0|[1-9]\\d*)$`);
+const channelVersion = isStable
+  ? /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
+  : new RegExp(`^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)-${channel}\\.(0|[1-9]\\d*)$`);
 const MIN_BETA_VERSION = '0.6.0-beta.0';
+const versionShape = isStable ? 'X.Y.Z' : `X.Y.Z-${channel}.N`;
 
 /**
  * A registry response whose body has already arrived, or null when the read
@@ -192,8 +198,8 @@ async function provenance(name, version, sourceCommit, deadline) {
  * which package the registry never served instead of only the version.
  */
 async function complete(version, sourceCommit, deadline = Infinity) {
-  assert(channelVersion.test(version), `Expected X.Y.Z-${channel}.N: ${version}`);
-  if (!isAlpha) assert(compare(version, MIN_BETA_VERSION) >= 0, `Expected beta >= ${MIN_BETA_VERSION}: ${version}`);
+  assert(channelVersion.test(version), `Expected ${versionShape}: ${version}`);
+  if (channel === 'beta') assert(compare(version, MIN_BETA_VERSION) >= 0, `Expected beta >= ${MIN_BETA_VERSION}: ${version}`);
   assert(/^[a-f0-9]{40}$/.test(sourceCommit), 'Invalid source commit');
   for (const name of names) {
     if (performance.now() >= deadline) return { outcome: UNKNOWN, name };
@@ -268,7 +274,7 @@ function command(args, timeout = 120_000) {
 }
 
 const reusableCandidate = (version) => channelVersion.test(version)
-  && (isAlpha || compare(version, MIN_BETA_VERSION) >= 0);
+  && (channel !== 'beta' || compare(version, MIN_BETA_VERSION) >= 0);
 
 if (mode === 'snapshot' || mode === 'source') {
   await snapshot();
@@ -329,8 +335,8 @@ if (mode === 'snapshot' || mode === 'source') {
   }
 } else {
   const { version } = state;
-  assert(channelVersion.test(version), `Expected X.Y.Z-${channel}.N`);
-  if (!isAlpha) assert(compare(version, MIN_BETA_VERSION) >= 0, `Expected beta >= ${MIN_BETA_VERSION}: ${version}`);
+  assert(channelVersion.test(version), `Expected ${versionShape}`);
+  if (channel === 'beta') assert(compare(version, MIN_BETA_VERSION) >= 0, `Expected beta >= ${MIN_BETA_VERSION}: ${version}`);
   if (mode === 'mirror' && flag === '--apply') {
     for (const name of names) {
       const response = await fetch(`${registry}/-/package/${name}/syncs`, {
