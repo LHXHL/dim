@@ -6565,3 +6565,786 @@ async fn a_held_writer_does_not_fail_environment_writes() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_read_started_before_a_disable_never_reaches_the_file_service() {
+    use rutis::host::CtxHost;
+    use rutis_bridge::session::{
+        Error as BridgeError, HostDispatch, Reply as BridgeReply, Value as BridgeValue, host_key,
+    };
+    use tokio::sync::Notify;
+
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    struct DummyService {
+        reads: Arc<AtomicUsize>,
+    }
+    impl HostDispatch for DummyService {
+        fn methods(&self) -> Option<Value> {
+            Some(json!({}))
+        }
+        fn invoke(&self, method: &str, _args: BridgeValue) -> BridgeReply {
+            if method == "read" {
+                self.reads.fetch_add(1, SeqCst);
+                return Ok(BridgeValue::from(json!({
+                    "data": null,
+                    "size": 0,
+                    "eof": true
+                })));
+            }
+            Err(BridgeError::value("unused"))
+        }
+    }
+
+    struct RecoverableDescribe {
+        target: &'static str,
+        home: String,
+        slow_once: Arc<AtomicBool>,
+        slow_entered: Arc<Notify>,
+        slow_release: Arc<Notify>,
+    }
+    impl HostDispatch for RecoverableDescribe {
+        fn methods(&self) -> Option<Value> {
+            Some(json!({"describe": "async"}))
+        }
+        fn invoke(&self, _method: &str, _args: BridgeValue) -> BridgeReply {
+            let target = self.target;
+            let home = self.home.clone();
+            let slow = self.slow_once.swap(false, SeqCst);
+            let slow_entered = self.slow_entered.clone();
+            let slow_release = self.slow_release.clone();
+            Ok(BridgeValue::cancellable_future(async move {
+                if slow {
+                    slow_entered.notify_waiters();
+                    slow_release.notified().await;
+                }
+                Ok(BridgeValue::from(json!({
+                    "target": target,
+                    "os": "linux",
+                    "arch": "x86_64",
+                    "home": home,
+                    "roots": [home],
+                    "services": ["fsHost", "hostPlatform"]
+                })))
+            }))
+        }
+    }
+
+    struct RecoverableEnvPlugin {
+        target: &'static str,
+        home: String,
+        reads: Arc<AtomicUsize>,
+        slow_once: Arc<AtomicBool>,
+        slow_entered: Arc<Notify>,
+        slow_release: Arc<Notify>,
+    }
+    impl rutis::host::DynPlugin for RecoverableEnvPlugin {
+        fn name(&self) -> &str {
+            "recoverable-env"
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+            let target = self.target;
+            let home = self.home.clone();
+            let reads = self.reads.clone();
+            let slow_once = self.slow_once.clone();
+            let slow_entered = self.slow_entered.clone();
+            let slow_release = self.slow_release.clone();
+            Box::pin(async move {
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("fsHost@{target}")),
+                    Arc::new(DummyService {
+                        reads: reads.clone(),
+                    }),
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("hostPlatform@{target}")),
+                    Arc::new(DummyService { reads }),
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("env@{target}")),
+                    Arc::new(RecoverableDescribe {
+                        target,
+                        home,
+                        slow_once,
+                        slow_entered,
+                        slow_release,
+                    }),
+                )?;
+                Ok(rutis::host::Effect::Done)
+            })
+        }
+    }
+
+    let home = Home::new();
+    let remote_root = home.0.clone();
+    std::fs::write(remote_root.join("AGENTS.md"), "REMOTE_RULE").unwrap();
+    let (model, _) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model, false).await;
+    let remote_reads = Arc::new(AtomicUsize::new(0));
+    let slow_once = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let plugin = server.root().plugin(RecoverableEnvPlugin {
+        target: "reviewremote",
+        home: remote_root.display().to_string(),
+        reads: remote_reads.clone(),
+        slow_once: slow_once.clone(),
+        slow_entered: entered.clone(),
+        slow_release: release.clone(),
+    });
+    wait_fiber_active(&plugin).await;
+    let target = MountTarget::remote("reviewremote").unwrap();
+    server
+        .service::<ExecutionEnvironments>()
+        .unwrap()
+        .wait_target(
+            &target,
+            &[SERVICE_FS_HOST, SERVICE_HOST_PLATFORM],
+            WAIT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+    let mut client = Client::connect(&server).await;
+    let mut other = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":home.local_dir(),
+                "envs":["local",{"target":"reviewremote","cwd":remote_root}],
+                "defaultEnv":"reviewremote","userInstructions":"off"
+            }),
+        )
+        .await;
+    let id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    let path = remote_root.join("AGENTS.md");
+    let p = path.as_path();
+    let reads = || {
+        (
+            dim_agent_capabilities::prompt::testing::instruction_reads(p),
+            remote_reads.load(SeqCst),
+        )
+    };
+    let before = reads();
+    assert!(before.0 > 0 && before.1 > 0, "initial reads={before:?}");
+    let wait = entered.notified();
+    tokio::pin!(wait);
+    wait.as_mut().enable();
+    slow_once.store(true, SeqCst);
+    let refresh = client.rpc(
+        "session.prompt.refresh",
+        json!({"sessionId":id,"branchId":"main"}),
+    );
+    let disable = async {
+        tokio::time::timeout(WAIT_TIMEOUT, wait).await.unwrap();
+        let changed = other
+            .rpc(
+                "session.host_config.update",
+                json!({
+                    "sessionId":id,"expectedVersion":0,"projectInstructions":"off"
+                }),
+            )
+            .await;
+        assert!(changed.get("error").is_none(), "{changed}");
+        release.notify_one();
+    };
+    let (result, _) = tokio::join!(refresh, disable);
+    assert!(result.get("error").is_none(), "refresh={result}");
+    let after = reads();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(before, after, "refresh={result}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_remote_disconnect_before_only_project_off() {
+    use dim_agent_capabilities::{
+        prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt_state::PromptSnapshot,
+    };
+    let home = Home::new();
+    std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_PROJECT_R3").unwrap();
+    std::fs::write(home.worker_b().join("AGENTS.md"), "REMOTE_USER_R3").unwrap();
+    let (model, requests) = CapturingScriptedModel::new(vec![vec![], vec![]]);
+    let server = launch_server(&home, model, false).await;
+    let (view, task) = mount_remote_with_home(
+        &server,
+        "worker-a",
+        vec![home.worker_a(), home.worker_b()],
+        home.worker_b(),
+    )
+    .await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"envs":[{"target":"worker-a","cwd":home.worker_a()}],"defaultEnv":"worker-a"}),
+        )
+        .await;
+    let id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    let session = live_session(&server, id);
+    let active = |source: &str| {
+        session
+            .line("main")
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .into_values()
+            .any(|e| e.source == source)
+    };
+    run_turn(&mut client, id, "first").await;
+    assert!(active(USER_INSTRUCTIONS) && active(PROJECT_INSTRUCTIONS));
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    let envs = server.service::<ExecutionEnvironments>().unwrap();
+    let target = MountTarget::remote("worker-a").unwrap();
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !envs.available_services(&target).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    run_turn(&mut client, id, "offline control").await;
+    assert!(active(USER_INSTRUCTIONS) && active(PROJECT_INSTRUCTIONS));
+    let update = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId":id,"expectedVersion":0,"projectInstructions":"off"}),
+        )
+        .await;
+    assert!(update.get("error").is_none(), "{update}");
+    run_turn(&mut client, id, "after project off").await;
+    let after = (active(PROJECT_INSTRUCTIONS), active(USER_INSTRUCTIONS));
+    let delta = {
+        let requests = requests.lock().unwrap();
+        serde_json::to_string(&requests[2].messages[requests[1].messages.len()..]).unwrap()
+    };
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(after, (false, true), "model delta = {delta}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_remote_outside_home_off_on_switch_child() {
+    use dim_agent_capabilities::prompt::testing::instruction_reads;
+    use dim_agent_runtime::SessionLines;
+    let home = Home::new();
+    let project = home.worker_a().join("AGENTS.md");
+    std::fs::write(&project, "REMOTE_BEFORE").unwrap();
+    std::fs::write(home.local_dir().join("AGENTS.md"), "LOCAL_NEVER").unwrap();
+    let (model, requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model, false).await;
+    let (view, task) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client.rpc("session.create",json!({"cwd":home.local_dir(),"envs":["local",{"target":"worker-a","cwd":home.worker_a()}],"defaultEnv":"worker-a","tools":["branch"]})).await;
+    let id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    let session = live_session(&server, id);
+    run_turn(&mut client, id, "prime").await;
+    let at = session.line("main").unwrap().sequence();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"child"}),
+        )
+        .await;
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{branch}"));
+    session.idle(child).await.unwrap();
+    let n = instruction_reads(&project);
+    std::fs::write(&project, "REMOTE_AFTER").unwrap();
+    let change = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId":id,"expectedVersion":0,"projectInstructions":"off"}),
+        )
+        .await;
+    assert!(change.get("error").is_none(), "{change}");
+    for target in ["local", "worker-a"] {
+        let result = client
+            .rpc(
+                "session.env.set_default",
+                json!({"sessionId":id,"target":target}),
+            )
+            .await;
+        assert_eq!(result["result"]["defaultEnv"], target, "{result}");
+        run_turn(&mut client, id, target).await;
+    }
+    assert_eq!(instruction_reads(&project), n);
+    assert!(
+        !serde_json::to_string(&*requests.lock().unwrap())
+            .unwrap()
+            .contains("LOCAL_NEVER")
+    );
+    assert!(
+        !serde_json::to_string(&*requests.lock().unwrap())
+            .unwrap()
+            .contains("REMOTE_AFTER")
+    );
+    let change = client
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId":id,
+                "expectedVersion":change["result"]["version"],
+                "projectInstructions":"auto"
+            }),
+        )
+        .await;
+    assert_eq!(change["error"]["code"], -32602, "{change}");
+    assert_eq!(
+        change["error"]["data"]["appError"], "invalid_params",
+        "{change}"
+    );
+    run_turn(&mut client, id, "last").await;
+    assert_eq!(instruction_reads(&project), n);
+    assert!(
+        !serde_json::to_string(&requests.lock().unwrap().last().unwrap().messages)
+            .unwrap()
+            .contains("REMOTE_AFTER")
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_remote_shared_connected() {
+    r5_remote_shared(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_remote_shared_disconnected() {
+    r5_remote_shared(true).await;
+}
+
+async fn r5_remote_shared(disconnect: bool) {
+    use dim_agent_capabilities::{
+        prompt::testing::instruction_reads,
+        prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt_state::PromptSnapshot,
+    };
+    let home = Home::new();
+    let file = home.worker_a().join("AGENTS.md");
+    std::fs::write(&file, "R5_SHARED_REMOTE").unwrap();
+    let (model, requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model, false).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_a()], home.worker_a()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "envs":[{"target":"worker-a","cwd":home.worker_a()}],"defaultEnv":"worker-a"
+            }),
+        )
+        .await;
+    let id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    let session = live_session(&server, id);
+    let active = |source: &str| {
+        session
+            .line("main")
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .into_values()
+            .any(|e| e.source == source && e.body.contains("R5_SHARED_REMOTE"))
+    };
+    run_turn(&mut client, id, "first").await;
+    assert!(active(PROJECT_INSTRUCTIONS) && !active(USER_INSTRUCTIONS));
+    let n = instruction_reads(&file);
+    let mut remote = Some((view, task));
+    if disconnect {
+        let (view, task) = remote.take().unwrap();
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+        let envs = server.service::<ExecutionEnvironments>().unwrap();
+        let target = MountTarget::remote("worker-a").unwrap();
+        tokio::time::timeout(WAIT_TIMEOUT, async {
+            while !envs.available_services(&target).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    run_turn(&mut client, id, "control").await;
+    assert!(active(PROJECT_INSTRUCTIONS) && !active(USER_INSTRUCTIONS));
+    let update = client
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId":id,"expectedVersion":0,"projectInstructions":"off"
+            }),
+        )
+        .await;
+    assert!(update.get("error").is_none(), "{update}");
+    run_turn(&mut client, id, "after").await;
+    let after = (active(PROJECT_INSTRUCTIONS), active(USER_INSTRUCTIONS));
+    let delta = {
+        let requests = requests.lock().unwrap();
+        serde_json::to_string(&requests[2].messages[requests[1].messages.len()..]).unwrap()
+    };
+    let extra = instruction_reads(&file) - n;
+    assert_eq!(after, (false, false));
+    assert_eq!(extra, 0);
+    assert!(delta.contains(PROJECT_INSTRUCTIONS) && delta.contains("revoke"));
+    if !disconnect {
+        let refresh = client
+            .rpc(
+                "session.prompt.refresh",
+                json!({"sessionId":id,"branchId":"main"}),
+            )
+            .await;
+        assert!(refresh.get("error").is_none(), "{refresh}");
+        assert_eq!(
+            (active(PROJECT_INSTRUCTIONS), active(USER_INSTRUCTIONS)),
+            (false, true)
+        );
+        assert_eq!(instruction_reads(&file) - n, 1);
+        run_turn(&mut client, id, "after refresh").await;
+        let after_refresh = {
+            let requests = requests.lock().unwrap();
+            serde_json::to_string(&requests[3].messages).unwrap()
+        };
+        assert!(
+            after_refresh.contains(USER_INSTRUCTIONS) && after_refresh.contains("R5_SHARED_REMOTE")
+        );
+        assert_eq!(instruction_reads(&file) - n, 1);
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    if let Some((view, task)) = remote {
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_remote_switch_control() {
+    r5_switch_user(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r5_remote_switch_project_disabled() {
+    r5_switch_user(true).await;
+}
+
+async fn r5_switch_user(disable: bool) {
+    use dim_agent_capabilities::{
+        prompt::testing::{hold_first_preparation, instruction_reads},
+        prompt_sources::USER_INSTRUCTIONS,
+        prompt_state::PromptSnapshot,
+    };
+    let home = Home::new();
+    let first = home.worker_a();
+    let second = home.worker_b();
+    for (dir, token) in [(&first, "A"), (&second, "B")] {
+        std::fs::create_dir(dir.join("work")).unwrap();
+        std::fs::write(dir.join("work/AGENTS.md"), format!("R5_PROJECT_{token}")).unwrap();
+        std::fs::write(dir.join("AGENTS.md"), format!("R5_USER_{token}")).unwrap();
+    }
+    let (model, requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model, false).await;
+    let (a, ta) =
+        mount_remote_with_home(&server, "worker-a", vec![first.clone()], first.clone()).await;
+    let (b, tb) =
+        mount_remote_with_home(&server, "worker-b", vec![second.clone()], second.clone()).await;
+    let mut client = Client::connect(&server).await;
+    let mut other = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "envs":[
+                    {"target":"worker-a","cwd":first.join("work")},
+                    {"target":"worker-b","cwd":second.join("work")}
+                ],
+                "defaultEnv":"worker-a"
+            }),
+        )
+        .await;
+    let id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    let session = live_session(&server, id);
+    run_turn(&mut client, id, "first").await;
+    if disable {
+        let update = client
+            .rpc(
+                "session.host_config.update",
+                json!({
+                    "sessionId":id,"expectedVersion":0,"projectInstructions":"off"
+                }),
+            )
+            .await;
+        assert!(update.get("error").is_none(), "{update}");
+    }
+    let mut held = hold_first_preparation(id, "main");
+    let reads = || {
+        (
+            instruction_reads(&second.join("work/AGENTS.md")),
+            instruction_reads(&second.join("AGENTS.md")),
+        )
+    };
+    let before = reads();
+    let during = async {
+        tokio::time::timeout(WAIT_TIMEOUT, held.arrived())
+            .await
+            .unwrap();
+        let response = other
+            .rpc(
+                "session.env.set_default",
+                json!({"sessionId":id,"target":"worker-b"}),
+            )
+            .await;
+        held.release();
+        assert_eq!(response["result"]["defaultEnv"], "worker-b", "{response}");
+        response["result"]["outcome"].clone()
+    };
+    let (_, _outcome) = tokio::join!(run_turn(&mut client, id, "during"), during);
+    run_turn(&mut client, id, "after").await;
+    let current = session
+        .line("main")
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap()
+        .entries
+        .into_values()
+        .find(|entry| entry.source == USER_INSTRUCTIONS)
+        .map(|entry| entry.body);
+    let next = serde_json::to_string(&requests.lock().unwrap()[2].messages).unwrap();
+    let extra = (reads().0 - before.0, reads().1 - before.1);
+    server.shutdown();
+    server.join().await.unwrap();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, b.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, ta).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, tb).await;
+    assert_eq!(extra.1, 1);
+    if disable {
+        assert_eq!(extra.0, 0);
+        assert!(!next.contains("R5_PROJECT_B"));
+    }
+    assert!(current.is_some_and(|v| v.contains("R5_USER_B")));
+    assert!(next.contains("R5_USER_B"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r5_offline_without_switches() {
+    use dim_agent_capabilities::{
+        prompt::testing::instruction_reads,
+        prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt_state::PromptSnapshot,
+    };
+    let home = Home::new();
+    let p = home.worker_a().join("AGENTS.md");
+    let u = home.worker_b().join("AGENTS.md");
+    std::fs::write(&p, "R5_REMOTE_P").unwrap();
+    std::fs::write(&u, "R5_REMOTE_U").unwrap();
+    let (model, _requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model, false).await;
+    let (view, task) = mount_remote_with_home(
+        &server,
+        "worker-a",
+        vec![home.worker_a(), home.worker_b()],
+        home.worker_b(),
+    )
+    .await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "envs":[{"target":"worker-a","cwd":home.worker_a()}],"defaultEnv":"worker-a"
+            }),
+        )
+        .await;
+    let id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    let session = live_session(&server, id);
+    let state = || {
+        let snapshot = session
+            .line("main")
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap();
+        let active = |name: &str| snapshot.entries.values().any(|e| e.source == name);
+        (
+            active(PROJECT_INSTRUCTIONS),
+            active(USER_INSTRUCTIONS),
+            instruction_reads(&p),
+            instruction_reads(&u),
+        )
+    };
+    run_turn(&mut client, id, "first").await;
+    let online = state();
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    let envs = server.service::<ExecutionEnvironments>().unwrap();
+    let target = MountTarget::remote("worker-a").unwrap();
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !envs.available_services(&target).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    run_turn(&mut client, id, "offline").await;
+    let offline = state();
+    let refresh = client
+        .rpc(
+            "session.prompt.refresh",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await;
+    assert!(refresh.get("error").is_none(), "{refresh}");
+    run_turn(&mut client, id, "after refresh").await;
+    let after = state();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(online, offline);
+    assert_eq!(after, (false, false, online.2, online.3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r7_switch_to_shared_home_drops_previous_user() {
+    use dim_agent_capabilities::{
+        prompt::testing::{hold_read_after_check, instruction_reads},
+        prompt_sources::{ENVIRONMENT, PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
+        prompt_state::PromptSnapshot,
+    };
+    for shared in [false, true] {
+        let home = Home::new();
+        let first = home.worker_a();
+        let second = home.worker_b();
+        for (dir, token) in [(&first, "A"), (&second, "B")] {
+            std::fs::create_dir(dir.join("work")).unwrap();
+            std::fs::write(dir.join("work/AGENTS.md"), format!("R7_PROJECT_{token}")).unwrap();
+            std::fs::write(dir.join("AGENTS.md"), format!("R7_USER_{token}")).unwrap();
+        }
+        let (model, requests) = CapturingScriptedModel::new(vec![]);
+        let server = launch_server(&home, model, false).await;
+        let (a, ta) =
+            mount_remote_with_home(&server, "worker-a", vec![first.clone()], first.clone()).await;
+        let (b, tb) =
+            mount_remote_with_home(&server, "worker-b", vec![second.clone()], second.clone()).await;
+        let mut client = Client::connect(&server).await;
+        let mut other = Client::connect(&server).await;
+        let cwd = if shared {
+            second.clone()
+        } else {
+            second.join("work")
+        };
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "envs":[
+                        {"target":"worker-a","cwd":first.join("work")},
+                        {"target":"worker-b","cwd":cwd}
+                    ],
+                    "defaultEnv":"worker-a"
+                }),
+            )
+            .await;
+        let id = created["result"]["sessionId"].as_str().unwrap();
+        let session = live_session(&server, id);
+        let active = |source: &str| {
+            session
+                .line("main")
+                .unwrap()
+                .get::<PromptSnapshot>()
+                .unwrap()
+                .entries
+                .into_values()
+                .find(|e| e.source == source)
+                .map(|e| e.body)
+        };
+        run_turn(&mut client, id, "prime A").await;
+        assert!(active(USER_INSTRUCTIONS).unwrap().contains("R7_USER_A"));
+        let reads = || instruction_reads(&second.join("AGENTS.md"));
+        let before = reads();
+        let mut held = hold_read_after_check(id, "r6-refresh");
+        let disable = async {
+            tokio::time::timeout(WAIT_TIMEOUT, held.arrived())
+                .await
+                .unwrap();
+            let observed = reads() - before;
+            let update = other
+                .rpc(
+                    "session.host_config.update",
+                    json!({"sessionId":id,"expectedVersion":0,"projectInstructions":"off"}),
+                )
+                .await;
+            held.release();
+            assert!(update.get("error").is_none(), "{update}");
+            assert_eq!(observed, 1);
+        };
+        let (switch, ()) = tokio::join!(
+            client.rpc(
+                "session.env.set_default",
+                json!({"sessionId":id,"target":"worker-b"})
+            ),
+            disable
+        );
+        drop(held);
+        assert_eq!(switch["result"]["defaultEnv"], "worker-b", "{switch}");
+        assert_eq!(switch["result"]["outcome"], "adopted", "{switch}");
+        let env = active(ENVIRONMENT).unwrap();
+        let after_switch = active(USER_INSTRUCTIONS);
+        run_turn(&mut client, id, "first in B").await;
+        let after_turn = active(USER_INSTRUCTIONS);
+        let project = active(PROJECT_INSTRUCTIONS);
+        let body = serde_json::to_string(&requests.lock().unwrap()[1].messages).unwrap();
+        let refresh = client
+            .rpc(
+                "session.prompt.refresh",
+                json!({"sessionId":id,"branchId":"main"}),
+            )
+            .await;
+        let recovered = active(USER_INSTRUCTIONS);
+        server.shutdown();
+        server.join().await.unwrap();
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, a.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, b.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, ta).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, tb).await;
+        assert!(
+            env.contains("id=\"worker-b\" status=\"online\" default=\"true\""),
+            "{env}"
+        );
+        assert!(refresh.get("error").is_none(), "{refresh}");
+        assert!(recovered.unwrap().contains("R7_USER_B"));
+        assert_eq!(project, None);
+        assert!(!body.contains("R7_PROJECT_B"), "{body}");
+        let revoked = body.contains(&format!(
+            "source=\\\"{USER_INSTRUCTIONS}\\\" scope=\\\"branch\\\" op=\\\"revoke\\\""
+        ));
+        let valid = |entry: &Option<String>| match entry {
+            None => shared,
+            Some(text) => text.contains("R7_USER_B"),
+        };
+        assert!(
+            valid(&after_switch) && valid(&after_turn) && (revoked || body.contains("R7_USER_B")),
+            "shared={shared}, switch={switch}, before={after_switch:?}, after={after_turn:?}, request={body}"
+        );
+    }
+}

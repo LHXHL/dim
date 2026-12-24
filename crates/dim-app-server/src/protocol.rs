@@ -451,6 +451,7 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
 pub const WEB_SETTINGS_SOURCES: &[&str] = &["model-log", "execution", "sandbox"];
 
 pub const HOST_INSTRUCTIONS_FEATURE: &str = "session.host_config.instructions";
+pub const HOST_INSTRUCTIONS_UPDATE_FEATURE: &str = "session.host_config.update.instructions";
 pub const HOST_SKILLS_FEATURE: &str = "session.host_config.skills";
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 12] = [
@@ -537,13 +538,20 @@ pub struct UpdateHostConfig {
     pub append_system_prompt: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub previous_append_system_prompt: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub project_instructions: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HostConfigResult {
     pub version: u64,
-    #[serde(flatten)]
-    pub settings: dim_agent_capabilities::host_config::Settings,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub append_system_prompt: Option<String>,
     #[serde(
         rename = "projectInstructions",
         skip_serializing_if = "Option::is_none"

@@ -5,9 +5,9 @@ pub mod testing;
 use crate::{
     context_block,
     context_preparation::{ConfigurationPublisher, ToolSetAdoption},
-    host_config::HostAdoption,
+    host_config::{HostAdoption, InstructionGate, InstructionSource, TurnPin},
     prompt_guide::{GuideComposeRequest, GuideEntries},
-    prompt_sources::{PromptLoadError, PromptSources},
+    prompt_sources::{InstructionLoad, InstructionStamp, PromptLoadError, PromptSources},
     prompt_state::PromptSnapshot,
 };
 use dim_agent_runtime::*;
@@ -25,7 +25,82 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
 type Key = (String, PromptScope);
-type LoadedPrompts = Vec<(PromptSourceTarget, Option<PromptEntry>)>;
+
+#[derive(Clone)]
+pub(crate) struct TurnDelivery {
+    pub turn_id: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum LoadedValue {
+    Plain(Option<PromptEntry>),
+    Instruction(Option<InstructionLoad>),
+}
+
+type LoadedPrompts = Vec<(PromptSourceTarget, LoadedValue)>;
+
+#[derive(Default, Clone, Copy)]
+struct SourceMeta {
+    next_seq: u64,
+    settled_seq: u64,
+}
+
+fn is_root_branch_scope(scope: &PromptScope) -> bool {
+    matches!(scope, PromptScope::Branch { timeline } if timeline == ROOT_BRANCH_ID)
+}
+
+fn push_entry_change(
+    entries: &BTreeMap<Key, PromptEntry>,
+    changes: &mut Vec<PromptChange>,
+    source: String,
+    scope: PromptScope,
+    value: Option<PromptEntry>,
+) {
+    let key = (source.clone(), scope.clone());
+    match value {
+        Some(entry) if entries.get(&key) != Some(&entry) => {
+            changes.push(PromptChange::Set { entry });
+        }
+        None if entries.contains_key(&key) => {
+            changes.push(PromptChange::Revoke { source, scope });
+        }
+        _ => {}
+    }
+}
+
+fn push_revoke_all(
+    entries: &BTreeMap<Key, PromptEntry>,
+    changes: &mut Vec<PromptChange>,
+    source_name: &str,
+) {
+    for (source, scope) in entries.keys() {
+        if source == source_name {
+            changes.push(PromptChange::Revoke {
+                source: source.clone(),
+                scope: scope.clone(),
+            });
+        }
+    }
+}
+
+fn map_load_error(
+    target: &PromptSourceTarget,
+    cancel: &CancellationToken,
+    error: PromptLoadError,
+) -> Option<PromptConfigureError> {
+    match error {
+        PromptLoadError::Cancelled { .. } | PromptLoadError::Closed { .. }
+            if cancel.is_cancelled() =>
+        {
+            None
+        }
+        PromptLoadError::Closed { message } => Some(PromptConfigureError::Closed { message }),
+        other => Some(PromptConfigureError::SourceFailed {
+            message: format!("prompt source {} failed: {other}", target.source),
+        }),
+    }
+}
 
 fn validate_entry(target: &PromptSourceTarget, entry: &PromptEntry) -> Result<()> {
     if entry.source != target.source || entry.scope != target.scope {
@@ -70,6 +145,7 @@ enum Adoption {
     Tools {
         tools: ToolSetAdoption,
         host: Option<HostAdoption>,
+        delivery: Option<TurnDelivery>,
         cancel: CancellationToken,
         reply: oneshot::Sender<Result<ToolAdoptOutcome>>,
     },
@@ -77,7 +153,7 @@ enum Adoption {
 
 struct Pending {
     update: ConfigureUpdate,
-    given: BTreeMap<Key, Option<PromptEntry>>,
+    given: BTreeMap<Key, LoadedValue>,
     versions: BTreeMap<Key, u64>,
     cancel: CancellationToken,
     started: bool,
@@ -93,6 +169,8 @@ struct PromptState {
     configuration_owner: Option<String>,
     adopted_versions: BTreeMap<Key, u64>,
     pending: BTreeMap<String, Pending>,
+    instructions: [SourceMeta; 2],
+    turn_pin: Option<(String, TurnPin)>,
 }
 
 pub struct Prompt {
@@ -175,11 +253,159 @@ impl Prompt {
             .map_err(PromptConfigureError::from)
     }
 
+    fn instruction_admitted_locked(
+        state: &PromptState,
+        source: InstructionSource,
+        gate_mode: InstructionMode,
+    ) -> bool {
+        let Some((_, pin)) = state.turn_pin else {
+            return true;
+        };
+        pin.mode(source) == InstructionMode::Auto && gate_mode == InstructionMode::Auto
+    }
+
+    fn admit_instruction_read(
+        &self,
+        source: InstructionSource,
+        root_branch_scope: bool,
+        skip_off: bool,
+    ) -> Result<Option<(InstructionGate, u64, bool)>> {
+        let gate = crate::prompt_sources::instruction_gate(&self.sources, source)?;
+        if skip_off && gate.mode == InstructionMode::Off {
+            return Ok(None);
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.closed || !Self::instruction_admitted_locked(&state, source, gate.mode) {
+            return Ok(None);
+        }
+        let dedupe_with_project = state
+            .turn_pin
+            .as_ref()
+            .map_or(!gate.project_off, |(_, pin)| {
+                pin.mode(InstructionSource::Project) == InstructionMode::Auto
+            });
+        let start_seq = if root_branch_scope {
+            let meta = &mut state.instructions[source.index()];
+            meta.next_seq += 1;
+            meta.next_seq
+        } else {
+            0
+        };
+        Ok(Some((gate, start_seq, dedupe_with_project)))
+    }
+
+    fn validate_instruction_stamp_locked(
+        state: &PromptState,
+        stamp: &InstructionStamp,
+        root_branch_scope: bool,
+    ) -> bool {
+        if stamp.gate.mode == InstructionMode::Auto && stamp.gate.off_token.is_cancelled() {
+            return false;
+        }
+        if !Self::instruction_admitted_locked(state, stamp.source, stamp.gate.mode) {
+            return false;
+        }
+        !root_branch_scope
+            || stamp.start_seq >= state.instructions[stamp.source.index()].settled_seq
+    }
+
+    fn write_checked_instructions(
+        &self,
+        drafts: Vec<EventDraft>,
+        accepted_stamps: &[(InstructionStamp, bool)],
+        retry_stale: &mut bool,
+        before: impl FnOnce(&PromptState) -> Result<()>,
+        after: impl FnOnce(&mut PromptState, &[Arc<AgentEvent>]),
+    ) -> Result<Vec<Arc<AgentEvent>>> {
+        let mut state = self.state.lock().unwrap();
+        before(&state)?;
+        let _order = accepted_stamps
+            .first()
+            .map(|(stamp, _)| stamp.gate.order.read().unwrap());
+        if !accepted_stamps.iter().all(|(stamp, root_scope)| {
+            Self::validate_instruction_stamp_locked(&state, stamp, *root_scope)
+        }) {
+            *retry_stale = true;
+            return Err(AgentError::Cancelled("instruction stamp expired".into()));
+        }
+        let events = self.write(drafts)?;
+        drop(_order);
+        after(&mut state, &events);
+        Ok(events)
+    }
+
+    fn collect_loaded_changes(
+        current: &PromptSnapshot,
+        state: &PromptState,
+        loaded: &[(PromptSourceTarget, LoadedValue)],
+        skip_system: bool,
+    ) -> (Vec<PromptChange>, Vec<(InstructionStamp, bool)>) {
+        let system = |entry: Option<&PromptEntry>| {
+            entry.is_some_and(|entry| entry.delivery == PromptDelivery::System)
+        };
+        let mut changes = Vec::new();
+        let mut accepted = Vec::new();
+        for (target, value) in loaded {
+            match value {
+                LoadedValue::Plain(value) => {
+                    let old = current
+                        .entries
+                        .get(&(target.source.clone(), target.scope.clone()));
+                    if skip_system && (system(old) || system(value.as_ref())) {
+                        continue;
+                    }
+                    push_entry_change(
+                        &current.entries,
+                        &mut changes,
+                        target.source.clone(),
+                        target.scope.clone(),
+                        value.clone(),
+                    );
+                }
+                LoadedValue::Instruction(None) => {}
+                LoadedValue::Instruction(Some(InstructionLoad { entry, stamp })) => {
+                    let root_scope = is_root_branch_scope(&target.scope);
+                    if !Self::validate_instruction_stamp_locked(state, stamp, root_scope) {
+                        continue;
+                    }
+                    if stamp.gate.mode == InstructionMode::Off && root_scope {
+                        push_revoke_all(&current.entries, &mut changes, stamp.source.name());
+                    } else {
+                        push_entry_change(
+                            &current.entries,
+                            &mut changes,
+                            target.source.clone(),
+                            target.scope.clone(),
+                            entry.clone(),
+                        );
+                    }
+                    accepted.push((stamp.clone(), root_scope));
+                }
+            }
+        }
+        (changes, accepted)
+    }
+
+    fn record_instruction_stamps(&self, accepted: &[(InstructionStamp, bool)]) {
+        if accepted.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        for (stamp, root_scope) in accepted {
+            if *root_scope && Self::validate_instruction_stamp_locked(&state, stamp, true) {
+                state.instructions[stamp.source.index()].settled_seq = stamp.start_seq;
+            }
+        }
+    }
+
     fn register(
         &self,
         id: String,
         update: ConfigureUpdate,
-        given: BTreeMap<Key, Option<PromptEntry>>,
+        given: BTreeMap<Key, LoadedValue>,
         versions: BTreeMap<Key, u64>,
         reply: Option<oneshot::Sender<std::result::Result<ConfigureOutcome, PromptConfigureError>>>,
     ) -> Result<()> {
@@ -241,7 +467,7 @@ impl Prompt {
     async fn load(
         &self,
         update: &ConfigureUpdate,
-        mut given: BTreeMap<Key, Option<PromptEntry>>,
+        mut given: BTreeMap<Key, LoadedValue>,
         cancel: CancellationToken,
     ) -> std::result::Result<LoadedPrompts, PromptConfigureError> {
         let mut loaded = Vec::with_capacity(update.sources.len());
@@ -249,9 +475,13 @@ impl Prompt {
             if cancel.is_cancelled() {
                 return Ok(loaded);
             }
-            if let Some(entry) = given.remove(&(target.source.clone(), target.scope.clone())) {
-                loaded.push((target.clone(), entry));
+            if let Some(value) = given.remove(&(target.source.clone(), target.scope.clone())) {
+                loaded.push((target.clone(), value));
                 continue;
+            }
+            #[cfg(feature = "testing")]
+            if target.source == crate::prompt_sources::USER_INSTRUCTIONS {
+                test_pause(self, "load-user").await;
             }
             let span = tracing::info_span!(
                 "prompt.load",
@@ -270,18 +500,49 @@ impl Prompt {
                 span.record("outcome", "defect");
                 PromptConfigureError::from(self.report_panic(panic))
             };
-            let future = catch_unwind(AssertUnwindSafe(|| {
-                self.sources
-                    .load(target.clone(), crate::host::cancelled_on(&cancel))
-            }))
-            .map_err(defect)?;
-            let value = AssertUnwindSafe(future)
-                .catch_unwind()
-                .await
-                .map_err(defect)?;
+            let result: std::result::Result<LoadedValue, PromptLoadError> =
+                if crate::prompt_sources::has_builtin_instructions(&self.sources)
+                    && let Some(source) = InstructionSource::from_name(&target.source)
+                {
+                    let Some((gate, start_seq, dedupe_with_project)) = self
+                        .admit_instruction_read(source, is_root_branch_scope(&target.scope), false)
+                        .map_err(|error| {
+                            span.record("outcome", "interrupted");
+                            PromptConfigureError::from(error)
+                        })?
+                    else {
+                        span.record("outcome", "returned");
+                        loaded.push((target.clone(), LoadedValue::Instruction(None)));
+                        continue;
+                    };
+                    AssertUnwindSafe(crate::prompt_sources::load_instruction(
+                        &self.sources,
+                        target.clone(),
+                        source,
+                        gate,
+                        start_seq,
+                        dedupe_with_project,
+                        cancel.clone(),
+                    ))
+                    .catch_unwind()
+                    .await
+                    .map_err(defect)?
+                    .map(LoadedValue::Instruction)
+                } else {
+                    let future = catch_unwind(AssertUnwindSafe(|| {
+                        self.sources
+                            .load(target.clone(), crate::host::cancelled_on(&cancel))
+                    }))
+                    .map_err(defect)?;
+                    AssertUnwindSafe(future)
+                        .catch_unwind()
+                        .await
+                        .map_err(defect)?
+                        .map(LoadedValue::Plain)
+                };
             span.record(
                 "outcome",
-                match &value {
+                match &result {
                     Ok(_) if !cancel.is_cancelled() => "returned",
                     Ok(_)
                     | Err(PromptLoadError::Cancelled { .. } | PromptLoadError::Closed { .. }) => {
@@ -290,26 +551,19 @@ impl Prompt {
                     Err(_) => "failure",
                 },
             );
-            if let Ok(Some(entry)) = &value {
-                span.record("prompt_version", entry.version.as_str());
-            }
-            let value = match value {
-                Err(PromptLoadError::Cancelled { .. } | PromptLoadError::Closed { .. })
-                    if cancel.is_cancelled() =>
-                {
-                    return Ok(loaded);
-                }
-                Err(PromptLoadError::Closed { message }) => {
-                    return Err(PromptConfigureError::Closed { message });
-                }
-                Err(other) => {
-                    return Err(PromptConfigureError::SourceFailed {
-                        message: format!("prompt source {} failed: {other}", target.source),
-                    });
-                }
+            let value = match result {
                 Ok(value) => value,
+                Err(error) => match map_load_error(target, &cancel, error) {
+                    Some(error) => return Err(error),
+                    None => return Ok(loaded),
+                },
             };
-            if let Some(entry) = &value {
+            let entry = match &value {
+                LoadedValue::Plain(entry) => entry.as_ref(),
+                LoadedValue::Instruction(loaded) => loaded.as_ref().and_then(|v| v.entry.as_ref()),
+            };
+            if let Some(entry) = entry {
+                span.record("prompt_version", entry.version.as_str());
                 validate_entry(target, entry).map_err(PromptConfigureError::from)?;
             }
             loaded.push((target.clone(), value));
@@ -438,30 +692,11 @@ impl Prompt {
         Ok(())
     }
 
-    async fn adopt_tools_inner(
-        &self,
-        tools: ToolSetAdoption,
-        host: Option<HostAdoption>,
-        cancel: CancellationToken,
-    ) -> Result<ToolAdoptOutcome> {
-        let (reply, result) = oneshot::channel();
-        self.adoption
-            .send(Adoption::Tools {
-                tools,
-                host,
-                cancel,
-                reply,
-            })
-            .map_err(|_| AgentError::Closed("Prompt".into()))?;
-        result
-            .await
-            .map_err(|_| AgentError::Closed("Prompt".into()))?
-    }
-
     async fn publish_tools(
         &self,
         tools: ToolSetAdoption,
         host: Option<HostAdoption>,
+        delivery: Option<TurnDelivery>,
         cancel: &CancellationToken,
     ) -> Result<ToolAdoptOutcome> {
         if cancel.is_cancelled() {
@@ -474,9 +709,18 @@ impl Prompt {
             let split_root = host.split_creation
                 && recovery::root_uses_creation_profile(&self.timeline, through, config).await?;
             let current = self.projection.lock().unwrap();
+            let mut changes = host
+                .snapshot
+                .changes(config, &current.snapshot, split_root)?;
+            if crate::prompt_sources::has_builtin_instructions(&self.sources) {
+                for source in InstructionSource::ALL {
+                    if host.pin.mode(source) == InstructionMode::Off {
+                        push_revoke_all(&current.snapshot.entries, &mut changes, source.name());
+                    }
+                }
+            }
             (
-                host.snapshot
-                    .changes(config, &current.snapshot, split_root)?,
+                changes,
                 current
                     .configuration
                     .is_none()
@@ -490,7 +734,8 @@ impl Prompt {
                 changes,
                 model,
                 Some(tools),
-                |_, _| Vec::new(),
+                delivery.as_ref(),
+                context_rules,
                 |mut drafts| {
                     if let Some(host) = &host {
                         drafts.push(host.mount.draft());
@@ -652,73 +897,98 @@ impl Prompt {
             .collect();
         self.ensure_scopes(&scopes, self.timeline.sequence())
             .await?;
-        let changes = {
-            let projection = self.projection.lock().unwrap();
-            let current = &projection.snapshot;
-            if update
-                .sources
-                .iter()
-                .any(|target| !current.active(&target.scope))
-            {
-                self.finish(id, Ok(ConfigureOutcome::Superseded));
-                return Ok(());
-            }
-            let mut changes = Vec::new();
-            for (target, value) in loaded {
-                let key = (target.source.clone(), target.scope.clone());
-                match value {
-                    Some(entry) if current.entries.get(&key) != Some(&entry) => {
-                        changes.push(PromptChange::Set { entry });
-                    }
-                    None if current.entries.contains_key(&key) => {
-                        changes.push(PromptChange::Revoke {
-                            source: target.source,
-                            scope: target.scope,
-                        })
-                    }
-                    _ => {}
-                }
-            }
-            changes
-        };
-        match self
-            .adopt(changes, update.model, None, context_rules, |drafts| {
-                // Check, write and record under the state lock, so a newer
-                // operation cannot supersede this one in between.
-                let mut state = self.state.lock().unwrap();
-                let valid = !state.closed
-                    && state.pending.get(id).is_some_and(|pending| {
-                        !pending.cancel.is_cancelled()
-                            && pending.versions.iter().all(|(key, version)| {
-                                state
-                                    .adopted_versions
-                                    .get(key)
-                                    .is_none_or(|&adopted| *version >= adopted)
-                            })
-                    });
-                if !valid {
-                    return Err(AgentError::Cancelled("prompt adoption superseded".into()));
-                }
-                let events = self.write(drafts)?;
-                state
-                    .pending
-                    .get_mut(id)
-                    .expect("valid pending adoption")
-                    .waiting_through = events
+        #[cfg(feature = "testing")]
+        let mut retried = false;
+        loop {
+            let (changes, accepted_stamps) = {
+                let projection = self.projection.lock().unwrap();
+                let state = self.state.lock().unwrap();
+                if update
+                    .sources
                     .iter()
-                    .rev()
-                    .find(|event| !matches!(event.kind, EventKind::InputMessage(_)))
-                    .map(|event| event.sequence);
-                Ok(events)
-            })
-            .await
-        {
-            Ok(Some(_)) => self.finish(id, Ok(ConfigureOutcome::Adopted)),
-            Ok(None) => self.finish(id, Ok(ConfigureOutcome::Unchanged)),
-            Err(AgentError::Cancelled(_)) => self.finish(id, Ok(ConfigureOutcome::Superseded)),
-            Err(error) => {
-                self.finish(id, Err(PromptConfigureError::from(error.clone())));
-                return Err(error);
+                    .any(|target| !projection.snapshot.active(&target.scope))
+                {
+                    drop(state);
+                    drop(projection);
+                    self.finish(id, Ok(ConfigureOutcome::Superseded));
+                    return Ok(());
+                }
+                Self::collect_loaded_changes(&projection.snapshot, &state, &loaded, false)
+            };
+            #[cfg(feature = "testing")]
+            if !retried {
+                testing::read_checked(&self.branch_phase.identity().session_id, "r6-refresh").await;
+            }
+            let mut retry_stale = false;
+            match self
+                .adopt(
+                    changes,
+                    update.model.clone(),
+                    None,
+                    None,
+                    context_rules,
+                    |drafts| {
+                        self.write_checked_instructions(
+                            drafts,
+                            &accepted_stamps,
+                            &mut retry_stale,
+                            |state| {
+                                let pending_valid = !state.closed
+                                    && state.pending.get(id).is_some_and(|pending| {
+                                        !pending.cancel.is_cancelled()
+                                            && pending.versions.iter().all(|(key, version)| {
+                                                state
+                                                    .adopted_versions
+                                                    .get(key)
+                                                    .is_none_or(|&adopted| *version >= adopted)
+                                            })
+                                    });
+                                if pending_valid {
+                                    Ok(())
+                                } else {
+                                    Err(AgentError::Cancelled("prompt adoption superseded".into()))
+                                }
+                            },
+                            |state, events| {
+                                state
+                                    .pending
+                                    .get_mut(id)
+                                    .expect("valid pending adoption")
+                                    .waiting_through = events
+                                    .iter()
+                                    .rev()
+                                    .find(|event| !matches!(event.kind, EventKind::InputMessage(_)))
+                                    .map(|event| event.sequence);
+                            },
+                        )
+                    },
+                )
+                .await
+            {
+                Ok(sequence) => {
+                    self.record_instruction_stamps(&accepted_stamps);
+                    let outcome = match sequence {
+                        Some(_) => ConfigureOutcome::Adopted,
+                        None => ConfigureOutcome::Unchanged,
+                    };
+                    self.finish(id, Ok(outcome));
+                    break;
+                }
+                Err(AgentError::Cancelled(_)) if retry_stale => {
+                    #[cfg(feature = "testing")]
+                    {
+                        retried = true;
+                    }
+                    continue;
+                }
+                Err(AgentError::Cancelled(_)) => {
+                    self.finish(id, Ok(ConfigureOutcome::Superseded));
+                    break;
+                }
+                Err(error) => {
+                    self.finish(id, Err(PromptConfigureError::from(error.clone())));
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -736,6 +1006,7 @@ impl Prompt {
         changes: Vec<PromptChange>,
         model: Option<ModelSelection>,
         tools: Option<ToolSetAdoption>,
+        delivery: Option<&TurnDelivery>,
         inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<InputBlock> + Send,
         write: impl FnOnce(Vec<EventDraft>) -> Result<Vec<Arc<AgentEvent>>> + Send,
     ) -> Result<Option<u64>> {
@@ -746,6 +1017,7 @@ impl Prompt {
                 changes,
                 model,
                 tools,
+                delivery,
                 inputs,
                 write,
             )?
@@ -782,7 +1054,7 @@ impl Prompt {
             if let Some(version) = source.version {
                 versions.insert(key.clone(), version);
             }
-            given.insert(key, source.entry);
+            given.insert(key, LoadedValue::Plain(source.entry));
         }
         if !versions.is_empty() {
             let coalesced = {
@@ -835,7 +1107,7 @@ impl Prompt {
     async fn submit(
         &self,
         update: ConfigureUpdate,
-        given: BTreeMap<Key, Option<PromptEntry>>,
+        given: BTreeMap<Key, LoadedValue>,
         versions: BTreeMap<Key, u64>,
     ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
         let id = Uuid::new_v4().to_string();
@@ -1008,7 +1280,19 @@ impl DynPlugin for PromptPlugin {
                                 return Ok(());
                             }
                             {
-                                let state = prompt.state.lock().unwrap();
+                                let mut state = prompt.state.lock().unwrap();
+                                match &event.kind {
+                                    EventKind::TurnEnd(data)
+                                        if state
+                                            .turn_pin
+                                            .as_ref()
+                                            .is_some_and(|(id, _)| id == &data.turn_id) =>
+                                    {
+                                        state.turn_pin = None;
+                                    }
+                                    EventKind::BranchStart(_) => state.turn_pin = None,
+                                    _ => {}
+                                }
                                 for pending in state.pending.values() {
                                     let sources = &pending.update.sources;
                                     let expired = sources.iter().any(|target| match &event.kind {
@@ -1186,16 +1470,18 @@ impl DynPlugin for PromptPlugin {
                         Some(Adoption::Tools {
                             tools,
                             host,
+                            delivery,
                             cancel,
                             reply,
                         }) => {
-                            let result =
-                                AssertUnwindSafe(owner.publish_tools(tools, host, &cancel))
-                                    .catch_unwind()
-                                    .await
-                                    .unwrap_or_else(|panic| {
-                                        Err(AgentError::fault("Prompt", panic_message(panic)))
-                                    });
+                            let result = AssertUnwindSafe(
+                                owner.publish_tools(tools, host, delivery, &cancel),
+                            )
+                            .catch_unwind()
+                            .await
+                            .unwrap_or_else(|panic| {
+                                Err(AgentError::fault("Prompt", panic_message(panic)))
+                            });
                             let _ = reply.send(result.clone());
                             result.map(|_| ())
                         }
@@ -1410,49 +1696,67 @@ impl Prompt {
                 "initial prompt contains an inactive scope".into(),
             ));
         }
-        let system = |entry: Option<&PromptEntry>| {
-            entry.is_some_and(|entry| entry.delivery == PromptDelivery::System)
-        };
-        let changes = loaded
-            .into_iter()
-            .filter_map(|(target, value)| {
-                let key = (target.source, target.scope);
-                let old = current.entries.get(&key);
-                if !adopt_initial && (system(old) || system(value.as_ref())) {
-                    return None;
-                }
-                match value {
-                    Some(entry) if old != Some(&entry) => Some(PromptChange::Set { entry }),
-                    None if old.is_some() => Some(PromptChange::Revoke {
-                        source: key.0,
-                        scope: key.1,
-                    }),
-                    _ => None,
-                }
-            })
-            .collect();
         self.advance(self.timeline.sequence()).await?;
         self.ensure_scopes(&scopes, self.timeline.sequence())
             .await?;
-        self.adopt(
-            changes,
-            update.model.clone(),
-            None,
-            context_rules,
-            |drafts| {
-                if cancel.is_cancelled()
-                    || matches!(
-                        self.branch_phase.phase(),
-                        BranchPhase::Closing | BranchPhase::Closed
-                    )
-                {
-                    Err(AgentError::Cancelled("initial prompt".into()))
-                } else {
-                    self.write(drafts)
+        #[cfg(feature = "testing")]
+        let mut retried = false;
+        loop {
+            let (changes, accepted_stamps) = {
+                let projection = self.projection.lock().unwrap();
+                let state = self.state.lock().unwrap();
+                Self::collect_loaded_changes(&projection.snapshot, &state, &loaded, !adopt_initial)
+            };
+            #[cfg(feature = "testing")]
+            if !retried {
+                testing::read_checked(&self.branch_phase.identity().session_id, "open-publish")
+                    .await;
+            }
+            let mut retry_stale = false;
+            match self
+                .adopt(
+                    changes,
+                    update.model.clone(),
+                    None,
+                    None,
+                    context_rules,
+                    |drafts| {
+                        self.write_checked_instructions(
+                            drafts,
+                            &accepted_stamps,
+                            &mut retry_stale,
+                            |_| {
+                                if cancel.is_cancelled()
+                                    || matches!(
+                                        self.branch_phase.phase(),
+                                        BranchPhase::Closing | BranchPhase::Closed
+                                    )
+                                {
+                                    Err(AgentError::Cancelled("initial prompt".into()))
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |_, _| {},
+                        )
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    self.record_instruction_stamps(&accepted_stamps);
+                    break;
                 }
-            },
-        )
-        .await?;
+                Err(AgentError::Cancelled(_)) if retry_stale => {
+                    #[cfg(feature = "testing")]
+                    {
+                        retried = true;
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
     }
 }
@@ -1577,13 +1881,109 @@ fn scope_text(scope: &PromptScope) -> String {
     }
 }
 
+pub(crate) fn pin_turn(prompt: &Prompt, turn_id: String, pin: TurnPin) {
+    prompt.state.lock().unwrap().turn_pin = Some((turn_id, pin));
+}
+
+pub(crate) fn clear_turn_pin(prompt: &Prompt, turn_id: &str) {
+    let mut state = prompt.state.lock().unwrap();
+    if state.turn_pin.as_ref().is_some_and(|(id, _)| id == turn_id) {
+        state.turn_pin = None;
+    }
+}
+
+pub(crate) fn prepare_instruction_read(
+    prompt: &Prompt,
+    source: InstructionSource,
+) -> Option<(InstructionGate, u64, bool)> {
+    prompt
+        .admit_instruction_read(source, true, true)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn settle_instruction_unchanged(prompt: &Prompt, loaded: InstructionLoad) {
+    prompt.record_instruction_stamps(&[(loaded.stamp, true)]);
+}
+
+#[cfg(feature = "testing")]
+pub(crate) async fn test_pause(prompt: &Prompt, name: &str) {
+    let tag = format!("{name}:{}", prompt.timeline.branch_id());
+    testing::read_checked(&prompt.branch_phase.identity().session_id, &tag).await;
+}
+
+pub(crate) async fn configure_periodic(
+    prompt: &Prompt,
+    changed: LoadedPrompts,
+) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
+    #[cfg(feature = "testing")]
+    test_pause(prompt, "periodic-ready").await;
+    let mut targets = Vec::with_capacity(changed.len());
+    let mut given = BTreeMap::new();
+    {
+        let state = prompt.state.lock().unwrap();
+        prompt.ensure_open_locked(&state)?;
+        for (target, value) in changed {
+            let key = (target.source.clone(), target.scope.clone());
+            let entry = match &value {
+                LoadedValue::Plain(entry) => entry.as_ref(),
+                LoadedValue::Instruction(Some(loaded)) => {
+                    if !Prompt::validate_instruction_stamp_locked(&state, &loaded.stamp, true) {
+                        continue;
+                    }
+                    loaded.entry.as_ref()
+                }
+                LoadedValue::Instruction(None) => continue,
+            };
+            if let Some(entry) = entry {
+                validate_entry(&target, entry).map_err(PromptConfigureError::from)?;
+            }
+            given.insert(key, value);
+            targets.push(target);
+        }
+    }
+    let outcome = if targets.is_empty() {
+        Ok(ConfigureOutcome::Unchanged)
+    } else {
+        prompt
+            .submit(
+                ConfigureUpdate {
+                    sources: targets,
+                    model: None,
+                },
+                given,
+                BTreeMap::new(),
+            )
+            .await
+    };
+    #[cfg(feature = "testing")]
+    test_pause(prompt, "periodic-done").await;
+    outcome
+}
+
 pub(crate) fn adopt_tools<'a>(
     prompt: &'a Prompt,
     tools: ToolSetAdoption,
     host: Option<HostAdoption>,
+    delivery: Option<TurnDelivery>,
     cancel: CancellationToken,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolAdoptOutcome>> + Send + 'a>> {
-    Box::pin(prompt.adopt_tools_inner(tools, host, cancel))
+    Box::pin(async move {
+        let (reply, result) = oneshot::channel();
+        prompt
+            .adoption
+            .send(Adoption::Tools {
+                tools,
+                host,
+                delivery,
+                cancel,
+                reply,
+            })
+            .map_err(|_| AgentError::Closed("Prompt".into()))?;
+        result
+            .await
+            .map_err(|_| AgentError::Closed("Prompt".into()))?
+    })
 }
 
 pub async fn initial_completion(prompt: &Prompt) -> Result<()> {

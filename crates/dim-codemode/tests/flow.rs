@@ -4379,8 +4379,10 @@ async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes(
         &session_b,
         snapshot,
         0,
-        Some(vec!["codemode".into(), "read".into()]),
-        None,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["codemode".into(), "read".into()]),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -4402,8 +4404,10 @@ async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes(
         &session_b,
         updated.clone(),
         updated.version,
-        Some(vec!["codemode".into()]),
-        None,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["codemode".into()]),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -4427,8 +4431,10 @@ async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes(
         &session_b,
         cleared.clone(),
         cleared.version,
-        Some(vec!["codemode".into(), "read".into(), "write".into()]),
-        None,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["codemode".into(), "read".into(), "write".into()]),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();

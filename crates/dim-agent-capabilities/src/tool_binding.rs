@@ -143,12 +143,14 @@ fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
 impl ToolBinding {
     pub(crate) fn start_turn<T>(
         &self,
+        on_pin: impl FnOnce(crate::host_config::TurnPin),
         write: impl FnOnce() -> dim_agent_runtime::Result<T>,
     ) -> dim_agent_runtime::Result<(T, Option<HostAdoption>)> {
         crate::host_config::at_turn_start(
             &self.registry,
             self.branch_id == dim_agent_types::ROOT_BRANCH_ID,
             &self.mount(),
+            on_pin,
             write,
         )
     }
@@ -746,7 +748,7 @@ impl ToolBinding {
             Ok(())
         } else {
             drop(pin);
-            self.adopt(prompt, timeline, cancel, None).await
+            self.adopt(prompt, timeline, cancel, None, None).await
         }
     }
 
@@ -755,12 +757,14 @@ impl ToolBinding {
         prompt: &Prompt,
         timeline: &Timeline,
         snapshot: HostAdoption,
+        delivery: crate::prompt::TurnDelivery,
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
         if self.mount().version == snapshot.mount.version {
             return Ok(());
         }
-        self.adopt(prompt, timeline, cancel, Some(snapshot)).await
+        self.adopt(prompt, timeline, cancel, Some(snapshot), Some(delivery))
+            .await
     }
 
     async fn adopt(
@@ -769,6 +773,7 @@ impl ToolBinding {
         timeline: &Timeline,
         cancel: &CancellationToken,
         host: Option<HostAdoption>,
+        delivery: Option<crate::prompt::TurnDelivery>,
     ) -> dim_agent_runtime::Result<()> {
         let _admission = self.adoption.lock().await;
         let mount = match &host {
@@ -787,7 +792,9 @@ impl ToolBinding {
                 return Ok(());
             }
         }
-        match crate::prompt::adopt_tools(prompt, adoption.clone(), host, cancel.clone()).await? {
+        match crate::prompt::adopt_tools(prompt, adoption.clone(), host, delivery, cancel.clone())
+            .await?
+        {
             ToolAdoptOutcome::Adopted { sequence } => {
                 {
                     let mut state = self.state.lock().unwrap();
@@ -1003,7 +1010,7 @@ impl DynPlugin for ToolBindingPlugin {
                         _ = watcher.changed.notified() => {},
                     }
                     if let Err(error) = watcher
-                        .adopt(&prompt, &watcher_timeline, &cancel, None)
+                        .adopt(&prompt, &watcher_timeline, &cancel, None, None)
                         .await
                     {
                         if matches!(error, AgentError::Closed(_)) {
