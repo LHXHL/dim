@@ -5,9 +5,9 @@ use crate::{
     tool_registry::{Adoption, Declarations, ToolError, ToolRegistry},
 };
 use dim_agent_runtime::{
-    AgentError, ConfigureOutcome, Dispatcher, InstructionMode, InstructionSources, QueryFilter,
-    QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect,
-    QuerySpec, QueryValue, Result, Session, SessionConfig, Timeline, TimelineQuery,
+    AgentError, ConfigureOutcome, Dispatcher, InstructionMode, InstructionSources, Line,
+    QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick,
+    QuerySelect, QuerySpec, QueryValue, Result, Session, SessionConfig, Timeline, TimelineQuery,
     TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
@@ -763,6 +763,20 @@ pub fn get(session: &Session) -> Result<Snapshot> {
     }
 }
 
+fn ensure_open(session: &Session, root: &Line, registry: &ToolRegistry) -> Result<()> {
+    if let Some(error) = session.failure() {
+        return Err(error);
+    }
+    if root.is_closing()
+        || session.is_closing()
+        || session.is_unloading()
+        || registry.closed.is_cancelled()
+    {
+        return Err(AgentError::Closed(session.id().into()));
+    }
+    Ok(())
+}
+
 pub async fn update(
     session: &Session,
     mut current: Snapshot,
@@ -771,20 +785,7 @@ pub async fn update(
 ) -> std::result::Result<Snapshot, UpdateError> {
     let root = session.line(ROOT_BRANCH_ID)?;
     let registry = session.session_service::<ToolRegistry>()?;
-    let ensure_open = || {
-        if let Some(error) = session.failure() {
-            return Err(error);
-        }
-        if root.is_closing()
-            || session.is_closing()
-            || session.is_unloading()
-            || registry.closed.is_cancelled()
-        {
-            return Err(AgentError::Closed(session.id().into()));
-        }
-        Ok(())
-    };
-    ensure_open()?;
+    ensure_open(session, &root, &registry)?;
     if let Some(tools) = &patch.tools {
         let mut seen = std::collections::HashSet::new();
         for name in tools {
@@ -828,10 +829,39 @@ pub async fn update(
         }
     }
     let generation = registry.host_config.lock().unwrap().active_generation()?;
+    let committed = commit(
+        session,
+        &root,
+        &registry,
+        generation,
+        Some(expected),
+        |latest| {
+            if latest.version != current.version {
+                return Err(UpdateError::Conflict {
+                    current: latest.version,
+                });
+            }
+            Ok((current.settings != original).then(|| current.clone()))
+        },
+    )
+    .await?;
+    Ok(if committed.version == current.version {
+        current
+    } else {
+        committed
+    })
+}
+
+async fn commit(
+    session: &Session,
+    root: &Line,
+    registry: &ToolRegistry,
+    generation: CancellationToken,
+    expected: Option<u64>,
+    next: impl Fn(&Snapshot) -> std::result::Result<Option<Snapshot>, UpdateError>,
+) -> std::result::Result<Snapshot, UpdateError> {
     let consumed = |sequence| {
         let generation = &generation;
-        let root = &root;
-        let registry = &registry;
         async move {
             tokio::select! {
                 biased;
@@ -852,23 +882,27 @@ pub async fn update(
             Ok(())
         }
     };
-    let committed = loop {
-        let wait = {
+    loop {
+        let (wait, committed) = {
             let mut state = registry.host_config.lock().unwrap();
-            ensure_open()?;
+            ensure_open(session, root, registry)?;
             if generation.is_cancelled() {
                 return Err(reloading().into());
             }
             if let Some((_, pending)) = &state.pending {
-                pending.version
+                (pending.version, None)
             } else {
                 let version = state.published.as_ref().map_or(0, |v| v.version);
-                if version != expected || current.version != version {
+                if expected.is_some_and(|expected| expected != version) {
                     return Err(UpdateError::Conflict { current: version });
                 }
-                if current.settings == original {
+                let current = match state.current() {
+                    Some(snapshot) => (*snapshot).clone(),
+                    None => Snapshot::initial(&registry.config, None)?,
+                };
+                let Some(mut next) = next(&current)? else {
                     return Ok(current);
-                }
+                };
                 let order = state.instruction_order.clone();
                 let _order = match order.try_write() {
                     Ok(guard) => guard,
@@ -879,16 +913,17 @@ pub async fn update(
                     }
                     Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                 };
-                let event = root.timeline().append(draft("updated", &current))?;
-                current.version = event.sequence;
-                state.pending = Some((root.timeline().clone(), Arc::new(current.clone())));
+                let event = root.timeline().append(draft("updated", &next))?;
+                next.version = event.sequence;
+                state.pending = Some((root.timeline().clone(), Arc::new(next.clone())));
                 state.sync_tokens(&registry.config);
-                break event.sequence;
+                (event.sequence, Some(next))
             }
         };
         consumed(wait).await?;
-    };
-    consumed(committed).await?;
-    ensure_open()?;
-    Ok(current)
+        if let Some(next) = committed {
+            ensure_open(session, root, registry)?;
+            return Ok(next);
+        }
+    }
 }
