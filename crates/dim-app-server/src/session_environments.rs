@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
     EnvironmentManifest, MountTarget, SessionEnvError, SessionEnvState, SessionEnvironments,
-    SessionEnvironmentsState,
+    SessionEnvironmentsState, wait_for_version_change,
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params,
 };
+use dim_agent_capabilities::prompt::{self, Prompt};
 use dim_agent_capabilities::prompt_sources;
 use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 use dim_agent_capabilities::timeline_tree::TimelineTree;
@@ -207,6 +208,12 @@ impl EnvHandler {
         serialize_reply(&reply)
     }
 
+    fn branch_prompt(&self, branch: &str) -> Option<Arc<Prompt>> {
+        let index = self.ctx.root_ctx().get::<crate::agents::AgentIndex>()?;
+        let (_, session) = index.session(&self.scope.session_id())?;
+        session.line(branch).ok()?.service::<Prompt>().ok()
+    }
+
     async fn adopt_parent_branch(
         &self,
         branch: &str,
@@ -234,6 +241,12 @@ impl EnvHandler {
                         return Ok(None);
                     }
                     if attempt + 1 < MAX_ADOPT_ATTEMPTS {
+                        let prompt = self.branch_prompt(branch);
+                        if !wait_for_superseding_prompt(prompt.as_deref(), cell, version, cancel)
+                            .await?
+                        {
+                            return Ok(None);
+                        }
                         continue;
                     }
                     tracing::debug!(
@@ -1033,7 +1046,19 @@ async fn adopt_member_branch(
             return;
         }
         match adopt_environments(member.scope(), &branch).await {
-            Ok(ConfigureOutcome::Superseded) if attempt + 1 < MAX_ADOPT_ATTEMPTS => {}
+            Ok(ConfigureOutcome::Superseded) if attempt + 1 < MAX_ADOPT_ATTEMPTS => {
+                let prompt = member
+                    .session()
+                    .line(&branch)
+                    .ok()
+                    .and_then(|line| line.service::<Prompt>().ok());
+                if !matches!(
+                    wait_for_superseding_prompt(prompt.as_deref(), cell, version, cancel).await,
+                    Ok(true)
+                ) {
+                    return;
+                }
+            }
             Ok(ConfigureOutcome::Superseded) => {
                 tracing::debug!(session = %id, %branch, "member environment adoption superseded");
                 return;
@@ -1049,6 +1074,24 @@ async fn adopt_member_branch(
                 return;
             }
         }
+    }
+}
+
+async fn wait_for_superseding_prompt(
+    prompt: Option<&Prompt>,
+    cell: &SessionEnvironments,
+    version: u64,
+    cancel: &CancellationToken,
+) -> Result<bool, RpcError> {
+    let Some(prompt) = prompt else {
+        return Ok(cell.get().version == version);
+    };
+    let targets = prompt_sources::environments_update().reload;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(RpcError::interrupted()),
+        _ = wait_for_version_change(cell, version) => Ok(false),
+        _ = prompt::wait_pending(prompt, &targets) => Ok(cell.get().version == version),
     }
 }
 

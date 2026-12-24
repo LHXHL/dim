@@ -14601,7 +14601,7 @@ async fn saved_switch_overlapping_refresh_succeeds_and_unsaved_switch_keeps_erro
     std::fs::write(home.worker_a().join("AGENTS.md"), "REMOTE_TARGET_3154").unwrap();
     let (model, requests) = CapturingScriptedModel::new(vec![]);
     let server = launch_server(&home, model.clone(), false).await;
-    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 1).await;
+    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 0).await;
     let mut client = Client::connect(&server).await;
     let mut observer = Client::connect(&server).await;
 
@@ -14648,6 +14648,12 @@ async fn saved_switch_overlapping_refresh_succeeds_and_unsaved_switch_keeps_erro
         observer.notices
     );
 
+    let results_before = chain_events(&live_session(&server, &sid), "main", ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|event| matches!(&event.kind, EventKind::PromptConfigureResult(_)))
+        .count();
     let (attach_reply, ()) = tokio::join!(
         client.rpc(
             "session.env.attach",
@@ -14657,17 +14663,53 @@ async fn saved_switch_overlapping_refresh_succeeds_and_unsaved_switch_keeps_erro
             tokio::time::timeout(WAIT_TIMEOUT, gate.arrived())
                 .await
                 .expect("switch paused on remote AGENTS.md read");
-            let refreshed = tokio::time::timeout(
-                WAIT_TIMEOUT,
-                observer.rpc(
-                    "session.prompt.refresh",
-                    json!({"sessionId": sid, "branchId": "main"}),
-                ),
-            )
-            .await
-            .expect("overlapping prompt refresh completed");
-            assert!(refreshed.get("error").is_none(), "{refreshed}");
+            let mut refresh = Box::pin(observer.rpc(
+                "session.prompt.refresh",
+                json!({"sessionId": sid, "branchId": "main"}),
+            ));
+            tokio::select! {
+                reply = &mut refresh => {
+                    panic!("overlapping refresh finished before reaching remote read: {reply}");
+                }
+                arrived = tokio::time::timeout(WAIT_TIMEOUT, gate.arrived()) => {
+                    arrived.expect("overlapping refresh reached remote AGENTS.md read");
+                }
+            }
+            let wait_superseded = async {
+                loop {
+                    let results: Vec<_> = chain_events(&live_session(&server, &sid), "main", ..)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .filter(|event| matches!(&event.kind, EventKind::PromptConfigureResult(_)))
+                        .collect();
+                    if results.len() > results_before {
+                        let seq = results.last().unwrap().sequence;
+                        live_session(&server, &sid)
+                            .line("main")
+                            .unwrap()
+                            .reached(seq)
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            tokio::select! {
+                reply = &mut refresh => {
+                    panic!("overlapping refresh must not be superseded while in flight: {reply}");
+                }
+                result = tokio::time::timeout(WAIT_TIMEOUT, wait_superseded) => {
+                    result.expect("superseded switch attempt settled");
+                }
+            }
             gate.release();
+            let refreshed = tokio::time::timeout(WAIT_TIMEOUT, refresh)
+                .await
+                .expect("overlapping prompt refresh completed");
+            assert_eq!(refreshed["result"]["outcome"], "adopted", "{refreshed}");
         }
     );
     assert!(
@@ -14717,6 +14759,8 @@ async fn saved_switch_overlapping_refresh_succeeds_and_unsaved_switch_keeps_erro
     );
 
     gate.release();
+    drop(observer);
+    drop(client);
     backing.dispose().await;
     server.shutdown();
     server.join().await.unwrap();

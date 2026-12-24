@@ -304,6 +304,7 @@ pub struct SessionEnvState {
     default_env: MountTarget,
     on_demand_envs: BTreeSet<String>,
     version: u64,
+    versions: tokio::sync::watch::Sender<u64>,
     invalid: Option<String>,
 }
 
@@ -340,6 +341,7 @@ impl SessionEnvironments {
     }
 
     pub fn fresh_state(config: &SessionConfig) -> Arc<Mutex<SessionEnvState>> {
+        let versions = tokio::sync::watch::channel(0).0;
         if let Some(configured) = &config.environments {
             return Arc::new(Mutex::new(match parse_session_env_config(configured) {
                 Ok((envs, default_env)) => SessionEnvState {
@@ -347,6 +349,7 @@ impl SessionEnvironments {
                     envs,
                     default_env,
                     version: 0,
+                    versions,
                     invalid: None,
                 },
                 Err(error) => SessionEnvState {
@@ -354,6 +357,7 @@ impl SessionEnvironments {
                     default_env: MountTarget::Local,
                     on_demand_envs: BTreeSet::new(),
                     version: 0,
+                    versions,
                     invalid: Some(error.to_string()),
                 },
             }));
@@ -370,6 +374,7 @@ impl SessionEnvironments {
             default_env: MountTarget::Local,
             on_demand_envs: BTreeSet::new(),
             version: 0,
+            versions,
             invalid: None,
         }))
     }
@@ -610,8 +615,24 @@ pub fn replace_session_environments(
     state.envs = envs;
     state.default_env = default_env;
     state.version += 1;
+    let _ = state.versions.send(state.version);
     state.invalid = None;
     Ok(environments.render_state(&state))
+}
+
+pub async fn wait_for_version_change(environments: &SessionEnvironments, version: u64) {
+    let mut rx = {
+        let state = environments.state.lock().expect("session environments");
+        if state.version != version {
+            return;
+        }
+        state.versions.subscribe()
+    };
+    while *rx.borrow_and_update() == version {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 #[rutis::service]
