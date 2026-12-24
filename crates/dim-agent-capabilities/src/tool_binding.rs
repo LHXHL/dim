@@ -143,6 +143,7 @@ fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
 impl ToolBinding {
     pub(crate) fn start_turn<T>(
         &self,
+        prompt: &Prompt,
         on_pin: impl FnOnce(crate::host_config::TurnPin),
         write: impl FnOnce() -> dim_agent_runtime::Result<T>,
     ) -> dim_agent_runtime::Result<(T, Option<HostAdoption>)> {
@@ -150,6 +151,7 @@ impl ToolBinding {
             &self.registry,
             self.branch_id == dim_agent_types::ROOT_BRANCH_ID,
             &self.mount(),
+            || crate::prompt::snapshot(prompt),
             on_pin,
             write,
         )
@@ -760,7 +762,12 @@ impl ToolBinding {
         delivery: crate::prompt::TurnDelivery,
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
-        if self.mount().version == snapshot.mount.version {
+        if crate::host_config::branch_adopted(
+            &self.registry,
+            &self.mount(),
+            snapshot.snapshot.as_ref(),
+            || crate::prompt::snapshot(prompt),
+        ) {
             return Ok(());
         }
         self.adopt(prompt, timeline, cancel, Some(snapshot), Some(delivery))
@@ -792,6 +799,8 @@ impl ToolBinding {
                 return Ok(());
             }
         }
+        #[cfg(feature = "testing")]
+        let host_mounted = host.is_some();
         match crate::prompt::adopt_tools(prompt, adoption.clone(), host, delivery, cancel.clone())
             .await?
         {
@@ -802,6 +811,10 @@ impl ToolBinding {
                     state.pins.push((sequence, pin.keep()));
                     state.declares_tools = true;
                     state.adopted = None;
+                }
+                #[cfg(feature = "testing")]
+                if host_mounted {
+                    crate::prompt::test_pause(prompt, "host-mounted").await;
                 }
                 self.restore_origins(timeline).await?;
                 self.state.lock().unwrap().adopted = Some(adoption);

@@ -395,6 +395,7 @@ fn start_prepared(
         return Ok(None);
     };
     let (written, host_config) = match owner.binding.start_turn(
+        &owner.prompt,
         |pin| crate::prompt::pin_turn(&owner.prompt, turn_id.clone(), pin),
         || dim_agent_runtime::core::append_at_dispatch(&owner.dispatcher, through, events),
     ) {
@@ -607,6 +608,7 @@ impl NativeAgentLoop {
         let id = uuid::Uuid::new_v4().to_string();
         let mut turn = Turn::opening(id.clone());
         let (_, host_config) = match self.binding.start_turn(
+            &self.prompt,
             |pin| crate::prompt::pin_turn(&self.prompt, id.clone(), pin),
             || {
                 self.timeline.append(

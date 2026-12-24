@@ -6,6 +6,16 @@ const BASE_REFRESH: &str = "session.base_prompt.refresh";
 const BUILTIN_BASE: &str = "You are DimAgent.";
 const BUILTIN_SKILLS: &str = "<skills_instructions>";
 
+fn text_version(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(text.as_bytes());
+    let mut version = String::from("sha256:");
+    for byte in digest {
+        version.push_str(&format!("{byte:02x}"));
+    }
+    version
+}
+
 async fn set_prompts(client: &mut Client, document: Value) {
     let read = client
         .rpc("settings.read", json!({"source":"prompts","scope":"user"}))
@@ -102,6 +112,161 @@ fn system_of(session: &dim_agent_runtime::Session, branch: &str) -> String {
         .get::<PromptSnapshot>()
         .unwrap()
         .system
+}
+
+async fn create_noninteractive_host(client: &mut Client, root: &Path) -> String {
+    let provider = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId":provider,"displayName":"Fixture",
+                    "connection":{"driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:9/v1","auth":{"type":"anonymous"}},
+                    "models":[{"modelId":"alpha","displayName":"alpha","status":"active",
+                        "capabilities":dim_agent_types::CatalogCapabilities::with_limits(32000,2048)}],"enabled":true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "provider.select",
+                json!({"providerId":provider,"modelId":"alpha"}),
+            )
+            .await,
+    );
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":root.join("work"),"interactive":false,
+                "tools":["glob","ask_user","branch"],"systemPrompt":"BASE_HOST",
+                "appendSystemPrompt":"OLD_HOST",
+                "permissionPolicy":{"preset":"read-only","allowedTools":["glob","ask_user","branch"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    created["result"]["sessionId"].as_str().unwrap().to_owned()
+}
+
+async fn set_branch_text(
+    session: &dim_agent_runtime::Session,
+    branch: &str,
+    source: &str,
+    body: &str,
+) {
+    set_branch_text_at(
+        session,
+        branch,
+        source,
+        dim_agent_types::ROOT_BRANCH_ID,
+        body,
+    )
+    .await;
+}
+
+async fn set_branch_text_at(
+    session: &dim_agent_runtime::Session,
+    branch: &str,
+    source: &str,
+    scope_branch: &str,
+    body: &str,
+) {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure, PromptSourceAdoption};
+    use dim_agent_runtime::{ConfigureOutcome, PromptSourceTarget};
+    use dim_agent_types::{PromptDelivery, PromptEntry, PromptScope};
+
+    let scope = PromptScope::Branch {
+        timeline: scope_branch.into(),
+    };
+    let outcome = session
+        .line(branch)
+        .unwrap()
+        .service::<Prompt>()
+        .unwrap()
+        .configure(PromptConfigure {
+            model: None,
+            sources: vec![PromptSourceAdoption {
+                target: PromptSourceTarget {
+                    source: source.into(),
+                    scope: scope.clone(),
+                },
+                entry: Some(PromptEntry {
+                    source: source.into(),
+                    version: format!("fixture-{branch}-{source}-{scope_branch}"),
+                    body: body.into(),
+                    scope,
+                    delivery: PromptDelivery::System,
+                    order: 0,
+                }),
+                version: None,
+            }],
+            reload: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConfigureOutcome::Adopted);
+}
+
+async fn clear_branch_text(session: &dim_agent_runtime::Session, branch: &str, source: &str) {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure, PromptSourceAdoption};
+    use dim_agent_runtime::{ConfigureOutcome, PromptSourceTarget};
+    use dim_agent_types::{PromptScope, ROOT_BRANCH_ID};
+
+    let outcome = session
+        .line(branch)
+        .unwrap()
+        .service::<Prompt>()
+        .unwrap()
+        .configure(PromptConfigure {
+            model: None,
+            sources: vec![PromptSourceAdoption {
+                target: PromptSourceTarget {
+                    source: source.into(),
+                    scope: PromptScope::Branch {
+                        timeline: ROOT_BRANCH_ID.into(),
+                    },
+                },
+                entry: None,
+                version: None,
+            }],
+            reload: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, ConfigureOutcome::Adopted);
+}
+
+async fn old_adoption(
+    session: &dim_agent_runtime::Session,
+    branch: &str,
+    version: u64,
+    tools: &[&str],
+) {
+    use dim_agent_types::ExtensionEvent;
+
+    let line = session.line(branch).unwrap();
+    let event = EventKind::Extension(
+        ExtensionEvent::new(
+            "host-config",
+            "adopted",
+            json!({"version":version,"tools":tools,"separated":true}),
+        )
+        .unwrap(),
+    );
+    line.timeline().append(event.into()).unwrap();
+}
+
+async fn adopted_events(session: &dim_agent_runtime::Session, branch: &str) -> usize {
+    chain_events(session, branch, ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind.key() == "host-config/adopted")
+        .count()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -302,7 +467,6 @@ async fn a_running_turn_keeps_its_text_through_retry() {
     let id = create_host(&mut client, &root).await;
     set_prompts(&mut client, json!({"base":"BASE_V2","skills":"SKILLS_V2"})).await;
 
-    let before = model.requests.lock().unwrap().len();
     model.hold.store(true, Ordering::SeqCst);
     model.retry.store(true, Ordering::SeqCst);
     assert_ok(
@@ -326,8 +490,8 @@ async fn a_running_turn_keeps_its_text_through_retry() {
 
     {
         let requests = model.requests.lock().unwrap();
-        assert_eq!(requests.len(), before + 2, "the held request and its retry");
-        for request in &requests[before..] {
+        assert_eq!(requests.len(), 2, "the held request and its retry");
+        for request in &requests[..2] {
             let system = serde_json::to_string(&request.system).unwrap();
             assert!(
                 !system.contains("BASE_V2") && !system.contains("SKILLS_V2"),
@@ -348,6 +512,77 @@ async fn a_running_turn_keeps_its_text_through_retry() {
         !system.contains(BUILTIN_BASE) && !system.contains(BUILTIN_SKILLS),
         "{system}"
     );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_child_keeps_its_text_through_retry() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle(&child).await.unwrap();
+    set_prompts(
+        &mut client,
+        json!({"base":"CHILD_V2","skills":"CHILD_RULES_V2"}),
+    )
+    .await;
+
+    let before = model.requests.lock().unwrap().len();
+    model.hold.store(true, Ordering::SeqCst);
+    model.retry.store(true, Ordering::SeqCst);
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":child,"text":"held child"}),
+            )
+            .await,
+    );
+    settled("the child request is held", model.entered.notified()).await;
+    let adopted = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&adopted);
+    assert_eq!(adopted["result"]["outcome"], "adopted", "{adopted}");
+    model.release.notify_one();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":child}))
+            .await,
+    );
+    {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), before + 2, "the held request and its retry");
+        for request in &requests[before..before + 2] {
+            let system = serde_json::to_string(&request.system).unwrap();
+            assert!(
+                !system.contains("CHILD_V2") && !system.contains("CHILD_RULES_V2"),
+                "{system}"
+            );
+            assert!(
+                system.contains(BUILTIN_BASE) && system.contains(BUILTIN_SKILLS),
+                "{system}"
+            );
+        }
+    }
+    let (system, _) = turn_on(&mut client, &model, &id, &child, "after the child turn").await;
+    assert!(
+        system.contains("CHILD_V2") && system.contains("CHILD_RULES_V2"),
+        "{system}"
+    );
+    assert!(!system.contains(BUILTIN_BASE) && !system.contains(BUILTIN_SKILLS));
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -684,6 +919,30 @@ async fn base_and_skills_come_from_one_document() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_only_host_update_is_adopted_on_the_next_turn() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host(&mut client, &root).await;
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    let version = host["result"]["version"].clone();
+    let updated = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,"tools":["read"]}),
+        )
+        .await;
+    assert_ok(&updated);
+    turn(&mut client, &model, &id, "after tool update").await;
+    let tools = tool_names(&model.requests.lock().unwrap()[0]);
+    assert!(tools.iter().any(|name| name == "read"), "{tools:?}");
+    assert!(!tools.iter().any(|name| name == "glob"), "{tools:?}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_text_only_refresh_keeps_the_model_tools() {
     let home = private_temp_dir("db-");
     let root = home.path().canonicalize().unwrap();
@@ -908,8 +1167,9 @@ async fn a_zero_cut_child_adopts_both_texts_after_refresh() {
     assert!(system_of(&session, "main").contains(BUILTIN_BASE));
     assert!(
         system_of(&session, &child).contains("BASE_TMP"),
-        "a zero-cut child starts from the load-time text"
+        "a zero-cut child starts from its settings text"
     );
+    assert!(!system_of(&session, &child).contains(BUILTIN_BASE));
 
     set_prompts(&mut client, json!({"skills":"RULES_C"})).await;
     let refresh = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
@@ -924,6 +1184,771 @@ async fn a_zero_cut_child_adopts_both_texts_after_refresh() {
     let current = client.rpc(BASE_GET, json!({"sessionId":id})).await;
     assert_ok(&current);
     assert_current(&current["result"]);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_zero_cut_child_returns_to_the_built_in_text_after_the_override_is_removed() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    turn(&mut client, &model, &id, "prime").await;
+    set_prompts(
+        &mut client,
+        json!({"base":"CHILD_BASE","skills":"CHILD_SKILLS"}),
+    )
+    .await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, mut client, model) = product(&root, None).await;
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"zero"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle(&child).await.unwrap();
+    let child_system = system_of(&session, &child);
+    assert!(child_system.contains("CHILD_BASE"), "{child_system}");
+    assert!(child_system.contains("CHILD_SKILLS"), "{child_system}");
+    assert!(!child_system.contains(BUILTIN_BASE));
+
+    set_prompts(&mut client, json!({})).await;
+    let main_system = system_of(&session, "main");
+    let drifted = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&drifted);
+    assert_ne!(
+        drifted["result"]["base"]["adoptedVersion"], drifted["result"]["base"]["version"],
+        "{drifted}"
+    );
+    let refresh = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&refresh);
+    assert_eq!(refresh["result"]["outcome"], "adopted", "{refresh}");
+    turn(&mut client, &model, &id, "main after refresh").await;
+    assert_eq!(system_of(&session, "main"), main_system);
+    let (system, _) = turn_on(&mut client, &model, &id, &child, "after removal").await;
+    assert!(
+        system.contains(BUILTIN_BASE) && system.contains(BUILTIN_SKILLS),
+        "{system}"
+    );
+    assert!(!system.contains("CHILD_BASE") && !system.contains("CHILD_SKILLS"));
+    assert_eq!(system_of(&session, "main"), main_system);
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let current = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&current);
+    assert_current(&current["result"]);
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let (system, _) = turn_on(&mut client, &model, &id, &child, "after restart").await;
+    assert!(
+        system.contains(BUILTIN_BASE) && system.contains(BUILTIN_SKILLS),
+        "{system}"
+    );
+    assert!(!system.contains("CHILD_BASE") && !system.contains("CHILD_SKILLS"));
+    let changes = chain_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind.key() == "host-config/updated")
+        .count();
+    let refresh = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&refresh);
+    assert_eq!(refresh["result"]["outcome"], "unchanged", "{refresh}");
+    assert_eq!(
+        chain_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind.key() == "host-config/updated")
+            .count(),
+        changes
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_current_branches_do_not_make_the_session_stale() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    turn(&mut client, &model, &id, "prime").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let at = session.line("main").unwrap().sequence();
+    let normal = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"normal"}),
+        )
+        .await;
+    assert_ok(&normal);
+    let normal = normal["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(normal).await.unwrap();
+    let zero = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"zero"}),
+        )
+        .await;
+    assert_ok(&zero);
+    let zero = zero["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(zero).await.unwrap();
+    let changes = chain_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind.key() == "host-config/updated")
+        .count();
+    let current = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&current);
+    assert_current(&current["result"]);
+    let refresh = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&refresh);
+    assert_eq!(refresh["result"]["outcome"], "unchanged", "{refresh}");
+    assert_eq!(
+        chain_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind.key() == "host-config/updated")
+            .count(),
+        changes
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn main_without_a_text_is_not_reported_current() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    clear_branch_text(
+        &session,
+        "main",
+        dim_agent_capabilities::prompt_sources::BASE,
+    )
+    .await;
+    clear_branch_text(&session, "main", "dim/skills/instructions").await;
+    session.idle("main").await.unwrap();
+    set_prompts(
+        &mut client,
+        json!({"base":"MAIN_MISSING_BASE","skills":"MAIN_MISSING_SKILLS"}),
+    )
+    .await;
+    let drifted = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&drifted);
+    assert!(
+        drifted["result"]["base"]["adoptedVersion"].is_null(),
+        "{drifted}"
+    );
+    assert!(
+        drifted["result"]["skills"]["adoptedVersion"].is_null(),
+        "{drifted}"
+    );
+    let refresh = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&refresh);
+    assert_eq!(refresh["result"]["outcome"], "adopted", "{refresh}");
+    let (system, _) = turn(&mut client, &model, &id, "main restored").await;
+    assert!(
+        system.contains("MAIN_MISSING_BASE") && system.contains("MAIN_MISSING_SKILLS"),
+        "{system}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_child_text_is_reported_and_repaired() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"zero"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle(&child).await.unwrap();
+    set_branch_text(
+        &session,
+        &child,
+        dim_agent_capabilities::prompt_sources::BASE,
+        "OLD_BASE",
+    )
+    .await;
+    set_branch_text(&session, &child, "dim/skills/instructions", "OLD_SKILLS").await;
+    set_branch_text_at(
+        &session,
+        &child,
+        dim_agent_capabilities::prompt_sources::BASE,
+        &child,
+        "CHILD_SCOPE_BASE",
+    )
+    .await;
+    set_branch_text_at(
+        &session,
+        &child,
+        "dim/skills/instructions",
+        &child,
+        "CHILD_SCOPE_SKILLS",
+    )
+    .await;
+    session.idle(&child).await.unwrap();
+    let main_system = system_of(&session, "main");
+    let drifted = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&drifted);
+    assert_ne!(
+        drifted["result"]["base"]["version"],
+        drifted["result"]["base"]["adoptedVersion"]
+    );
+    let changes = chain_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind.key() == "host-config/updated")
+        .count();
+    let refresh = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&refresh);
+    assert_eq!(refresh["result"]["outcome"], "adopted", "{refresh}");
+    assert_eq!(
+        chain_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind.key() == "host-config/updated")
+            .count(),
+        changes + 1
+    );
+    let (system, _) = turn_on(&mut client, &model, &id, &child, "repaired").await;
+    assert!(
+        system.contains(BUILTIN_BASE) && system.contains(BUILTIN_SKILLS),
+        "{system}"
+    );
+    assert!(!system.contains("OLD_BASE") && !system.contains("OLD_SKILLS"));
+    assert_eq!(system_of(&session, "main"), main_system);
+    set_branch_text_at(
+        &session,
+        &child,
+        dim_agent_capabilities::prompt_sources::BASE,
+        &child,
+        "LATE_CHILD_BASE",
+    )
+    .await;
+    session.idle(&child).await.unwrap();
+    let current = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&current);
+    assert_current(&current["result"]);
+    let refreshed = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&refreshed);
+    assert_eq!(refreshed["result"]["outcome"], "unchanged", "{refreshed}");
+    let adopted = adopted_events(&session, &child).await;
+    turn_on(&mut client, &model, &id, &child, "stable child").await;
+    assert_eq!(adopted_events(&session, &child).await, adopted);
+    assert_eq!(
+        chain_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind.key() == "host-config/updated")
+            .count(),
+        changes + 1
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_reader_adoption_is_repaired_on_the_next_turn() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_noninteractive_host(&mut client, &root).await;
+    turn(&mut client, &model, &id, "prime").await;
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"old"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle(&child).await.unwrap();
+    assert!(
+        system_of(&session, &child).contains(BUILTIN_BASE),
+        "the child stops at A before the refresh"
+    );
+    set_prompts(&mut client, json!({"base":"ROLE_B","skills":"RULES_B"})).await;
+    let refresh = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&refresh);
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    let version = host["result"]["version"].as_u64().unwrap();
+    old_adoption(&session, "main", version, &["glob", "branch"]).await;
+    old_adoption(&session, &child, version, &["glob", "branch"]).await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, mut client, model) = product(&root, None).await;
+    turn_on(&mut client, &model, &id, "main", "old main").await;
+    turn_on(&mut client, &model, &id, &child, "old child").await;
+    {
+        let requests = model.requests.lock().unwrap();
+        for request in &requests[..2] {
+            let system = serde_json::to_string(&request.system).unwrap();
+            assert!(
+                system.contains("ROLE_B") && system.contains("RULES_B"),
+                "{system}"
+            );
+            let tools = tool_names(request);
+            assert!(tools.iter().any(|name| name == "branch"), "{tools:?}");
+            assert!(tools.iter().any(|name| name == "ask_user"), "{tools:?}");
+        }
+    }
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let current = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&current);
+    assert_current(&current["result"]);
+    let main = adopted_events(&session, "main").await;
+    let child_events = adopted_events(&session, &child).await;
+    turn_on(&mut client, &model, &id, "main", "stable main").await;
+    turn_on(&mut client, &model, &id, &child, "stable child").await;
+    assert_eq!(adopted_events(&session, "main").await, main);
+    assert_eq!(adopted_events(&session, &child).await, child_events);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_reader_adoption_with_the_same_tools_is_repaired_on_the_next_turn() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "ask_user", "branch"]).await;
+    turn(&mut client, &model, &id, "prime").await;
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"old"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle(&child).await.unwrap();
+    assert!(system_of(&session, &child).contains(BUILTIN_BASE));
+    set_prompts(&mut client, json!({"base":"ROLE_B","skills":"RULES_B"})).await;
+    let refresh = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&refresh);
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    let version = host["result"]["version"].as_u64().unwrap();
+    old_adoption(&session, "main", version, &["glob", "ask_user", "branch"]).await;
+    old_adoption(&session, &child, version, &["glob", "ask_user", "branch"]).await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, mut client, model) = product(&root, None).await;
+    turn_on(&mut client, &model, &id, "main", "old main").await;
+    turn_on(&mut client, &model, &id, &child, "old child").await;
+    {
+        let requests = model.requests.lock().unwrap();
+        for request in &requests[..2] {
+            let system = serde_json::to_string(&request.system).unwrap();
+            assert!(
+                system.contains("ROLE_B") && system.contains("RULES_B"),
+                "{system}"
+            );
+            assert!(tool_names(request).iter().any(|name| name == "ask_user"));
+        }
+    }
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let current = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&current);
+    assert_current(&current["result"]);
+    let main = adopted_events(&session, "main").await;
+    let child_events = adopted_events(&session, &child).await;
+    turn_on(&mut client, &model, &id, "main", "stable main").await;
+    turn_on(&mut client, &model, &id, &child, "stable child").await;
+    assert_eq!(adopted_events(&session, "main").await, main);
+    assert_eq!(adopted_events(&session, &child).await, child_events);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_text_is_restored_on_the_next_turn() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let params = json!({"sessionId":id});
+    set_prompts(
+        &mut client,
+        json!({"base":"RESTORE_BASE_B","skills":"KEEP_RULES_B"}),
+    )
+    .await;
+    assert_ok(&client.rpc(BASE_REFRESH, params.clone()).await);
+    let (first, _) = turn(&mut client, &model, &id, "adopt").await;
+    assert!(first.contains("RESTORE_BASE_B") && first.contains("KEEP_RULES_B"));
+    clear_branch_text(
+        &session,
+        "main",
+        dim_agent_capabilities::prompt_sources::BASE,
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    assert!(!system_of(&session, "main").contains("RESTORE_BASE_B"));
+    let observed = client.rpc(BASE_GET, params.clone()).await;
+    let refreshed = client.rpc(BASE_REFRESH, params).await;
+    assert_ok(&observed);
+    assert_ok(&refreshed);
+    assert_eq!(refreshed["result"]["outcome"], "unchanged", "{refreshed}");
+    let (next, _) = turn(&mut client, &model, &id, "after revocation").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        next.contains("RESTORE_BASE_B"),
+        "lost adopted base: {observed} {refreshed} {next}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_child_text_is_reported_before_refresh() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    assert!(system_of(&session, child).contains(BUILTIN_SKILLS));
+    clear_branch_text(&session, child, "dim/skills/instructions").await;
+    session.idle(child).await.unwrap();
+    assert!(!system_of(&session, child).contains(BUILTIN_SKILLS));
+    let observed = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    let refreshed = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&observed);
+    assert_ok(&refreshed);
+    assert!(
+        observed["result"]["skills"]["adoptedVersion"].is_null(),
+        "{observed}"
+    );
+    assert_eq!(refreshed["result"]["outcome"], "adopted", "{refreshed}");
+    let (next, _) = turn_on(&mut client, &model, &id, child, "missing skills").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        next.contains(BUILTIN_SKILLS),
+        "child still missing Skills: {observed} {refreshed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_branch_without_text_does_not_keep_the_session_stale() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, _) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"ended"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    clear_branch_text(&session, child, "dim/skills/instructions").await;
+    session.idle(child).await.unwrap();
+    let ended = client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId":id,"branchId":child}),
+        )
+        .await;
+    assert_ok(&ended);
+    let changes = chain_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind.key() == "host-config/updated")
+        .count();
+    let current = client.rpc(BASE_GET, json!({"sessionId":id})).await;
+    assert_ok(&current);
+    assert_current(&current["result"]);
+    let refresh = client.rpc(BASE_REFRESH, json!({"sessionId":id})).await;
+    assert_ok(&refresh);
+    assert_eq!(refresh["result"]["outcome"], "unchanged", "{refresh}");
+    assert_eq!(
+        chain_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|event| event.kind.key() == "host-config/updated")
+            .count(),
+        changes
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_waits_for_an_interrupted_refresh() {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let line = session.line("main").unwrap();
+    let params = json!({"sessionId":id});
+    set_prompts(&mut client, json!({"base":"PENDING_A","skills":"RULES_A"})).await;
+    let mut writing = hold_publication(&id, "main", "test/barrier");
+    let barrier = line
+        .timeline()
+        .append(
+            EventKind::Extension(
+                dim_agent_types::ExtensionEvent::new("test", "barrier", json!({})).unwrap(),
+            )
+            .into(),
+        )
+        .unwrap();
+    settled(
+        "earlier batch blocked the timeline writer",
+        writing.arrived(),
+    )
+    .await;
+    let first = client.send(BASE_REFRESH, params.clone()).await;
+    settled("refresh queued behind the earlier batch", async {
+        while line.timeline().committed() <= barrier.sequence {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let allocated = line.timeline().committed();
+    settled("RPC restart", server.restart("Rpc")).await.unwrap();
+    let interrupted = client.response(first).await;
+    assert_eq!(
+        interrupted["error"]["data"]["appError"],
+        "operation_interrupted"
+    );
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut held = hold_read_after_check(&id, "base-prompt-pair");
+    let query = client.send(BASE_GET, params.clone()).await;
+    set_prompts(&mut client, json!({"base":"PENDING_B","skills":"RULES_B"})).await;
+    assert!(line.sequence() < barrier.sequence);
+    let persisted = rusqlite::Connection::open(root.join("native/dimcode.sqlite")).unwrap()
+        .query_row(
+            "SELECT count(*) FROM timeline_events WHERE session_id=?1 AND kind='host-config/updated'",
+            [&id], |row| row.get::<_, i64>(0),
+        ).unwrap();
+    assert_eq!(
+        persisted, 0,
+        "A had not yet reached storage when B was saved"
+    );
+    writing.release();
+    settled("A published", line.reached(allocated))
+        .await
+        .unwrap();
+    settled("get resumed after A published", held.arrived()).await;
+    held.release();
+    let observed = client.response(query).await;
+    assert_ok(&observed);
+    let later = client.rpc(BASE_GET, params).await;
+    assert_ok(&later);
+    let (next, _) = turn(&mut client, &model, &id, "after interrupted refresh").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("PENDING_A") && !next.contains("PENDING_B"));
+    let pair_b = text_version("PENDING_B");
+    let pair_a = text_version("PENDING_A");
+    let rules_b = text_version("RULES_B");
+    let rules_a = text_version("RULES_A");
+    assert_eq!(
+        observed["result"]["base"]["version"].as_str(),
+        Some(pair_b.as_str())
+    );
+    assert_eq!(
+        observed["result"]["base"]["adoptedVersion"].as_str(),
+        Some(pair_a.as_str())
+    );
+    assert_eq!(
+        observed["result"]["skills"]["version"].as_str(),
+        Some(rules_b.as_str())
+    );
+    assert_eq!(
+        observed["result"]["skills"]["adoptedVersion"].as_str(),
+        Some(rules_a.as_str())
+    );
+    assert_eq!(
+        later["result"]["base"]["version"].as_str(),
+        Some(pair_b.as_str())
+    );
+    assert_eq!(
+        later["result"]["base"]["adoptedVersion"].as_str(),
+        Some(pair_a.as_str())
+    );
+    assert_eq!(
+        later["result"]["skills"]["version"].as_str(),
+        Some(rules_b.as_str())
+    );
+    assert_eq!(
+        later["result"]["skills"]["adoptedVersion"].as_str(),
+        Some(rules_a.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steer_after_mount_does_not_adopt_twice() {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let params = json!({"sessionId":id});
+    set_prompts(&mut client, json!({"base":"NEW_FOR_STEER"})).await;
+    assert_ok(&client.rpc(BASE_REFRESH, params).await);
+    let before = adopted_events(&session, "main").await;
+    let mut mounted = hold_read_after_check(&id, "host-mounted:main");
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":"initial"}),
+            )
+            .await,
+    );
+    settled("after mount, before origin scan", mounted.arrived()).await;
+    assert_eq!(adopted_events(&session, "main").await, before + 1);
+    let mut cancelled = hold_publication(&id, "main", "step/model-output-end");
+    let steer = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","mode":"steer","text":"replacement"}),
+        )
+        .await;
+    settled("steer cancelled preparation", cancelled.arrived()).await;
+    mounted.release();
+    cancelled.release();
+    assert_ok(&client.response(steer).await);
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let count = |key: &str| events.iter().filter(|e| e.kind.key() == key).count();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(count("turn/start"), 1);
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        count("host-config/adopted"),
+        before + 1,
+        "same turn adopted twice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_never_reports_a_pair_that_never_existed() {
+    use dim_agent_capabilities::host_config::base_prompt_get;
+    use futures_util::poll;
+
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, _) = product(&root, None).await;
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let params = json!({"sessionId":id});
+    set_prompts(&mut client, json!({"base":"PAIR_B","skills":"PAIR_B"})).await;
+    let mut held = hold_read_after_check(&id, "base-prompt-pair");
+    let refresh = client.send(BASE_REFRESH, params.clone()).await;
+    settled("refresh read B", held.arrived()).await;
+    let query = base_prompt_get(&session);
+    tokio::pin!(query);
+    assert!(poll!(&mut query).is_pending());
+    tokio::task::yield_now().await;
+    assert!(poll!(&mut query).is_pending());
+    set_prompts(&mut client, json!({"base":"PAIR_C","skills":"PAIR_C"})).await;
+    held.release();
+    let refresh = client.response(refresh).await;
+    assert_ok(&refresh);
+    assert_eq!(refresh["result"]["outcome"], "adopted", "{refresh}");
+    let observed = settled("get finishes", query).await.unwrap().unwrap();
+    assert_eq!(observed.base.version, text_version("PAIR_C"));
+    assert_eq!(
+        observed.base.adopted_version.as_deref(),
+        refresh["result"]["base"]["adoptedVersion"].as_str(),
+        "get reported a pair that never existed"
+    );
+    assert_eq!(
+        observed.skills.as_ref().unwrap().version,
+        text_version("PAIR_C")
+    );
+    assert_eq!(
+        observed.skills.as_ref().unwrap().adopted_version.as_deref(),
+        refresh["result"]["skills"]["adoptedVersion"].as_str()
+    );
+    let later = client.rpc(BASE_GET, params).await;
+    assert_ok(&later);
+    let pair_c = text_version("PAIR_C");
+    assert_eq!(
+        later["result"]["base"]["version"].as_str(),
+        Some(pair_c.as_str())
+    );
+    assert_eq!(
+        later["result"]["base"]["adoptedVersion"],
+        refresh["result"]["base"]["adoptedVersion"]
+    );
+    assert_eq!(
+        later["result"]["skills"]["version"].as_str(),
+        Some(pair_c.as_str())
+    );
+    assert_eq!(
+        later["result"]["skills"]["adoptedVersion"],
+        refresh["result"]["skills"]["adoptedVersion"]
+    );
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -1060,4 +2085,110 @@ async fn an_interrupted_refresh_keeps_its_committed_update() {
     );
     server.shutdown();
     server.join().await.unwrap();
+}
+
+async fn close_during_scan(refresh: bool) {
+    use dim_agent_capabilities::host_config::{base_prompt_get, base_prompt_refresh};
+    use dim_agent_capabilities::timeline_tree::testing::hold_end_record;
+    use dim_agent_runtime::testing::hold_lifecycle;
+
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, _) = product(&root, None).await;
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let params = json!({"sessionId":id});
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"current"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    let before = client.rpc(BASE_GET, params.clone()).await;
+    assert_ok(&before);
+    assert_current(&before["result"]);
+    assert!(system_of(&session, child).contains(BUILTIN_BASE));
+    assert!(system_of(&session, child).contains(BUILTIN_SKILLS));
+    let updates_before = chain_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind.key() == "host-config/updated")
+        .count();
+    let version = client.rpc(GET, params.clone()).await;
+    assert_ok(&version);
+    let mut closed = hold_end_record(&id, child);
+    let mut lookup = hold_lifecycle(&id, child);
+    let scanning = tokio::spawn({
+        let session = session.clone();
+        async move {
+            if refresh {
+                base_prompt_refresh(&session).await.unwrap().unwrap()
+            } else {
+                (false, base_prompt_get(&session).await.unwrap().unwrap())
+            }
+        }
+    });
+    assert_eq!(
+        settled("directory selected child", lookup.arrived()).await,
+        child
+    );
+    let ending = client
+        .send(
+            "session.branch_end",
+            json!({"sessionId":id,"branchId":child}),
+        )
+        .await;
+    settled("child closed before removal", closed.arrived()).await;
+    let line = session
+        .line(child)
+        .expect("directory still has the closing line");
+    assert!(line.ended());
+    assert!(
+        line.get::<PromptSnapshot>().is_none(),
+        "prompt still available"
+    );
+    lookup.release();
+    let (written, observed) = settled("scan completed", scanning).await.unwrap();
+    closed.release();
+    assert_ok(&client.response(ending).await);
+    let after = client.rpc(BASE_GET, params.clone()).await;
+    assert_ok(&after);
+    assert_current(&after["result"]);
+    let next = client.rpc(GET, params).await;
+    assert_ok(&next);
+    let updates_after = chain_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| event.kind.key() == "host-config/updated")
+        .count();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(!written, "closing a current child caused a refresh write");
+    assert_eq!(version["result"]["version"], next["result"]["version"]);
+    assert_eq!(updates_after, updates_before);
+    assert_eq!(
+        observed.base.adopted_version.as_deref(),
+        Some(observed.base.version.as_str()),
+        "closing a current child reported missing base"
+    );
+    let skills = observed.skills.unwrap();
+    assert_eq!(
+        skills.adopted_version.as_deref(),
+        Some(skills.version.as_str())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_during_a_closing_child_stays_current() {
+    close_during_scan(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refresh_during_a_closing_child_writes_nothing() {
+    close_during_scan(true).await;
 }
