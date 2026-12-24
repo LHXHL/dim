@@ -5,7 +5,11 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (required for a build-only run on a feature branch)
+        description: Existing release tag (required for a build-only run on a feature branch, or the stable tag when releasing a release/* branch)
+        required: false
+        type: string
+      channel:
+        description: Beta override for a main dispatch; main must be committed on the alpha channel
         required: false
         type: string
       repair_nightly:
@@ -31,7 +35,7 @@ jobs:
       sha: ${{ steps.release.outputs.sha || github.sha }}
       version: ${{ steps.release.outputs.version || steps.main.outputs.version }}
       channel: ${{ steps.release.outputs.channel || steps.main.outputs.channel }}
-      stamp: ${{ steps.release.outputs.stamp == 'true' }}
+      stamp: ${{ steps.release.outputs.stamp == 'true' || (github.event_name == 'workflow_dispatch' && inputs.tag == '' && inputs.channel == 'beta') }}
       reused: ${{ steps.main.outputs.reused }}
     steps:
       - name: Provision GitHub CLI
@@ -69,11 +73,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NPM_CONFIG_REGISTRY: https://registry.npmjs.org
           REPAIR_NIGHTLY: ${{ inputs.repair_nightly }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] || { echo 'Dispatch again from the current main commit.' >&2; exit 1; }
-          channel=$(node scripts/alpha-version.mjs --print-channel)
+          if [[ -n "$INPUT_CHANNEL" ]]; then
+            [[ "$INPUT_CHANNEL" == beta ]] || { echo 'The channel override supports beta only; alpha releases stamp main through a version PR.' >&2; exit 1; }
+            [[ "$(node scripts/alpha-version.mjs --print-channel)" == alpha ]] || { echo 'A beta tag release requires main committed on the alpha channel.' >&2; exit 1; }
+            channel=beta
+          else
+            channel=$(node scripts/alpha-version.mjs --print-channel)
+            [[ "$channel" != stable ]] || { echo 'Stable releases ship from release/* branch tags, not from a main dispatch.' >&2; exit 1; }
+          fi
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
           jq -n --arg sourceCommit "$GITHUB_SHA" --arg channel "$channel" '{sourceCommit: $sourceCommit, channel: $channel}' > nightly-source.json
           node scripts/check-alpha-registry.mjs nightly-source.json source
@@ -83,7 +95,9 @@ jobs:
             echo "reused=$previous" >> "$GITHUB_OUTPUT"
           else
             version=$(node scripts/alpha-version.mjs --channel "$channel" --no-open-prs)
-            node scripts/alpha-version.mjs --verify "$version"
+            if [[ -z "$INPUT_CHANNEL" ]]; then
+              node scripts/alpha-version.mjs --verify "$version"
+            fi
             echo "version=$version" >> "$GITHUB_OUTPUT"
             echo "tag=v$version" >> "$GITHUB_OUTPUT"
             echo "Selected $version for main $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
@@ -96,23 +110,36 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta)\.(0|[1-9][0-9]*)$ ]]
-          channel="${BASH_REMATCH[4]}"
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta)\.(0|[1-9][0-9]*))?$ ]]
+          channel="${BASH_REMATCH[5]:-stable}"
           if [[ "$channel" == beta ]]; then
             major="${BASH_REMATCH[1]}"
             minor="${BASH_REMATCH[2]}"
             (( major > 0 || minor >= 6 )) || { echo "Beta release tag $RELEASE_TAG must be at least v0.6.0-beta.0." >&2; exit 1; }
           fi
+          if [[ "$channel" == stable ]]; then
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            (( major > 0 || minor >= 6 )) || { echo "Stable release tag $RELEASE_TAG must be at least v0.6.0." >&2; exit 1; }
+          fi
           source_sha=$(git rev-parse HEAD)
           [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" == "$source_sha" ]]
-          git merge-base --is-ancestor "$source_sha" origin/main
+          if [[ "$channel" == stable ]]; then
+            release_branch="origin/release/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            git merge-base --is-ancestor "$source_sha" "$release_branch" \
+              || { echo "Stable tag $RELEASE_TAG must point at a commit on ${release_branch}." >&2; exit 1; }
+          elif git merge-base --is-ancestor "$source_sha" origin/main; then
+            :
+          else
+            { echo 'Only stable release tags may point at a commit outside origin/main.' >&2; exit 1; }
+          fi
           {
             echo "tag=$RELEASE_TAG"
             echo "sha=$source_sha"
             echo "version=${RELEASE_TAG#v}"
             echo "channel=$channel"
           } >> "$GITHUB_OUTPUT"
-          if [[ "$(git for-each-ref --format='%(objecttype) %(contents:subject)' "refs/tags/$RELEASE_TAG")" == "tag Dim CI $channel $RELEASE_TAG" ]]; then
+          if [[ "$channel" != stable && "$(git for-each-ref --format='%(objecttype) %(contents:subject)' "refs/tags/$RELEASE_TAG")" == "tag Dim CI $channel $RELEASE_TAG" ]]; then
             echo 'stamp=true' >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -133,7 +160,7 @@ jobs:
         if: steps.main.outputs.version != '' || steps.release.outputs.version != ''
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version || steps.main.outputs.version }}
-          STAMP: ${{ steps.release.outputs.stamp == 'true' }}
+          STAMP: ${{ steps.release.outputs.stamp == 'true' || inputs.channel == 'beta' }}
         shell: bash
         run: |
           set -euo pipefail

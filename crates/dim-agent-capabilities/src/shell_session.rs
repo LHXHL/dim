@@ -84,6 +84,7 @@ pub struct ShellCommandError {
 struct QueuedScope {
     target: MountTarget,
     cwd: PathBuf,
+    on_demand: bool,
 }
 
 enum ShellReady {
@@ -513,6 +514,7 @@ impl ShellSession {
             let scope = QueuedScope {
                 target: resolved.target.clone(),
                 cwd: PathBuf::from(&resolved.cwd),
+                on_demand: resolved.on_demand,
             };
             if !resolved.target.is_local() {
                 let remote = match self
@@ -724,9 +726,9 @@ impl ShellSession {
         if let Err(refused) = self.verify_scope(queued.scope.as_ref()) {
             return Ok(*refused);
         }
+        let on_demand = queued.scope.as_ref().is_some_and(|scope| scope.on_demand);
         let mut result = if queued.run_in_background && !self.config.member {
-            self.run_background(&queued.command, queued.title.as_deref(), &queued.context)
-                .await?
+            self.run_background(queued, on_demand).await?
         } else {
             self.run_foreground(
                 &queued.command,
@@ -734,6 +736,7 @@ impl ShellSession {
                 &queued.context,
                 queued.timeout_ms,
                 &queued.cancel,
+                on_demand,
             )
             .await?
         };
@@ -1468,6 +1471,7 @@ impl ShellSession {
         context: &CallContext,
         timeout_ms: u64,
         cancel: &CancellationToken,
+        on_demand: bool,
     ) -> Result<ToolResult, String> {
         let (start, end) = marker_pair();
         let start_marker = start.full();
@@ -1546,9 +1550,16 @@ impl ShellSession {
                         .await
                         .map(|result| ran(result, command, None))
                 } else {
-                    self.occupy_current(command, title, &command_id, &output_path, context)
-                        .await
-                        .map(|result| ran(result, command, None))
+                    self.occupy_current(
+                        command,
+                        title,
+                        &command_id,
+                        &output_path,
+                        context,
+                        on_demand,
+                    )
+                    .await
+                    .map(|result| ran(result, command, None))
                 }
             }
             Err(HostPlatformError::Cancelled) => self
@@ -1718,6 +1729,7 @@ impl ShellSession {
         command_id: &str,
         output_path: &Path,
         context: &CallContext,
+        on_demand: bool,
     ) -> Result<ToolResult, String> {
         if self.lifecycle.is_cancelled() {
             return Err("shell session closed".into());
@@ -1742,17 +1754,20 @@ impl ShellSession {
         let omitted = page.as_ref().is_some_and(|page| page.truncated);
         let started = self
             .background
-            .adopt(AdoptRequest {
-                turn_id: context.turn_id.clone(),
-                request_id: context.request_id.clone(),
-                call_id: context.call_id.clone(),
-                task_id: command_id.to_owned(),
-                host_task_id: command_id.to_owned(),
-                description: describe(command),
-                title: title.map(str::to_owned),
-                output_path: output_path_text.clone(),
-                env: self.env_label(),
-            })
+            .adopt_with_on_demand(
+                AdoptRequest {
+                    turn_id: context.turn_id.clone(),
+                    request_id: context.request_id.clone(),
+                    call_id: context.call_id.clone(),
+                    task_id: command_id.to_owned(),
+                    host_task_id: command_id.to_owned(),
+                    description: describe(command),
+                    title: title.map(str::to_owned),
+                    output_path: output_path_text.clone(),
+                    env: self.env_label(),
+                },
+                on_demand,
+            )
             .await
             .map_err(|error| match error {
                 AdoptError::Closing => "shell session closed".to_owned(),
@@ -1797,10 +1812,11 @@ impl ShellSession {
 
     async fn run_background(
         self: &Arc<Self>,
-        command: &str,
-        title: Option<&str>,
-        context: &CallContext,
+        queued: &QueuedCommand,
+        on_demand: bool,
     ) -> Result<ToolResult, String> {
+        let command = queued.command.as_str();
+        let context = &queued.context;
         let task_id = format!("exec-{}", uuid::Uuid::new_v4().simple());
         let output_path = self.config.output_dir.join(format!("{task_id}.log"));
         let output_path_text = output_path
@@ -1856,17 +1872,20 @@ impl ShellSession {
         .map_err(|error| error.to_string())?;
         let started = self
             .background
-            .adopt(AdoptRequest {
-                turn_id: context.turn_id.clone(),
-                request_id: context.request_id.clone(),
-                call_id: context.call_id.clone(),
-                task_id: task_id.clone(),
-                host_task_id: task_id,
-                description,
-                title: title.map(str::to_owned),
-                output_path: output_path_text,
-                env: self.env_label(),
-            })
+            .adopt_with_on_demand(
+                AdoptRequest {
+                    turn_id: context.turn_id.clone(),
+                    request_id: context.request_id.clone(),
+                    call_id: context.call_id.clone(),
+                    task_id: task_id.clone(),
+                    host_task_id: task_id,
+                    description,
+                    title: queued.title.clone(),
+                    output_path: output_path_text,
+                    env: self.env_label(),
+                },
+                on_demand,
+            )
             .await
             .map_err(|error| match error {
                 AdoptError::Closing => "shell session closed".to_owned(),

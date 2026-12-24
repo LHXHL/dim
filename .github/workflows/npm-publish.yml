@@ -90,8 +90,9 @@ jobs:
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta)\.(0|[1-9][0-9]*)$ ]]
-          channel="${BASH_REMATCH[4]}"
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta)\.(0|[1-9][0-9]*))?$ ]]
+          channel="${BASH_REMATCH[5]:-stable}"
+          release_branch="origin/release/${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
           [[ -z "$INPUT_CHANNEL" || "$INPUT_CHANNEL" == "$channel" ]]
           if [[ "$channel" == beta ]]; then
             major="${BASH_REMATCH[1]}"
@@ -100,10 +101,21 @@ jobs:
           fi
           mkdir -p staging
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > staging/github-release.json
-          jq -e --arg tag "$RELEASE_TAG" '.draft == false and .prerelease == true and .published_at != null and .tag_name == $tag' staging/github-release.json > /dev/null
+          if [[ "$channel" == stable ]]; then
+            jq -e --arg tag "$RELEASE_TAG" '.draft == false and .prerelease == false and .published_at != null and .tag_name == $tag' staging/github-release.json > /dev/null
+          else
+            jq -e --arg tag "$RELEASE_TAG" '.draft == false and .prerelease == true and .published_at != null and .tag_name == $tag' staging/github-release.json > /dev/null
+          fi
           source_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
           [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]]
-          git merge-base --is-ancestor "$source_sha" origin/main
+          if [[ "$channel" == stable ]]; then
+            git merge-base --is-ancestor "$source_sha" "$release_branch" \
+              || { echo "Stable release $RELEASE_TAG must come from ${release_branch}." >&2; exit 1; }
+          elif git merge-base --is-ancestor "$source_sha" origin/main; then
+            :
+          else
+            { echo 'Only stable releases may publish from a source outside main.' >&2; exit 1; }
+          fi
           {
             echo "sha=$source_sha"
             echo "id=$(jq -er .id staging/github-release.json)"
@@ -124,12 +136,16 @@ jobs:
           PUBLISH_REQUESTED: ${{ inputs.publish }}
           ALPHA_ENABLED: ${{ vars.NPM_ALPHA_PUBLISH_ENABLED }}
           BETA_ENABLED: ${{ vars.NPM_BETA_PUBLISH_ENABLED }}
+          STABLE_ENABLED: ${{ vars.NPM_STABLE_PUBLISH_ENABLED }}
         shell: bash
         run: |
           set -euo pipefail
           if [[ "$CHANNEL" == beta ]]; then
             switch_name="NPM_BETA_PUBLISH_ENABLED"
             publish_enabled="$BETA_ENABLED"
+          elif [[ "$CHANNEL" == stable ]]; then
+            switch_name="NPM_STABLE_PUBLISH_ENABLED"
+            publish_enabled="$STABLE_ENABLED"
           else
             switch_name="NPM_ALPHA_PUBLISH_ENABLED"
             publish_enabled="$ALPHA_ENABLED"
@@ -148,7 +164,8 @@ jobs:
       github.repository == 'arcships/dim' &&
       github.ref == 'refs/heads/main' &&
       ((needs.verify.outputs.channel == 'alpha' && vars.NPM_ALPHA_PUBLISH_ENABLED == 'true') ||
-       (needs.verify.outputs.channel == 'beta' && vars.NPM_BETA_PUBLISH_ENABLED == 'true'))
+       (needs.verify.outputs.channel == 'beta' && vars.NPM_BETA_PUBLISH_ENABLED == 'true') ||
+       (needs.verify.outputs.channel == 'stable' && vars.NPM_STABLE_PUBLISH_ENABLED == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 40
     environment: npm-release
@@ -183,10 +200,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|beta)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta)\.(0|[1-9][0-9]*))?$ ]]
           mkdir -p staging
           gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > staging/github-release.json
-          jq -e '.prerelease == true' staging/github-release.json > /dev/null
+          if [[ -z "${BASH_REMATCH[4]}" ]]; then
+            jq -e '.draft == false and .prerelease == false' staging/github-release.json > /dev/null
+          else
+            jq -e '.prerelease == true' staging/github-release.json > /dev/null
+          fi
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)" == "$SOURCE_SHA" ]]
           gh release download "$RELEASE_TAG" --dir staging/npm --pattern '*.tgz' --pattern release-manifest.json
           cp staging/npm/release-manifest.json npm-publication.json
@@ -245,6 +266,8 @@ jobs:
         run: |
           if [[ "$CHANNEL" == beta ]]; then
             jq -r '"Verified beta \(.version) from \(.sourceCommit). npm and npmmirror beta tags agree; dimcode@beta installation passed package-version and dim/dimcode --version checks with fresh prefixes and caches. All protected dist-tags (including dimcode latest and alpha) are unchanged."' npm-publication.json >> "$GITHUB_STEP_SUMMARY"
+          elif [[ "$CHANNEL" == stable ]]; then
+            jq -r '"Verified stable \(.version) from \(.sourceCommit). npm and npmmirror latest/stable tags agree; dimcode@latest and dimcode@stable installations passed package-version and dim/dimcode --version checks with fresh prefixes and caches. All protected dist-tags (including dimcode beta and every dimcode-alpha tag) are unchanged."' npm-publication.json >> "$GITHUB_STEP_SUMMARY"
           else
             jq -r '"Verified alpha \(.version) from \(.sourceCommit). npm and npmmirror latest/alpha agree; default and @alpha installations both passed package-version and dima --version checks with fresh prefixes and caches. All protected dist-tags are unchanged."' npm-publication.json >> "$GITHUB_STEP_SUMMARY"
           fi

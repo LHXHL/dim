@@ -160,7 +160,8 @@ test('validates without publishing and publishes the wrapper after every platfor
   const calls = readFileSync(release.log, 'utf8').trim().split('\n');
   assert.equal(calls.length, 8);
   for (const [index, name] of release.names.entries()) {
-    assert.equal(calls[index], `publish ${path.join(release.root, `${name}-1.2.3.tgz`)} --access public --tag latest --ignore-scripts --registry https://registry.npmjs.org`);
+    const held = index === release.names.length - 1;
+    assert.equal(calls[index], `publish ${path.join(release.root, `${name}-1.2.3.tgz`)} --access public --tag ${held ? 'stable-staging' : 'stable'} --ignore-scripts --registry https://registry.npmjs.org`);
   }
 });
 
@@ -226,7 +227,7 @@ test('rejects alpha and beta wrappers that install a command from the other chan
 });
 
 test('each channel publishes to its own dist-tag, holding prerelease wrappers until promotion', (t) => {
-  for (const [version, tag] of [['1.2.3-beta.1', 'beta'], ['1.2.3-alpha.1', 'alpha']]) {
+  for (const [version, tag] of [['1.2.3-beta.1', 'beta'], ['1.2.3-alpha.1', 'alpha'], ['1.2.3', 'stable']]) {
     const release = fixture(t, version);
     const published = release.run({ publish: true });
     assert.equal(published.status, 0, published.stderr);
@@ -251,6 +252,9 @@ test('publishes only alphas from a local build', (t) => {
   const calls = readFileSync(alpha.log, 'utf8').trim().split('\n');
   assert.equal(calls.length, 8);
   for (const call of calls) assert(call.includes('--tag alpha'));
+  const stable = fixture(t, '1.2.3');
+  assert.notEqual(stable.run({ local: true }).status, 0);
+  assert.equal(readFileSync(stable.log, 'utf8'), '');
 });
 
 test('rejects an alpha that would outrank the newest beta before registry writes', (t) => {
@@ -315,7 +319,7 @@ test('keeps a 404 and an authentication failure final on the npm view read', (t)
   assert.equal(missing.status, 0, missing.stderr);
   const denied = release.run({ checkRelease: true, transient: 1_000_000, transientCode: 'E401' });
   assert.notEqual(denied.status, 0);
-  assert.match(denied.stderr, /Cannot verify registry state: dimcode-darwin-arm64@1\.2\.3/,
+  assert.match(denied.stderr, /Cannot verify registry state: dimcode-darwin-arm64@stable/,
     'a rejected read is final and names the package it could not read');
   assert.doesNotMatch(denied.stderr, /reading again/, 'a rejection is not waited out');
 });
@@ -324,10 +328,10 @@ function nightlyRegistry(t, shipped = platforms, { staged = false, channel = 'al
   const alpha = channel === 'alpha';
   const wrapper = alpha ? 'dimcode-alpha' : 'dimcode';
   const otherWrapper = alpha ? 'dimcode' : 'dimcode-alpha';
-  const stagingTag = `${channel}-staging`;
-  const oldVersion = alpha ? '1.2.3-alpha.9' : '0.5.37-beta.0';
-  const promotedTags = alpha ? ['latest', 'alpha'] : ['beta'];
-  const { root, manifest, names } = fixture(t, alpha ? '1.2.3-alpha.10' : '0.6.0-beta.0', shipped);
+  const stagingTag = `${channel === 'stable' ? 'stable' : channel}-staging`;
+  const oldVersion = alpha ? '1.2.3-alpha.9' : channel === 'stable' ? '0.5.38' : '0.5.37-beta.0';
+  const promotedTags = alpha ? ['latest', 'alpha'] : channel === 'stable' ? ['stable', 'latest'] : ['beta'];
+  const { root, manifest, names } = fixture(t, alpha ? '1.2.3-alpha.10' : channel === 'stable' ? '0.6.0' : '0.6.0-beta.0', shipped);
   const receipt = path.join(root, 'npm-publication.json');
   writeFileSync(receipt, JSON.stringify(manifest));
   const remote = path.join(root, 'registry.json');
@@ -836,4 +840,34 @@ test('beta registry promotion converges only dimcode@beta, keeps latest/alpha/di
   const violated = registry.run('npm', '--dry-run');
   assert.notEqual(violated.status, 0);
   assert.match(violated.stderr, /Protected dist-tags changed: dimcode/);
+});
+
+test('stable registry promotion converges stable and latest on dimcode, keeps beta/alpha protected, and verifies both installations', (t) => {
+  const registry = nightlyRegistry(t, platforms, { channel: 'stable', staged: true });
+  writeFileSync(registry.receipt, JSON.stringify({ sourceCommit, version: '0.6.0', channel: 'stable' }));
+  const snapshot = registry.run('snapshot');
+  assert.equal(snapshot.status, 0, snapshot.stderr);
+  const dryPromote = registry.run('promote');
+  assert.equal(dryPromote.status, 0, dryPromote.stderr);
+  assert.deepEqual(registry.read().tags, registry.initialTags);
+
+  const promoted = registry.run('promote', '--apply');
+  assert.equal(promoted.status, 0, promoted.stderr);
+  assert.deepEqual(registry.read().tags.dimcode, {
+    latest: '0.6.0',
+    alpha: '0.1.0-alpha.7',
+    stable: '0.6.0',
+  });
+  assert.deepEqual(registry.read().tags['dimcode-alpha'], {
+    latest: '0.1.0-alpha.34',
+    alpha: '0.1.0-alpha.34',
+  });
+
+  for (const [mode, flag] of [['npm', '--dry-run'], ['mirror', '--apply']]) {
+    const accepted = registry.run(mode, flag);
+    assert.equal(accepted.status, 0, `${mode}: ${accepted.stderr}`);
+  }
+  assert.deepEqual(registry.read().installs.map(({ spec }) => spec),
+    ['dimcode@latest', 'dimcode@stable', 'dimcode@latest', 'dimcode@stable']);
+  assert.equal(registry.read().syncs.length, 8);
 });
