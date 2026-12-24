@@ -36,7 +36,7 @@ pub const SERVICE_FS_HOST: &str = "fsHost";
 pub const SERVICE_HOST_PLATFORM: &str = "hostPlatform";
 pub const ENV_MANIFEST_PREFIX: &str = "env@";
 const MAX_TARGET_LEN: usize = 64;
-const REMOTE_DESCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const REMOTE_DESCRIBE_TIMEOUT: Duration = Duration::from_secs(5);
 const STAGE_CHUNK_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

@@ -418,13 +418,22 @@ async fn creation_filters_reads_before_startup_and_replays_only_equivalent_sourc
         .await;
     assert_ok(&disabled);
     assert_eq!(reads().0, before.0);
-    let count = server.agent().unwrap().sessions().len();
     let params = json!({"cwd":cwd,"launchId":uuid::Uuid::new_v4().to_string()});
-    let failed = client.rpc("session.create", params.clone()).await;
-    assert!(failed.get("error").is_some(), "{failed}");
-    assert_eq!(server.agent().unwrap().sessions().len(), count);
+    let unreadable = client.rpc("session.create", params.clone()).await;
+    assert_ok(&unreadable);
+    assert_eq!(reads().0, before.0 + 1);
+    let unreadable_id = unreadable["result"]["sessionId"].as_str().unwrap();
+    let unreadable_body =
+        turn_messages(&mut client, &model, unreadable_id, "main", "unreadable").await;
+    assert!(
+        unreadable_body.contains("USER_RULE_2986"),
+        "{unreadable_body}"
+    );
+    assert!(
+        !unreadable_body.contains("PROJECT_RULE_2986"),
+        "{unreadable_body}"
+    );
     std::fs::remove_file(&project).unwrap();
-    assert_ok(&client.rpc("session.create", params).await);
     std::os::unix::fs::symlink(&user, &project).unwrap();
     for (project_mode, user_mode, visible, project_reads, user_reads) in [
         ("auto", "off", true, 1, 0),
