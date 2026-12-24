@@ -176,9 +176,16 @@ func labelDevices(devices []device) {
 	}
 }
 
+type methodState struct {
+	ID        string `json:"id"`
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+}
+
 type pickerResult struct {
-	Devices []device `json:"devices"`
-	Methods []string `json:"methods"`
+	Devices      []device      `json:"devices"`
+	Methods      []string      `json:"methods"`
+	MethodStates []methodState `json:"methodStates,omitempty"`
 }
 
 func listDevices(ctx context.Context, dir string, discover, picker, includeAccount bool) error {
@@ -194,8 +201,14 @@ func listDevices(ctx context.Context, dir string, discover, picker, includeAccou
 	if err != nil {
 		return err
 	}
+	availableMethods := make(map[string]bool, len(result.MethodStates))
+	for _, state := range result.MethodStates {
+		if state.Available {
+			availableMethods[state.ID] = true
+		}
+	}
 	for i, d := range result.Devices {
-		result.Devices[i].Routes = slices.DeleteFunc(slices.Clone(d.Routes), func(r route) bool { return !slices.Contains(result.Methods, r.Type) })
+		result.Devices[i].Routes = slices.DeleteFunc(slices.Clone(d.Routes), func(r route) bool { return !availableMethods[r.Type] })
 	}
 	result.Devices = slices.DeleteFunc(result.Devices, func(d device) bool { return len(d.Routes) == 0 })
 	if includeAccount {
@@ -217,7 +230,7 @@ func listDevices(ctx context.Context, dir string, discover, picker, includeAccou
 }
 
 func availableDevices(ctx context.Context, dir string, st settings, devices []device, discover bool) (pickerResult, error) {
-	result := pickerResult{Devices: devices, Methods: []string{}}
+	result := pickerResult{Devices: devices, Methods: []string{}, MethodStates: []methodState{}}
 	seen := make(map[route]bool)
 	for _, d := range devices {
 		for _, r := range d.Routes {
@@ -225,37 +238,44 @@ func availableDevices(ctx context.Context, dir string, st settings, devices []de
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(sharingMethods)) {
+		reason := ""
 		if find := sharingMethods[id].discover; find != nil {
-			available, candidates, err := find(ctx, dir, st, discover)
+			var candidates []device
+			var err error
+			reason, candidates, err = find(ctx, dir, st, discover)
 			if err != nil {
 				return pickerResult{}, err
 			}
-			if !available {
-				continue
-			}
-			for _, candidate := range candidates {
-				candidate.Routes = slices.DeleteFunc(candidate.Routes, func(r route) bool {
-					if seen[r] {
-						return true
+			if reason == "" {
+				for _, candidate := range candidates {
+					candidate.Routes = slices.DeleteFunc(candidate.Routes, func(r route) bool {
+						if seen[r] {
+							return true
+						}
+						seen[r] = true
+						return false
+					})
+					if len(candidate.Routes) > 0 {
+						slices.SortFunc(candidate.Routes, func(a, b route) int { return strings.Compare(a.address(), b.address()) })
+						result.Devices = append(result.Devices, candidate)
 					}
-					seen[r] = true
-					return false
-				})
-				if len(candidate.Routes) > 0 {
-					slices.SortFunc(candidate.Routes, func(a, b route) int { return strings.Compare(a.address(), b.address()) })
-					result.Devices = append(result.Devices, candidate)
 				}
 			}
 		}
 		result.Methods = append(result.Methods, id)
+		result.MethodStates = append(result.MethodStates, methodState{
+			ID:        id,
+			Available: reason == "",
+			Reason:    reason,
+		})
 	}
 	slices.SortFunc(result.Devices[len(devices):], func(a, b device) int { return strings.Compare(a.Routes[0].address(), b.Routes[0].address()) })
 	return result, nil
 }
 
-func discoverLAN(ctx context.Context, _ string, _ settings, discover bool) (bool, []device, error) {
+func discoverLAN(ctx context.Context, _ string, _ settings, discover bool) (string, []device, error) {
 	if !discover {
-		return true, nil, nil
+		return "", nil, nil
 	}
 	var observed bytes.Buffer
 	window, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -267,7 +287,7 @@ func discoverLAN(ctx context.Context, _ string, _ settings, discover bool) (bool
 	var candidates []mdns.Candidate
 	if err == nil {
 		if err = json.Unmarshal(observed.Bytes(), &candidates); err != nil {
-			return false, nil, err
+			return "", nil, err
 		}
 	}
 	var devices []device
@@ -291,5 +311,5 @@ func discoverLAN(ctx context.Context, _ string, _ settings, discover bool) (bool
 			devices = append(devices, candidate)
 		}
 	}
-	return true, devices, nil
+	return "", devices, nil
 }

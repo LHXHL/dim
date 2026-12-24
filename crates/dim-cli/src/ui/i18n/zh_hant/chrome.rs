@@ -71,7 +71,81 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Choose a directory" => "選擇目錄",
         "Drives" => "磁碟機",
         "Parent" => "上一層",
-        "Start a session here" => "在此目錄新增工作階段",
+        "PROJECTS" => "專案",
+        "RECENT SESSIONS" => "最近的工作階段",
+        "1 session · {time}" => "1 個工作階段 · {time}",
+        "{count} sessions · {time}" => "{count} 個工作階段 · {time}",
+        "New session in this project" => "在此專案中新增工作階段",
+        "Enter open · N new session · Esc back" => "Enter 開啟 · N 新增工作階段 · Esc 返回",
+        "Enter open · Esc back" => "Enter 開啟 · Esc 返回",
+        "Enter open · Ctrl+S start here · Esc back" => "Enter 開啟 · Ctrl+S 在此新增 · Esc 返回",
+        "Set TS_AUTHKEY for embedded node" => "為內建節點設定 TS_AUTHKEY",
+        "No other computers found." => "未找到其他電腦。",
+        "Other computer: enable sharing (dimcode share enable). LAN discovery uses mDNS on the same network. For Tailscale, run dimcode share method tailscale on, dimcode share tailscale allow <node|tag>, and tag the host with tag:dim-share." => {
+            "對方電腦：請啟用共享（dimcode share enable）。區域網路探索使用同一網路上的 mDNS；若使用 Tailscale，請執行 dimcode share method tailscale on、dimcode share tailscale allow <node|tag>，並為該主機加上 tag:dim-share 標籤。"
+        }
+        "This computer: start Tailscale (tailscaled) to discover or reach Tailscale computers." => {
+            "本機：請啟動 Tailscale（tailscaled）以探索或連線到 Tailscale 電腦。"
+        }
+        "This computer: sign in to Tailscale (tailscale up) to discover or reach Tailscale computers." => {
+            "本機：請登入 Tailscale（tailscale up）以探索或連線到 Tailscale 電腦。"
+        }
+        "This computer: renew the expired Tailscale node key (tailscale up)." => {
+            "本機：請使用 tailscale up 續期已過期的 Tailscale 節點金鑰。"
+        }
+        "This computer: set TS_AUTHKEY to enroll the embedded Tailscale node, or switch backend to system." => {
+            "本機：請設定 TS_AUTHKEY 以註冊內建 Tailscale 節點，或將後端切換為 system。"
+        }
+        "This computer: Tailscale is ready; peers need tag:dim-share in ACLs for discovery, or use Add by address…." => {
+            "本機：Tailscale 已就緒；對方節點須在 ACL 中標記 tag:dim-share 才能被探索，或使用「按位址新增…」。"
+        }
+        "This computer: Tailscale is not running. Start Tailscale (tailscaled) or configure an embedded backend with dimcode share tailscale backend <hostname>." => {
+            "本機：Tailscale 未執行。請啟動 Tailscale（tailscaled），或使用 dimcode share tailscale backend <hostname> 設定內建後端。"
+        }
+        "This computer: Tailscale is not signed in. Run tailscale up, or set TS_AUTHKEY for an embedded node." => {
+            "本機：Tailscale 尚未登入。請執行 tailscale up，或為內建節點設定 TS_AUTHKEY。"
+        }
+        "This computer: Tailscale node key expired. Run tailscale up to renew it." => {
+            "本機：Tailscale 節點金鑰已過期。請執行 tailscale up 續期。"
+        }
+        "This computer: enter the other computer's MagicDNS name instead of a raw Tailscale IPv6 address." => {
+            "本機：請輸入對方電腦的 MagicDNS 名稱，而非原始 Tailscale IPv6 位址。"
+        }
+        "This computer: enter a Tailscale MagicDNS name or IPv4 address (for example, host.tailnet.ts.net or 100.x.y.z)." => {
+            "本機：請輸入 Tailscale MagicDNS 名稱或 IPv4 位址（例如 host.tailnet.ts.net 或 100.x.y.z）。"
+        }
+        "This computer: embedded Tailscale node needs TS_AUTHKEY to sign in." => {
+            "本機：內建 Tailscale 節點需要 TS_AUTHKEY 才能登入。"
+        }
+        "Other computer: Tailscale sharing is off. Run dimcode share enable and dimcode share method tailscale on." => {
+            "對方電腦：Tailscale 共享已關閉。請執行 dimcode share enable 和 dimcode share method tailscale on。"
+        }
+        "Other computer: allow this computer with dimcode share tailscale allow <this node or tag>." => {
+            "對方電腦：請執行 dimcode share tailscale allow <本機節點或標籤> 以允許本機連線。"
+        }
+        "Other computer: Tailscale host not found. Check its MagicDNS name or IPv4 address and ensure both computers are on the same tailnet." => {
+            "對方電腦：找不到 Tailscale 主機。請檢查其 MagicDNS 名稱或 IPv4 位址，並確認兩台電腦位於同一個 tailnet。"
+        }
+        "Other computer: could not connect over Tailscale. On the other computer, run dimcode share enable, dimcode share method tailscale on, and dimcode share tailscale allow <this node or tag>." => {
+            "對方電腦：無法透過 Tailscale 連線。請在對方電腦執行 dimcode share enable、dimcode share method tailscale on 與 dimcode share tailscale allow <本機節點或標籤>。"
+        }
+        "Other computer: incompatible Dim sharing version. Update dimcode on both computers." => {
+            "對方電腦：Dim 共享版本不相容。請在兩台電腦上更新 dimcode。"
+        }
+        "Other computer: saved computer identity changed. Press Ctrl+X on the computer to forget its pairing, then pair again." => {
+            "對方電腦：已儲存的電腦身分已變更。請在該電腦上按 Ctrl+X 忘記配對，再重新配對。"
+        }
+        "Live now" => "目前活躍",
+        "Live now ({count})" => "目前活躍 ({count})",
+        "Loading live sessions..." => "正在載入活躍工作階段...",
+        "No sessions are running on this computer." => "本機目前沒有執行中的工作階段。",
+        "No sessions are running on {name}." => "{name} 目前沒有執行中的工作階段。",
+        "Live sessions are not available on this server version." => {
+            "此伺服器版本不支援檢視活躍工作階段。"
+        }
+        "Enter attach · Ctrl+R refresh · Esc back" => "Enter 接入 · Ctrl+R 重新整理 · Esc 返回",
+        "attached" => "已連線",
+        "(current)" => "(目前)",
         "Enter a path…" => "輸入路徑…",
         "Computer address" => "電腦位址",
         "Directory path" => "目錄路徑",

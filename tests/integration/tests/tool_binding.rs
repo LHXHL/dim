@@ -15,9 +15,12 @@ use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
 use dim_agent_types::*;
 use local_support::*;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
+use rutis::host::{
+    BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, PluginId, TypeKey,
+};
 use rutis::{Ctx, Plugin};
 use std::{
+    collections::HashSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -324,6 +327,81 @@ async fn last_result(session: &Session, branch: &str) -> String {
             _ => None,
         })
         .unwrap()
+}
+
+async fn turn_result(session: &Session, branch: &str, submitted: u64) -> String {
+    let recorded = chain_events(session, branch, (submitted + 1)..)
+        .await
+        .unwrap();
+    let outcome = recorded.iter().find_map(|event| match &event.kind {
+        EventKind::TurnEnd(data) => Some(&data.outcome),
+        _ => None,
+    });
+    assert!(
+        matches!(outcome, Some(TurnOutcome::Completed { .. })),
+        "the turn submitted at {submitted} ended as {outcome:?}"
+    );
+    recorded
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => match &data.results[0].result.content {
+                ToolContent::Text(text) => Some(text.clone()),
+                other => panic!("the turn submitted at {submitted} answered with {other:?}"),
+            },
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the turn submitted at {submitted} recorded no tool result"))
+}
+
+struct Reload {
+    parts: Vec<(rutis::host::FiberView, u64)>,
+}
+
+impl Reload {
+    fn of(root: &Ctx, restarted: PluginId) -> Self {
+        let snapshot = root.diagnostics();
+        let mut parts = HashSet::from([restarted]);
+        loop {
+            let grown: Vec<PluginId> = snapshot
+                .plugins
+                .iter()
+                .filter(|plugin| {
+                    plugin.parent.is_some_and(|parent| parts.contains(&parent))
+                        || plugin
+                            .resolved_dependencies
+                            .iter()
+                            .any(|dependency| parts.contains(&dependency.provider))
+                })
+                .map(|plugin| plugin.id)
+                .filter(|id| !parts.contains(id))
+                .collect();
+            if grown.is_empty() {
+                break;
+            }
+            parts.extend(grown);
+        }
+        Self {
+            parts: snapshot
+                .plugins
+                .iter()
+                .filter(|plugin| {
+                    parts.contains(&plugin.id) && plugin.state != rutis::host::FiberState::Disposed
+                })
+                .filter_map(|plugin| Some((root.view(plugin.id)?, plugin.generation)))
+                .collect(),
+        }
+    }
+    async fn settled(&self) {
+        for (view, generation) in &self.parts {
+            view.watch()
+                .wait_for(|snapshot| {
+                    snapshot.generation > *generation
+                        && snapshot.state == rutis::host::FiberState::Active
+                })
+                .await
+                .unwrap();
+        }
+    }
 }
 
 struct ContributorEnabled;
@@ -734,13 +812,16 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
         )
         .await
         .unwrap();
-    session
+    let submitted = session
         .submit("tool:optional {}".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
     assert_eq!(declared(&requests(&session).await[0]), ["optional", "echo"]);
-    assert_eq!(last_result(&session, "main").await, "generation 1");
+    assert_eq!(
+        turn_result(&session, "main", submitted.sequence).await,
+        "generation 1"
+    );
     let snapshot = session.diagnostics().unwrap();
     let registry = snapshot
         .plugins
@@ -759,8 +840,7 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
                 .id,
         )
         .unwrap();
-    let before = session.sequence("main").unwrap();
-    session
+    let holding = session
         .submit(
             "tool:optional {\"hold\":true}".into(),
             InputMode::Queue,
@@ -775,7 +855,7 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
     plugin_state(&provider, rutis::host::FiberState::Pending).await;
     session.idle("main").await.unwrap();
     assert!(
-        last_result(&session, "main")
+        turn_result(&session, "main", holding.sequence)
             .await
             .contains("provider unloaded")
     );
@@ -783,13 +863,12 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
     assert_eq!(
         history
             .iter()
-            .filter(
-                |event| event.sequence > before && matches!(event.kind, EventKind::ToolResult(_))
-            )
+            .filter(|event| event.sequence > holding.sequence
+                && matches!(event.kind, EventKind::ToolResult(_)))
             .count(),
         1
     );
-    session
+    let echoed = session
         .submit(
             "tool:echo {\"text\":\"still running\"}".into(),
             InputMode::Queue,
@@ -799,7 +878,7 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
         .unwrap();
     session.idle("main").await.unwrap();
     assert!(
-        last_result(&session, "main")
+        turn_result(&session, "main", echoed.sequence)
             .await
             .contains("still running")
     );
@@ -815,12 +894,15 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
     let reloaded = session.sequence("main").unwrap();
     enable(&agent).await;
     plugin_state(&provider, rutis::host::FiberState::Active).await;
-    session
+    let adopted = session
         .submit("tool:optional {}".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
-    assert_eq!(last_result(&session, "main").await, "generation 2");
+    assert_eq!(
+        turn_result(&session, "main", adopted.sequence).await,
+        "generation 2"
+    );
     assert!(provided.lock().unwrap()[0].upgrade().is_none());
     assert!(
         !chain_events(&session, "main", ..)
@@ -831,44 +913,18 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
                 && matches!(event.kind, EventKind::ContextConfigured(_))),
         "a contributed change writes no adoption without a tool part"
     );
-    let branches = session.branch_diagnostics("main").unwrap();
-    let reloaded_parts = ["Loop", "ToolExecutor"].map(|name| {
-        let plugin = branches
-            .plugins
-            .iter()
-            .find(|plugin| plugin.name == name)
-            .unwrap();
-        (root.view(plugin.id).unwrap(), plugin.generation)
-    });
-    let previous_provider_generation = provider.watch().borrow().generation;
+    let reload = Reload::of(&root, registry_id);
     root.view(registry_id).unwrap().restart().await.unwrap();
-    tokio::time::timeout(FLOW_GUARD, async {
-        for (view, generation) in &reloaded_parts {
-            view.watch()
-                .wait_for(|snapshot| {
-                    snapshot.generation > *generation
-                        && snapshot.state == rutis::host::FiberState::Active
-                })
-                .await
-                .unwrap();
-        }
-        provider
-            .watch()
-            .wait_for(|snapshot| {
-                snapshot.generation > previous_provider_generation
-                    && snapshot.state == rutis::host::FiberState::Active
-            })
-            .await
-            .unwrap();
-    })
-    .await
-    .unwrap();
-    session
+    settled("every part the restart reloads", reload.settled()).await;
+    let submitted = session
         .submit("tool:optional {}".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     session.idle("main").await.unwrap();
-    assert_eq!(last_result(&session, "main").await, "generation 3");
+    assert_eq!(
+        turn_result(&session, "main", submitted.sequence).await,
+        "generation 3"
+    );
     agent.close().await.unwrap();
 }
 

@@ -13263,3 +13263,71 @@ async fn sqlite_upgrades_v68_to_v70_and_persists_session_archive_column() {
     assert_eq!(persisted, Some(1_700_000_000_000));
     reopened.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_upgrades_v70_to_v71_and_refuses_future_format() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v70-v71-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("native.sqlite");
+    let first = SqliteStorage::open(db_path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(first.clone());
+    store
+        .create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    first.close().await.unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 70));
+             INSERT INTO agent_store_format VALUES (70);",
+        )
+        .unwrap();
+    }
+
+    let upgraded = SqliteStorage::open(db_path.clone()).unwrap();
+    let version: u32 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        version >= 71,
+        "the v70 upgrade must write at least v71: {version}"
+    );
+    assert_eq!(version, STORE_FORMAT);
+    let session_exists: i64 = Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM agent_sessions WHERE session_id = 's1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(session_exists, 1);
+    upgraded.close().await.unwrap();
+
+    let future = STORE_FORMAT + 1;
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    }
+    let refused = SqliteStorage::open(db_path.clone())
+        .err()
+        .expect("a newer SQLite format marker must be refused up front");
+    assert!(
+        refused.to_string().contains("unsupported SQLite schema"),
+        "{refused}"
+    );
+}

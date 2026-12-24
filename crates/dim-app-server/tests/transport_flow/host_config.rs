@@ -111,22 +111,36 @@ async fn host_config_is_adopted_once_per_version_by_each_branch() {
         &session,
         initial.clone(),
         0,
-        Some(vec!["wait".into(), "branch".into()]),
-        Some("new".into()),
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["wait".into(), "branch".into()]),
+            append_system_prompt: Some("new".into()),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
     assert!(next.version > 0);
     assert!(matches!(
-        update(&session, initial, 0, Some(vec![]), None).await,
+        update(
+            &session,
+            initial,
+            0,
+            dim_agent_capabilities::host_config::Patch {
+                tools: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .await,
         Err(UpdateError::Conflict { .. })
     ));
     let noop = update(
         &session,
         next.clone(),
         next.version,
-        None,
-        Some("new".into()),
+        dim_agent_capabilities::host_config::Patch {
+            append_system_prompt: Some("new".into()),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -328,6 +342,10 @@ fn assert_request(request: &ModelRequest, id: &str, tools: &[&str], append: &str
 }
 
 async fn create_host(client: &mut Client, home: &Path) -> String {
+    create_host_with(client, home, &["glob"]).await
+}
+
+async fn create_host_with(client: &mut Client, home: &Path, tools: &[&str]) -> String {
     let provider = uuid::Uuid::new_v4().to_string();
     assert_ok(&client.rpc("provider.create",json!({
         "providerId":provider,"displayName":"Fixture",
@@ -343,9 +361,11 @@ async fn create_host(client: &mut Client, home: &Path) -> String {
             )
             .await,
     );
+    let mut allowed = vec!["read"];
+    allowed.extend_from_slice(tools);
     let created = client.rpc("session.create",json!({
-        "cwd":home.join("work"), "tools":["glob"],"systemPrompt":"BASE_HOST",
-        "appendSystemPrompt":"OLD_HOST","permissionPolicy":{"preset":"read-only","allowedTools":["read","glob"]}
+        "cwd":home.join("work"), "tools":tools,"systemPrompt":"BASE_HOST",
+        "appendSystemPrompt":"OLD_HOST","permissionPolicy":{"preset":"read-only","allowedTools":allowed}
     })).await;
     assert_ok(&created);
     created["result"]["sessionId"].as_str().unwrap().to_owned()

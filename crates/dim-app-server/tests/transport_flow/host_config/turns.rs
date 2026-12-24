@@ -220,8 +220,11 @@ async fn a_member_keeps_its_own_mount_and_cannot_gain_leader_actions() {
         &leader,
         get(&leader).unwrap(),
         0,
-        Some(vec![]),
-        Some("lead only".into()),
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec![]),
+            append_system_prompt: Some("lead only".into()),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -607,8 +610,11 @@ async fn a_prepared_child_does_not_see_an_unpublished_root_change() {
         &session,
         get(&session).unwrap(),
         0,
-        Some(vec!["read".into()]),
-        Some("NEXT_HOST".into()),
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["read".into()]),
+            append_system_prompt: Some("NEXT_HOST".into()),
+            ..Default::default()
+        },
     );
     tokio::pin!(write);
     assert!(futures_util::poll!(&mut write).is_pending());

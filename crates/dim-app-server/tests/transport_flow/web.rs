@@ -2824,8 +2824,10 @@ async fn host_config_adds_and_removes_search_without_replacing_its_provider() {
         &session,
         get(&session).unwrap(),
         0,
-        Some(vec!["web_search".into()]),
-        None,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["web_search".into()]),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -2842,9 +2844,17 @@ async fn host_config_adds_and_removes_search_without_replacing_its_provider() {
     assert!(!names.iter().any(|name| name == "web_fetch"));
     assert!(text(&result).contains("https://example.com/"), "{result:?}");
     let version = enabled.version;
-    update(&session, enabled, version, Some(vec![]), None)
-        .await
-        .unwrap();
+    update(
+        &session,
+        enabled,
+        version,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec![]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
     let last = text_turn(&mut client, &id, &mut requests, "after").await;
     assert!(!last.iter().any(|name| name == "web_search"));
     stop.cancel();
@@ -2890,8 +2900,10 @@ async fn host_config_activates_signed_in_search_on_the_first_selected_turn() {
         &session,
         get(&session).unwrap(),
         0,
-        Some(vec!["web_search".into()]),
-        None,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["web_search".into()]),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();
@@ -2913,8 +2925,10 @@ async fn host_config_activates_signed_in_search_on_the_first_selected_turn() {
         &session,
         enabled,
         version,
-        Some(vec!["web_fetch".into()]),
-        None,
+        dim_agent_capabilities::host_config::Patch {
+            tools: Some(vec!["web_fetch".into()]),
+            ..Default::default()
+        },
     )
     .await
     .unwrap();

@@ -79,7 +79,85 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Choose a directory" => "ディレクトリを選択",
         "Drives" => "ドライブ",
         "Parent" => "親ディレクトリ",
-        "Start a session here" => "ここでセッションを開始",
+        "PROJECTS" => "プロジェクト",
+        "RECENT SESSIONS" => "最近のセッション",
+        "1 session · {time}" => "1 件のセッション · {time}",
+        "{count} sessions · {time}" => "{count} 件のセッション · {time}",
+        "New session in this project" => "このプロジェクトで新しいセッションを開始",
+        "Enter open · N new session · Esc back" => "Enter 開く · N 新規セッション · Esc 戻る",
+        "Enter open · Esc back" => "Enter 開く · Esc 戻る",
+        "Enter open · Ctrl+S start here · Esc back" => {
+            "Enter 開く · Ctrl+S ここで開始 · Esc 戻る"
+        }
+        "Set TS_AUTHKEY for embedded node" => "組み込みノード用に TS_AUTHKEY を設定してください",
+        "No other computers found." => "他のコンピューターが見つかりません。",
+        "Other computer: enable sharing (dimcode share enable). LAN discovery uses mDNS on the same network. For Tailscale, run dimcode share method tailscale on, dimcode share tailscale allow <node|tag>, and tag the host with tag:dim-share." => {
+            "相手のコンピューター：共有を有効にしてください（dimcode share enable）。LAN 検出は同一ネットワーク上の mDNS を使用します。Tailscale の場合は dimcode share method tailscale on、dimcode share tailscale allow <node|tag> を実行し、ホストに tag:dim-share タグを付与してください。"
+        }
+        "This computer: start Tailscale (tailscaled) to discover or reach Tailscale computers." => {
+            "このコンピューター：Tailscale のコンピューターを検出・接続するには Tailscale（tailscaled）を起動してください。"
+        }
+        "This computer: sign in to Tailscale (tailscale up) to discover or reach Tailscale computers." => {
+            "このコンピューター：Tailscale のコンピューターを検出・接続するには Tailscale にログインしてください（tailscale up）。"
+        }
+        "This computer: renew the expired Tailscale node key (tailscale up)." => {
+            "このコンピューター：期限切れの Tailscale ノードキーを更新してください（tailscale up）。"
+        }
+        "This computer: set TS_AUTHKEY to enroll the embedded Tailscale node, or switch backend to system." => {
+            "このコンピューター：組み込み Tailscale ノードを登録するには TS_AUTHKEY を設定するか、バックエンドを system に切り替えてください。"
+        }
+        "This computer: Tailscale is ready; peers need tag:dim-share in ACLs for discovery, or use Add by address…." => {
+            "このコンピューター：Tailscale は利用可能です。自動検出には相手の ACL に tag:dim-share が必要です。または「アドレスで追加…」を使用してください。"
+        }
+        "This computer: Tailscale is not running. Start Tailscale (tailscaled) or configure an embedded backend with dimcode share tailscale backend <hostname>." => {
+            "このコンピューター：Tailscale が停止しています。Tailscale（tailscaled）を起動するか、dimcode share tailscale backend <hostname> で組み込みバックエンドを設定してください。"
+        }
+        "This computer: Tailscale is not signed in. Run tailscale up, or set TS_AUTHKEY for an embedded node." => {
+            "このコンピューター：Tailscale にログインしていません。tailscale up を実行するか、組み込みノード用に TS_AUTHKEY を設定してください。"
+        }
+        "This computer: Tailscale node key expired. Run tailscale up to renew it." => {
+            "このコンピューター：Tailscale のノードキーの有効期限が切れています。tailscale up を実行して更新してください。"
+        }
+        "This computer: enter the other computer's MagicDNS name instead of a raw Tailscale IPv6 address." => {
+            "このコンピューター：生の Tailscale IPv6 アドレスではなく、相手コンピューターの MagicDNS 名を入力してください。"
+        }
+        "This computer: enter a Tailscale MagicDNS name or IPv4 address (for example, host.tailnet.ts.net or 100.x.y.z)." => {
+            "このコンピューター：Tailscale の MagicDNS 名または IPv4 アドレスを入力してください（例：host.tailnet.ts.net または 100.x.y.z）。"
+        }
+        "This computer: embedded Tailscale node needs TS_AUTHKEY to sign in." => {
+            "このコンピューター：組み込み Tailscale ノードのログインには TS_AUTHKEY が必要です。"
+        }
+        "Other computer: Tailscale sharing is off. Run dimcode share enable and dimcode share method tailscale on." => {
+            "相手のコンピューター：Tailscale 共有が無効です。dimcode share enable と dimcode share method tailscale on を実行してください。"
+        }
+        "Other computer: allow this computer with dimcode share tailscale allow <this node or tag>." => {
+            "相手のコンピューター：dimcode share tailscale allow <このノードまたはタグ> でこのコンピューターを許可してください。"
+        }
+        "Other computer: Tailscale host not found. Check its MagicDNS name or IPv4 address and ensure both computers are on the same tailnet." => {
+            "相手のコンピューター：Tailscale ホストが見つかりません。MagicDNS 名または IPv4 アドレスと、両方が同じ tailnet にあることを確認してください。"
+        }
+        "Other computer: could not connect over Tailscale. On the other computer, run dimcode share enable, dimcode share method tailscale on, and dimcode share tailscale allow <this node or tag>." => {
+            "相手のコンピューター：Tailscale 経由で接続できませんでした。相手のコンピューターで dimcode share enable、dimcode share method tailscale on、dimcode share tailscale allow <このノードまたはタグ> を実行してください。"
+        }
+        "Other computer: incompatible Dim sharing version. Update dimcode on both computers." => {
+            "相手のコンピューター：Dim 共有バージョンに互換性がありません。両方のコンピューターで dimcode を更新してください。"
+        }
+        "Other computer: saved computer identity changed. Press Ctrl+X on the computer to forget its pairing, then pair again." => {
+            "相手のコンピューター：保存されたコンピューター ID が変わりました。対象で Ctrl+X を押してペアリングを削除し、再度ペアリングしてください。"
+        }
+        "Live now" => "実行中",
+        "Live now ({count})" => "実行中 ({count})",
+        "Loading live sessions..." => "実行中のセッションを読み込み中...",
+        "No sessions are running on this computer." => {
+            "このコンピューターで実行中のセッションはありません。"
+        }
+        "No sessions are running on {name}." => "{name} で実行中のセッションはありません。",
+        "Live sessions are not available on this server version." => {
+            "このサーバーバージョンでは実行中のセッション一覧は利用できません。"
+        }
+        "Enter attach · Ctrl+R refresh · Esc back" => "Enter 接続 · Ctrl+R 更新 · Esc 戻る",
+        "attached" => "接続済み",
+        "(current)" => "(現在)",
         "Enter a path…" => "パスを入力…",
         "Computer address" => "コンピューターのアドレス",
         "Directory path" => "ディレクトリのパス",

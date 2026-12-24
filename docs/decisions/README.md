@@ -65,6 +65,7 @@ One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and
 | 032 | Image fallback and separate member approval decisions | New | **Proposed** | Pending maintainer ([#2389](https://github.com/arcships/dim/issues/2389)) | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §6 (complements 003 and 018) |
 | 033 | Server-side Session archiving and store format markers (`SQLite v69` / `PostgreSQL v9`) | New | **Proposed** | Pending maintainer ([#3066](https://github.com/arcships/dim/issues/3066)) | [harness-and-events.md](harness-and-events.md) §7 |
 | 034 | Per-Agent Skill selection and store format markers (`SQLite v70` / `PostgreSQL v10`) | New | **Proposed** | Pending maintainer (`#3089` / PR `#3113`) | [harness-and-events.md](harness-and-events.md) §8 |
+| 035 | In-place instruction source disabling and store format markers (`SQLite v71` / `PostgreSQL v11`) | New | **Proposed** | Pending maintainer (`#2986` / PR `#3124`) | [harness-and-events.md](harness-and-events.md) §9 |
 
 ## Revision and Supersession Log
 

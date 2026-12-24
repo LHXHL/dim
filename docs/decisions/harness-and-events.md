@@ -91,3 +91,14 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
   - Reusing `v69`/`v9` for a store that lacks the archive timestamp (breaks exact schema validation and older-build detection).
   - Requiring an offline migration, a manual export, or a separate database before the selection can be persisted.
   - Upgrading only after a Skill selection is actually stored (keeps never-selected stores rollback-compatible, but needs a conditional marker rewrite that conflicts with exact schema validation, backup and migration checks, and leaves two compatibility behaviors behind one format-marker scheme).
+
+## 9. In-Place Instruction Source Disabling and Store Format Markers (`SQLite v71` / `PostgreSQL v11`)
+
+- **Status:** Proposed (`#2986` / PR `#3124`, awaiting maintainer acceptance).
+- **Question:** Existing Sessions can persist an in-place disable of project or user `AGENTS.md` loading in host-configuration update events while their creation record still says `auto`. A build that does not understand those fields would ignore the persisted disable and reload the workspace or user file on reopen. How should store admission prevent an incompatible build from silently violating that safety boundary?
+- **Decision:**
+  - **Store format markers (`SQLite v71`, `PostgreSQL v11`):** Advance the native SQLite store format marker from `v70` to `v71` and the PostgreSQL Session store format marker from `v10` to `v11`. The step changes no table layout and preserves existing Agents, Sessions, archived state, history, Skill selections, and host configurations across reopen, while older builds reject `v71`/`v11` up front before reading Sessions or loading instruction files. The first open upgrades every supported store, including one that never disabled an instruction source in place. After that, older builds cannot open the upgraded store directly, so returning to an older build requires a backup taken before the upgrade.
+  - **Backup recovery path:** Pre-upgrade native store backups (including `v70` archives and earlier supported formats) remain directly restorable without modifying the archive so the next open upgrades the restored store in place to `v71`; future or mismatched archive markers are rejected up front.
+- **Rejected alternatives:**
+  - Leaving the store format markers at `v70`/`v10` (lets an older build open the store, ignore persisted in-place `off` updates, and reload disabled `AGENTS.md` files into model context).
+  - Adding mixed-version write-back recovery on restore instead of refusing incompatible readers at admission (cannot undo instruction exposure that occurred while the older build ran).

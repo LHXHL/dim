@@ -1016,6 +1016,7 @@ impl Connection {
                                             }
                                             features.extend(LOCAL_EXECUTION_METHODS);
                                             features.push(HOST_INSTRUCTIONS_FEATURE);
+                                            features.push(HOST_INSTRUCTIONS_UPDATE_FEATURE);
                                             features.push(HOST_SKILLS_FEATURE);
                                         }
                                         if local {
@@ -2151,14 +2152,21 @@ impl Connection {
                 host_config::get(
                     &rpc.index,
                     session,
-                    self.offers(HOST_INSTRUCTIONS_FEATURE),
+                    self.offers(HOST_INSTRUCTIONS_FEATURE)
+                        || self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE),
                     self.offers(HOST_SKILLS_FEATURE),
                 )
                 .await?,
             ),
-            Call::HostConfigUpdate(p) => {
-                Reply::HostConfig(host_config::update(&rpc.index, session, p).await?)
-            }
+            Call::HostConfigUpdate(p) => Reply::HostConfig(
+                host_config::update(
+                    &rpc.index,
+                    session,
+                    p,
+                    self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE),
+                )
+                .await?,
+            ),
             Call::PermissionGet(p) => {
                 let state = session
                     .line(&p.branch_id)

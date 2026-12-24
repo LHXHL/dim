@@ -37,12 +37,17 @@ pub struct ConfigurationPublisher {
 }
 
 impl ConfigurationPublisher {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one publication boundary keeps adoption, changes, model, tools, and delivery in a single atomic write"
+    )]
     pub(crate) fn publish(
         &self,
         adopted: (&PromptSnapshot, Option<&ContextConfiguredData>),
         changes: Vec<PromptChange>,
         model: Option<ModelSelection>,
         tools: Option<ToolSetAdoption>,
+        delivery: Option<&crate::prompt::TurnDelivery>,
         inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<InputBlock> + Send,
         write: impl FnOnce(Vec<EventDraft>) -> RuntimeResult<Vec<Arc<AgentEvent>>> + Send,
     ) -> RuntimeResult<Option<u64>> {
@@ -152,16 +157,25 @@ impl ConfigurationPublisher {
         let mut drafts: Vec<EventDraft> = Vec::new();
         if !changes.is_empty() {
             let revision = Uuid::new_v4().to_string();
+            let handover = delivery.map(|delivery| InputHandover {
+                turn_id: delivery.turn_id.clone(),
+                request_id: delivery.request_id.clone(),
+            });
             let deliveries: Vec<EventDraft> = inputs(before, &changes)
                 .into_iter()
                 .map(|block| {
                     EventDraft::new(EventKind::InputMessage(InputMessageData {
                         blocks: vec![block],
                         mode: Some(InputMode::Append),
+                        handover: handover.clone(),
                         ..Default::default()
                     }))
                     .with_id(Uuid::now_v7().to_string())
                 })
+                .collect();
+            let delivery_ids: Vec<String> = deliveries
+                .iter()
+                .map(|draft| draft.id.clone().expect("assigned delivery id"))
                 .collect();
             let data = PromptChangedData {
                 timeline: self.lifecycle.identity().branch_id,
@@ -173,14 +187,16 @@ impl ConfigurationPublisher {
                     PromptChangeReason::Initialize
                 },
                 changes,
-                inputs: deliveries
-                    .iter()
-                    .map(|draft| draft.id.clone().expect("assigned delivery id"))
-                    .collect(),
+                inputs: delivery_ids.clone(),
             };
             let system = before.system_after(&data.changes);
             drafts.push(EventKind::PromptChanged(data).into());
             drafts.extend(deliveries);
+            if handover.is_some() {
+                drafts.extend(delivery_ids.into_iter().map(|input_id| {
+                    EventKind::InputConsumed(InputConsumedData { input_id }).into()
+                }));
+            }
             if let Some(system) = system {
                 let settings = effective_configuration.cloned().ok_or_else(|| {
                     AgentError::InvalidInput("system prompt update requires configuration".into())
