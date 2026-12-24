@@ -2844,6 +2844,21 @@ mod tests {
     }
 
     #[test]
+    fn enter_after_an_unrendered_edit_resolves_the_new_query() {
+        let mut c = Composer::new(Vec::new());
+        typed(&mut c, "/compac");
+        c.handle_key(key(KeyCode::Down));
+        typed(&mut c, "t");
+        assert_eq!(
+            c.handle_key(key(KeyCode::Enter)),
+            Outcome::Command {
+                name: "compact".into(),
+                args: String::new()
+            }
+        );
+    }
+
+    #[test]
     fn enter_fills_an_exactly_typed_unavailable_argument_command() {
         let mut c = Composer::new(Vec::new());
         typed(&mut c, "/rename");
