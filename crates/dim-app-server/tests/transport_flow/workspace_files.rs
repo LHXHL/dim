@@ -837,3 +837,187 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
     default_server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_protection() {
+    use std::process::Stdio;
+
+    let temp = private_temp_dir("dim-platform-home-");
+    let host_home = temp.path().join("host-home");
+    let isolated_home = temp.path().join("isolated-home");
+    let product_home = temp.path().join("product-home");
+    let state_home = product_home.join("rust");
+    std::fs::create_dir_all(host_home.join(".agents/skills/host-only")).unwrap();
+    std::fs::create_dir_all(host_home.join(".claude")).unwrap();
+    std::fs::create_dir_all(host_home.join(".codex")).unwrap();
+    std::fs::create_dir_all(isolated_home.join(".agents/skills/isolated-only")).unwrap();
+    std::fs::create_dir_all(&state_home).unwrap();
+    std::fs::write(
+        host_home.join(".agents/skills/host-only/SKILL.md"),
+        "---\nname: host-only\ndescription: host skill\n---\nHost body\n",
+    )
+    .unwrap();
+    std::fs::write(
+        isolated_home.join(".agents/skills/isolated-only/SKILL.md"),
+        "---\nname: isolated-only\ndescription: isolated skill\n---\nIsolated body\n",
+    )
+    .unwrap();
+    std::fs::write(
+        host_home.join(".claude/.claude.json"),
+        json!({"mcpServers": {"host-mcp": {"command": "echo"}}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        isolated_home.join(".claude.json"),
+        json!({"mcpServers": {"iso-mcp": {"command": "echo"}}}).to_string(),
+    )
+    .unwrap();
+
+    let empty_output = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--no-ws",
+            "--product-home",
+            product_home.to_str().unwrap(),
+            "--platform-home",
+            "",
+        ])
+        .output()
+        .unwrap();
+    assert!(!empty_output.status.success());
+    let empty_stderr = String::from_utf8_lossy(&empty_output.stderr);
+    assert!(
+        empty_stderr.contains("--platform-home requires a directory"),
+        "expected empty --platform-home error, got: {empty_stderr}"
+    );
+
+    let socket = temp.path().join("ipc/server.sock");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--unix",
+            socket.to_str().unwrap(),
+            "--no-ws",
+            "--product-home",
+            product_home.to_str().unwrap(),
+            "--home",
+            state_home.to_str().unwrap(),
+            "--platform-home",
+            isolated_home.to_str().unwrap(),
+        ])
+        .env("HOME", &host_home)
+        .env("CLAUDE_CONFIG_DIR", host_home.join(".claude"))
+        .env("CODEX_HOME", host_home.join(".codex"))
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    stdout.read_line(&mut ready).await.unwrap();
+    assert!(!ready.is_empty(), "server failed to report readiness");
+
+    let mut client = Client {
+        transport: Transport::Unix(BufReader::new(UnixStream::connect(&socket).await.unwrap())),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
+
+    let skills = client.rpc("skills.catalog", json!({})).await;
+    assert_ok(&skills);
+    let skill_names: Vec<&str> = skills["result"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| entry["name"].as_str())
+        .collect();
+    assert!(
+        skill_names.contains(&"isolated-only"),
+        "isolated skill must be discovered: {skill_names:?}"
+    );
+    assert!(
+        !skill_names.contains(&"host-only"),
+        "host HOME skills must not leak when --platform-home is set: {skill_names:?}"
+    );
+
+    let sources = client.rpc("mcp.import.sources", json!({})).await;
+    assert_ok(&sources);
+    let claude_user = sources["result"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "claude-code:user")
+        .expect("claude-code:user discovery source");
+    let canonical_isolated = isolated_home.canonicalize().unwrap();
+    assert_eq!(
+        claude_user["path"].as_str(),
+        Some("~/.claude.json"),
+        "mcp.import.sources must use platform_home without leaking CLAUDE_CONFIG_DIR"
+    );
+    assert_eq!(claude_user["state"].as_str(), Some("ready"));
+
+    let preview = client
+        .rpc(
+            "mcp.import.preview",
+            json!({"source": "user", "from": "claude-code:user"}),
+        )
+        .await;
+    assert_ok(&preview);
+    let preview_text = preview.to_string();
+    assert!(
+        preview_text.contains("iso-mcp") && !preview_text.contains("host-mcp"),
+        "mcp.import.preview must read isolated platform home only: {preview_text}"
+    );
+
+    let _ = client.rpc("daemon.shutdown", json!({"force": false})).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+
+    let (mut cfg, socket_dir) = config(temp.path());
+    cfg.platform_home = Some(isolated_home.clone());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::new,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: temp.path().join("outputs"),
+        },
+        BranchToolConfig::default(),
+    );
+    defaults::mock_model_hosts(&mut builder);
+    let server = serve(builder, cfg).await.unwrap();
+    hold_temp_dir(socket_dir);
+    let platform = server
+        .service::<dim_agent_capabilities::host_platform::HostPlatform>()
+        .unwrap();
+    let info = platform.info().await.unwrap();
+    assert_eq!(
+        PathBuf::from(&info.home),
+        canonical_isolated,
+        "HostPlatform info.home must match canonicalized platform_home"
+    );
+    let process_home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+    let expected_host_dimcode = process_home.join(".dimcode");
+    let canonical_host_dimcode = std::fs::canonicalize(&expected_host_dimcode)
+        .unwrap_or_else(|_| expected_host_dimcode.clone());
+    assert!(
+        info.protected_product_homes.iter().any(|entry| {
+            let path = PathBuf::from(entry);
+            path == expected_host_dimcode || path == canonical_host_dimcode
+        }),
+        "overriding platform_home must still keep host HOME/.dimcode protected: {:?}",
+        info.protected_product_homes
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}

@@ -1040,6 +1040,10 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 .and_then(|path| path.parent().map(PathBuf::from))
         })
         .unwrap_or_else(|| config.file_roots[0].clone());
+    if let Some(home) = &config.platform_home {
+        create_private_directory(home)?;
+        config.platform_home = Some(std::fs::canonicalize(home)?);
+    }
     let config = Arc::new(config);
     let assembly_progress = config.database_path.as_deref().map(|database| {
         Arc::new(storage::AssemblyProgress::new(
@@ -1468,10 +1472,16 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             &mut builtins,
             builder.catalog(),
         )?);
+        let mcp_platform_home = platform_home.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
-            move |names| Ok(Box::new(mcp::McpPlugin::new(names, home_root)?)),
+            move |names| {
+                Ok(Box::new(
+                    mcp::McpPlugin::new(names, home_root)?
+                        .with_platform_home(mcp_platform_home.clone()),
+                ))
+            },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(execution_settings::ExecutionSettingsPlugin::new(

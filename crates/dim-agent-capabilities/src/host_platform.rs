@@ -2321,6 +2321,9 @@ pub(crate) fn protected_product_homes(platform: &HostPlatform) -> Vec<PathBuf> {
         push(dimcode_home);
     }
     push(platform.home.join(".dimcode"));
+    if let Ok(process_home) = native::home(&platform.env) {
+        push(process_home.join(".dimcode"));
+    }
     homes
 }
 

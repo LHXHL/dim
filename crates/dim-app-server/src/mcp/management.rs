@@ -15,7 +15,7 @@ use dim_agent_capabilities::methods::{
 };
 use rutis::{Ctx, Error};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -586,6 +586,7 @@ async fn import_document(
     document: Option<String>,
     from: Option<String>,
     workspace: Option<&(usize, discovery::Workspace)>,
+    platform_home: Option<PathBuf>,
     stopping: &CancellationToken,
 ) -> Result<(String, Option<String>, Option<discovery::Identity>), RpcError> {
     match (document, from) {
@@ -598,7 +599,7 @@ async fn import_document(
             }
             let workspace = workspace.map(|(_, workspace)| workspace.clone());
             let read = tokio::task::spawn_blocking(move || {
-                let environment = discovery::Environment::from_process();
+                let environment = discovery::Environment::for_home(platform_home.as_deref());
                 discovery::document(store, &environment, workspace.as_ref())
             })
             .await
@@ -657,6 +658,7 @@ pub(super) fn provide(
     directory: Arc<McpService>,
     settings: Arc<Settings>,
     auth: Arc<McpAuth>,
+    platform_home: Option<PathBuf>,
 ) -> Result<(), Error> {
     let context = ctx.clone();
     ManagementMethods::register_handler(
@@ -710,6 +712,7 @@ pub(super) fn provide(
             let settings = settings.clone();
             let auth = auth.clone();
             let context = context.clone();
+            let platform_home = platform_home.clone();
             Box::pin(async move {
                 match method.as_str() {
                     "mcp.inspect" => {
@@ -1085,10 +1088,11 @@ pub(super) fn provide(
                     "mcp.import.sources" => {
                         let p: ImportSourcesMcp = params(value)?;
                         let workspace = authorized_workspace(&settings, p.cwd, &stopping).await?;
+                        let platform_home = platform_home.clone();
                         let sources = tokio::task::spawn_blocking(move || {
                             let workspace = workspace.map(|(_, workspace)| workspace);
                             discovery::sources(
-                                &discovery::Environment::from_process(),
+                                &discovery::Environment::for_home(platform_home.as_deref()),
                                 workspace.as_ref(),
                             )
                         })
@@ -1103,9 +1107,14 @@ pub(super) fn provide(
                         let workspace = authorized_workspace(&settings, p.cwd, &stopping).await?;
                         let source =
                             writable_scope(p.source, workspace.as_ref().map(|(root, _)| *root))?;
-                        let (document, source_revision, store) =
-                            import_document(p.document, p.from, workspace.as_ref(), &stopping)
-                                .await?;
+                        let (document, source_revision, store) = import_document(
+                            p.document,
+                            p.from,
+                            workspace.as_ref(),
+                            platform_home.clone(),
+                            &stopping,
+                        )
+                        .await?;
                         let document = import::parse_document(&document).map_err(error)?;
                         let mut preview = directory
                             .preview_import(source, document, &stopping)
@@ -1133,9 +1142,14 @@ pub(super) fn provide(
                         let workspace = authorized_workspace(&settings, p.cwd, &stopping).await?;
                         let source =
                             writable_scope(p.source, workspace.as_ref().map(|(root, _)| *root))?;
-                        let (document, source_revision, _) =
-                            import_document(p.document, p.from, workspace.as_ref(), &stopping)
-                                .await?;
+                        let (document, source_revision, _) = import_document(
+                            p.document,
+                            p.from,
+                            workspace.as_ref(),
+                            platform_home.clone(),
+                            &stopping,
+                        )
+                        .await?;
                         if let (Some(expected), Some(actual)) =
                             (&p.expected_source_revision, &source_revision)
                             && expected != actual

@@ -1965,6 +1965,7 @@ async fn set_project_enabled(
 
 pub struct McpPlugin {
     home_root: usize,
+    platform_home: Option<std::path::PathBuf>,
     settings: Key<Settings>,
     publication: Key<publication::Publication>,
     files: Key<FileStorage>,
@@ -1976,6 +1977,7 @@ impl McpPlugin {
     pub fn new(names: &Names<'_>, home_root: usize) -> rutis::Result<Self> {
         Ok(Self {
             home_root,
+            platform_home: None,
             settings: names.key()?,
             publication: Key::of(),
             files: names.key()?,
@@ -1983,6 +1985,11 @@ impl McpPlugin {
             parts: names.key()?,
             credentials: names.key()?,
         })
+    }
+
+    pub fn with_platform_home(mut self, home: Option<std::path::PathBuf>) -> Self {
+        self.platform_home = home;
+        self
     }
 }
 impl DynPlugin for McpPlugin {
@@ -2037,6 +2044,7 @@ impl DynPlugin for McpPlugin {
                 service.clone(),
                 service.settings.clone(),
                 auth.clone(),
+                self.platform_home.clone(),
             )?;
             ctx.provide_as::<McpAuth>(auth)?;
             ctx.provide_at(
