@@ -8195,6 +8195,64 @@ mod background_disconnect {
         );
     }
 
+    async fn shell_background_disconnect(on_demand: bool) {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "execute",
+                json!({"command": "sleep 30", "title": "Shell background", "runInBackground": true, "env": "worker-a"}),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, true).await;
+        let (view, task) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "envs": ["local", "worker-a"],
+                    "defaultEnv": "local",
+                    "toolMode": "shell",
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        let sid = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_owned();
+        attach(&mut client, &sid).await;
+        if on_demand {
+            mark_on_demand(&mut client, &sid, "worker-a").await;
+        }
+        run_turn(&mut client, &sid, "background shell").await;
+        let task_id = started_task(&server, &sid, "sleep 30").await;
+        let disposed = tokio::time::timeout(WAIT_TIMEOUT, view.dispose())
+            .await
+            .expect("remote dispose timed out");
+        assert!(disposed.is_ok(), "dispose failed");
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+        wait_exec_ended(&mut client, &task_id).await;
+        let ended = ended_data(&server, &sid, &task_id).await;
+        server.shutdown();
+        server.join().await.unwrap();
+        assert_eq!(ended.status, dim_agent_types::ExecStatus::Failed);
+        let text = result_text(&ended.result);
+        assert_disconnect_text(&text, "worker-a", on_demand);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_demand_shell_background_disconnect_keeps_on_demand_wording() {
+        shell_background_disconnect(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_shell_background_disconnect_keeps_offline_wording() {
+        shell_background_disconnect(false).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn handoff_registered_stop_lost_kill_no_terminal() {
         stop_unload_case("stop-unload-probe-missing").await;
