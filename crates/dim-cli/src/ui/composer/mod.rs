@@ -2727,6 +2727,10 @@ mod tests {
     fn a_command_that_declares_an_argument_fills_the_prompt_instead_of_running() {
         for code in [KeyCode::Enter, KeyCode::Tab] {
             let mut c = Composer::new(Vec::new());
+            c.set_context(crate::ui::commands::Context {
+                session: true,
+                ..crate::ui::commands::Context::default()
+            });
             typed(&mut c, "/ren");
             assert_eq!(c.handle_key(key(code)), Outcome::Handled);
             assert_eq!(c.text(), "/rename ", "the palette waits for the title");
@@ -2744,6 +2748,10 @@ mod tests {
             ("/ex", "/export"),
         ] {
             let mut c = Composer::new(Vec::new());
+            c.set_context(crate::ui::commands::Context {
+                session: true,
+                ..crate::ui::commands::Context::default()
+            });
             typed(&mut c, query);
             assert_eq!(c.handle_key(key(KeyCode::Tab)), Outcome::Handled, "{query}");
             assert_eq!(c.text(), filled, "{query}");

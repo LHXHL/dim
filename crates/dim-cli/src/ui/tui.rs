@@ -3406,6 +3406,7 @@ impl App {
                 }
                 self.sync_prompt();
                 self.sync_line_title();
+                self.composer.set_context(self.context());
                 self.queue_notification(was_running && !switched);
                 self.queue_background_notifications();
             }

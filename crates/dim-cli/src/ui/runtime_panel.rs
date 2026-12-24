@@ -350,7 +350,6 @@ impl RuntimePanel {
             label: item.name.clone(),
             detail,
             key: None,
-            unavailable: false,
             active: false,
         }
     }
