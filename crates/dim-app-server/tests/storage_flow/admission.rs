@@ -9,6 +9,7 @@ fn seed_owner(connection: &Connection) {
                 description: String::new(),
                 system_prompt: String::new(),
                 tools: Some(vec![]),
+                skills: None,
                 model: None,
             })
             .unwrap()],

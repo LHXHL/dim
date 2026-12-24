@@ -833,3 +833,57 @@ async fn create_launch_id_worktree_result_is_stable() {
 async fn postgres_create_launch_id_worktree_result_is_stable() {
     worktree_retry_is_stable(Some(postgres_file())).await;
 }
+
+async fn skills_join_the_launch_fingerprint(postgres: Option<PathBuf>) {
+    let home = tempfile::tempdir().unwrap();
+    let backend = Backend { postgres };
+    let server = launch_with_agent(Arc::new(MockTools), product_config(home.path(), &backend))
+        .await
+        .0;
+    let cwd = home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut client = Client::new_version(&server, false, 3).await;
+    select_fixture_model(&mut client).await;
+    let key = format!("skills:{}", uuid::Uuid::new_v4());
+    let selected = json!({"cwd": cwd, "launchId": key, "skills": ["docs-style"]});
+    let first = client.rpc("session.create", selected.clone()).await;
+    assert_ok(&first);
+    let retried = client.rpc("session.create", selected.clone()).await;
+    assert_ok(&retried);
+    assert_same_creation(&retried["result"], &first["result"]);
+    let mut changed = selected;
+    changed["skills"] = json!([]);
+    let conflict = client.rpc("session.create", changed).await;
+    assert_eq!(
+        conflict["error"]["data"]["appError"], "session_launch_conflict",
+        "{conflict}"
+    );
+    let fingerprint = stored_fingerprint(&backend, home.path(), &key).await;
+    assert!(
+        fingerprint.contains("\"skills\":[\"docs-style\"]"),
+        "{fingerprint}"
+    );
+
+    let bare_key = format!("skills:{}", uuid::Uuid::new_v4());
+    let bare = json!({"cwd": cwd, "launchId": bare_key});
+    assert_ok(&client.rpc("session.create", bare).await);
+    let fingerprint = stored_fingerprint(&backend, home.path(), &bare_key).await;
+    assert!(!fingerprint.contains("\"skills\""), "{fingerprint}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_launch_id_fingerprints_the_skill_selection() {
+    skills_join_the_launch_fingerprint(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_create_launch_id_fingerprints_the_skill_selection() {
+    skills_join_the_launch_fingerprint(Some(postgres_file())).await;
+}

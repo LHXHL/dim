@@ -190,6 +190,8 @@ mod instructions;
 mod ordering;
 #[path = "host_config/recovery.rs"]
 mod recovery;
+#[path = "host_config/skills.rs"]
+mod skills;
 #[path = "host_config/turns.rs"]
 mod turns;
 use dim_agent_capabilities::{
@@ -261,6 +263,14 @@ impl ModelDriver for Recorder {
 }
 
 async fn product(home: &Path, postgres: Option<PathBuf>) -> (RunningServer, Client, Arc<Recorder>) {
+    product_with_defaults(home, postgres, dim_agent_runtime::SessionConfig::default()).await
+}
+
+async fn product_with_defaults(
+    home: &Path,
+    postgres: Option<PathBuf>,
+    session_defaults: dim_agent_runtime::SessionConfig,
+) -> (RunningServer, Client, Arc<Recorder>) {
     let native = home.join("native");
     std::fs::create_dir_all(home.join("user")).unwrap();
     std::fs::create_dir_all(home.join("work")).unwrap();
@@ -288,6 +298,7 @@ async fn product(home: &Path, postgres: Option<PathBuf>) -> (RunningServer, Clie
             target_home: Some(native.clone()),
             unix_path: Some(native.join("daemon.sock")),
             session_postgres_url_file: postgres,
+            session_defaults,
             ..Default::default()
         },
     )

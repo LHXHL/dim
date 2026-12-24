@@ -154,7 +154,7 @@ export type {
   AgentErrorThrown, AgentLoop, LoopPhase, LoopSnapshot, LoopOperationError, LoopOperationErrorThrown,
   AgentDescriptionsReply, ApprovalDestination, CollaborationSession, DestinationRequest,
   CollaborationMembers, PeerMemberService, CollaborationMessageMode, CollaborationOutcome,
-  AgentProfile, MemberReadQuery, MemberCall, MemberCatalogEntry, MemberStatus,
+  MemberProfile, MemberReadQuery, MemberCall, MemberCatalogEntry, MemberStatus,
   MemberParticipant, MemberReply, MemberError, MemberErrorThrown,
   MemberRegistrationError, MemberRegistrationErrorThrown,
   ModelProvider, ModelProgress, ModelFailureKind, RetryProgress, ToolProgress,
@@ -301,6 +301,8 @@ export interface SessionConfig {
   readonly systemPrompt: string;
   /** The Session's mount list; absent: every tool the process provides is declared. */
   readonly tools?: readonly string[];
+  /** The Session's creation-time Skill selection snapshot; absent: creation set no selection limit, so every enabled Skill is offered. Do not re-resolve the current Agent or host default. */
+  readonly skills?: readonly string[];
   readonly collaborationRole: 'leader' | 'member';
   /** Native serde omits true; absence means interactive. */
   readonly interactive?: false;
@@ -435,7 +437,11 @@ export interface WorktreeDirectory { repository: string; root: string }
 export type WorktreeOrigin = { sessionId: string; repository: string; root: string; source: string }
 export type TimelineReadScope = import('./branch-services.js').TimelineReadScope;
 export type StoredAgentProfile = {
-  name: string; description: string; systemPrompt: string; tools?: string[]; model?: ModelId;
+  name: string; description: string; systemPrompt: string; tools?: string[]; skills?: string[]; model?: ModelId;
+};
+/** A full Agent profile; member catalogs carry the skill-free MemberProfile. */
+export type AgentProfile = import('./branch-services.js').MemberProfile & {
+  skills?: string[];
 };
 export type StoredProviderSelection = { provider_id: string; model_id: string; version: number };
 export interface SqliteStorage {

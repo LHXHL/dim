@@ -21,6 +21,7 @@ use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -51,6 +52,19 @@ fn offered(
     Ok(view)
 }
 
+fn visible(view: View, selection: &Option<Vec<String>>) -> View {
+    if selection
+        .as_ref()
+        .is_some_and(|selection| selection.is_empty())
+    {
+        return Ok(Arc::new(SkillView::from_contributions(
+            BTreeMap::new(),
+            BTreeSet::new(),
+        )));
+    }
+    view
+}
+
 struct SessionSkills {
     current: Mutex<View>,
     selection: Option<Vec<String>>,
@@ -59,6 +73,7 @@ struct SessionSkills {
 }
 impl SessionSkills {
     fn new(view: View, selection: Option<Vec<String>>, instructions: Arc<str>) -> Self {
+        let view = visible(view, &selection);
         Self {
             current: Mutex::new(view),
             selection,
@@ -88,6 +103,7 @@ impl SessionSkills {
             .collect())
     }
     fn replace(&self, view: View) {
+        let view = visible(view, &self.selection);
         let mut current = self.current.lock().unwrap();
         if view_version(&current) != view_version(&view) {
             *current = view;
@@ -108,6 +124,13 @@ impl LoadPrompt for SessionSkills {
                 return Err(HostError::Cancelled("prompt source load cancelled".into()));
             }
             if target.source == INSTRUCTIONS_SOURCE {
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|selection| selection.is_empty())
+                {
+                    return Ok(None);
+                }
                 return Ok(Some(PromptEntry {
                     source: target.source,
                     version: sha256_version(&self.instructions),

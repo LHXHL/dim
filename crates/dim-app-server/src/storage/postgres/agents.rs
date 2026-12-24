@@ -933,6 +933,7 @@ mod tests {
             description: "Desc".into(),
             system_prompt: "Prompt".into(),
             tools: Some(vec!["read".into()]),
+            skills: None,
             model: None,
         };
         assert!(
