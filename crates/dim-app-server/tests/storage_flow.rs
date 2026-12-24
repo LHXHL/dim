@@ -1590,6 +1590,7 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
     let branch = record(
         6,
         EventKind::BranchCreate(BranchCreateData {
+            replace: false,
             creation_key: None,
             at: BranchCreateAt::Sequence { sequence: 2 },
             source: BranchSource::Host {
@@ -2918,6 +2919,7 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
             record(
                 2,
                 EventKind::BranchCreate(BranchCreateData {
+                    replace: false,
                     creation_key: None,
                     at: BranchCreateAt::Create {},
                     source: BranchSource::Tool {
@@ -3100,6 +3102,7 @@ async fn tree_read_keeps_batch_cutoff_and_rejects_sqlite_sequence_gaps() {
             record(
                 3,
                 EventKind::BranchCreate(BranchCreateData {
+                    replace: false,
                     creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: 1 },
                     source,
@@ -3625,6 +3628,7 @@ fn request_history() -> Vec<(&'static str, StoredEvent)> {
     };
     let created = |branch: &str, at| {
         EventKind::BranchCreate(BranchCreateData {
+            replace: false,
             creation_key: None,
             at,
             source: BranchSource::Host {
@@ -4577,6 +4581,7 @@ async fn failed_session_rolls_back_directory_and_does_not_block_other_sessions()
     let bad_event = record(
         2,
         EventKind::BranchCreate(BranchCreateData {
+            replace: false,
             creation_key: None,
             at: BranchCreateAt::Create {},
             source: BranchSource::Host {
@@ -5232,6 +5237,7 @@ async fn invalid_ancestor_directory_rejects_only_its_session() {
         vec![record(
             1,
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
@@ -5248,6 +5254,7 @@ async fn invalid_ancestor_directory_rejects_only_its_session() {
     let mut nested = record(
         1,
         EventKind::BranchCreate(BranchCreateData {
+            replace: false,
             creation_key: None,
             at: BranchCreateAt::Create {},
             source: BranchSource::Host {
@@ -7941,6 +7948,7 @@ async fn nested_branches_read_fixed_ancestor_checkpoints_after_their_parents_clo
             vec![record(
                 sequence,
                 EventKind::BranchCreate(BranchCreateData {
+                    replace: false,
                     creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: cut },
                     source: BranchSource::Host {
@@ -8015,6 +8023,7 @@ async fn nested_branches_read_fixed_ancestor_checkpoints_after_their_parents_clo
     child
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 2 },
                 source: BranchSource::Host {
@@ -8136,6 +8145,7 @@ async fn failed_branch_cuts_remain_readable_as_original_durable_facts() {
         let created = timeline
             .append(
                 EventKind::BranchCreate(BranchCreateData {
+                    replace: false,
                     creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: 2 },
                     source: BranchSource::Host {
@@ -8772,6 +8782,7 @@ async fn native_continuation_survives_sqlite_checkpoint_request_and_child_restor
                 record(
                     9,
                     EventKind::BranchCreate(BranchCreateData {
+                        replace: false,
                         creation_key: None,
                         at: BranchCreateAt::Sequence { sequence: 8 },
                         source: BranchSource::Host {
@@ -8903,6 +8914,7 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
         record(
             sequence,
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Host {
@@ -10519,6 +10531,7 @@ async fn query_histories(store: Arc<dyn TimelineStore>) -> (Timeline, Timeline) 
             3,
             "main-3",
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 2 },
                 source: BranchSource::Host {
@@ -10630,6 +10643,7 @@ async fn tall_chain_histories(
             5,
             "main-5",
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 5 },
                 source: BranchSource::Host {
@@ -11126,6 +11140,7 @@ async fn a_fork_copies_the_root_and_its_default_branch_is_the_root() {
         (
             1,
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Tool {
@@ -11257,6 +11272,7 @@ async fn the_writer_thread_keeps_recent_activity_on_the_default_branch() {
         vec![record(
             3,
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Tool {
@@ -11343,6 +11359,7 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
         vec![record(
             1,
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::User {
@@ -11870,6 +11887,7 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
             record(
                 2,
                 EventKind::BranchCreate(BranchCreateData {
+                    replace: false,
                     creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: 1 },
                     source: BranchSource::Host {
@@ -13300,6 +13318,74 @@ async fn sqlite_upgrades_v70_to_v71_and_refuses_future_format() {
     assert!(
         version >= 71,
         "the v70 upgrade must write at least v71: {version}"
+    );
+    assert_eq!(version, STORE_FORMAT);
+    let session_exists: i64 = Connection::open(&db_path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM agent_sessions WHERE session_id = 's1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(session_exists, 1);
+    upgraded.close().await.unwrap();
+
+    let future = STORE_FORMAT + 1;
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(&format!(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    }
+    let refused = SqliteStorage::open(db_path.clone())
+        .err()
+        .expect("a newer SQLite format marker must be refused up front");
+    assert!(
+        refused.to_string().contains("unsupported SQLite schema"),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_v71_to_v72_and_refuses_future_format() {
+    let dir = tempfile::Builder::new()
+        .prefix("dim-v71-v72-")
+        .tempdir()
+        .unwrap();
+    let db_path = dir.path().join("native.sqlite");
+    let first = SqliteStorage::open(db_path.clone()).unwrap();
+    let store = SqliteTimelineStore::new(first.clone());
+    store
+        .create_session("s1", &SessionConfig::default())
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    first.close().await.unwrap();
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 71));
+             INSERT INTO agent_store_format VALUES (71);",
+        )
+        .unwrap();
+    }
+
+    let upgraded = SqliteStorage::open(db_path.clone()).unwrap();
+    let version: u32 = Connection::open(&db_path)
+        .unwrap()
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(
+        version >= 72,
+        "the v71 upgrade must write at least v72: {version}"
     );
     assert_eq!(version, STORE_FORMAT);
     let session_exists: i64 = Connection::open(&db_path)
