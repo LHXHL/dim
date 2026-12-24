@@ -389,9 +389,11 @@ pub(crate) async fn stop_remote_without_wait(
         .await;
     let settled = remote.settle(host_task_id.to_owned()).await;
     if matches!(killed, KillReport::Disconnected)
-        || settled.is_err_and(|error| error.is_disconnected())
+        || settled.as_ref().is_err_and(|error| error.is_disconnected())
     {
         StopReport::Disconnected
+    } else if matches!(killed, KillReport::Accepted) && settled.is_ok() {
+        StopReport::Stopped
     } else {
         StopReport::Unconfirmed
     }

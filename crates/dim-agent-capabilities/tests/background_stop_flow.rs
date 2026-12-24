@@ -311,7 +311,12 @@ async fn handoff_interrupted_with_unsettled_wait(disconnected: bool) {
     if disconnected {
         assert!(text.contains("its outcome is unknown"), "{text}");
     } else {
-        assert_eq!(text, "Tool execution cancelled.");
+        assert!(text.contains("Environment `remote`"), "{text}");
+        assert!(text.contains("its outcome is unknown"), "{text}");
+        assert!(text.contains("may still be running"), "{text}");
+        assert!(!text.contains("Tool execution cancelled."), "{text}");
+        assert!(!text.to_lowercase().contains("disconnect"), "{text}");
+        assert!(!text.to_lowercase().contains("reconnect"), "{text}");
     }
 }
 
@@ -323,6 +328,36 @@ async fn handoff_interrupt_after_rejected_kill() {
 #[tokio::test]
 async fn handoff_interrupt_after_disconnected_kill() {
     handoff_interrupted_with_unsettled_wait(true).await;
+}
+
+struct SettleRunning;
+
+impl HostDispatch for SettleRunning {
+    fn methods(&self) -> Option<JsonValue> {
+        Some(json!({"wait": "async", "kill": "async", "settle": "async"}))
+    }
+
+    fn invoke(&self, method: &str, _args: Value) -> Reply {
+        match method {
+            "kill" => Ok(Value::from(JsonValue::Null)),
+            "wait" => Ok(Value::future(std::future::pending::<Reply>())),
+            "settle" => Err(Error::binding("task_running", "still running".into(), None)),
+            other => panic!("unexpected method {other}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn handoff_interrupt_after_settle_remains_running_is_unconfirmed() {
+    let target = MountTarget::remote("remote").unwrap();
+    let (text, structured) = cancel_after_retention_for_test(target, Arc::new(SettleRunning)).await;
+    assert!(text.contains("Environment `remote`"), "{text}");
+    assert!(text.contains("its outcome is unknown"), "{text}");
+    assert!(text.contains("may still be running"), "{text}");
+    assert!(!text.contains("Tool execution cancelled."), "{text}");
+    assert!(!text.to_lowercase().contains("disconnect"), "{text}");
+    assert!(!text.to_lowercase().contains("reconnect"), "{text}");
+    assert_ne!(structured.as_ref().unwrap()["code"], "env_offline");
 }
 
 #[tokio::test]

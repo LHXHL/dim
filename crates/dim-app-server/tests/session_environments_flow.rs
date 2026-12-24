@@ -7632,7 +7632,10 @@ mod background_disconnect {
                         .unwrap()
                         .to_owned();
                     let command = self.tasks.lock().unwrap()[&task_id].0.clone();
-                    if command == "stop-unload-probe-pending" {
+                    if matches!(
+                        command.as_str(),
+                        "stop-unload-probe-pending" | "handoff-io-kill-refused"
+                    ) {
                         return Err(BridgeError::binding("failed", "kill refused".into(), None));
                     }
                     if matches!(
@@ -7667,7 +7670,26 @@ mod background_disconnect {
                     }
                     Ok(BridgeValue::from(Value::Null))
                 }
-                "settle" => Ok(BridgeValue::from(Value::Null)),
+                "settle" => {
+                    let id = arg_list.next().unwrap().json().unwrap()["taskId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    let command = self
+                        .tasks
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .map(|(command, _)| command.clone());
+                    if command.as_deref() == Some("handoff-io-settle-running") {
+                        return Err(BridgeError::binding(
+                            "task_running",
+                            "still running".into(),
+                            None,
+                        ));
+                    }
+                    Ok(BridgeValue::from(Value::Null))
+                }
                 other => Err(BridgeError::value(format!("unexpected method {other}"))),
             }
         }
@@ -8888,6 +8910,18 @@ mod background_disconnect {
                 fields.as_ref().unwrap()["code"],
                 "exec_output_offload_failed"
             );
+        } else if matches!(
+            command,
+            "handoff-io-kill-refused" | "handoff-io-settle-running"
+        ) {
+            assert!(text.contains("exec output offload failed"), "{text}");
+            assert!(text.contains("Environment `worker-a`"), "{text}");
+            assert!(text.contains("its outcome is unknown"), "{text}");
+            assert!(text.contains("may still be running"), "{text}");
+            assert!(!text.contains("Tool execution cancelled."), "{text}");
+            assert!(!text.to_lowercase().contains("disconnect"), "{text}");
+            assert!(!text.to_lowercase().contains("reconnect"), "{text}");
+            assert_ne!(fields.as_ref().unwrap()["code"], "env_offline");
         } else {
             assert!(*remote.disconnect.borrow(), "kill did not observe the loss");
             assert_disconnect_text(text, "worker-a", on_demand);
@@ -8908,6 +8942,16 @@ mod background_disconnect {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn handoff_io_error_healthy_cleanup() {
         handoff_case("handoff-io-healthy", true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_io_error_after_refused_stop_reports_unknown() {
+        handoff_case("handoff-io-kill-refused", true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_io_error_after_settle_running_reports_unknown() {
+        handoff_case("handoff-io-settle-running", true, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

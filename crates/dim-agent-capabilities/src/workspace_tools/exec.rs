@@ -1759,6 +1759,25 @@ fn offload_failed_after_disconnect(
     }
 }
 
+fn stop_unconfirmed_message(target: &MountTarget) -> String {
+    format!(
+        "Environment `{target}` was not confirmed to stop; the command may still be running and its outcome is unknown. Check the result before deciding to repeat it."
+    )
+}
+
+fn stop_unconfirmed_result(target: &MountTarget) -> ToolResult {
+    failed(stop_unconfirmed_message(target), "exec_stop_unconfirmed")
+}
+
+fn offload_failed_after_unconfirmed_stop(reason: &str, target: &MountTarget) -> ToolResult {
+    let mut result = offload_failed(reason);
+    if let ToolContent::Text(text) = &mut result.content {
+        text.push('\n');
+        text.push_str(&stop_unconfirmed_message(target));
+    }
+    result
+}
+
 fn disconnected_result(target: &MountTarget, on_demand: bool) -> ToolResult {
     ToolResult {
         structured_content: Some(object(json!({
@@ -2613,10 +2632,10 @@ async fn cancel_after_retention(
     on_demand: bool,
 ) -> ToolResult {
     let stop = stop_remote_without_wait(remote, host_task_id).await;
-    if matches!(stop, StopReport::Disconnected) {
-        disconnected_result(target, on_demand)
-    } else {
-        cancelled_result()
+    match stop {
+        StopReport::Disconnected => disconnected_result(target, on_demand),
+        StopReport::Stopped => cancelled_result(),
+        _ => stop_unconfirmed_result(target),
     }
 }
 
@@ -2656,12 +2675,15 @@ async fn hand_off_remote(
         Err(error) => {
             let stop = stop_remote_without_wait(remote, host_task_id).await;
             return Ok((
-                if error.is_disconnected() {
-                    disconnected_result(target, on_demand)
-                } else if matches!(stop, StopReport::Disconnected) {
-                    offload_failed_after_disconnect(&error.to_string(), target, on_demand)
-                } else {
-                    offload_failed(&error.to_string())
+                match stop {
+                    _ if error.is_disconnected() => disconnected_result(target, on_demand),
+                    StopReport::Disconnected => {
+                        offload_failed_after_disconnect(&error.to_string(), target, on_demand)
+                    }
+                    StopReport::Unconfirmed => {
+                        offload_failed_after_unconfirmed_stop(&error.to_string(), target)
+                    }
+                    _ => offload_failed(&error.to_string()),
                 },
                 None,
             ));
