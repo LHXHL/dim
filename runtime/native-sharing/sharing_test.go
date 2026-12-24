@@ -666,3 +666,43 @@ func TestConcurrentLoadAndReplaceSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAvailableDevicesKeepsTailscaleWithReasonWhenUnavailable(t *testing.T) {
+	t.Setenv("TS_AUTHKEY", "")
+	t.Setenv("TS_AUTH_KEY", "")
+	dir := t.TempDir()
+	st := settings{}
+	st.Tailnet.Node = "picker"
+	result, err := availableDevices(t.Context(), dir, st, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tailscale *methodState
+	var lan *methodState
+	for i := range result.MethodStates {
+		switch result.MethodStates[i].ID {
+		case "tailscale":
+			tailscale = &result.MethodStates[i]
+		case "lan":
+			lan = &result.MethodStates[i]
+		}
+	}
+	if tailscale == nil {
+		t.Fatalf("tailscale must remain in methodStates when unavailable: %+v", result)
+	}
+	if tailscale.Available || tailscale.Reason != "tsnet-auth-required" {
+		t.Fatalf("unexpected tailscale method state: %+v", *tailscale)
+	}
+	if lan == nil || !lan.Available || lan.Reason != "" {
+		t.Fatalf("unexpected lan method state: %+v", lan)
+	}
+	foundMethod := false
+	for _, id := range result.Methods {
+		if id == "tailscale" {
+			foundMethod = true
+		}
+	}
+	if !foundMethod {
+		t.Fatalf("tailscale must remain in methods when unavailable: %+v", result.Methods)
+	}
+}

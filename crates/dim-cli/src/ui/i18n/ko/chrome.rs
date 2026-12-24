@@ -77,7 +77,83 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Choose a directory" => "디렉터리 선택",
         "Drives" => "드라이브",
         "Parent" => "상위 디렉터리",
-        "Start a session here" => "여기서 세션 시작",
+        "PROJECTS" => "프로젝트",
+        "RECENT SESSIONS" => "최근 세션",
+        "1 session · {time}" => "세션 1개 · {time}",
+        "{count} sessions · {time}" => "세션 {count}개 · {time}",
+        "New session in this project" => "이 프로젝트에서 새 세션 시작",
+        "Enter open · N new session · Esc back" => "Enter 열기 · N 새 세션 · Esc 뒤로",
+        "Enter open · Esc back" => "Enter 열기 · Esc 뒤로",
+        "Enter open · Ctrl+S start here · Esc back" => {
+            "Enter 열기 · Ctrl+S 여기서 시작 · Esc 뒤로"
+        }
+        "Set TS_AUTHKEY for embedded node" => "내장 노드용 TS_AUTHKEY를 설정하세요",
+        "No other computers found." => "다른 컴퓨터를 찾지 못했습니다.",
+        "Other computer: enable sharing (dimcode share enable). LAN discovery uses mDNS on the same network. For Tailscale, run dimcode share method tailscale on, dimcode share tailscale allow <node|tag>, and tag the host with tag:dim-share." => {
+            "상대 컴퓨터: 공유를 활성화하세요(dimcode share enable). LAN 탐색은 같은 네트워크의 mDNS를 사용합니다. Tailscale의 경우 dimcode share method tailscale on, dimcode share tailscale allow <node|tag>를 실행하고 호스트에 tag:dim-share 태그를 지정하세요."
+        }
+        "This computer: start Tailscale (tailscaled) to discover or reach Tailscale computers." => {
+            "이 컴퓨터: Tailscale 컴퓨터를 찾거나 연결하려면 Tailscale(tailscaled)을 시작하세요."
+        }
+        "This computer: sign in to Tailscale (tailscale up) to discover or reach Tailscale computers." => {
+            "이 컴퓨터: Tailscale 컴퓨터를 찾거나 연결하려면 Tailscale에 로그인하세요(tailscale up)."
+        }
+        "This computer: renew the expired Tailscale node key (tailscale up)." => {
+            "이 컴퓨터: 만료된 Tailscale 노드 키를 갱신하세요(tailscale up)."
+        }
+        "This computer: set TS_AUTHKEY to enroll the embedded Tailscale node, or switch backend to system." => {
+            "이 컴퓨터: 내장 Tailscale 노드를 등록하려면 TS_AUTHKEY를 설정하거나 백엔드를 system으로 전환하세요."
+        }
+        "This computer: Tailscale is ready; peers need tag:dim-share in ACLs for discovery, or use Add by address…." => {
+            "이 컴퓨터: Tailscale이 준비되었습니다. 자동 탐색에는 상대 노드의 ACL에 tag:dim-share가 필요하며, 그렇지 않으면 '주소로 추가…'를 사용하세요."
+        }
+        "This computer: Tailscale is not running. Start Tailscale (tailscaled) or configure an embedded backend with dimcode share tailscale backend <hostname>." => {
+            "이 컴퓨터: Tailscale이 실행 중이지 않습니다. Tailscale(tailscaled)을 시작하거나 dimcode share tailscale backend <hostname>으로 내장 백엔드를 설정하세요."
+        }
+        "This computer: Tailscale is not signed in. Run tailscale up, or set TS_AUTHKEY for an embedded node." => {
+            "이 컴퓨터: Tailscale에 로그인되어 있지 않습니다. tailscale up을 실행하거나 내장 노드용 TS_AUTHKEY를 설정하세요."
+        }
+        "This computer: Tailscale node key expired. Run tailscale up to renew it." => {
+            "이 컴퓨터: Tailscale 노드 키가 만료되었습니다. tailscale up을 실행해 갱신하세요."
+        }
+        "This computer: enter the other computer's MagicDNS name instead of a raw Tailscale IPv6 address." => {
+            "이 컴퓨터: 원시 Tailscale IPv6 주소 대신 상대 컴퓨터의 MagicDNS 이름을 입력하세요."
+        }
+        "This computer: enter a Tailscale MagicDNS name or IPv4 address (for example, host.tailnet.ts.net or 100.x.y.z)." => {
+            "이 컴퓨터: Tailscale MagicDNS 이름 또는 IPv4 주소를 입력하세요(예: host.tailnet.ts.net 또는 100.x.y.z)."
+        }
+        "This computer: embedded Tailscale node needs TS_AUTHKEY to sign in." => {
+            "이 컴퓨터: 내장 Tailscale 노드에 로그인하려면 TS_AUTHKEY가 필요합니다."
+        }
+        "Other computer: Tailscale sharing is off. Run dimcode share enable and dimcode share method tailscale on." => {
+            "상대 컴퓨터: Tailscale 공유가 꺼져 있습니다. dimcode share enable 및 dimcode share method tailscale on을 실행하세요."
+        }
+        "Other computer: allow this computer with dimcode share tailscale allow <this node or tag>." => {
+            "상대 컴퓨터: dimcode share tailscale allow <이 노드 또는 태그>로 이 컴퓨터를 허용하세요."
+        }
+        "Other computer: Tailscale host not found. Check its MagicDNS name or IPv4 address and ensure both computers are on the same tailnet." => {
+            "상대 컴퓨터: Tailscale 호스트를 찾을 수 없습니다. MagicDNS 이름 또는 IPv4 주소와 두 컴퓨터가 같은 tailnet에 있는지 확인하세요."
+        }
+        "Other computer: could not connect over Tailscale. On the other computer, run dimcode share enable, dimcode share method tailscale on, and dimcode share tailscale allow <this node or tag>." => {
+            "상대 컴퓨터: Tailscale로 연결할 수 없습니다. 상대 컴퓨터에서 dimcode share enable, dimcode share method tailscale on, dimcode share tailscale allow <이 노드 또는 태그>를 실행하세요."
+        }
+        "Other computer: incompatible Dim sharing version. Update dimcode on both computers." => {
+            "상대 컴퓨터: 호환되지 않는 Dim 공유 버전입니다. 두 컴퓨터 모두에서 dimcode를 업데이트하세요."
+        }
+        "Other computer: saved computer identity changed. Press Ctrl+X on the computer to forget its pairing, then pair again." => {
+            "상대 컴퓨터: 저장된 컴퓨터 ID가 변경되었습니다. 해당 컴퓨터에서 Ctrl+X를 눌러 페어링을 삭제한 뒤 다시 페어링하세요."
+        }
+        "Live now" => "실행 중",
+        "Live now ({count})" => "실행 중 ({count})",
+        "Loading live sessions..." => "실행 중인 세션 불러오는 중...",
+        "No sessions are running on this computer." => "이 컴퓨터에서 실행 중인 세션이 없습니다.",
+        "No sessions are running on {name}." => "{name}에서 실행 중인 세션이 없습니다.",
+        "Live sessions are not available on this server version." => {
+            "이 서버 버전에서는 실행 중인 세션을 볼 수 없습니다."
+        }
+        "Enter attach · Ctrl+R refresh · Esc back" => "Enter 연결 · Ctrl+R 새로고침 · Esc 뒤로",
+        "attached" => "연결됨",
+        "(current)" => "(현재)",
         "Enter a path…" => "경로 입력…",
         "Computer address" => "컴퓨터 주소",
         "Directory path" => "디렉터리 경로",

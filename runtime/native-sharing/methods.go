@@ -12,7 +12,7 @@ type sharingMethod struct {
 	host     func(string) string
 	endpoint func(string) (string, error)
 	dial     func(context.Context, context.Context, string, string, terminalSessionConfig, *devicePairing) (*linkHost, targetInfo, error)
-	discover func(context.Context, string, settings, bool) (bool, []device, error)
+	discover func(context.Context, string, settings, bool) (string, []device, error)
 	plugins  []*rutis.Definition
 }
 

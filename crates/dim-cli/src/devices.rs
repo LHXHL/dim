@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 const RECENT_LIMIT: usize = 20;
+const PROJECT_LIMIT: usize = 10;
 const CATALOG_LIMIT: usize = 200;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -21,10 +22,138 @@ use tokio::{
     runtime::Handle,
 };
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub(crate) struct MethodState {
+    pub id: String,
+    pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Picker {
     pub devices: Vec<Device>,
     pub methods: Vec<String>,
+    #[serde(default)]
+    pub method_states: Vec<MethodState>,
+}
+
+impl Picker {
+    pub(crate) fn resolved_method_states(&self) -> Vec<MethodState> {
+        if !self.method_states.is_empty() {
+            return self.method_states.clone();
+        }
+        self.methods
+            .iter()
+            .map(|id| MethodState {
+                id: id.clone(),
+                available: true,
+                reason: None,
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn tailscale_method_reason(reason: &str) -> String {
+    match reason {
+        "tailscaled-unavailable" => crate::ui::i18n::t("Tailscale is not running").to_owned(),
+        "tailnet-not-ready" => crate::ui::i18n::t("Sign in to Tailscale").to_owned(),
+        "node-key-expired" => crate::ui::i18n::t("Tailscale node key expired").to_owned(),
+        "tsnet-auth-required" => crate::ui::i18n::t("Set TS_AUTHKEY for embedded node").to_owned(),
+        other => crate::sanitize::safe_line(other),
+    }
+}
+
+pub(crate) fn format_tailscale_connect_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("tailscaled-unavailable") {
+        return crate::ui::i18n::t(
+            "This computer: Tailscale is not running. Start Tailscale (tailscaled) or configure an embedded backend with dimcode share tailscale backend <hostname>.",
+        )
+        .to_owned();
+    }
+    if lower.contains("node-key-expired") {
+        return crate::ui::i18n::t(
+            "This computer: Tailscale node key expired. Run tailscale up to renew it.",
+        )
+        .to_owned();
+    }
+    if lower.contains("tailnet-not-ready") {
+        return crate::ui::i18n::t(
+            "This computer: Tailscale is not signed in. Run tailscale up, or set TS_AUTHKEY for an embedded node.",
+        )
+        .to_owned();
+    }
+    if lower.contains("tsnet-auth-required")
+        || lower.contains("ts_authkey")
+        || lower.contains("ts_auth_key")
+    {
+        return crate::ui::i18n::t(
+            "This computer: embedded Tailscale node needs TS_AUTHKEY to sign in.",
+        )
+        .to_owned();
+    }
+    if lower.contains("ipv6") && lower.contains("magicdns") {
+        return crate::ui::i18n::t(
+            "This computer: enter the other computer's MagicDNS name instead of a raw Tailscale IPv6 address.",
+        )
+        .to_owned();
+    }
+    if lower.contains("enter a tailscale node") {
+        return crate::ui::i18n::t(
+            "This computer: enter a Tailscale MagicDNS name or IPv4 address (for example, host.tailnet.ts.net or 100.x.y.z).",
+        )
+        .to_owned();
+    }
+    if lower.contains("sharing-disabled") {
+        return crate::ui::i18n::t(
+            "Other computer: Tailscale sharing is off. Run dimcode share enable and dimcode share method tailscale on.",
+        )
+        .to_owned();
+    }
+    if lower.contains("needs-config") || lower.contains("choose an allowed tailnet node or tag") {
+        return crate::ui::i18n::t(
+            "Other computer: allow this computer with dimcode share tailscale allow <this node or tag>.",
+        )
+        .to_owned();
+    }
+    if lower.contains("pin-mismatch") || lower.contains("different identity") {
+        return crate::ui::i18n::t(
+            "Other computer: saved computer identity changed. Press Ctrl+X on the computer to forget its pairing, then pair again.",
+        )
+        .to_owned();
+    }
+    if lower.contains("incompatible tailnet terminal")
+        || lower.contains("pairing protocol is unavailable")
+    {
+        return crate::ui::i18n::t(
+            "Other computer: incompatible Dim sharing version. Update dimcode on both computers.",
+        )
+        .to_owned();
+    }
+    if lower.contains("no such host") || lower.contains("lookup ") {
+        return crate::ui::i18n::t(
+            "Other computer: Tailscale host not found. Check its MagicDNS name or IPv4 address and ensure both computers are on the same tailnet.",
+        )
+        .to_owned();
+    }
+    if lower.contains("econnrefused")
+        || lower.contains("connection refused")
+        || lower.contains("deadline exceeded")
+        || lower.contains("timed out")
+        || lower.contains("i/o timeout")
+        || lower.contains("closed network connection")
+        || lower.contains("tailscale link")
+        || lower.contains("eof")
+        || lower.contains("exit status")
+    {
+        return crate::ui::i18n::t(
+            "Other computer: could not connect over Tailscale. On the other computer, run dimcode share enable, dimcode share method tailscale on, and dimcode share tailscale allow <this node or tag>.",
+        )
+        .to_owned();
+    }
+    crate::sanitize::safe_line(crate::ui::i18n::t(raw))
 }
 
 pub(crate) fn link_label(kind: &str) -> &str {
@@ -117,14 +246,38 @@ pub(crate) struct Target {
     _lifetime: Option<ChildStdin>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Session {
     pub session_id: String,
     pub title: Option<String>,
     pub cwd: String,
     #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
     pub updated_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspaceProject {
+    pub cwd: String,
+    #[serde(default)]
+    pub session_count: u64,
+    #[serde(default)]
+    pub non_acp_session_count: Option<u64>,
+    pub latest_updated_at: u64,
+}
+
+impl WorkspaceProject {
+    pub(crate) fn visible_session_count(&self) -> u64 {
+        self.non_acp_session_count.unwrap_or(self.session_count)
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkspaceSummariesPage {
+    workspaces: Vec<WorkspaceProject>,
 }
 
 #[derive(Deserialize)]
@@ -144,6 +297,24 @@ struct CatalogPage {
     sessions: Vec<RecentSession>,
 }
 
+#[derive(Serialize)]
+struct EmptyParams {}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogRequest {
+    limit: usize,
+    with_preview: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cwd: Option<String>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceSummariesRequest {
+    limit: usize,
+}
+
+#[derive(Clone)]
 pub(crate) struct OverviewSession {
     pub session_id: String,
     pub title: Option<String>,
@@ -154,6 +325,14 @@ pub(crate) struct OverviewSession {
 }
 
 pub(crate) struct Overview {
+    pub active_count: usize,
+    pub projects: Vec<WorkspaceProject>,
+    pub sessions: Vec<OverviewSession>,
+    pub recent_error: Option<String>,
+}
+
+pub(crate) struct ProjectOverview {
+    pub cwd: String,
     pub sessions: Vec<OverviewSession>,
     pub recent_error: Option<String>,
 }
@@ -317,6 +496,27 @@ impl Devices {
 }
 
 impl Target {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        name: String,
+        id: String,
+        address: Option<String>,
+        options: Options,
+        config: dim_client::ConnectionConfig,
+        runtime: Handle,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            id,
+            address,
+            options,
+            config,
+            instance: "inst-1".into(),
+            runtime,
+            _lifetime: None,
+        })
+    }
+
     pub(crate) fn keyboard_dir(&self) -> &std::path::Path {
         self.options.launch_dir()
     }
@@ -324,23 +524,84 @@ impl Target {
     pub async fn overview(&self) -> Result<Overview> {
         let mut client = Client::connect(&self.config).await?;
         let active: Vec<Session> = client
-            .typed(
-                "session.active",
-                serde_json::Value::Object(Default::default()),
-            )
+            .typed("session.active", serde_json::to_value(EmptyParams {})?)
             .await?;
+        let active_count = active.len();
+        let projects = if client.offers("session.workspace.summaries") {
+            match client
+                .typed::<WorkspaceSummariesPage>(
+                    "session.workspace.summaries",
+                    serde_json::to_value(WorkspaceSummariesRequest {
+                        limit: CATALOG_LIMIT,
+                    })?,
+                )
+                .await
+            {
+                Ok(page) => normalize_projects(page.workspaces),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         let limit = (RECENT_LIMIT + active.len()).min(CATALOG_LIMIT);
         let (recent, recent_error) = match client
             .typed::<CatalogPage>(
                 "session.catalog",
-                serde_json::json!({"limit": limit, "withPreview": true}),
+                serde_json::to_value(CatalogRequest {
+                    limit,
+                    with_preview: true,
+                    cwd: None,
+                })?,
             )
             .await
         {
             Ok(page) => (page.sessions, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
-        Ok(merge_overview(active, recent, recent_error))
+        let mut overview = merge_overview(active, recent, recent_error);
+        overview.active_count = active_count;
+        overview.projects = projects;
+        Ok(overview)
+    }
+
+    pub async fn project_sessions(&self, cwd: String) -> Result<ProjectOverview> {
+        let mut client = Client::connect(&self.config).await?;
+        let active: Vec<Session> = client
+            .typed::<Vec<Session>>("session.active", serde_json::to_value(EmptyParams {})?)
+            .await?
+            .into_iter()
+            .filter(|session| session.cwd == cwd)
+            .collect();
+        let limit = (RECENT_LIMIT + active.len()).min(CATALOG_LIMIT);
+        let (recent, recent_error) = match client
+            .typed::<CatalogPage>(
+                "session.catalog",
+                serde_json::to_value(CatalogRequest {
+                    limit,
+                    with_preview: true,
+                    cwd: Some(cwd.clone()),
+                })?,
+            )
+            .await
+        {
+            Ok(page) => (page.sessions, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        let merged = merge_overview(active, recent, recent_error);
+        Ok(ProjectOverview {
+            cwd,
+            sessions: merged.sessions,
+            recent_error: merged.recent_error,
+        })
+    }
+
+    pub async fn active(&self) -> Result<Vec<Session>> {
+        let mut client = Client::connect(&self.config).await?;
+        let mut active: Vec<Session> = client
+            .typed("session.active", serde_json::to_value(EmptyParams {})?)
+            .await?;
+        sort_active_sessions(&mut active);
+        Ok(active)
     }
 
     pub async fn directories(&self, path: Option<String>) -> Result<Directories> {
@@ -370,11 +631,35 @@ impl Target {
     }
 }
 
+pub(crate) fn normalize_projects(mut projects: Vec<WorkspaceProject>) -> Vec<WorkspaceProject> {
+    projects.retain(|project| project.visible_session_count() > 0);
+    projects.sort_by(|left, right| {
+        right
+            .latest_updated_at
+            .cmp(&left.latest_updated_at)
+            .then_with(|| left.cwd.cmp(&right.cwd))
+    });
+    projects.truncate(PROJECT_LIMIT);
+    projects
+}
+
+pub(crate) fn sort_active_sessions(sessions: &mut [Session]) {
+    sessions.sort_by(|left, right| match (left.updated_at, right.updated_at) {
+        (Some(left_time), Some(right_time)) => right_time
+            .cmp(&left_time)
+            .then_with(|| left.session_id.cmp(&right.session_id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+}
+
 fn merge_overview(
     active: Vec<Session>,
     recent: Vec<RecentSession>,
     recent_error: Option<String>,
 ) -> Overview {
+    let active_count = active.len();
     let mut catalog: HashMap<String, RecentSession> = recent
         .into_iter()
         .map(|row| (row.session_id.clone(), row))
@@ -421,6 +706,8 @@ fn merge_overview(
         (None, None) => std::cmp::Ordering::Equal,
     });
     Overview {
+        active_count,
+        projects: Vec::new(),
         sessions,
         recent_error,
     }
@@ -510,6 +797,7 @@ mod tests {
             session_id: session_id.into(),
             title: None,
             cwd: cwd.into(),
+            running: false,
             updated_at,
         }
     }
@@ -540,6 +828,7 @@ mod tests {
             ["z", "a"]
         );
         assert!(overview.sessions.iter().all(|session| session.active));
+        assert_eq!(overview.active_count, 2);
     }
 
     #[test]
@@ -561,5 +850,98 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["d", "a", "b", "c"]
         );
+    }
+
+    #[test]
+    fn projects_are_capped_at_ten_sorted_by_latest_activity_and_drop_zero_count() {
+        let input: Vec<WorkspaceProject> = (0..13)
+            .map(|index| WorkspaceProject {
+                cwd: format!("/work/p{index:02}"),
+                session_count: if index == 12 { 2 } else { index as u64 + 1 },
+                non_acp_session_count: Some(if index == 12 { 0 } else { index as u64 + 1 }),
+                latest_updated_at: if index == 12 {
+                    9999
+                } else {
+                    100 + index as u64
+                },
+            })
+            .collect();
+        let projects = normalize_projects(input);
+        assert_eq!(projects.len(), 10);
+        assert_eq!(projects[0].cwd, "/work/p11");
+        assert_eq!(projects[9].cwd, "/work/p02");
+        assert!(projects.iter().all(|project| project.cwd != "/work/p12"));
+    }
+
+    #[test]
+    fn session_decodes_running_flag_and_defaults_to_false() {
+        let running: Session = serde_json::from_str(
+            r#"{"sessionId":"s1","title":"Build","cwd":"/work","running":true,"updatedAt":42}"#,
+        )
+        .unwrap();
+        assert!(running.running);
+        assert_eq!(running.updated_at, Some(42));
+
+        let legacy: Session =
+            serde_json::from_str(r#"{"sessionId":"s2","title":null,"cwd":"/work"}"#).unwrap();
+        assert!(!legacy.running);
+        assert_eq!(legacy.updated_at, None);
+    }
+
+    #[test]
+    fn picker_preserves_method_states_and_falls_back_for_legacy_helper() {
+        let rich: Picker = serde_json::from_str(
+            r#"{"devices":[],"methods":["lan","tailscale"],"methodStates":[{"id":"lan","available":true},{"id":"tailscale","available":false,"reason":"tailscaled-unavailable"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rich.resolved_method_states(),
+            vec![
+                MethodState {
+                    id: "lan".into(),
+                    available: true,
+                    reason: None,
+                },
+                MethodState {
+                    id: "tailscale".into(),
+                    available: false,
+                    reason: Some("tailscaled-unavailable".into()),
+                },
+            ]
+        );
+
+        let legacy: Picker =
+            serde_json::from_str(r#"{"devices":[],"methods":["lan","tailscale"]}"#).unwrap();
+        assert_eq!(legacy.resolved_method_states().len(), 2);
+        assert!(legacy.resolved_method_states().iter().all(|m| m.available));
+    }
+
+    #[test]
+    fn tailscale_connect_errors_are_side_attributed_and_actionable() {
+        let local_down = format_tailscale_connect_error("tailscaled-unavailable");
+        assert!(local_down.starts_with("This computer:"));
+        assert!(local_down.contains("tailscaled"));
+
+        let local_not_ready = format_tailscale_connect_error("tailnet-not-ready");
+        assert!(local_not_ready.starts_with("This computer:"));
+        assert!(local_not_ready.contains("tailscale up"));
+
+        let ipv6 =
+            format_tailscale_connect_error("for an IPv6 Tailscale node, enter its MagicDNS name");
+        assert!(ipv6.starts_with("This computer:"));
+        assert!(ipv6.contains("MagicDNS"));
+
+        let remote_refused = format_tailscale_connect_error(
+            "Tailscale link: ECONNREFUSED\nuse of closed network connection",
+        );
+        assert!(remote_refused.starts_with("Other computer:"));
+        assert!(remote_refused.contains("dimcode share enable"));
+        assert!(remote_refused.contains("share method tailscale on"));
+        assert!(remote_refused.contains("share tailscale allow"));
+
+        let remote_needs_config =
+            format_tailscale_connect_error("needs-config: choose an allowed tailnet node or tag");
+        assert!(remote_needs_config.starts_with("Other computer:"));
+        assert!(remote_needs_config.contains("share tailscale allow"));
     }
 }

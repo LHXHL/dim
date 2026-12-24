@@ -204,43 +204,59 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 }
 
 func clientTailnetStatus(ctx context.Context, dir, node string) *ipnstate.Status {
+	st, _ := clientTailnetState(ctx, dir, node)
+	return st
+}
+
+func clientTailnetState(ctx context.Context, dir, node string) (*ipnstate.Status, string) {
 	check, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return tailnetStatus(check, dir, node)
+	return tailnetStatusWithReason(check, dir, node)
 }
 
 func tailnetStatus(ctx context.Context, dir, node string) *ipnstate.Status {
+	st, _ := tailnetStatusWithReason(ctx, dir, node)
+	return st
+}
+
+func tailnetStatusWithReason(ctx context.Context, dir, node string) (*ipnstate.Status, string) {
 	var st *ipnstate.Status
 	var err error
 	if node == "" {
 		st, err = systemTailnetAPI.Status(ctx)
+		if err != nil {
+			return nil, "tailscaled-unavailable"
+		}
 	} else {
 		candidate, lock, leaseErr := leaseTailnetNode(ctx, dir, node)
 		if leaseErr != nil {
-			return nil
+			return nil, "tailnet-not-ready"
 		}
 		defer lock.Unlock()
 		if os.Getenv("TS_AUTHKEY") == "" && os.Getenv("TS_AUTH_KEY") == "" {
 			if _, err := os.Stat(filepath.Join(candidate.StateDir, "tailscaled.state")); err != nil {
-				return nil
+				return nil, "tsnet-auth-required"
 			}
 		}
 		server := &tsnet.Server{Dir: candidate.StateDir, Hostname: candidate.Hostname}
 		defer server.Close()
 		st, err = server.Up(ctx)
+		if err != nil {
+			return nil, "tailnet-not-ready"
+		}
 	}
-	if err != nil || tailnetReady(st) != nil {
-		return nil
+	if readyErr := tailnetReady(st); readyErr != nil {
+		return nil, readyErr.Error()
 	}
-	return st
+	return st, ""
 }
 
-func discoverTailnet(ctx context.Context, dir string, s settings, discover bool) (bool, []device, error) {
-	st := clientTailnetStatus(ctx, dir, s.Tailnet.Node)
-	if st == nil || !discover {
-		return st != nil, nil, nil
+func discoverTailnet(ctx context.Context, dir string, s settings, discover bool) (string, []device, error) {
+	st, reason := clientTailnetState(ctx, dir, s.Tailnet.Node)
+	if reason != "" || !discover {
+		return reason, nil, nil
 	}
-	return true, tailnetCandidates(st), nil
+	return "", tailnetCandidates(st), nil
 }
 
 func tailnetCandidates(st *ipnstate.Status) []device {
