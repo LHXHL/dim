@@ -1738,6 +1738,10 @@ async fn restore_upgrades_v68_and_v69_backups_with_agent_and_session_skill_selec
             row.get(0)
         })
         .unwrap();
+    assert!(
+        marker >= 70,
+        "the v68 backup upgrade must write at least v70: {marker}"
+    );
     assert_eq!(marker, i64::from(STORE_FORMAT));
     restored.consumer.shutdown().await.unwrap();
     restored.root.shutdown().await.unwrap();
@@ -1811,6 +1815,10 @@ async fn restore_upgrades_v68_and_v69_backups_with_agent_and_session_skill_selec
             row.get(0)
         })
         .unwrap();
+    assert!(
+        marker_v69 >= 70,
+        "the v69 backup upgrade must write at least v70: {marker_v69}"
+    );
     assert_eq!(marker_v69, i64::from(STORE_FORMAT));
     restored_v69.consumer.shutdown().await.unwrap();
     restored_v69.root.shutdown().await.unwrap();

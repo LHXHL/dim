@@ -12835,6 +12835,10 @@ async fn sqlite_upgrades_v68_to_v70_and_preserves_agent_and_session_skill_select
             row.get(0)
         })
         .unwrap();
+    assert!(
+        marker >= 70,
+        "the v68 upgrade must write at least v70: {marker}"
+    );
     assert_eq!(marker, i64::from(STORE_FORMAT));
     upgraded.close().await.unwrap();
 
@@ -13010,6 +13014,10 @@ async fn sqlite_upgrades_v69_to_v70_and_preserves_archived_skill_selections() {
             row.get(0)
         })
         .unwrap();
+    assert!(
+        marker >= 70,
+        "the v69 upgrade must write at least v70: {marker}"
+    );
     assert_eq!(marker, i64::from(STORE_FORMAT));
     upgraded.close().await.unwrap();
 
@@ -13047,7 +13055,7 @@ async fn sqlite_upgrades_v69_to_v70_and_preserves_archived_skill_selections() {
 #[tokio::test]
 async fn sqlite_upgrades_v67_to_v70_and_persists_auto_review_facts() {
     let dir = tempfile::Builder::new()
-        .prefix("dim-v67-v68-")
+        .prefix("dim-v67-v70-")
         .tempdir()
         .unwrap();
     let db_path = dir.path().join("native.sqlite");
@@ -13095,6 +13103,10 @@ async fn sqlite_upgrades_v67_to_v70_and_persists_auto_review_facts() {
             row.get(0)
         })
         .unwrap();
+    assert!(
+        version >= 70,
+        "the v67 upgrade must write at least v70: {version}"
+    );
     assert_eq!(version, STORE_FORMAT);
     let upgraded_store = SqliteTimelineStore::new(upgraded.clone());
     let perm = dim_agent_types::PermissionChangedData {
@@ -13155,7 +13167,7 @@ async fn sqlite_upgrades_v67_to_v70_and_persists_auto_review_facts() {
     }
     let refused = SqliteStorage::open(db_path.clone())
         .err()
-        .expect("future v70 store must be rejected up front");
+        .expect("future v71 store must be rejected up front");
     let message = refused.to_string();
     assert!(message.contains("unsupported SQLite schema"), "{message}");
     let note = read_startup_note(&db_path);
@@ -13211,6 +13223,10 @@ async fn sqlite_upgrades_v68_to_v70_and_persists_session_archive_column() {
             row.get(0)
         })
         .unwrap();
+    assert!(
+        version >= 70,
+        "the v68 archive upgrade must write at least v70: {version}"
+    );
     assert_eq!(version, STORE_FORMAT);
     let initial: Option<i64> = conn
         .query_row(

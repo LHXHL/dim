@@ -2084,7 +2084,22 @@ async fn postgres_upgrades_format_8_to_10_and_preserves_agent_and_session_skill_
         .await
         .unwrap()
         .get(0);
+    assert!(
+        marker >= 10,
+        "the v8 upgrade must write at least v10: {marker}"
+    );
     assert_eq!(marker, dim_app_server::storage::postgres::FORMAT);
+    let archived_at: Option<i64> = observer
+        .query_one(
+            &format!(
+                "SELECT archived_at_ms FROM {schema}.agent_sessions WHERE session_id='selected-session'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(archived_at, None);
     drop(upgraded);
     let reopened = PostgresStorage::open(&scoped).await.unwrap();
     drop(reopened);
@@ -2255,6 +2270,10 @@ async fn postgres_upgrades_format_9_to_10_and_preserves_archived_skill_selection
         .await
         .unwrap()
         .get(0);
+    assert!(
+        marker >= 10,
+        "the v9 upgrade must write at least v10: {marker}"
+    );
     assert_eq!(marker, dim_app_server::storage::postgres::FORMAT);
     drop(upgraded);
     let reopened = PostgresStorage::open(&scoped).await.unwrap();
