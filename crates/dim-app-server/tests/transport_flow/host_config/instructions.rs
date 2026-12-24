@@ -4865,3 +4865,88 @@ async fn child_open_keeps_eligible_user_on_disable_and_double_env_attach_before_
         "{child_user:?}"
     );
 }
+
+async fn sequential_disables_and_fork_cuts(postgres: Option<PathBuf>) {
+    let home = private_temp_dir("di-cuts-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, postgres.clone()).await;
+    let (project, user) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "initial").await;
+    let early = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId": id, "expectedVersion": 0, "tools": ["read"]}),
+        )
+        .await["result"]["version"]
+        .as_u64()
+        .unwrap();
+    let between = r3_mode(&mut client, &id, "projectInstructions", "off").await["version"]
+        .as_u64()
+        .unwrap();
+    let both = r3_mode(&mut client, &id, "userInstructions", "off").await["version"]
+        .as_u64()
+        .unwrap();
+    let late = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId": id, "expectedVersion": both, "appendSystemPrompt": "updated"}),
+        )
+        .await["result"]["version"]
+        .as_u64()
+        .unwrap();
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::write(&project, "AFTER_RESTART_PROJECT").unwrap();
+    std::fs::write(&user, "AFTER_RESTART_USER").unwrap();
+    let reads = || (instruction_reads(&project), instruction_reads(&user));
+    let start = reads();
+    let (server, mut client, model) = product(&root, postgres).await;
+    let mut queries = instruction_updates(&server, 4).await;
+    let req = turn_messages(&mut client, &model, &id, "main", "restart").await;
+    assert!(!req.contains("AFTER_RESTART_"));
+    assert_eq!(reads(), start);
+    for (cut, p, u) in [
+        (early, true, true),
+        (between, false, true),
+        (both, false, false),
+        (late, false, false),
+    ] {
+        let start = reads();
+        let fork = client
+            .rpc("session.fork", json!({"sessionId": id, "at": cut}))
+            .await;
+        assert_ok(&fork);
+        let fid = fork["result"]["sessionId"].as_str().unwrap();
+        let get = queries.rpc(GET, json!({"sessionId": fid})).await;
+        let body = turn_messages(&mut client, &model, fid, "main", "fork").await;
+        for (key, marker, enabled) in [
+            ("projectInstructions", "AFTER_RESTART_PROJECT", p),
+            ("userInstructions", "AFTER_RESTART_USER", u),
+        ] {
+            assert_eq!(get["result"][key], if enabled { "auto" } else { "off" });
+            assert_eq!(body.contains(marker), enabled, "cut={cut}, key={key}");
+        }
+        let end = reads();
+        assert_eq!((end.0 > start.0, end.1 > start.1), (p, u), "cut={cut}");
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_sequential_disables_and_fork_cuts_preserve_modes_and_reads() {
+    sequential_disables_and_fork_cuts(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_POSTGRES_URL_FILE for a disposable PostgreSQL database"]
+async fn postgres_sequential_disables_and_fork_cuts_preserve_modes_and_reads() {
+    sequential_disables_and_fork_cuts(Some(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE")
+            .unwrap()
+            .into(),
+    ))
+    .await;
+}
