@@ -10479,3 +10479,81 @@ fn tui_reconnect_budget_expiry_reports_latest_reconnect_error() {
     terminal.wait();
     daemon.join().unwrap();
 }
+
+#[test]
+fn tui_member_approval_shows_target_environment_and_only_allow_once_or_reject() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.hello(&[]);
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        wire.no_context();
+        let providers = wire.read("account.providers");
+        wire.reply(&providers, json!([]));
+        wire.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "review",
+                "requestId": "member-env",
+                "call": {"name": "member_approval_allow", "input": {"approvalId": "member-route"}},
+                "reason": "Member requires explicit review",
+                "env": "worker-a"
+            }),
+        );
+        let detail = wire.read("session.collaboration.approval.get");
+        let original = json!({
+            "state": "pending",
+            "approvalId": "member-route",
+            "descriptor": {
+                "delegationId": "delegation",
+                "member": {"agentId": "reviewer", "sessionId": "member-session", "branchId": "main"},
+                "requestId": "original",
+                "call": {"name": "exec", "input": {"command": "explicit member env action"}},
+                "reason": "Member process request"
+            }
+        });
+        wire.reply(&detail, original.clone());
+        let refresh = wire.read("session.collaboration.approval.get");
+        wire.reply(&refresh, original);
+        let response = wire.read("approval.respond");
+        assert_eq!(
+            response["params"],
+            json!({"sessionId":"session","branchId":"review","requestId":"member-env","decision":"allow"})
+        );
+        wire.reply(&response, json!({}));
+        wire.notice(
+            "session.event",
+            json!({"sessionId":"session","branchId":"main","event":{"id":"in-9","sequence":10,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"member env allowed"}]},"mode":"queue"}}}),
+        );
+        wire.notice(
+            "session.event",
+            json!({"sessionId":"session","branchId":"main","event":{"id":"in-9-applied","sequence":11,"create_at":1,"type":"input","name":"applied","data":{"input_id":"in-9","mode":"queue"}}}),
+        );
+        let mut line = String::new();
+        while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            line.clear();
+        }
+    });
+    let mut terminal = Terminal::resume_tui(home.command());
+    terminal.resize(160, 32);
+    terminal.until("test / model");
+    terminal.until("Subagent tool approval [worker-a]");
+    terminal.until("Target environment: worker-a");
+    terminal.until("explicit member env action");
+    assert!(
+        !terminal.transcript.contains("Allow always"),
+        "member approval must only offer Allow once / Reject: {}",
+        terminal.transcript
+    );
+    terminal.write(b"y");
+    terminal.until("member env allowed");
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}

@@ -1112,8 +1112,13 @@ async fn wait_turn(
                     prompted = true;
                     continue;
                 }
+                let env_tag = approval
+                    .env
+                    .as_deref()
+                    .map(|env| format!(" [{}]", crate::sanitize::safe(env)))
+                    .unwrap_or_default();
                 display.record(&format!(
-                    "[subagent approval] Leader branch: {}",
+                    "[subagent approval]{env_tag} Leader branch: {}",
                     crate::sanitize::safe(&approval.branch_id)
                 ))?;
                 display.record(&crate::sanitize::safe(&format!(
@@ -1122,7 +1127,9 @@ async fn wait_turn(
                 )))?;
                 match approval.member.as_ref().expect("member detail queried") {
                     Ok(descriptor) => {
-                        for line in crate::member_approval::lines(descriptor) {
+                        for line in
+                            crate::member_approval::lines(descriptor, approval.env.as_deref())
+                        {
                             display.record(&line)?;
                         }
                     }
