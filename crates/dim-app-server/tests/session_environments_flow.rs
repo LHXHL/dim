@@ -11241,7 +11241,7 @@ async fn mount_gated_remote(
                     .is_some_and(|text| text.contains(&self.exact_agents));
             if is_agents_read {
                 let count = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-                if count == self.hold_on_agents_read {
+                if self.hold_on_agents_read == 0 || count == self.hold_on_agents_read {
                     let inner = self.inner.clone();
                     let method = method.to_owned();
                     let arrived = self.arrived.clone();
@@ -11997,6 +11997,121 @@ async fn cancelling_parent_switch_returns_promptly_while_member_refresh_is_slow(
         .await
         .expect("cancelled parent switch must settle and release its gate while member is still blocked");
     gate.release();
+    backing.dispose().await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
+    let home = Home::new();
+    let (model, lead, members) = persisted_team_fixture(&home, 1).await;
+    let member = &members[0];
+    std::fs::write(home.local_dir().join("AGENTS.md"), "CURRENT_LOCAL_RULE").unwrap();
+    std::fs::write(home.worker_a().join("AGENTS.md"), "STALLED_REMOTE_RULE").unwrap();
+    let server =
+        launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
+    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 0).await;
+    let mut first = Client::connect(&server).await;
+    let mut other = Client::connect(&server).await;
+    let reply = first
+        .rpc("session.attach", json!({"sessionId": lead}))
+        .await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    for id in [&lead, member] {
+        let reply = other.rpc("session.attach", json!({"sessionId": id})).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+    }
+    let changed = other
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId": lead,
+                "expectedVersion": 0,
+                "projectInstructions": "off",
+                "userInstructions": "off"
+            }),
+        )
+        .await;
+    assert!(changed.get("error").is_none(), "{changed}");
+
+    let mut switch = Box::pin(first.rpc(
+        "session.env.attach",
+        json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
+    ));
+    tokio::select! {
+        result = &mut switch => panic!("parent returned before a blocked member read: {result}"),
+        arrived = tokio::time::timeout(WAIT_TIMEOUT, gate.arrived()) => {
+            arrived.expect("member must reach remote AGENTS.md with both parent sources off");
+        }
+    }
+    let current = other
+        .rpc("session.env.get", json!({"sessionId": lead}))
+        .await;
+    assert_environments(&current, &["local", "worker-a"], "worker-a");
+    drop(switch);
+    drop(first);
+
+    let switched_back = tokio::time::timeout(
+        Duration::from_secs(3),
+        other.rpc(
+            "session.env.set_default",
+            json!({"sessionId": lead, "target": "local"}),
+        ),
+    )
+    .await
+    .expect("parent switch back must not wait on member refresh or its timeout");
+    assert_environments(&switched_back, &["local", "worker-a"], "local");
+
+    let mut switch_remote = Box::pin(other.rpc(
+        "session.env.set_default",
+        json!({"sessionId": lead, "target": "worker-a"}),
+    ));
+    tokio::select! {
+        result = &mut switch_remote => panic!("parent returned before member read arrived: {result}"),
+        arrived = tokio::time::timeout(WAIT_TIMEOUT, gate.arrived()) => {
+            arrived.expect("second member remote AGENTS.md read must be blocked");
+        }
+    }
+    let bounded_reply = tokio::time::timeout(WAIT_TIMEOUT, switch_remote)
+        .await
+        .expect("parent switch must return within the bounded member refresh deadline");
+    assert_environments(&bounded_reply, &["local", "worker-a"], "worker-a");
+
+    let detached = tokio::time::timeout(
+        WAIT_TIMEOUT,
+        other.rpc(
+            "session.env.detach",
+            json!({"sessionId": lead, "target": "worker-a"}),
+        ),
+    )
+    .await
+    .expect("parent detach must succeed while member remote read is still held");
+    assert_environments(&detached, &["local"], "local");
+
+    gate.release();
+    let member_env = other
+        .rpc("session.env.get", json!({"sessionId": member}))
+        .await;
+    assert_environments(&member_env, &["local"], "local");
+    let before = model.member_requests().len();
+    model.push_member(vec![("exec", json!({"command": "cat marker.txt"}))]);
+    run_turn(&mut other, member, "verify current local target").await;
+    let tools = member_tool_results(&server, member).await;
+    assert!(
+        tools
+            .last()
+            .is_some_and(|result| !result.1 && result.2.contains("LOCAL_MARKER")),
+        "member must execute on current local target: {tools:?}"
+    );
+    let request = &model.member_requests()[before];
+    assert!(
+        last_environments_block(request).contains(r#"<execution_environments default=\"local\">"#)
+            && request.contains("CURRENT_LOCAL_RULE")
+            && !request.contains("STALLED_REMOTE_RULE"),
+        "member must converge to current local target without stale remote rule: {request}"
+    );
+
     backing.dispose().await;
     server.shutdown();
     server.join().await.unwrap();

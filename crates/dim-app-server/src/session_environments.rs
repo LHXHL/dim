@@ -35,6 +35,7 @@ pub(crate) const NAMESPACE: &str = "session.env";
 const UNAVAILABLE: &str = "environments_unavailable";
 const FAILED: &str = "environments_failed";
 const REFRESH_UNHEALTHY_TIMEOUT: Duration = Duration::from_secs(5);
+const MEMBER_ADOPT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MEMBER_ADOPT_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,9 +207,8 @@ impl EnvHandler {
         serialize_reply(&reply)
     }
 
-    async fn adopt_all(
+    async fn adopt_parent_branches(
         &self,
-        version: u64,
         cancel: &CancellationToken,
     ) -> Result<&'static str, RpcError> {
         let root = tokio::select! {
@@ -235,19 +235,43 @@ impl EnvHandler {
                 }
             }
         }
-        tokio::select! {
-            () = self.adopt_members(version, cancel) => {}
-            _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-        }
         root
     }
 
-    async fn adopt_members(&self, version: u64, cancel: &CancellationToken) {
+    async fn finish_mutation(
+        &self,
+        guard: tokio::sync::MutexGuard<'_, ()>,
+        session_id: &str,
+        updated: SessionEnvironmentsState,
+        cancel: &CancellationToken,
+    ) -> Result<Value, RpcError> {
+        let version = updated.version;
+        let result = match self.adopt_parent_branches(cancel).await {
+            Ok(outcome) => {
+                let reply = self.render_snapshot(updated, Some(outcome), None);
+                self.broadcast(session_id, &reply);
+                Ok(reply)
+            }
+            Err(error) => Err(error),
+        };
+        drop(guard);
+        self.adopt_members(version, cancel).await?;
+        result.and_then(|reply| serialize_reply(&reply))
+    }
+
+    async fn adopt_members(
+        &self,
+        version: u64,
+        cancel: &CancellationToken,
+    ) -> Result<(), RpcError> {
+        if cancel.is_cancelled() {
+            return Err(RpcError::interrupted());
+        }
         let (Some(directory), Ok(cell)) = (
             self.ctx.root_ctx().get::<crate::agents::AgentDirectory>(),
             self.cell(),
         ) else {
-            return;
+            return Ok(());
         };
         let mut tasks = Vec::new();
         for member in directory.loaded_members_of(&self.scope.session_id()) {
@@ -266,7 +290,27 @@ impl EnvHandler {
                 }
             }
         }
-        futures_util::future::join_all(tasks).await;
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(RpcError::interrupted()),
+            result = tokio::time::timeout(
+                MEMBER_ADOPT_TIMEOUT,
+                futures_util::future::join_all(tasks),
+            ) => {
+                if result.is_err() {
+                    tracing::warn!(
+                        session = %self.scope.session_id(),
+                        version,
+                        timeout_secs = MEMBER_ADOPT_TIMEOUT.as_secs(),
+                        "timed out waiting for loaded member sessions to refresh environments"
+                    );
+                }
+                Ok(())
+            }
+        }
     }
 
     fn broadcast(&self, session_id: &str, reply: &SessionEnvironmentsReply) {
@@ -424,7 +468,7 @@ impl EnvHandler {
             }
         };
 
-        let _guard = tokio::select! {
+        let guard = tokio::select! {
             guard = self.gate.lock() => guard,
             _ = cancel.cancelled() => {
                 if let Some(guard) = provision_guard.take() {
@@ -519,10 +563,8 @@ impl EnvHandler {
         } else if owner && let Some(e2b) = self.e2b() {
             e2b.bind_owner_session(&target, session_id.clone());
         }
-        let outcome = self.adopt_all(updated.version, &cancel).await?;
-        let reply = self.render_snapshot(updated, Some(outcome), None);
-        self.broadcast(&session_id, &reply);
-        serialize_reply(&reply)
+        self.finish_mutation(guard, &session_id, updated, &cancel)
+            .await
     }
 
     async fn set_default(
@@ -542,7 +584,7 @@ impl EnvHandler {
             MountTarget::parse(&target).map_err(|error| RpcError::invalid(error.to_string()))?;
 
         let cell = self.cell()?;
-        let _guard = tokio::select! {
+        let guard = tokio::select! {
             guard = self.gate.lock() => guard,
             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
         };
@@ -569,10 +611,8 @@ impl EnvHandler {
             current.on_demand_envs,
         )
         .map_err(map_env_error)?;
-        let outcome = self.adopt_all(updated.version, &cancel).await?;
-        let reply = self.render_snapshot(updated, Some(outcome), None);
-        self.broadcast(&session_id, &reply);
-        serialize_reply(&reply)
+        self.finish_mutation(guard, &session_id, updated, &cancel)
+            .await
     }
 
     async fn detach(&self, value: Value, cancel: CancellationToken) -> Result<Value, RpcError> {
@@ -588,7 +628,7 @@ impl EnvHandler {
             MountTarget::parse(&target).map_err(|error| RpcError::invalid(error.to_string()))?;
 
         let cell = self.cell()?;
-        let _guard = tokio::select! {
+        let guard = tokio::select! {
             guard = self.gate.lock() => guard,
             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
         };
@@ -630,10 +670,8 @@ impl EnvHandler {
         if let Some(e2b) = self.e2b() {
             let _ = e2b.disconnect_if_owned_by(&target, &session_id).await;
         }
-        let outcome = self.adopt_all(updated.version, &cancel).await?;
-        let reply = self.render_snapshot(updated, Some(outcome), None);
-        self.broadcast(&session_id, &reply);
-        serialize_reply(&reply)
+        self.finish_mutation(guard, &session_id, updated, &cancel)
+            .await
     }
 }
 
@@ -918,7 +956,7 @@ async fn adopt_member_branch(
         if cancel.is_cancelled()
             || member.session().is_closing()
             || member.session().is_unloading()
-            || (attempt > 0 && cell.get().version != version)
+            || cell.get().version != version
         {
             return;
         }
