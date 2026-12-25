@@ -3,9 +3,9 @@ use super::output::{
     head_bytes, pump, truncate_preview,
 };
 use super::{
-    HostPlatform, HostPlatformError, Isolation, OutputRecord, ProcessSpec, ProcessSpecError,
-    ProcessTree, SandboxGrant, SpawnConfine, SpawnStdin, StderrSink, StdoutSink, TaskFailure,
-    TaskKind, TaskRecord, TaskStatus, Terminal, signal_name,
+    HostPlatform, HostPlatformError, OutputRecord, ProcessSpec, ProcessSpecError, ProcessTree,
+    SandboxGrant, SpawnConfine, SpawnStdin, StderrSink, StdoutSink, TaskFailure, TaskKind,
+    TaskRecord, TaskStatus, Terminal, signal_name,
 };
 use std::{
     collections::VecDeque,
@@ -201,12 +201,12 @@ impl HostPlatform {
                 });
             }
         }
-        let (spec, temporary, isolation) = match confine {
+        let (spec, temporary) = match confine {
             SpawnConfine::Settings => {
                 self.prepare_isolated_process(spec, roots, None, grants)
                     .await?
             }
-            SpawnConfine::Unsandboxed | SpawnConfine::None => (spec, None, None),
+            SpawnConfine::Unsandboxed | SpawnConfine::None => (spec, None),
         };
         tokio::select! {
             biased;
@@ -241,7 +241,6 @@ impl HostPlatform {
         let task = Arc::new(CommandTask {
             output: output.clone(),
             path,
-            isolation,
             kill: CancellationToken::new(),
             stdin: Mutex::new(None),
             pipe: pipe.clone(),
@@ -408,19 +407,9 @@ pub(crate) struct Settled {
     pub(crate) inline: String,
     pub(crate) failure: Option<TaskFailure>,
 }
-impl Settled {
-    pub(crate) fn shown(&self) -> &str {
-        match self.output_path {
-            Some(_) => &self.preview,
-            None => &self.inline,
-        }
-    }
-}
-
 pub(crate) struct CommandTask {
     pub(crate) output: Arc<Output>,
     pub(crate) path: PathBuf,
-    pub(crate) isolation: Option<Isolation>,
     pub(crate) kill: CancellationToken,
     stdin: Mutex<Option<ChildStdin>>,
     pipe: Option<Arc<PipeBuffer>>,
@@ -609,7 +598,7 @@ fn command_terminal(
     output: Settled,
     task: &CommandTask,
 ) -> Terminal {
-    let (mut status, exit_code, signal, failed_exit) = match &observed {
+    let (mut status, exit_code, signal) = match &observed {
         Ok(Observed::Exited(exit)) => (
             if exit.signal.is_some() {
                 TaskStatus::Signaled
@@ -618,23 +607,15 @@ fn command_terminal(
             },
             exit.code,
             exit.signal.clone(),
-            !exit.success(),
         ),
-        Ok(Observed::TimedOut) => (TaskStatus::TimedOut, None, None, false),
-        Ok(Observed::Cancelled) => (TaskStatus::Cancelled, None, None, false),
-        Ok(Observed::OwnerUnloaded) => (TaskStatus::Cancelled, None, None, false),
-        Ok(Observed::OutputFailed) | Err(_) => (TaskStatus::Failed, None, None, false),
+        Ok(Observed::TimedOut) => (TaskStatus::TimedOut, None, None),
+        Ok(Observed::Cancelled) => (TaskStatus::Cancelled, None, None),
+        Ok(Observed::OwnerUnloaded) => (TaskStatus::Cancelled, None, None),
+        Ok(Observed::OutputFailed) | Err(_) => (TaskStatus::Failed, None, None),
     };
     if termination_error.is_some() || output.failure.is_some() {
         status = TaskStatus::Failed;
     }
-    let note = failed_exit
-        .then(|| {
-            task.isolation
-                .as_ref()
-                .and_then(|isolation| isolation.failure_hint(output.shown()))
-        })
-        .flatten();
     let failure = if matches!(observed, Ok(Observed::OwnerUnloaded)) {
         Some(TaskFailure::OwnerUnloaded)
     } else {
@@ -667,7 +648,7 @@ fn command_terminal(
         duration_ms: record.started.elapsed().as_millis() as u64,
         failure,
         output,
-        note,
+        note: None,
     }
 }
 

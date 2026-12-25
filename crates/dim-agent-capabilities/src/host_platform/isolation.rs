@@ -1,5 +1,5 @@
 use super::{
-    HostPlatform, Isolation, ProcessSpec, ProcessSpecError, SandboxGrant, SystemServices,
+    HostPlatform, LaunchBoundary, ProcessSpec, ProcessSpecError, SandboxGrant, SystemServices,
     TemporaryDirectory,
 };
 use dim_agent_types::grant::{GrantKind, GrantMode};
@@ -339,32 +339,34 @@ impl HostPlatform {
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
         grants: &[SandboxGrant],
-    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
-    {
+    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>), ProcessSpecError> {
         let invalid = |reason| ProcessSpecError {
             code: "isolation_config_invalid",
             reason,
         };
         let settings = self.execution_settings().await?;
         if !settings.sandbox {
-            return Ok((spec, None, None));
+            return Ok((spec, None));
         }
-        if self.strict_boundary {
-            return self
-                .prepare_strict_isolated_process(spec, workspaces, output_dir, &settings)
-                .await;
-        }
-        #[cfg(not(target_os = "macos"))]
-        if bubblewrap(&self.env).is_none() {
-            if settings.strict {
+        match self.launch_boundary(&settings) {
+            LaunchBoundary::Workspace => {}
+            LaunchBoundary::StrictWorkspace => {
+                return self
+                    .prepare_strict_isolated_process(spec, workspaces, output_dir, &settings)
+                    .await;
+            }
+            LaunchBoundary::Refused { reason } => {
                 return Err(ProcessSpecError {
                     code: "isolation_unavailable",
-                    reason: BWRAP_UNAVAILABLE.into(),
+                    reason: reason.into(),
                 });
             }
-            spec.env
-                .retain(|(name, value)| super::is_agent_allowed_env(name, value, &settings.env));
-            return Ok((spec, None, None));
+            LaunchBoundary::Open => {
+                spec.env.retain(|(name, value)| {
+                    super::is_agent_allowed_env(name, value, &settings.env)
+                });
+                return Ok((spec, None));
+            }
         }
 
         let (workspace_dirs, _) = roots(workspaces.to_vec(), false).await.map_err(invalid)?;
@@ -484,7 +486,7 @@ impl HostPlatform {
             settings.network,
             temporary.stubs.as_deref(),
         )?;
-        Ok((spec, Some(temporary), Some(Isolation)))
+        Ok((spec, Some(temporary)))
     }
 
     async fn prepare_strict_isolated_process(
@@ -493,8 +495,7 @@ impl HostPlatform {
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
         settings: &crate::execution_settings::Switches,
-    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
-    {
+    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>), ProcessSpecError> {
         let invalid = |reason| ProcessSpecError {
             code: "isolation_config_invalid",
             reason,
@@ -548,7 +549,7 @@ impl HostPlatform {
             settings.network,
             SystemServices::None,
         )?;
-        Ok((spec, Some(temporary), Some(Isolation)))
+        Ok((spec, Some(temporary)))
     }
 }
 

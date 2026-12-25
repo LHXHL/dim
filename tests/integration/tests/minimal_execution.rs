@@ -743,11 +743,7 @@ async fn foreground_echo_returns_output() {
             _ => None,
         })
         .unwrap();
-    assert!(
-        declared.contains("Process isolation in /settings")
-            && !declared.contains("host-isolation.json"),
-        "{declared}"
-    );
+    assert!(!declared.to_lowercase().contains("sandbox"), "{declared}");
     session.close().await.unwrap();
     harness.shutdown().await;
 }

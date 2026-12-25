@@ -238,6 +238,10 @@ impl Permission {
         self.state.get()
     }
 
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<PermissionState> {
+        self.state.subscribe()
+    }
+
     pub async fn decide(
         &self,
         request: DecisionRequest,
