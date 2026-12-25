@@ -2,7 +2,7 @@ use std::sync::Mutex;
 use tokio::sync::{mpsc, watch};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
+pub(crate) enum Stage {
     Captured,
     Checked,
     Rebuild,
@@ -134,10 +134,8 @@ pub(crate) fn member_order_held(session_id: &str) {
     });
 }
 
-pub(crate) fn member_order_blocked(session_id: &str) {
-    if let Some((arrived, _, _, _)) = armed(session_id, MEMBER_BRANCH) {
-        let _ = arrived.send(());
-    }
+pub(crate) fn member_order_blocked(session_id: &str, stage: Stage) {
+    let _ = stopped(session_id, MEMBER_BRANCH, stage).map(|(arrived, _)| arrived.send(()));
 }
 
 fn hold_stage(session_id: &str, branch_id: &str, stage: Stage) -> HeldRebuild {
@@ -251,7 +249,7 @@ pub(crate) async fn read_checked(session_id: &str, branch_id: &str) {
 }
 
 pub(crate) fn read_stage(key: &str, stage: &str) {
-    tokio::runtime::Handle::current().block_on(stop(key, stage, Stage::Checked));
+    tokio::runtime::Handle::current().block_on(stop(key, stage, Stage::Checked))
 }
 
 pub(super) async fn rebuild_stopped(session_id: &str, branch_id: &str) {

@@ -1,3 +1,5 @@
+#[cfg(feature = "testing")]
+use crate::prompt::testing::{Stage, member_order_blocked};
 use crate::{
     prompt::{Prompt, PromptConfigure, PromptSourceAdoption},
     prompt_sources::{self, BASE, SESSION, sha256_version},
@@ -581,7 +583,7 @@ impl SessionInstructionInheritance {
             tokens.into_iter().for_each(|token| token.cancel());
         }
         #[cfg(feature = "testing")]
-        crate::prompt::testing::member_order_blocked(session);
+        member_order_blocked(session, Stage::MemberOrder);
     }
 
     pub fn forget(&self, session: &str) {
@@ -611,7 +613,7 @@ impl SessionInstructionInheritance {
                 Ok(guard) => guard,
                 Err(TryLockError::WouldBlock) => {
                     #[cfg(feature = "testing")]
-                    crate::prompt::testing::member_order_blocked(&member);
+                    member_order_blocked(&member, Stage::Captured);
                     order.write().unwrap()
                 }
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
