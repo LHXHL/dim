@@ -2213,6 +2213,9 @@ impl Connection {
                             "exec_task_unknown",
                             "Command is not a task of this branch",
                         ),
+                        TaskError::EnvOffline { .. } => {
+                            RpcError::app(-32000, "env_offline", error.to_string())
+                        }
                         TaskError::Closed => RpcError::reloading(),
                         TaskError::Read(_) => {
                             RpcError::app(-32603, "exec_task_read", "Task facts could not be read")

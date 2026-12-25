@@ -801,6 +801,13 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                         "exec_output_unavailable",
                                         "The task's output file is no longer available; it was removed or its Session was deleted",
                                     ),
+                                    OutputPageError::EnvOffline { target } => RpcError::app(
+                                        -32000,
+                                        "env_offline",
+                                        format!(
+                                            "Environment `{target}` is offline; the task's output cannot be read while it is disconnected"
+                                        ),
+                                    ),
                                     OutputPageError::Closed => RpcError::reloading(),
                                     OutputPageError::InvalidLimit => {
                                         RpcError::invalid("limit must be at least 1")
@@ -835,6 +842,13 @@ impl DynPlugin for WorkspaceToolsPlugin {
                                     -32000,
                                     "exec_task_unknown",
                                     "No live output is available for this task",
+                                ),
+                                background::TaskError::EnvOffline { target } => RpcError::app(
+                                    -32000,
+                                    "env_offline",
+                                    format!(
+                                        "Environment `{target}` is offline; live output cannot be read while it is disconnected"
+                                    ),
                                 ),
                                 background::TaskError::Closed => RpcError::reloading(),
                                 background::TaskError::Read(error) => error.into(),

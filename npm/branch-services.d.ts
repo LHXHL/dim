@@ -2204,9 +2204,9 @@ export type AdoptRequest = {
   env?: string | null
 }
 
-export type AdoptError = "closing" | { timeline: { reason: string } }
+export type AdoptError = "closing" | { envOffline: { target: string } } | { timeline: { reason: string } }
 
-export type TaskError = { read: [] } | "unknown" | "closed" | "running"
+export type TaskError = { read: [] } | "unknown" | { envOffline: { target: string } } | "closed" | "running"
 
 export type OutputPage = {
   text: string
@@ -2216,7 +2216,13 @@ export type OutputPage = {
   truncated: boolean
 }
 
-export type OutputPageError = { read: [] } | "unknown" | "unavailable" | "closed" | "invalidLimit"
+export type OutputPageError =
+  | { read: [] }
+  | "unknown"
+  | "unavailable"
+  | { envOffline: { target: string } }
+  | "closed"
+  | "invalidLimit"
 
 export type ExecStatus = "completed" | "failed" | "cancelled"
 
@@ -4565,7 +4571,7 @@ export type AccountErrorThrown = RustError<"AccountError", "unavailable" | "sear
 export type AdmitErrorThrown = RustError<"AdmitError", "denied" | "cancelled" | "closed", AdmitError>
 
 /** What a method returning `Err(AdoptError)` throws. */
-export type AdoptErrorThrown = RustError<"AdoptError", "closing" | "timeline", AdoptError>
+export type AdoptErrorThrown = RustError<"AdoptError", "closing" | "envOffline" | "timeline", AdoptError>
 
 /** What a method returning `Err(AgentError)` throws. */
 export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "InUse" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
@@ -4661,7 +4667,7 @@ export type ModalityTasksErrorThrown = RustError<"ModalityTasksError", "invalid_
 export type ModelPortErrorThrown = RustError<"ModelPortError", "invalid_request" | "model_unavailable" | "cancelled" | "owner_closed" | "failed", ModelPortError>
 
 /** What a method returning `Err(OutputPageError)` throws. */
-export type OutputPageErrorThrown = RustError<"OutputPageError", "read" | "unknown" | "unavailable" | "closed" | "invalidLimit", OutputPageError>
+export type OutputPageErrorThrown = RustError<"OutputPageError", "read" | "unknown" | "unavailable" | "envOffline" | "closed" | "invalidLimit", OutputPageError>
 
 /** What a method returning `Err(PermissionRulesError)` throws. */
 export type PermissionRulesErrorThrown = RustError<"PermissionRulesError", "failed" | "cancelled", PermissionRulesError>
@@ -4742,7 +4748,7 @@ export type SubmitCheckRegistrationErrorThrown = RustError<"SubmitCheckRegistrat
 export type TargetErrorThrown = RustError<"TargetError", "invalid_params" | "modality_unknown_operation" | "modality_failed" | "operation_interrupted" | "service_reloading", TargetError>
 
 /** What a method returning `Err(TaskError)` throws. */
-export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
+export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "envOffline" | "closed" | "running", TaskError>
 
 /** What a method returning `Err(ToolError)` throws. */
 export type ToolErrorThrown = RustError<"ToolError", "invalid" | "duplicate" | "unavailable" | "reloading" | "cancelled" | "execution_failed" | "closed", ToolError>

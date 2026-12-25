@@ -1,7 +1,9 @@
 use super::exec::{background_result, disconnected_background_result, recovered_result};
 use crate::{
     context_block,
-    environment::{MountTarget, RemotePlatformClient, remote_error_to_platform_error},
+    environment::{
+        MountTarget, RemoteEnvError, RemotePlatformClient, remote_error_to_platform_error,
+    },
     host_platform::{
         HostPlatform, HostPlatformError, OutputFileRequest, OutputPageReply, OutputRequest,
         TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus,
@@ -43,6 +45,8 @@ pub struct AdoptRequest {
 pub enum AdoptError {
     #[error("the branch is closing")]
     Closing,
+    #[error("environment `{target}` is offline")]
+    EnvOffline { target: String },
     #[error("{reason}")]
     Timeline { reason: String },
 }
@@ -68,6 +72,8 @@ pub enum TaskError {
     Read(#[serde(skip)] AgentError),
     #[error("no such task is known on this branch")]
     Unknown,
+    #[error("environment `{target}` is offline")]
+    EnvOffline { target: String },
     #[error("BackgroundExec is closed")]
     Closed,
     #[error("the task is still running; the stop is pending")]
@@ -176,35 +182,6 @@ impl ExecPlatform {
                 .map_err(remote_error_to_platform_error),
         }
     }
-
-    async fn tail(
-        &self,
-        host_task_id: &str,
-    ) -> Result<crate::host_platform::command::OutputTail, HostPlatformError> {
-        match self {
-            Self::Local(platform) => {
-                platform
-                    .tail(TaskRequest {
-                        task_id: host_task_id.to_owned(),
-                    })
-                    .await
-            }
-            Self::Remote(remote) => remote
-                .tail(host_task_id.to_owned())
-                .await
-                .map_err(remote_error_to_platform_error),
-        }
-    }
-
-    async fn output(&self, request: OutputRequest) -> Result<OutputPageReply, HostPlatformError> {
-        match self {
-            Self::Local(platform) => platform.output(request).await,
-            Self::Remote(remote) => remote
-                .output(&request)
-                .await
-                .map_err(remote_error_to_platform_error),
-        }
-    }
 }
 
 struct Task {
@@ -238,6 +215,16 @@ impl Task {
             ended: watch::Sender::new(None),
             pending_stop: watch::Sender::new(false),
         }
+    }
+}
+
+fn output_page_from_reply(page: OutputPageReply) -> OutputPage {
+    OutputPage {
+        text: page.text,
+        bytes: page.bytes,
+        total_bytes: page.total_bytes.max(page.bytes),
+        next_cursor: page.next_cursor,
+        truncated: page.truncated,
     }
 }
 
@@ -488,25 +475,40 @@ pub struct BackgroundExec {
 #[rutis::service]
 impl BackgroundExec {
     pub async fn adopt(&self, request: AdoptRequest) -> Result<String, AdoptError> {
-        self.adopt_with_on_demand(request, false).await
-    }
-
-    pub(crate) async fn adopt_with_on_demand(
-        &self,
-        request: AdoptRequest,
-        on_demand: bool,
-    ) -> Result<String, AdoptError> {
         let target = request
             .env
             .as_deref()
             .and_then(|raw| MountTarget::parse(raw).ok())
             .unwrap_or(MountTarget::Local);
-        self.adopt_target(request, target, on_demand, None)
+        self.adopt_target(request, target.clone(), false, None)
             .await
             .map_err(|refusal| match refusal {
-                AdoptRefusal::Disconnected | AdoptRefusal::Closing { .. } => AdoptError::Closing,
+                AdoptRefusal::Disconnected => AdoptError::EnvOffline {
+                    target: target.as_str().to_owned(),
+                },
+                AdoptRefusal::Closing { .. } => AdoptError::Closing,
                 AdoptRefusal::Timeline { reason, .. } => AdoptError::Timeline { reason },
             })
+    }
+
+    fn ended_preview(&self, task_id: &str) -> String {
+        let done = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .tasks
+            .get(task_id)
+            .and_then(|task| task.ended.borrow().clone());
+        done.and_then(|done| {
+            done.result
+                .structured_content
+                .as_ref()?
+                .get("preview")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
     }
 
     pub async fn output(&self, task_id: String) -> Result<String, TaskError> {
@@ -526,37 +528,47 @@ impl BackgroundExec {
         let Some(host_task_id) = host_task_id else {
             return Err(TaskError::Unknown);
         };
-        let platform =
-            match ExecPlatform::for_target(&self.inner.platform, &self.inner.ctx, &target) {
-                Ok(platform) => platform,
-                Err(_) => return Err(TaskError::Unknown),
-            };
-        match platform.tail(&host_task_id).await {
-            Ok(tail) => Ok(tail.text),
-            Err(HostPlatformError::TaskUnknown | HostPlatformError::OutputUnavailable(_)) => {
-                let done = self
-                    .inner
-                    .state
-                    .lock()
-                    .unwrap()
-                    .tasks
-                    .get(&task_id)
-                    .and_then(|task| task.ended.borrow().clone());
-                Ok(done
-                    .and_then(|done| {
-                        done.result
-                            .structured_content
-                            .as_ref()?
-                            .get("preview")?
-                            .as_str()
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_default())
+        match &target {
+            MountTarget::Local => match self
+                .inner
+                .platform
+                .tail(TaskRequest {
+                    task_id: host_task_id,
+                })
+                .await
+            {
+                Ok(tail) => Ok(tail.text),
+                Err(HostPlatformError::TaskUnknown | HostPlatformError::OutputUnavailable(_)) => {
+                    Ok(self.ended_preview(&task_id))
+                }
+                Err(error) => Err(TaskError::Read(AgentError::fault(
+                    "BackgroundExec",
+                    error.to_string(),
+                ))),
+            },
+            MountTarget::Remote(_) => {
+                let remote =
+                    RemotePlatformClient::resolve(&self.inner.ctx, &target).map_err(|_| {
+                        TaskError::EnvOffline {
+                            target: target.as_str().to_owned(),
+                        }
+                    })?;
+                match remote.tail(host_task_id).await {
+                    Ok(tail) => Ok(tail.text),
+                    Err(error) if error.is_disconnected() => Err(TaskError::EnvOffline {
+                        target: target.as_str().to_owned(),
+                    }),
+                    Err(RemoteEnvError::CallFailed {
+                        code: Some(code), ..
+                    }) if matches!(code.as_str(), "task_unknown" | "output_unavailable") => {
+                        Ok(self.ended_preview(&task_id))
+                    }
+                    Err(error) => Err(TaskError::Read(AgentError::fault(
+                        "BackgroundExec",
+                        error.to_string(),
+                    ))),
+                }
             }
-            Err(error) => Err(TaskError::Read(AgentError::fault(
-                "BackgroundExec",
-                error.to_string(),
-            ))),
         }
     }
 
@@ -611,58 +623,95 @@ impl BackgroundExec {
                 (None, target, start.output_path)
             }
         };
-        if let Some(host_task_id) = host_task_id
-            && let Ok(platform) =
-                ExecPlatform::for_target(&self.inner.platform, &self.inner.ctx, &target)
-        {
-            match platform
-                .output(OutputRequest {
-                    task_id: host_task_id,
-                    cursor: Some(cursor),
-                    limit: Some(limit as u64),
-                })
+        match &target {
+            MountTarget::Local => {
+                if let Some(host_task_id) = host_task_id {
+                    match self
+                        .inner
+                        .platform
+                        .output(OutputRequest {
+                            task_id: host_task_id,
+                            cursor: Some(cursor),
+                            limit: Some(limit as u64),
+                        })
+                        .await
+                    {
+                        Ok(page) => return Ok(output_page_from_reply(page)),
+                        Err(
+                            HostPlatformError::TaskUnknown
+                            | HostPlatformError::OutputUnavailable(_),
+                        ) => {}
+                        Err(HostPlatformError::Closed) => return Err(OutputPageError::Closed),
+                        Err(error) => {
+                            return Err(OutputPageError::Read(AgentError::fault(
+                                "BackgroundExec",
+                                error.to_string(),
+                            )));
+                        }
+                    }
+                }
+                crate::host_platform::output::page_file(
+                    std::path::Path::new(&output_path),
+                    cursor,
+                    limit,
+                )
                 .await
-            {
-                Ok(page) => {
-                    return Ok(OutputPage {
-                        text: page.text,
-                        bytes: page.bytes,
-                        total_bytes: page.total_bytes.max(page.bytes),
-                        next_cursor: page.next_cursor,
-                        truncated: page.truncated,
-                    });
+            }
+            MountTarget::Remote(_) => {
+                let remote =
+                    RemotePlatformClient::resolve(&self.inner.ctx, &target).map_err(|_| {
+                        OutputPageError::EnvOffline {
+                            target: target.as_str().to_owned(),
+                        }
+                    })?;
+                if let Some(host_task_id) = host_task_id {
+                    match remote
+                        .output(&OutputRequest {
+                            task_id: host_task_id,
+                            cursor: Some(cursor),
+                            limit: Some(limit as u64),
+                        })
+                        .await
+                    {
+                        Ok(page) => return Ok(output_page_from_reply(page)),
+                        Err(error) if error.is_disconnected() => {
+                            return Err(OutputPageError::EnvOffline {
+                                target: target.as_str().to_owned(),
+                            });
+                        }
+                        Err(RemoteEnvError::CallFailed {
+                            code: Some(code), ..
+                        }) if matches!(code.as_str(), "task_unknown" | "output_unavailable") => {}
+                        Err(error) => {
+                            return Err(OutputPageError::Read(AgentError::fault(
+                                "BackgroundExec",
+                                error.to_string(),
+                            )));
+                        }
+                    }
                 }
-                Err(HostPlatformError::TaskUnknown | HostPlatformError::OutputUnavailable(_)) => {}
-                Err(HostPlatformError::Closed) => return Err(OutputPageError::Closed),
-                Err(error) => {
-                    return Err(OutputPageError::Read(AgentError::fault(
-                        "BackgroundExec",
-                        error.to_string(),
-                    )));
-                }
+                let page = remote
+                    .output_file(&OutputFileRequest {
+                        path: output_path,
+                        cursor: Some(cursor),
+                        limit: Some(limit as u64),
+                    })
+                    .await
+                    .map_err(|error| match error {
+                        error if error.is_disconnected() => OutputPageError::EnvOffline {
+                            target: target.as_str().to_owned(),
+                        },
+                        RemoteEnvError::CallFailed {
+                            code: Some(code), ..
+                        } if code == "output_unavailable" => OutputPageError::Unavailable,
+                        error => OutputPageError::Read(AgentError::fault(
+                            "BackgroundExec",
+                            error.to_string(),
+                        )),
+                    })?;
+                Ok(output_page_from_reply(page))
             }
         }
-        if !target.is_local() {
-            let remote = RemotePlatformClient::resolve(&self.inner.ctx, &target)
-                .map_err(|_| OutputPageError::Unavailable)?;
-            let page = remote
-                .output_file(&OutputFileRequest {
-                    path: output_path,
-                    cursor: Some(cursor),
-                    limit: Some(limit as u64),
-                })
-                .await
-                .map_err(|_| OutputPageError::Unavailable)?;
-            return Ok(OutputPage {
-                text: page.text,
-                bytes: page.bytes,
-                total_bytes: page.total_bytes.max(page.bytes),
-                next_cursor: page.next_cursor,
-                truncated: page.truncated,
-            });
-        }
-        crate::host_platform::output::page_file(std::path::Path::new(&output_path), cursor, limit)
-            .await
     }
 
     pub async fn wait(&self, task_id: String, timeout_ms: u64) -> Result<ExecEndedData, WaitError> {

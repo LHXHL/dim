@@ -125,6 +125,11 @@ pub(super) async fn stop(
             "Command is not a task of this branch. Use the Task ID returned by exec on this branch; use agent for Collaboration members. No command was stopped.",
             "exec_task_unknown",
         )),
+        Err(super::background::TaskError::EnvOffline { target }) => Ok(MountTarget::parse(&target)
+            .map(|parsed| env_offline_result(&parsed))
+            .unwrap_or_else(|_| {
+                failed(format!("Environment `{target}` is offline."), "env_offline")
+            })),
         Err(super::background::TaskError::Closed) => Err(HostError::Cancelled(
             dim_agent_runtime::CAPABILITY_RELOADING.into(),
         )),
@@ -1778,7 +1783,33 @@ fn offload_failed_after_unconfirmed_stop(reason: &str, target: &MountTarget) -> 
     result
 }
 
-fn disconnected_result(target: &MountTarget, on_demand: bool) -> ToolResult {
+fn wait_failed(reason: &str) -> ToolResult {
+    failed(format!("exec wait failed: {reason}"), "exec_wait_failed")
+}
+
+fn wait_failed_after_disconnect(reason: &str, target: &MountTarget, on_demand: bool) -> ToolResult {
+    ToolResult {
+        structured_content: Some(object(json!({
+            "code": "env_offline",
+            "env": target.as_str(),
+        }))),
+        ..ToolResult::error(format!(
+            "exec wait failed: {reason}\n{}",
+            disconnected_command_message(target, on_demand)
+        ))
+    }
+}
+
+fn wait_failed_after_unconfirmed_stop(reason: &str, target: &MountTarget) -> ToolResult {
+    let mut result = wait_failed(reason);
+    if let ToolContent::Text(text) = &mut result.content {
+        text.push('\n');
+        text.push_str(&stop_unconfirmed_message(target));
+    }
+    result
+}
+
+pub(crate) fn disconnected_result(target: &MountTarget, on_demand: bool) -> ToolResult {
     ToolResult {
         structured_content: Some(object(json!({
             "code": "env_offline",
@@ -2395,7 +2426,7 @@ fn spawn_failed(error: HostPlatformError) -> ToolResult {
     };
     failed(message, code)
 }
-fn start_failed(
+pub(crate) fn start_failed(
     reason: &str,
     stop: StopReport,
     target: &MountTarget,
@@ -2565,45 +2596,29 @@ async fn execute_remote(
                 )
                 .await?
             }
+            Ok(reply) if matches!(reply.failure, Some(TaskFailure::OwnerUnloaded)) => {
+                let _ = remote.settle(spawn.task_id).await;
+                (disconnected_result(target, on_demand), None)
+            }
             Ok(reply) => {
                 finish_remote_foreground(&remote, target, &request, &spawn.task_id, reply).await
             }
             Err(RemoteEnvError::Cancelled) => {
-                let _ = remote.kill(spawn.task_id.clone()).await;
-                let reply = remote
-                    .wait(
-                        &WaitRequest {
-                            task_id: spawn.task_id.clone(),
-                            timeout_ms: None,
-                        },
-                        None,
-                    )
-                    .await
-                    .ok();
-                let _ = remote.settle(spawn.task_id).await;
-                let res = match reply {
-                    Some(reply) => {
-                        let env = Some(target.as_str());
-                        let (settled, _) = settled_from_reply(env, &reply);
-                        ToolResult::error(settled_content(
-                            env,
-                            &settled,
-                            Some("Command cancelled."),
-                        ))
-                    }
-                    None => cancelled_result(),
-                };
-                (res, None)
+                cancel_remote_foreground(&remote, target, &request, &spawn.task_id, on_demand).await
             }
-            Err(RemoteEnvError::Offline { .. }) if on_demand => (env_unknown_result(target), None),
-            Err(RemoteEnvError::Offline { .. }) => (env_offline_result(target), None),
+            Err(error) if error.is_disconnected() => (disconnected_result(target, on_demand), None),
             Err(error) => {
-                let _ = remote.kill(spawn.task_id.clone()).await;
-                let _ = remote.settle(spawn.task_id).await;
-                (
-                    failed(format!("exec wait failed: {error}"), "exec_wait_failed"),
-                    None,
-                )
+                let stop = stop_remote_without_wait(&remote, &spawn.task_id).await;
+                let result = match stop {
+                    StopReport::Disconnected => {
+                        wait_failed_after_disconnect(&error.to_string(), target, on_demand)
+                    }
+                    StopReport::Unconfirmed => {
+                        wait_failed_after_unconfirmed_stop(&error.to_string(), target)
+                    }
+                    StopReport::Stopped | StopReport::Ended => wait_failed(&error.to_string()),
+                };
+                (result, None)
             }
         }
     };
@@ -2623,6 +2638,70 @@ async fn finish_remote_foreground(
     let result = foreground_result(Some(target.as_str()), request, &reply);
     let _ = remote.settle(host_task_id.to_owned()).await;
     result
+}
+
+async fn cancel_remote_foreground(
+    remote: &RemotePlatformClient,
+    target: &MountTarget,
+    request: &Call<'_>,
+    host_task_id: &str,
+    on_demand: bool,
+) -> (ToolResult, Option<CommandExit>) {
+    let killed = remote.kill(host_task_id.to_owned()).await;
+    if let Err(error) = killed {
+        let settled = remote.settle(host_task_id.to_owned()).await;
+        let result = if error.is_disconnected()
+            || settled.as_ref().is_err_and(RemoteEnvError::is_disconnected)
+        {
+            disconnected_result(target, on_demand)
+        } else {
+            stop_unconfirmed_result(target)
+        };
+        return (result, None);
+    }
+    let waited = remote
+        .wait(
+            &WaitRequest {
+                task_id: host_task_id.to_owned(),
+                timeout_ms: None,
+            },
+            None,
+        )
+        .await;
+    let settled = remote.settle(host_task_id.to_owned()).await;
+    match waited {
+        Ok(reply) if matches!(reply.failure, Some(TaskFailure::OwnerUnloaded)) => {
+            (disconnected_result(target, on_demand), None)
+        }
+        Ok(reply)
+            if reply.status == WaitStatus::Running
+                || (reply.status == WaitStatus::Failed
+                    && matches!(reply.failure, Some(TaskFailure::TerminateFailed { .. }))) =>
+        {
+            let result = if settled.as_ref().is_err_and(RemoteEnvError::is_disconnected) {
+                disconnected_result(target, on_demand)
+            } else {
+                stop_unconfirmed_result(target)
+            };
+            (result, None)
+        }
+        Ok(reply) if reply.status == WaitStatus::Cancelled => {
+            let env = Some(target.as_str());
+            let (settled, _) = settled_from_reply(env, &reply);
+            (
+                ToolResult::error(settled_content(env, &settled, Some("Command cancelled."))),
+                None,
+            )
+        }
+        Ok(reply) => foreground_result(Some(target.as_str()), request, &reply),
+        Err(error)
+            if error.is_disconnected()
+                || settled.as_ref().is_err_and(RemoteEnvError::is_disconnected) =>
+        {
+            (disconnected_result(target, on_demand), None)
+        }
+        Err(_) => (stop_unconfirmed_result(target), None),
+    }
 }
 
 async fn cancel_after_retention(
