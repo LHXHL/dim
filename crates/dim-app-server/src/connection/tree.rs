@@ -373,18 +373,31 @@ impl Connection {
         } else {
             None
         };
-        let written = match prepared {
-            Some((through, connection)) => dim_agent_capabilities::agent_loop::submit_prepared(
-                &line, through, data, target, connection,
-            )
-            .await?
-            .ok_or_else(unavailable)?,
-            None => {
-                self.line_ended_aware(&session, &branch)?
-                    .context()
-                    .input(data)
-                    .await?
+        let writing = async move {
+            let written = match prepared {
+                Some((through, connection)) => dim_agent_capabilities::agent_loop::submit_prepared(
+                    &line, through, data, target, connection,
+                )
+                .await?
+                .ok_or_else(unavailable)?,
+                None => {
+                    self.line_ended_aware(&session, &branch)?
+                        .context()
+                        .input(data)
+                        .await?
+                }
+            };
+            Ok::<_, RpcError>(written)
+        };
+        let written = if locked.is_some() {
+            tokio::select! {
+                biased;
+                written = writing => written?,
+                _ = self.closed.cancelled() => return Err(RpcError::interrupted()),
+                _ = rpc.unloading.cancelled() => return Err(RpcError::interrupted()),
             }
+        } else {
+            writing.await?
         };
         drop(locked);
         let (event, commit) = (
