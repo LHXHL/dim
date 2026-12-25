@@ -674,3 +674,177 @@ async fn postgres_verifies_an_append_digest_without_a_base_digest() {
     ))
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review2_zero_cut_child_keeps_the_adopted_host_append() {
+    let home = private_temp_dir("dh-");
+    let (server, mut client, model) = product(home.path(), None).await;
+    let id = create_host_with(&mut client, home.path(), &["branch"]).await;
+    let open = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"early"}),
+        )
+        .await;
+    assert_ok(&open);
+    let child = open["result"]["branch"]["branchId"].as_str().unwrap();
+    let line = json!({"sessionId":id,"branchId":child});
+    assert_ok(&client.rpc("session.idle", line.clone()).await);
+    assert_ok(&client.rpc("session.branch_set_default", line.clone()).await);
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":0,"appendSystemPrompt":"NEW_HOST"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":child,"text":"use new host prompt"}),
+            )
+            .await,
+    );
+    let idle = client.rpc("session.idle", line).await;
+    assert_ok(&idle);
+    let last_system = |model: &Recorder| {
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().system).unwrap()
+    };
+    let on_child = last_system(&model);
+    assert!(
+        on_child.contains("NEW_HOST") && !on_child.contains("OLD_HOST"),
+        "{on_child}"
+    );
+    let reply = client
+        .rpc(
+            "session.fork",
+            json!({"sessionId":id,"branchId":child,"at":idle["result"]["sequence"]}),
+        )
+        .await;
+    assert_ok(&reply);
+    let fid = reply["result"]["sessionId"].as_str().unwrap();
+    let read = client.rpc(GET, json!({"sessionId":fid})).await;
+    assert_eq!(read["result"]["appendSystemPrompt"], "NEW_HOST", "{read}");
+    let fork = server.agent().unwrap().get_session(fid).unwrap();
+    let events = chain_events(&fork, "main", ..).await.unwrap();
+    let update = events
+        .iter()
+        .find(|event| event.kind.key() == "host-config/updated")
+        .expect("the adopted update survived the zero root cut");
+    assert_eq!(read["result"]["version"], update.sequence);
+    assert!(events.iter().any(|event| {
+        matches!(&event.kind, EventKind::Extension(ext)
+            if ext.key() == "host-config/adopted" && ext.data()["version"] == update.sequence)
+    }));
+    deletion::turn(&mut client, fid, "after copy").await;
+    let after_copy = last_system(&model);
+    let early = client
+        .rpc("session.fork", json!({"sessionId":fid,"at":0}))
+        .await;
+    assert_ok(&early);
+    let early_id = early["result"]["sessionId"].as_str().unwrap();
+    let early_read = client.rpc(GET, json!({"sessionId":early_id})).await;
+    assert_eq!(
+        early_read["result"]["appendSystemPrompt"], "OLD_HOST",
+        "{early_read}"
+    );
+    let early_fork = server.agent().unwrap().get_session(early_id).unwrap();
+    assert!(
+        chain_events(&early_fork, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind.key() == "host-config/created"),
+        "a cut before the copied creation keeps its boundary"
+    );
+    let head = fork.sequence("main").unwrap();
+    let late = client
+        .rpc("session.fork", json!({"sessionId":fid,"at":head}))
+        .await;
+    assert_ok(&late);
+    let late_read = client
+        .rpc(
+            GET,
+            json!({"sessionId":late["result"]["sessionId"].as_str().unwrap()}),
+        )
+        .await;
+    assert_eq!(
+        late_read["result"]["appendSystemPrompt"], "NEW_HOST",
+        "{late_read}"
+    );
+    drop(fork);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    let (server, mut client, model) = product(home.path(), None).await;
+    let restored = client.rpc(GET, json!({"sessionId":fid})).await;
+    assert_eq!(
+        restored["result"]["appendSystemPrompt"], "NEW_HOST",
+        "{restored}"
+    );
+    deletion::turn(&mut client, fid, "after restart").await;
+    let after_restart = last_system(&model);
+    server.shutdown();
+    server.join().await.unwrap();
+    for system in [after_copy, after_restart] {
+        assert!(
+            system.contains("NEW_HOST") && !system.contains("OLD_HOST"),
+            "{system}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review2_zero_cut_child_without_an_update_keeps_its_creation_boundary() {
+    let home = private_temp_dir("dh-");
+    let (server, mut client, model) = product(home.path(), None).await;
+    let id = create_host_with(&mut client, home.path(), &["branch"]).await;
+    let open = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"early"}),
+        )
+        .await;
+    assert_ok(&open);
+    let child = open["result"]["branch"]["branchId"].as_str().unwrap();
+    let line = json!({"sessionId":id,"branchId":child});
+    assert_ok(&client.rpc("session.idle", line.clone()).await);
+    assert_ok(&client.rpc("session.branch_set_default", line.clone()).await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":child,"text":"use host prompt"}),
+            )
+            .await,
+    );
+    let idle = client.rpc("session.idle", line).await;
+    assert_ok(&idle);
+    let reply = client
+        .rpc(
+            "session.fork",
+            json!({"sessionId":id,"branchId":child,"at":idle["result"]["sequence"]}),
+        )
+        .await;
+    assert_ok(&reply);
+    let fid = reply["result"]["sessionId"].as_str().unwrap();
+    let read = client.rpc(GET, json!({"sessionId":fid})).await;
+    assert_eq!(read["result"]["appendSystemPrompt"], "OLD_HOST", "{read}");
+    let fork = server.agent().unwrap().get_session(fid).unwrap();
+    assert!(
+        chain_events(&fork, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| event.kind.key() == "host-config/created"),
+        "the copy holds the creation boundary"
+    );
+    deletion::turn(&mut client, fid, "after copy").await;
+    let system =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().system).unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(system.contains("OLD_HOST"), "{system}");
+}

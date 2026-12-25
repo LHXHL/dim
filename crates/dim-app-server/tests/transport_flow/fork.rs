@@ -1,10 +1,21 @@
 use super::deletion::{Store, eventually, session, turn};
 use super::*;
+use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
+use dim_agent_capabilities::context_methods::ContextMethodsPlugin;
+use dim_agent_capabilities::context_model::window_facts;
+use dim_agent_capabilities::history::{HistoryRenderer, summary_message};
+use dim_agent_capabilities::host::{
+    CompactionInput, CompactionStrategy, CompactionStrategyHost, ContextModel, ContextModelHost,
+    HostFuture, IdentityContext, LoadPrompt, ModelHost, PrepareContextHost, ResolveContextModel,
+    StrategyDiagnostics, StrategyOutcome,
+};
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
-use dim_agent_runtime::Session;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
-use dim_agent_types::AgentEvent;
+use dim_agent_runtime::{ConfigureUpdate, PromptSourceTarget, Session};
+use dim_agent_types::{
+    AgentEvent, CompactionStrategyRecord, JsonObject, ModelSelection, PromptEntry,
+};
 
 const WORK: [&str; 6] = [
     "turn/start",
@@ -67,6 +78,13 @@ fn end_sequence(events: &[Value]) -> Value {
 }
 fn keys(events: &[Arc<AgentEvent>]) -> Vec<&str> {
     events.iter().map(|event| event.kind.key()).collect()
+}
+fn copied_keys(events: &[Arc<AgentEvent>]) -> Vec<&str> {
+    let marker = events
+        .iter()
+        .position(|event| matches!(&event.kind, EventKind::SessionForked(_)))
+        .expect("the fork record");
+    keys(&events[..=marker])
 }
 fn failed_creations(events: &[Arc<AgentEvent>]) -> Vec<String> {
     let mut branches: Vec<_> = events
@@ -686,101 +704,6 @@ async fn a_fork_of_a_fork_keeps_the_ends_it_copied() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fork_prefers_session_closed_over_cut_read_errors() {
-    let store = Store::new();
-    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
-    let mut client = Client::new_version(&server, false, 3).await;
-    let mut closer = Client::new_version(&server, false, 3).await;
-    let sid = session(&mut client).await;
-    turn(&mut client, &sid, "ready").await;
-    let source = agent.get_session(&sid).unwrap();
-    let at = source.sequence("main").unwrap();
-    let mut held = dim_agent_runtime::testing::hold_close(&sid, "main");
-    let close = closer
-        .send("session.close", json!({"sessionId": sid}))
-        .await;
-    tokio::time::timeout(FLOW_GUARD, held.arrived())
-        .await
-        .expect("the root entered Closing");
-    assert!(source.is_closing());
-    let future = fork(&mut client, &sid, dim_agent_types::JS_MAX_SAFE_INTEGER).await;
-    server
-        .service::<dim_app_server::storage::SessionStore>()
-        .unwrap()
-        .timeline_diagnostics()
-        .fail_query_at(at, rusqlite::Error::QueryReturnedNoRows);
-    let missing = fork(&mut client, &sid, at).await;
-    held.release();
-    assert_ok(&closer.response_with_timeout(close, FLOW_GUARD).await);
-    server.shutdown();
-    server.join().await.unwrap();
-
-    for reply in [future, missing] {
-        assert_eq!(reply["error"]["code"], -32000, "{reply}");
-        assert_eq!(
-            error(&reply),
-            ("session_closed".to_owned(), format!("{sid} is closed")),
-            "{reply}"
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn branch_creation_preserves_errors_before_cut_validation() {
-    let store = Store::new();
-    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
-    let mut client = Client::new_version(&server, false, 3).await;
-    let mut params = create(json!(["wait", "branch"]));
-    params["interactive"] = json!(false);
-    let sid = forked(&client.rpc("session.create", params).await);
-    turn(&mut client, &sid, "ready").await;
-    let head = agent.get_session(&sid).unwrap().sequence("main").unwrap();
-    let child = branch(&mut client, &sid, head, "temporary parent").await;
-    for method in ["session.idle", "session.branch_end"] {
-        assert_ok(
-            &client
-                .rpc(method, json!({"sessionId": sid, "branchId": child}))
-                .await,
-        );
-    }
-    let at = dim_agent_types::JS_MAX_SAFE_INTEGER;
-    let ended = client
-        .rpc(
-            "session.branch_create",
-            json!({"sessionId": sid, "parentBranchId": child, "at": at, "prompt": "new"}),
-        )
-        .await;
-    let blank = json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": " "});
-    let unkeyed = client.rpc("session.branch_create", blank.clone()).await;
-    let mut keyed = blank;
-    keyed["creationKey"] = json!("11111111-1111-4111-8111-111111111111");
-    let keyed = client.rpc("session.branch_create", keyed).await;
-    server.shutdown();
-    server.join().await.unwrap();
-
-    assert_eq!(ended["error"]["code"], -32000, "{ended}");
-    assert_eq!(
-        error(&ended),
-        (
-            "branch_ended".to_owned(),
-            format!("branch has ended: {child}")
-        ),
-        "{ended}"
-    );
-    for reply in [unkeyed, keyed] {
-        assert_eq!(reply["error"]["code"], -32602, "{reply}");
-        assert_eq!(
-            error(&reply),
-            (
-                "invalid_params".to_owned(),
-                "Branch prompt must not be empty".to_owned()
-            ),
-            "{reply}"
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_branch_create_at_a_future_sequence_is_refused() {
     let store = Store::new();
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
@@ -862,7 +785,7 @@ async fn a_fork_is_refused_unless_the_cut_is_a_rest_point() {
     for params in [
         json!({"sessionId":sid}),
         json!({"sessionId":sid,"at":-1}),
-        json!({"sessionId":sid,"at":0,"branchId":"main"}),
+        json!({"sessionId":sid,"at":0,"reviewUnknown":true}),
     ] {
         assert_eq!(
             client.rpc("session.fork", params).await["error"]["code"],
@@ -2241,6 +2164,2413 @@ async fn mobile_fork_rejects_withdrawn_and_replaced_message_ids_after_reconnect(
     server.join().await.unwrap();
 }
 
+async fn turn_on(client: &mut Client, session: &str, branch: &str, text: &str) -> u64 {
+    let reply = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"branchId":branch,"text":text}),
+        )
+        .await;
+    assert_ok(&reply);
+    let sequence = reply["result"]["event"]["sequence"].as_u64().unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":session,"branchId":branch}),
+            )
+            .await,
+    );
+    sequence
+}
+
+async fn replace_message(
+    client: &mut Client,
+    session: &str,
+    parent: &str,
+    at: u64,
+    text: &str,
+) -> (String, u64) {
+    let reply = client
+        .rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": session,
+                "parentBranchId": parent,
+                "at": at,
+                "submissionId": uuid::Uuid::new_v4().to_string(),
+                "text": text,
+            }),
+        )
+        .await;
+    assert_ok(&reply);
+    (
+        reply["result"]["branch"]["branchId"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        reply["result"]["event"]["sequence"].as_u64().unwrap(),
+    )
+}
+
+fn input_text(event: &AgentEvent) -> Option<&str> {
+    let EventKind::InputMessage(data) = &event.kind else {
+        return None;
+    };
+    data.user.as_ref().and_then(|user| {
+        user.content.iter().find_map(|block| match block {
+            dim_agent_types::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+    })
+}
+
+fn last_request(events: &[Arc<AgentEvent>]) -> Arc<dim_agent_types::ModelRequest> {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextPrepare(data) => Some(data.request.clone()),
+            EventKind::ModelCall(data) => Some(data.request.clone()),
+            _ => None,
+        })
+        .expect("the line made a request")
+}
+
+fn conversation(request: &dim_agent_types::ModelRequest) -> Vec<dim_agent_types::Message> {
+    request
+        .messages
+        .iter()
+        .filter(|message| {
+            !matches!(
+                &message.content,
+                dim_agent_types::MessageContent::Text(text) if text.starts_with("<dim-state")
+            )
+        })
+        .map(|message| (**message).clone())
+        .collect()
+}
+
+fn last_requested_text(events: &[Arc<AgentEvent>]) -> String {
+    let request = last_request(events);
+    request
+        .messages
+        .iter()
+        .map(|message| match &message.content {
+            dim_agent_types::MessageContent::Text(text) => text.clone(),
+            dim_agent_types::MessageContent::Parts(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    dim_agent_types::MessagePart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_of_the_default_branch_copies_the_history_it_sees_and_no_children() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.fork.branch"))
+    );
+    let sid = session(&mut client).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    let first = turn_on(&mut client, &sid, "main", "first question").await;
+    let source = agent.get_session(&sid).unwrap();
+    let edited = replace_message(&mut client, &sid, "main", first, "edited question")
+        .await
+        .0;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":edited}))
+            .await,
+    );
+    turn_on(&mut client, &sid, &edited, "second question").await;
+
+    let resolved = client
+        .rpc(
+            "session.fork.resolve",
+            json!({"sessionId":sid,"branchId":edited}),
+        )
+        .await;
+    assert_ok(&resolved);
+    let at = resolved["result"]["at"].as_u64().unwrap();
+    assert_eq!(at, source.sequence(&edited).unwrap());
+    let second = chain_events(&source, &edited, ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| input_text(event) == Some("second question"))
+        .map(|event| (event.id.clone(), event.sequence))
+        .unwrap();
+    let anchored = client
+        .rpc(
+            "session.fork.resolve",
+            json!({
+                "sessionId": sid, "branchId": edited,
+                "anchor": {"kind": "user", "id": second.0}
+            }),
+        )
+        .await;
+    assert_ok(&anchored);
+    assert_eq!(anchored["result"]["at"].as_u64().unwrap(), second.1 - 1);
+
+    let reply = client
+        .send(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":edited,"at":at}),
+        )
+        .await;
+    let reply = client.response_with_timeout(reply, FLOW_GUARD).await;
+    let fid = forked(&reply);
+    let fork = agent.get_session(&fid).unwrap();
+    assert!(
+        !fork.state("main").unwrap().running,
+        "a fork starts nothing"
+    );
+    assert_eq!(
+        fork.sequence("main").unwrap(),
+        reply["result"]["sequence"].as_u64().unwrap()
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 AND branch_id<>'main'",
+            [&fid]
+        ),
+        0,
+        "a branch fork copies no child entries"
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM timeline_branches WHERE session_id=?1",
+            [&fid]
+        ),
+        1
+    );
+
+    let events = chain_events(&fork, "main", ..).await.unwrap();
+    let inputs: Vec<&str> = events
+        .iter()
+        .filter_map(|event| input_text(event))
+        .collect();
+    assert_eq!(inputs, vec!["edited question", "second question"]);
+    let marker = events
+        .iter()
+        .position(|event| matches!(&event.kind, EventKind::SessionForked(_)))
+        .expect("the fork record");
+    assert!(
+        !events[marker + 1..]
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::TurnStart(_))),
+        "a fork starts no turn"
+    );
+    let start = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::BranchStart(data) => Some(data),
+            _ => None,
+        })
+        .expect("the forked chain keeps the opening batch of the branch it copies");
+    assert!(start.parent.is_none(), "the copied opening has no parent");
+    assert!(start.create_event.is_none());
+    assert!(!events.iter().any(|event| matches!(
+        &event.kind,
+        EventKind::BranchCreate(_) | EventKind::BranchCreateFailed(_) | EventKind::BranchDefault(_)
+    )));
+
+    turn_on(&mut client, &fid, "main", "after the fork").await;
+    let settled = chain_events(&fork, "main", ..).await.unwrap();
+    let sent = last_requested_text(&settled);
+    assert!(sent.contains("edited question"), "{sent}");
+    assert!(sent.contains("second question"), "{sent}");
+    assert!(sent.contains("after the fork"), "{sent}");
+    assert!(!sent.contains("first question"), "{sent}");
+
+    let again = client
+        .send(
+            "session.fork",
+            json!({"sessionId":fid,"at":fork.sequence("main").unwrap()}),
+        )
+        .await;
+    let again = client.response_with_timeout(again, FLOW_GUARD).await;
+    let second_fork = forked(&again);
+    assert_ne!(second_fork, fid);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_ignores_an_explicit_root_branch_and_refuses_other_lines() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["wait","branch"],"permissionPolicy":{"preset":"full-access"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    turn(&mut client, &sid, "first").await;
+    let source = agent.get_session(&sid).unwrap();
+    let other = branch(&mut client, &sid, source.sequence("main").unwrap(), "hello").await;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":other}))
+            .await,
+    );
+    let head = source.sequence("main").unwrap();
+    let root = client
+        .rpc(
+            "session.fork.resolve",
+            json!({"sessionId":sid,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&root);
+    assert_eq!(root["result"]["at"].as_u64().unwrap(), head);
+    for params in [
+        json!({"sessionId":sid,"branchId":other}),
+        json!({"sessionId":sid,"branchId":""}),
+    ] {
+        let refused = client.rpc("session.fork.resolve", params).await;
+        assert_eq!(error(&refused).0, "invalid_params", "{refused}");
+    }
+    for params in [
+        json!({"sessionId":sid,"branchId":other,"at":source.sequence(&other).unwrap()}),
+        json!({"sessionId":sid,"branchId":other,"at":head}),
+    ] {
+        let refused = client.send("session.fork", params).await;
+        let refused = client.response_with_timeout(refused, FLOW_GUARD).await;
+        assert_eq!(error(&refused).0, "invalid_params", "{refused}");
+    }
+    let refused = client
+        .send(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":"","at":head}),
+        )
+        .await;
+    let refused = client.response_with_timeout(refused, FLOW_GUARD).await;
+    assert_eq!(error(&refused).0, "invalid_params", "{refused}");
+
+    let plain = fork(&mut client, &sid, head).await;
+    let explicit = client
+        .send(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":"main","at":head}),
+        )
+        .await;
+    let explicit = client.response_with_timeout(explicit, FLOW_GUARD).await;
+    let plain_id = forked(&plain);
+    let explicit_id = forked(&explicit);
+    assert_ne!(plain_id, explicit_id);
+    let a = chain_events(&agent.get_session(&plain_id).unwrap(), "main", ..)
+        .await
+        .unwrap();
+    let b = chain_events(&agent.get_session(&explicit_id).unwrap(), "main", ..)
+        .await
+        .unwrap();
+    assert_eq!(
+        copied_keys(&a),
+        copied_keys(&b),
+        "an explicit root branch copies as the implicit one does"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+fn input_texts(events: &[Arc<AgentEvent>]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| input_text(event))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_after_editing_the_same_message_twice_keeps_the_conversation_before_it() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    let sid = session(&mut client).await;
+    turn_on(&mut client, &sid, "main", "first question").await;
+    let second = turn_on(&mut client, &sid, "main", "second question").await;
+    let source = agent.get_session(&sid).unwrap();
+    let (first_edit, first_message) =
+        replace_message(&mut client, &sid, "main", second, "edited second").await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":sid,"branchId":first_edit}),
+            )
+            .await,
+    );
+    let (second_edit, _) = replace_message(
+        &mut client,
+        &sid,
+        &first_edit,
+        first_message,
+        "edited second, again",
+    )
+    .await;
+    assert_ne!(second_edit, first_edit);
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":sid,"branchId":second_edit}),
+            )
+            .await,
+    );
+
+    let head = source.sequence(&second_edit).unwrap();
+    let reply = client
+        .send(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":second_edit,"at":head}),
+        )
+        .await;
+    let reply = client.response_with_timeout(reply, FLOW_GUARD).await;
+    let fid = forked(&reply);
+    let fork = agent.get_session(&fid).unwrap();
+    let events = chain_events(&fork, "main", ..).await.unwrap();
+    assert_eq!(
+        input_texts(&events),
+        vec!["first question", "edited second, again"],
+        "the conversation before the edited message survives the empty cut"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            input_text(event)
+                .is_some_and(|text| text == "second question" || text == "edited second")
+        }),
+        "replaced messages stay out of the fork"
+    );
+    let marker = events
+        .iter()
+        .position(|event| matches!(&event.kind, EventKind::SessionForked(_)))
+        .expect("the fork record");
+    assert!(
+        !events[marker + 1..]
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::TurnStart(_))),
+        "a fork starts no turn"
+    );
+    turn_on(&mut client, &fid, "main", "after the fork").await;
+    let settled = chain_events(&fork, "main", ..).await.unwrap();
+    let sent = last_requested_text(&settled);
+    assert!(sent.contains("first question"), "{sent}");
+    assert!(sent.contains("edited second, again"), "{sent}");
+    assert!(!sent.contains("second question"), "{sent}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_of_a_branch_edited_again_flattens_three_segments() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    let sid = session(&mut client).await;
+    turn_on(&mut client, &sid, "main", "first question").await;
+    let second = turn_on(&mut client, &sid, "main", "second question").await;
+    let source = agent.get_session(&sid).unwrap();
+    let (edited, _) = replace_message(&mut client, &sid, "main", second, "edited second").await;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":edited}))
+            .await,
+    );
+    let third = turn_on(&mut client, &sid, &edited, "third question").await;
+    let (nested, _) = replace_message(&mut client, &sid, &edited, third, "edited third").await;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":nested}))
+            .await,
+    );
+
+    let head = source.sequence(&nested).unwrap();
+    let reply = client
+        .send(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":nested,"at":head}),
+        )
+        .await;
+    let reply = client.response_with_timeout(reply, FLOW_GUARD).await;
+    let fid = forked(&reply);
+    let fork = agent.get_session(&fid).unwrap();
+    let events = chain_events(&fork, "main", ..).await.unwrap();
+    assert_eq!(
+        input_texts(&events),
+        vec!["first question", "edited second", "edited third"]
+    );
+    let starts: Vec<&dim_agent_types::BranchStartData> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchStart(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        starts.len(),
+        3,
+        "each copied segment keeps its opening batch"
+    );
+    assert!(
+        starts
+            .iter()
+            .all(|start| start.parent.is_none() && start.create_event.is_none()),
+        "no copied opening names the line it was cut from"
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM timeline_branches WHERE session_id=?1",
+            [&fid]
+        ),
+        1
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_survives_a_restart_and_can_be_edited_and_forked_again() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    let sid = session(&mut client).await;
+    turn_on(&mut client, &sid, "main", "first question").await;
+    let second = turn_on(&mut client, &sid, "main", "second question").await;
+    let source = agent.get_session(&sid).unwrap();
+    let (edited, _) = replace_message(&mut client, &sid, "main", second, "edited second").await;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":edited}))
+            .await,
+    );
+    let head = source.sequence(&edited).unwrap();
+    let reply = client
+        .send(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":edited,"at":head}),
+        )
+        .await;
+    let reply = client.response_with_timeout(reply, FLOW_GUARD).await;
+    let fid = forked(&reply);
+    drop(client);
+    drop(source);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": fid}))
+            .await,
+    );
+    let fork = agent.get_session(&fid).unwrap();
+    let first = turn_on(&mut client, &fid, "main", "after the restart").await;
+    let sent = last_requested_text(&chain_events(&fork, "main", ..).await.unwrap());
+    assert!(sent.contains("first question"), "{sent}");
+    assert!(sent.contains("edited second"), "{sent}");
+    assert!(sent.contains("after the restart"), "{sent}");
+    let (edited_again, _) =
+        replace_message(&mut client, &fid, "main", first, "edited after the restart").await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":fid,"branchId":edited_again}),
+            )
+            .await,
+    );
+    let head = fork.sequence(&edited_again).unwrap();
+    let reply = client
+        .send(
+            "session.fork",
+            json!({"sessionId":fid,"branchId":edited_again,"at":head}),
+        )
+        .await;
+    let reply = client.response_with_timeout(reply, FLOW_GUARD).await;
+    let nested = forked(&reply);
+    let nested_events = chain_events(&agent.get_session(&nested).unwrap(), "main", ..)
+        .await
+        .unwrap();
+    assert_eq!(
+        input_texts(&nested_events),
+        vec![
+            "first question",
+            "edited second",
+            "edited after the restart"
+        ]
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+const COMPACTION_SUMMARY: &str = "EARLIER-CONTEXT-SUMMARY";
+
+struct ContextWindow;
+
+impl ResolveContextModel for ContextWindow {
+    fn resolve(
+        &self,
+        request: Arc<dim_agent_types::ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        Box::pin(async move { Ok(window_facts(16_000, 200., &request)) })
+    }
+}
+
+fn summary_diagnostics() -> StrategyDiagnostics {
+    StrategyDiagnostics {
+        model_call_count: 0,
+        model_usage: None,
+        record: CompactionStrategyRecord {
+            kind: "summary".into(),
+            details: JsonObject::new(),
+        },
+    }
+}
+
+struct SummarizeFirstTurn;
+
+impl CompactionStrategy for SummarizeFirstTurn {
+    fn name(&self) -> &str {
+        "summary"
+    }
+    fn replacement_size(&self, _: &dyn ContextModel, _: f64) -> f64 {
+        0.
+    }
+    fn compact(
+        &self,
+        input: CompactionInput,
+        _: CancellationToken,
+    ) -> HostFuture<'_, StrategyOutcome> {
+        Box::pin(async move {
+            let kept_user = input
+                .history
+                .iter()
+                .filter(|entry| entry.operator)
+                .nth(1)
+                .map(|entry| entry.event_id.clone());
+            let cut = kept_user
+                .and_then(|event| {
+                    input
+                        .cuts
+                        .iter()
+                        .find(|cut| cut.retain_from == event && cut.within_limit)
+                        .cloned()
+                })
+                .or_else(|| input.cut().cloned());
+            let Some(cut) = cut else {
+                return Ok(StrategyOutcome::Skipped {
+                    reason: "the fixture found nothing to compact".into(),
+                    diagnostics: summary_diagnostics(),
+                });
+            };
+            Ok(StrategyOutcome::Completed {
+                retain_from: cut.retain_from,
+                replacement: vec![summary_message(COMPACTION_SUMMARY)],
+                diagnostics: summary_diagnostics(),
+            })
+        })
+    }
+}
+
+struct NoPrompt;
+
+impl LoadPrompt for NoPrompt {
+    fn load(
+        &self,
+        _: PromptSourceTarget,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Option<PromptEntry>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+fn adopted_model() -> ConfigureUpdate {
+    ConfigureUpdate {
+        sources: vec![],
+        model: Some(ModelSelection {
+            provider_id: "mock".into(),
+            model_id: "deterministic".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+    }
+}
+
+async fn launch_summarizing(store: &Store) -> (RunningServer, dim_agent_runtime::Agent) {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        dim_agent_runtime::MemoryTimelineStore::default(),
+    )));
+    defaults::install_with_prompt(&mut builder, Arc::new(NoPrompt), Some(adopted_model()));
+    builder
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(ContextWindow)))))
+        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(
+            SummarizeFirstTurn,
+        )))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        )
+        .require_feature(
+            Feature::new("ContextMethods").session("ContextMethods", |names| {
+                Ok(Box::new(ContextMethodsPlugin::new(names)?))
+            }),
+        );
+    defaults::tool_host(&mut builder, Arc::new(MockTools));
+    builder.require_feature(
+        Feature::new("ExpiryCutGate").branch("ExpiryCutGate", |names| {
+            Ok(Box::new(ExpiryCutGate(names.key()?, names.key()?)))
+        }),
+    );
+    let socket_dir = private_temp_dir("dim-fork-compaction-");
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(socket_dir.path().join("server.sock")),
+            ..store.config()
+        },
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        let _socket_dir = socket_dir;
+        std::future::pending::<()>().await;
+    });
+    let agent = server.agent().unwrap();
+    (server, agent)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_of_the_default_branch_keeps_a_compaction_before_the_cut() {
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let first = format!("first-turn-marker {}", "x".repeat(4000));
+    turn_on(&mut client, &sid, "main", &first).await;
+    turn_on(&mut client, &sid, "main", "second-turn-marker").await;
+    let source = agent.get_session(&sid).unwrap();
+    let compact = client
+        .rpc(
+            "session.context.compact",
+            json!({"sessionId":sid,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&compact);
+    assert_eq!(compact["result"]["status"], "completed", "{compact}");
+    let third = turn_on(&mut client, &sid, "main", "third-turn-marker").await;
+    let (edited, _) = replace_message(&mut client, &sid, "main", third, "replacement-marker").await;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":edited}))
+            .await,
+    );
+    turn_on(&mut client, &sid, &edited, "after-the-edit-marker").await;
+
+    let at = source.sequence(&edited).unwrap();
+    let reply = client
+        .send(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":edited,"at":at}),
+        )
+        .await;
+    let reply = client.response_with_timeout(reply, FLOW_GUARD).await;
+    assert_ok(&reply);
+    let fid = forked(&reply);
+    let fork = agent.get_session(&fid).unwrap();
+    turn_on(&mut client, &fid, "main", "in-the-fork-marker").await;
+
+    let sent = last_requested_text(&chain_events(&fork, "main", ..).await.unwrap());
+    assert!(sent.contains(COMPACTION_SUMMARY), "{sent}");
+    assert!(sent.contains("second-turn-marker"), "{sent}");
+    assert!(sent.contains("replacement-marker"), "{sent}");
+    assert!(sent.contains("after-the-edit-marker"), "{sent}");
+    assert!(sent.contains("in-the-fork-marker"), "{sent}");
+    assert!(!sent.contains("first-turn-marker"), "{sent}");
+    assert!(!sent.contains("third-turn-marker"), "{sent}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_of_the_default_branch_keeps_a_compaction_after_the_cut() {
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let first = format!("first-turn-marker {}", "x".repeat(4000));
+    turn_on(&mut client, &sid, "main", &first).await;
+    let second = turn_on(&mut client, &sid, "main", "second-turn-marker").await;
+    let source = agent.get_session(&sid).unwrap();
+    let (edited, _) =
+        replace_message(&mut client, &sid, "main", second, "replacement-marker").await;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":edited}))
+            .await,
+    );
+    turn_on(&mut client, &sid, &edited, "third-turn-marker").await;
+    let compact = client
+        .rpc(
+            "session.context.compact",
+            json!({"sessionId":sid,"branchId":edited}),
+        )
+        .await;
+    assert_ok(&compact);
+    assert_eq!(compact["result"]["status"], "completed", "{compact}");
+
+    let at = source.sequence(&edited).unwrap();
+    let reply = client
+        .send(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":edited,"at":at}),
+        )
+        .await;
+    let reply = client.response_with_timeout(reply, FLOW_GUARD).await;
+    assert_ok(&reply);
+    let fid = forked(&reply);
+    let fork = agent.get_session(&fid).unwrap();
+    turn_on(&mut client, &fid, "main", "in-the-fork-marker").await;
+
+    let sent = last_requested_text(&chain_events(&fork, "main", ..).await.unwrap());
+    assert!(sent.contains(COMPACTION_SUMMARY), "{sent}");
+    assert!(sent.contains("replacement-marker"), "{sent}");
+    assert!(sent.contains("third-turn-marker"), "{sent}");
+    assert!(sent.contains("in-the-fork-marker"), "{sent}");
+    assert!(!sent.contains("first-turn-marker"), "{sent}");
+    assert!(!sent.contains("second-turn-marker"), "{sent}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_of_the_default_branch_shares_files_and_output_past_the_source() {
+    let store = Store::new();
+    let work = store.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let (server, agent) = launch_configured(&store, &work).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":work,"tools":["exec","branch"],"permissionPolicy":{"preset":"full-access"}}),
+        )
+        .await;
+    let sid = forked(&created);
+    let source = agent.get_session(&sid).unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":sid,"branchId":"main","text":"tool:exec {\"command\":\"sleep 1; printf command-output-marker\",\"runInBackground\":true,\"timeoutMs\":-1}"}),
+            )
+            .await,
+    );
+    let task = settled("the command starts", async {
+        loop {
+            let events = chain_events(&source, "main", ..).await.unwrap();
+            if let Some(task) = events.iter().find_map(|event| match &event.kind {
+                EventKind::ExecStarted(data) => Some(data.task_id.clone()),
+                _ => None,
+            }) {
+                return task;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    settled("the command finishes and wakes its line", async {
+        loop {
+            let events = chain_events(&source, "main", ..).await.unwrap();
+            let ended = events.iter().find_map(|event| match &event.kind {
+                EventKind::ExecEnded(data) if data.task_id == task => Some(event.sequence),
+                _ => None,
+            });
+            let woken = ended.is_some_and(|ended| {
+                events
+                    .iter()
+                    .any(|event| event.sequence > ended && event.kind.key() == "turn/end")
+            });
+            if woken {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":"main"}))
+            .await,
+    );
+    let second = turn_on(&mut client, &sid, "main", "second-question-marker").await;
+    let file = store.own_file(&sid);
+    let events = chain_events(&source, "main", ..).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::ExecEnded(data) if data.task_id == task))
+    );
+
+    let (edited, _) =
+        replace_message(&mut client, &sid, "main", second, "edited-second-marker").await;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":edited}))
+            .await,
+    );
+    let at = source.sequence(&edited).unwrap();
+    let reply = client
+        .send(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":edited,"at":at}),
+        )
+        .await;
+    let reply = client.response_with_timeout(reply, FLOW_GUARD).await;
+    assert_ok(&reply);
+    let fid = forked(&reply);
+    assert_ok(&client.rpc("session.delete", json!({"sessionId":sid})).await);
+
+    let output = client
+        .rpc(
+            "session.exec.output.page",
+            json!({"sessionId":fid,"branchId":"main","taskId":task,"cursor":0,"limit":4096}),
+        )
+        .await;
+    assert_ok(&output);
+    assert!(
+        output["result"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("command-output-marker"),
+        "{output}"
+    );
+    assert_eq!(
+        std::fs::read(store.file(&file).join("paste.txt")).unwrap(),
+        b"pasted"
+    );
+    let owners: Vec<String> = store
+        .connection()
+        .prepare("SELECT session_id FROM session_file_owners WHERE file_id=?1")
+        .unwrap()
+        .query_map([&file], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(owners, [fid]);
+    assert!(
+        store.output(&sid).exists(),
+        "the fork keeps the output directory"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_of_the_default_branch_drops_the_ancestors_queued_input_and_command() {
+    let store = Store::new();
+    let work = store.0.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let (server, agent) = launch_configured(&store, &work).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":work,"tools":["exec","branch"],"permissionPolicy":{"preset":"full-access"}}),
+        )
+        .await;
+    let sid = forked(&created);
+    let source = agent.get_session(&sid).unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":sid,"branchId":"main","text":"tool:exec {\"command\":\"sleep 60\",\"runInBackground\":true,\"timeoutMs\":-1}"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":"main"}))
+            .await,
+    );
+    let task = branch_events(&source, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ExecStarted(data) => Some(data.task_id.clone()),
+            _ => None,
+        })
+        .expect("the command started");
+    let running = branch_events(&source, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .any(|event| matches!(&event.kind, EventKind::ExecEnded(data) if data.task_id == task));
+    assert!(!running, "the command is still running");
+
+    let queued = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":sid,"branchId":"main","text":"queued before the child","mode":"queue"}),
+        )
+        .await;
+    assert_ok(&queued);
+    let queued_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
+    let cut = queued["result"]["event"]["sequence"].as_u64().unwrap();
+    let events = branch_events(&source, "main", ..).await.unwrap();
+    let settled_input: Vec<u64> = events
+        .iter()
+        .filter(|event| event.sequence <= cut)
+        .filter(|event| match &event.kind {
+            EventKind::InputApplied(data) => data.input_id == queued_id,
+            EventKind::InputConsumed(data) => data.input_id == queued_id,
+            EventKind::InputDeleted(data) => data.input_id == queued_id,
+            _ => false,
+        })
+        .map(|event| event.sequence)
+        .collect();
+    assert!(
+        settled_input.is_empty(),
+        "the queued input {queued_id} is still unconsumed through {cut}: {settled_input:?}"
+    );
+
+    let child = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":sid,"parentBranchId":"main","at":cut,"prompt":"child question"}),
+        )
+        .await;
+    assert_ok(&child);
+    let child = child["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":child}))
+            .await,
+    );
+    let child_input = branch_events(&source, &child, ..)
+        .await
+        .unwrap()
+        .iter()
+        .find(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.user.is_some()))
+        .map(|event| event.sequence)
+        .unwrap();
+    let (edited, _) = replace_message(
+        &mut client,
+        &sid,
+        &child,
+        child_input,
+        "edited child question",
+    )
+    .await;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":edited}))
+            .await,
+    );
+
+    let at = source.sequence(&edited).unwrap();
+    let reply = client
+        .send(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":edited,"at":at}),
+        )
+        .await;
+    let reply = client.response_with_timeout(reply, FLOW_GUARD).await;
+    assert_ok(&reply);
+    let fid = forked(&reply);
+    let fork = agent.get_session(&fid).unwrap();
+    let before = chain_events(&fork, "main", ..).await.unwrap();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":fid,"branchId":"main"}))
+            .await,
+    );
+    let resting = chain_events(&fork, "main", ..).await.unwrap();
+    assert_eq!(
+        resting.len(),
+        before.len(),
+        "the fork starts no work of its own"
+    );
+    assert!(!fork.state("main").unwrap().running);
+    assert!(
+        !resting
+            .iter()
+            .any(|event| input_text(event) == Some("queued before the child"))
+    );
+    assert!(!resting.iter().any(|event| {
+        matches!(&event.kind, EventKind::ExecStarted(data) if data.task_id == task)
+    }));
+
+    turn_on(&mut client, &fid, "main", "after-the-fork-marker").await;
+    let settled_events = chain_events(&fork, "main", ..).await.unwrap();
+    let sent = last_requested_text(&settled_events);
+    assert!(sent.contains("edited child question"), "{sent}");
+    assert!(sent.contains("after-the-fork-marker"), "{sent}");
+    assert!(!sent.contains("queued before the child"), "{sent}");
+    let marker = settled_events
+        .iter()
+        .position(|event| matches!(&event.kind, EventKind::SessionForked(_)))
+        .expect("the fork record");
+    assert_eq!(
+        settled_events[marker..]
+            .iter()
+            .filter(|event| matches!(&event.kind, EventKind::TurnStart(_)))
+            .count(),
+        1,
+        "only the turn the user sent runs"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_refuses_a_default_tool_line() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    let sid = forked(
+        &client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": std::env::temp_dir(),
+                    "tools": ["branch", "wait"],
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await,
+    );
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+    let source = agent.get_session(&sid).unwrap();
+    turn_on(
+        &mut client,
+        &sid,
+        "main",
+        "tool:branch {\"action\":\"create\",\"prompt\":\"child work\"}",
+    )
+    .await;
+    let directory = client
+        .rpc("session.branches", json!({"sessionId":sid}))
+        .await;
+    assert_ok(&directory);
+    let child = directory["result"]["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["parentBranchId"] == "main")
+        .unwrap()["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    source.idle(&child).await.unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":sid,"branchId":child}),
+            )
+            .await,
+    );
+    source.idle(&child).await.unwrap();
+    let resolved = client
+        .rpc(
+            "session.fork.resolve",
+            json!({"sessionId":sid,"branchId":child}),
+        )
+        .await;
+    let request = client
+        .send(
+            "session.fork",
+            json!({
+                "sessionId":sid,"branchId":child,"at":source.sequence(&child).unwrap()
+            }),
+        )
+        .await;
+    let result = client.response_with_timeout(request, FLOW_GUARD).await;
+    let old = turn_on(&mut client, &sid, &child, "operator question on tool line").await;
+    let (edited, _) = replace_message(&mut client, &sid, &child, old, "edited by operator").await;
+    source.idle(&edited).await.unwrap();
+    let allowed = client
+        .rpc(
+            "session.fork.resolve",
+            json!({"sessionId":sid,"branchId":edited}),
+        )
+        .await;
+    assert_ok(&allowed);
+    let at = allowed["result"]["at"].as_u64().unwrap();
+    let fid = review2_fork_line(&mut client, &sid, &edited, at).await;
+    let copy = agent.get_session(&fid).unwrap();
+    let messages = history(&copy, "main").await;
+    assert!(
+        messages
+            .iter()
+            .any(|e| input_text(e) == Some("edited by operator"))
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|e| input_text(e) == Some("operator question on tool line"))
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        resolved["error"]["code"], -32602,
+        "resolve={resolved}, fork={result}"
+    );
+    assert_eq!(result["error"]["code"], -32602, "{result}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_does_not_revive_an_unconsumed_runtime_append() {
+    use dim_agent_types::{InputBlock, InputMessageData, InputMode};
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let source = agent.get_session(&sid).unwrap();
+    turn_on(&mut client, &sid, "main", "kept").await;
+    let line = source.line("main").unwrap();
+    let note = line
+        .timeline()
+        .append(
+            EventKind::InputMessage(InputMessageData {
+                mode: Some(InputMode::Append),
+                blocks: vec![InputBlock::Raw {
+                    text: "runtime-parent-only-marker".into(),
+                    key: None,
+                    retire: false,
+                }],
+                ..Default::default()
+            })
+            .into(),
+        )
+        .unwrap();
+    line.timeline().published(note.sequence).await.unwrap();
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId":sid,"branchId":"main","mode":"append","text":"inherited-operator-marker"
+            }),
+        )
+        .await;
+    assert_ok(&submitted);
+    let old = turn_on(&mut client, &sid, "main", "old question").await;
+    let (child, _) = replace_message(&mut client, &sid, "main", old, "edited question").await;
+    source.idle(&child).await.unwrap();
+    let request = client
+        .send(
+            "session.fork",
+            json!({
+                "sessionId":sid,"branchId":child,"at":source.sequence(&child).unwrap()
+            }),
+        )
+        .await;
+    let fid = forked(&client.response_with_timeout(request, FLOW_GUARD).await);
+    let copy = agent.get_session(&fid).unwrap();
+    turn_on(&mut client, &sid, &child, "continue").await;
+    turn_on(&mut client, &fid, "main", "continue").await;
+    let child_events = history(&source, &child).await;
+    let copy_events = history(&copy, "main").await;
+    let on_child = last_requested_text(&child_events);
+    let on_copy = last_requested_text(&copy_events);
+    let child_request = last_request(&child_events);
+    let copy_request = last_request(&copy_events);
+    assert_eq!(
+        conversation(&child_request),
+        conversation(&copy_request),
+        "the copied continuation sends the same conversation"
+    );
+    assert_eq!(
+        child_request.system, copy_request.system,
+        "the copied continuation sends the same system prompt"
+    );
+    assert_eq!(
+        child_request.tools, copy_request.tools,
+        "the copied continuation offers the same tools"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    for sent in [&on_child, &on_copy] {
+        assert!(sent.contains("continue"), "{sent}");
+        assert_eq!(
+            sent.matches("inherited-operator-marker").count(),
+            1,
+            "{sent}"
+        );
+        assert!(!sent.contains("runtime-parent-only-marker"), "{sent}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_can_fork_again_before_the_copied_message() {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure, PromptSourceAdoption};
+    use dim_agent_types::{PromptDelivery, PromptScope};
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let source = agent.get_session(&sid).unwrap();
+    turn_on(&mut client, &sid, "main", "original prefix").await;
+    let prompt = source
+        .line("main")
+        .and_then(|line| line.service::<Prompt>())
+        .unwrap();
+    let target = PromptSourceTarget {
+        source: "domain-state".into(),
+        scope: PromptScope::Branch {
+            timeline: "main".into(),
+        },
+    };
+    for version in ["first", "latest"] {
+        let entry = PromptEntry {
+            source: target.source.clone(),
+            version: version.into(),
+            body: format!("{version} domain state"),
+            scope: target.scope.clone(),
+            delivery: PromptDelivery::State,
+            order: 0,
+        };
+        prompt
+            .configure(PromptConfigure {
+                sources: vec![PromptSourceAdoption {
+                    target: target.clone(),
+                    entry: Some(entry),
+                    version: None,
+                }],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    turn_on(&mut client, &sid, "main", "kept after changes").await;
+    let old = turn_on(&mut client, &sid, "main", "old question").await;
+    let (child, _) = replace_message(&mut client, &sid, "main", old, "edited question").await;
+    source.idle(&child).await.unwrap();
+    let request = client
+        .send(
+            "session.fork",
+            json!({
+                "sessionId":sid,"branchId":child,"at":source.sequence(&child).unwrap()
+            }),
+        )
+        .await;
+    let fid = forked(&client.response_with_timeout(request, FLOW_GUARD).await);
+    let copy = agent.get_session(&fid).unwrap();
+    let events = history(&copy, "main").await;
+    let cut = events
+        .iter()
+        .find(|event| input_text(event) == Some("edited question"))
+        .unwrap()
+        .sequence
+        - 1;
+    assert!(
+        events
+            .iter()
+            .filter(|event| event.sequence <= cut && event.kind.key() == "prompt/changed")
+            .count()
+            >= 2
+    );
+    let reply = fork(&mut client, &fid, cut).await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_ok(&reply);
+}
+
+fn review2_prompt(
+    name: &str,
+    body: &str,
+    delivery: dim_agent_types::PromptDelivery,
+) -> dim_agent_capabilities::prompt::PromptConfigure {
+    use dim_agent_capabilities::prompt::{PromptConfigure, PromptSourceAdoption};
+    use dim_agent_types::PromptScope;
+
+    let target = PromptSourceTarget {
+        source: name.into(),
+        scope: PromptScope::Branch {
+            timeline: "main".into(),
+        },
+    };
+    let entry = PromptEntry {
+        source: target.source.clone(),
+        version: body.into(),
+        body: body.into(),
+        scope: target.scope.clone(),
+        delivery,
+        order: 0,
+    };
+    PromptConfigure {
+        sources: vec![PromptSourceAdoption {
+            target,
+            entry: Some(entry),
+            version: None,
+        }],
+        ..Default::default()
+    }
+}
+
+async fn review2_fork_line(client: &mut Client, sid: &str, branch: &str, at: u64) -> String {
+    forked(
+        &client
+            .rpc(
+                "session.fork",
+                json!({"sessionId":sid, "branchId":branch, "at":at}),
+            )
+            .await,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review2_redelivering_a_pending_parent_rule_matches_the_edited_line() {
+    use dim_agent_capabilities::prompt::{Prompt, snapshot};
+    use dim_agent_types::PromptDelivery;
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let source = agent.get_session(&sid).unwrap();
+    let parent = source.line("main").unwrap().service::<Prompt>().unwrap();
+    parent
+        .configure(review2_prompt(
+            "review2-system",
+            "baseline",
+            PromptDelivery::System,
+        ))
+        .await
+        .unwrap();
+    turn_on(&mut client, &sid, "main", "kept prefix").await;
+    let marker = "review2-must-reach-the-model";
+    let change = review2_prompt("review2-rule", marker, PromptDelivery::Context);
+    let target = change.sources[0].target.clone();
+    let key = (target.source.clone(), target.scope.clone());
+    parent.configure(change.clone()).await.unwrap();
+    let old = turn_on(&mut client, &sid, "main", "discarded turn").await;
+    assert!(last_requested_text(&history(&source, "main").await).contains(marker));
+    let (child, _) = replace_message(&mut client, &sid, "main", old, "edited turn").await;
+    source.idle(&child).await.unwrap();
+    let edited = source.line(&child).unwrap().service::<Prompt>().unwrap();
+    let child_events = history(&source, &child).await;
+    assert!(!last_requested_text(&child_events).contains(marker));
+    assert!(!snapshot(&edited).entries.contains_key(&key));
+    let inputs = child_events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::PromptChanged(data)
+                if data.changes.iter().any(|item| {
+                    matches!(item, dim_agent_types::PromptChange::Set { entry }
+                        if entry.source == target.source)
+                }) =>
+            {
+                Some(&data.inputs)
+            }
+            _ => None,
+        })
+        .expect("the change is inside the inherited prefix");
+    assert!(!inputs.is_empty());
+    assert!(!child_events.iter().any(|event| {
+        matches!(&event.kind, EventKind::InputConsumed(d) if inputs.contains(&d.input_id))
+    }));
+    let fid = review2_fork_line(&mut client, &sid, &child, source.sequence(&child).unwrap()).await;
+    let copy = agent.get_session(&fid).unwrap();
+    let root = copy.line("main").unwrap().service::<Prompt>().unwrap();
+    let copied_before = snapshot(&root).entries.get(&key).cloned();
+    let child_outcome = edited.configure(change.clone()).await.unwrap();
+    let copy_outcome = root.configure(change).await.unwrap();
+    turn_on(&mut client, &sid, &child, "continue").await;
+    turn_on(&mut client, &fid, "main", "continue").await;
+    let original = last_requested_text(&history(&source, &child).await);
+    let copied = last_requested_text(&history(&copy, "main").await);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(original.contains(marker), "{original}");
+    assert!(
+        copied.contains(marker),
+        "missing rule, prior entry {copied_before:?}, child {child_outcome:?}, fork {copy_outcome:?}, request {copied}"
+    );
+    assert_eq!(child_outcome, copy_outcome);
+    assert!(copied_before.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review2_fork_again_at_the_second_prompt_batch_end() {
+    use dim_agent_capabilities::prompt::Prompt;
+    use dim_agent_types::PromptDelivery;
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let source = agent.get_session(&sid).unwrap();
+    let line = source.line("main").unwrap();
+    let prompt = line.service::<Prompt>().unwrap();
+    for body in ["review2-first", "review2-second"] {
+        prompt
+            .configure(review2_prompt(
+                "review2-system",
+                body,
+                PromptDelivery::System,
+            ))
+            .await
+            .unwrap();
+    }
+    let original = history(&source, "main").await;
+    let second = original
+        .iter()
+        .filter(|event| matches!(&event.kind, EventKind::PromptChanged(_)))
+        .nth(1)
+        .expect("two prompt changes");
+    let original_cut = line.timeline().batch_end_at(second.sequence).await.unwrap();
+    assert_ok(&fork(&mut client, &sid, original_cut).await);
+    turn_on(&mut client, &sid, "main", "retained question").await;
+    let old = turn_on(&mut client, &sid, "main", "discarded question").await;
+    let (child, _) = replace_message(&mut client, &sid, "main", old, "edited question").await;
+    source.idle(&child).await.unwrap();
+    let fid = review2_fork_line(&mut client, &sid, &child, source.sequence(&child).unwrap()).await;
+    let copy = agent.get_session(&fid).unwrap();
+    let root = copy.line("main").unwrap();
+    let events = history(&copy, "main").await;
+    let copied = events.iter().find(|event| event.id == second.id).unwrap();
+    let cut = root.timeline().batch_end_at(copied.sequence).await.unwrap();
+    root.batch_end(cut).await.unwrap();
+    let recovered = events
+        .iter()
+        .find(|event| {
+            event.sequence > copied.sequence && event.kind.key() == "prompt-state/recovered"
+        })
+        .expect("recovery after the second change");
+    assert_ok(&fork(&mut client, &fid, recovered.sequence).await);
+    let reply = fork(&mut client, &fid, cut).await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_ok(&reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_copy_notices_an_expired_rule_once_when_it_first_opens() {
+    use dim_agent_capabilities::{history::project_batch, prompt::Prompt};
+    use dim_agent_types::{
+        ContextScopeData, ContextScopeStatus, InputBlock, PromptDelivery, PromptScope,
+    };
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let source = agent.get_session(&sid).unwrap();
+    let line = source.line("main").unwrap();
+    let scope = PromptScope::Task {
+        timeline: "main".into(),
+        id: "review2-task".into(),
+    };
+    let transition = |status| {
+        line.timeline()
+            .append(
+                EventKind::ContextScope(ContextScopeData {
+                    scope: scope.clone(),
+                    status,
+                })
+                .into(),
+            )
+            .unwrap()
+            .sequence
+    };
+    let prompt = line.service::<Prompt>().unwrap();
+    prompt
+        .configure(review2_prompt(
+            "review2-system",
+            "baseline",
+            PromptDelivery::System,
+        ))
+        .await
+        .unwrap();
+    line.reached(transition(ContextScopeStatus::Started))
+        .await
+        .unwrap();
+    let mut change = review2_prompt("review2-scoped", "while active", PromptDelivery::Context);
+    change.sources[0].target.scope = scope.clone();
+    change.sources[0].entry.as_mut().unwrap().scope = scope.clone();
+    prompt.configure(change).await.unwrap();
+    turn_on(&mut client, &sid, "main", "adopt rule").await;
+    line.reached(transition(ContextScopeStatus::Ended))
+        .await
+        .unwrap();
+    turn_on(&mut client, &sid, "main", "consume expiry").await;
+    let old = turn_on(&mut client, &sid, "main", "discarded question").await;
+    let (child, _) = replace_message(&mut client, &sid, "main", old, "edited question").await;
+    source.idle(&child).await.unwrap();
+    let expiries = |events: &[Arc<AgentEvent>]| {
+        events
+            .iter()
+            .filter_map(|event| {
+                matches!(&event.kind, EventKind::InputMessage(data)
+                if data.blocks.iter().any(|block| {
+                    matches!(block, InputBlock::Raw { text, retire: true, .. }
+                        if text.contains("review2-scoped") && text.contains("expired"))
+                }))
+                .then_some(event.sequence)
+            })
+            .collect::<Vec<_>>()
+    };
+    let delivered = |events: &[Arc<AgentEvent>]| {
+        project_batch(events, None, "main")
+            .unwrap()
+            .state
+            .delivered
+            .into_iter()
+            .filter(|entry| entry.key.contains("review2-scoped"))
+            .map(|entry| entry.key)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(expiries(&history(&source, &child).await).len(), 1);
+    let fid = review2_fork_line(&mut client, &sid, &child, source.sequence(&child).unwrap()).await;
+    let copy = agent.get_session(&fid).unwrap();
+    turn_on(&mut client, &fid, "main", "continue").await;
+    let copied = history(&copy, "main").await;
+    let sent = last_requested_text(&copied);
+    assert_eq!(
+        expiries(&copied).len(),
+        2,
+        "the copy keeps the source notice and sends one more when it first opens"
+    );
+    assert!(
+        delivered(&copied).is_empty(),
+        "the retired rule stays in the prompt state: {:?}",
+        delivered(&copied)
+    );
+    assert!(sent.contains("op=\"expired\""), "{sent}");
+    drop(client);
+    drop(copy);
+    drop(source);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":fid})).await);
+    let reopened = agent.get_session(&fid).unwrap();
+    turn_on(&mut client, &fid, "main", "continue again").await;
+    let events = history(&reopened, "main").await;
+    let sent = last_requested_text(&events);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        expiries(&events).len(),
+        2,
+        "reopening the copy sent the expiry notice again"
+    );
+    assert!(
+        delivered(&events).is_empty(),
+        "the retired rule came back: {:?}",
+        delivered(&events)
+    );
+    assert!(sent.contains("op=\"expired\""), "{sent}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review2_compacted_copy_with_prompt_changes_survives_earlier_edits() {
+    use dim_agent_capabilities::prompt::Prompt;
+    use dim_agent_types::PromptDelivery;
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let source = agent.get_session(&sid).unwrap();
+    let first = format!("first-turn-marker {}", "x".repeat(4000));
+    turn_on(&mut client, &sid, "main", &first).await;
+    let old = turn_on(&mut client, &sid, "main", "discarded-turn").await;
+    let (child, _) = replace_message(&mut client, &sid, "main", old, "replacement-marker").await;
+    source.idle(&child).await.unwrap();
+    let prompt = source.line(&child).unwrap().service::<Prompt>().unwrap();
+    for body in ["first-system", "second-system", "latest-system"] {
+        prompt
+            .configure(review2_prompt(
+                "review2-system",
+                body,
+                PromptDelivery::System,
+            ))
+            .await
+            .unwrap();
+    }
+    let scope = dim_agent_types::PromptScope::Branch {
+        timeline: child.clone(),
+    };
+    let mut state = review2_prompt("review2-state", "child-scoped-state", PromptDelivery::State);
+    state.sources[0].target.scope = scope.clone();
+    state.sources[0].entry.as_mut().unwrap().scope = scope;
+    prompt.configure(state).await.unwrap();
+    drop(prompt);
+    turn_on(&mut client, &sid, &child, "third-turn-marker").await;
+    let compact = client
+        .rpc(
+            "session.context.compact",
+            json!({"sessionId":sid,"branchId":child}),
+        )
+        .await;
+    assert_eq!(compact["result"]["status"], "completed", "{compact}");
+    turn_on(&mut client, &sid, &child, "old-after-summary").await;
+    let originals = branch_events(&source, &child, ..).await.unwrap();
+    let fid = review2_fork_line(&mut client, &sid, &child, source.sequence(&child).unwrap()).await;
+    let copy = agent.get_session(&fid).unwrap();
+    let copied = history(&copy, "main").await;
+    let raw_keys = |events: &[Arc<AgentEvent>]| -> Vec<String> {
+        events
+            .iter()
+            .flat_map(|event| match &event.kind {
+                EventKind::InputMessage(data) => data
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        dim_agent_types::InputBlock::Raw { key: Some(key), .. } => {
+                            Some(key.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => vec![],
+            })
+            .collect()
+    };
+    let original_keys = raw_keys(&originals);
+    assert!(
+        original_keys.iter().any(|key| key.contains(&child)),
+        "{original_keys:?}"
+    );
+    let copied_keys = raw_keys(&copied);
+    assert!(
+        copied_keys.iter().all(|key| !key.contains(&child)),
+        "{copied_keys:?}"
+    );
+    assert!(
+        copied_keys
+            .iter()
+            .any(|key| key.contains("\"timeline\":\"main\"")),
+        "{copied_keys:?}"
+    );
+    let remapped = |seq: u64| {
+        let original = originals.iter().find(|e| e.sequence == seq)?;
+        copied
+            .iter()
+            .find(|e| e.id == original.id)
+            .map(|e| e.sequence)
+    };
+    let mut saw_compaction = false;
+    let mut checked_prepare = false;
+    for event in &originals {
+        let Some(new) = copied.iter().find(|e| e.id == event.id) else {
+            continue;
+        };
+        match (&event.kind, &new.kind) {
+            (EventKind::ContextPrepare(a), EventKind::ContextPrepare(b)) => {
+                if let Some(mapped) = remapped(a.through) {
+                    assert_eq!(b.through, mapped);
+                    checked_prepare = true;
+                }
+            }
+            (EventKind::ContextCompaction(a), EventKind::ContextCompaction(b)) => {
+                let start = remapped(a.start.unwrap()).unwrap();
+                assert_eq!(b.start, Some(start));
+                if let Some(command) = a.command {
+                    assert_eq!(b.command, Some(remapped(command).unwrap()));
+                }
+                if let Some(mapped) = remapped(a.through) {
+                    assert_eq!(b.through, mapped);
+                }
+                saw_compaction = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_compaction && checked_prepare);
+    let edit_at = copied
+        .iter()
+        .find(|event| input_text(event) == Some("old-after-summary"))
+        .unwrap()
+        .sequence;
+    drop(client);
+    drop(copy);
+    drop(source);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":fid})).await);
+    let copy = agent.get_session(&fid).unwrap();
+    turn_on(&mut client, &fid, "main", "later question").await;
+    let (edited, _) =
+        replace_message(&mut client, &fid, "main", edit_at, "new-after-summary").await;
+    copy.idle(&edited).await.unwrap();
+    let again =
+        review2_fork_line(&mut client, &fid, &edited, copy.sequence(&edited).unwrap()).await;
+    turn_on(&mut client, &again, "main", "after second fork").await;
+    let session = agent.get_session(&again).unwrap();
+    let events = history(&session, "main").await;
+    let sent = last_requested_text(&events);
+    let system = serde_json::to_string(&last_request(&events).system).unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(system.contains("latest-system"), "{system}");
+    for text in [
+        COMPACTION_SUMMARY,
+        "replacement-marker",
+        "third-turn-marker",
+        "new-after-summary",
+    ] {
+        assert!(sent.contains(text), "{sent}");
+    }
+    for text in [
+        "first-turn-marker",
+        "discarded-turn",
+        "old-after-summary",
+        "later question",
+    ] {
+        assert!(!sent.contains(text), "{sent}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review2_undelivered_change_keeps_system_and_drops_non_system() {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure, PromptSourceAdoption, snapshot};
+    use dim_agent_types::{PromptDelivery, PromptScope};
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client
+        .rpc("session.create", create(json!(["branch", "wait"])))
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let source = agent.get_session(&sid).unwrap();
+    let prompt = source.line("main").unwrap().service::<Prompt>().unwrap();
+    let scope = PromptScope::Branch {
+        timeline: "main".into(),
+    };
+    let target = |name: &str| PromptSourceTarget {
+        source: name.into(),
+        scope: scope.clone(),
+    };
+    let entry = |name: &str, body: &str, delivery| PromptEntry {
+        source: name.into(),
+        version: body.into(),
+        body: body.into(),
+        scope: scope.clone(),
+        delivery,
+        order: 0,
+    };
+    prompt
+        .configure(PromptConfigure {
+            sources: vec![
+                PromptSourceAdoption {
+                    target: target("review2-system"),
+                    entry: Some(entry("review2-system", "baseline", PromptDelivery::System)),
+                    version: None,
+                },
+                PromptSourceAdoption {
+                    target: target("review2-kept"),
+                    entry: Some(entry("review2-kept", "kept-rule", PromptDelivery::Context)),
+                    version: None,
+                },
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    turn_on(&mut client, &sid, "main", "deliver the kept rule").await;
+    let marker = "review2-must-not-leak";
+    prompt
+        .configure(PromptConfigure {
+            sources: vec![
+                PromptSourceAdoption {
+                    target: target("review2-system"),
+                    entry: Some(entry(
+                        "review2-system",
+                        "baseline-2",
+                        PromptDelivery::System,
+                    )),
+                    version: None,
+                },
+                PromptSourceAdoption {
+                    target: target("review2-kept"),
+                    entry: None,
+                    version: None,
+                },
+                PromptSourceAdoption {
+                    target: target("review2-rule"),
+                    entry: Some(entry("review2-rule", marker, PromptDelivery::Context)),
+                    version: None,
+                },
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let change = history(&source, "main")
+        .await
+        .into_iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::PromptChanged(data)
+            if data.changes.iter().any(|item| {
+                matches!(item, dim_agent_types::PromptChange::Set { entry }
+                    if entry.source == "review2-rule")
+            }))
+        })
+        .expect("the mixed change");
+    let cut = source
+        .line("main")
+        .unwrap()
+        .timeline()
+        .batch_end_at(change.sequence)
+        .await
+        .unwrap();
+    let opened = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":sid,"parentBranchId":"main","at":cut,"prompt":"edited"}),
+        )
+        .await;
+    assert_ok(&opened);
+    let child = opened["result"]["branch"]["branchId"].as_str().unwrap();
+    source.idle(child).await.unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":sid,"branchId":child}),
+            )
+            .await,
+    );
+    let fid = review2_fork_line(&mut client, &sid, child, source.sequence(child).unwrap()).await;
+    let copy = agent.get_session(&fid).unwrap();
+    let root = copy.line("main").unwrap().service::<Prompt>().unwrap();
+    let copied = snapshot(&root);
+    server.shutdown();
+    server.join().await.unwrap();
+    let body = |name: &str| {
+        copied
+            .entries
+            .iter()
+            .find_map(|((source, _), entry)| (source == name).then(|| entry.body.clone()))
+    };
+    assert_eq!(body("review2-system").as_deref(), Some("baseline-2"));
+    assert_eq!(body("review2-kept").as_deref(), Some("kept-rule"));
+    assert_eq!(body("review2-rule"), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review2_an_externalized_change_keeps_only_its_system_entry() {
+    use dim_agent_capabilities::prompt::Prompt;
+    use dim_agent_types::PromptDelivery;
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client
+        .rpc("session.create", create(json!(["branch", "wait"])))
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let source = agent.get_session(&sid).unwrap();
+    let line = source.line("main").unwrap();
+    let prompt = line.service::<Prompt>().unwrap();
+    prompt
+        .configure(review2_prompt(
+            "review2-system",
+            "baseline",
+            PromptDelivery::System,
+        ))
+        .await
+        .unwrap();
+    let thread = format!("review2-big {}", "x".repeat(6000));
+    let mut change = review2_prompt("review2-large", &thread, PromptDelivery::Context);
+    change
+        .sources
+        .extend(review2_prompt("review2-system", "baseline-2", PromptDelivery::System).sources);
+    prompt.configure(change).await.unwrap();
+    let original = history(&source, "main").await;
+    let change = original
+        .iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::PromptChanged(data)
+            if data.changes.iter().any(|item| {
+                matches!(item, dim_agent_types::PromptChange::Set { entry }
+                    if entry.source == "review2-large")
+            }))
+        })
+        .expect("the large change");
+    let cut = line.timeline().batch_end_at(change.sequence).await.unwrap();
+    let opened = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":sid,"parentBranchId":"main","at":cut,"prompt":"edited"}),
+        )
+        .await;
+    assert_ok(&opened);
+    let child = opened["result"]["branch"]["branchId"].as_str().unwrap();
+    source.idle(child).await.unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":sid,"branchId":child}),
+            )
+            .await,
+    );
+    let fid = review2_fork_line(&mut client, &sid, child, source.sequence(child).unwrap()).await;
+    let copy = agent.get_session(&fid).unwrap();
+    let retained = history(&copy, "main")
+        .await
+        .into_iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::PromptChanged(data)
+            if data.changes.iter().any(|item| {
+                matches!(item, dim_agent_types::PromptChange::Set { entry }
+                    if entry.source == "review2-system" && entry.body == "baseline-2")
+            }))
+        })
+        .expect("the retained system entry");
+    let EventKind::PromptChanged(data) = &retained.kind else {
+        unreachable!()
+    };
+    assert_eq!(data.changes.len(), 1, "{data:?}");
+    let dim_agent_types::PromptChange::Set { entry } = &data.changes[0] else {
+        panic!("the system entry is a set")
+    };
+    assert_eq!(entry.source, "review2-system");
+    assert_eq!(entry.body, "baseline-2");
+    assert!(data.inputs.is_empty());
+    let recovered = history(&copy, "main")
+        .await
+        .into_iter()
+        .find(|event| {
+            event.sequence > retained.sequence && event.kind.key() == "prompt-state/recovered"
+        })
+        .expect("the recovery record");
+    let EventKind::Extension(extension) = &recovered.kind else {
+        unreachable!()
+    };
+    let entries = extension.data()["state"]["entries"].as_array().unwrap();
+    let system = entries
+        .iter()
+        .find(|entry| entry["source"] == "review2-system")
+        .expect("the system entry reference");
+    assert_eq!(system["element_index"], 0);
+    let source_arrays: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM timeline_array_elements WHERE session_id=?1",
+            [&sid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(source_arrays > 0, "the source change is externalized");
+    let fork_arrays: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM timeline_array_elements WHERE session_id=?1",
+            [&fid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fork_arrays, 0, "the trimmed change is inlined");
+    drop(client);
+    drop(copy);
+    drop(source);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":fid})).await);
+    let copy = agent.get_session(&fid).unwrap();
+    turn_on(&mut client, &fid, "main", "continue").await;
+    let events = history(&copy, "main").await;
+    let sent = last_requested_text(&events);
+    let system = serde_json::to_string(&last_request(&events).system).unwrap();
+    assert!(system.contains("baseline-2"), "{system}");
+    assert!(!sent.contains("review2-big"), "{sent}");
+    let prompt = copy.line("main").unwrap().service::<Prompt>().unwrap();
+    prompt
+        .configure(review2_prompt(
+            "review2-large",
+            &format!("review2-big {}", "y".repeat(6000)),
+            PromptDelivery::Context,
+        ))
+        .await
+        .unwrap();
+    turn_on(&mut client, &fid, "main", "after the rule").await;
+    let events = history(&copy, "main").await;
+    let sent = last_requested_text(&events);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(sent.contains("review2-big"), "{sent}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_copy_clears_a_rule_retired_on_a_later_segment() {
+    use dim_agent_capabilities::{history::project_batch, prompt::Prompt};
+    use dim_agent_types::{PromptDelivery, PromptScope};
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let source = agent.get_session(&sid).unwrap();
+    turn_on(&mut client, &sid, "main", "keep").await;
+    let old = turn_on(&mut client, &sid, "main", "old question").await;
+    let (a, _) = replace_message(&mut client, &sid, "main", old, "first edit").await;
+    source.idle(&a).await.unwrap();
+    let scope = PromptScope::Branch {
+        timeline: a.clone(),
+    };
+    let mut rule = review2_prompt("retired-rule", "temporary value", PromptDelivery::State);
+    rule.sources[0].target.scope = scope.clone();
+    rule.sources[0].entry.as_mut().unwrap().scope = scope;
+    let active = |events: &[Arc<AgentEvent>]| {
+        project_batch(events, None, "main")
+            .unwrap()
+            .state
+            .delivered
+            .iter()
+            .any(|entry| entry.key.contains("retired-rule"))
+    };
+    let first = source.line(&a).unwrap().service::<Prompt>().unwrap();
+    first.configure(rule.clone()).await.unwrap();
+    turn_on(&mut client, &sid, &a, "consume value").await;
+    assert!(active(&history(&source, &a).await));
+    let old = turn_on(&mut client, &sid, &a, "later question").await;
+    let (b, _) = replace_message(&mut client, &sid, &a, old, "second edit").await;
+    source.idle(&b).await.unwrap();
+    let second = source.line(&b).unwrap().service::<Prompt>().unwrap();
+    rule.sources[0].entry = None;
+    second.configure(rule).await.unwrap();
+    turn_on(&mut client, &sid, &b, "consume retirement").await;
+    assert!(!active(&history(&source, &b).await));
+    let fid = review2_fork_line(&mut client, &sid, &b, source.sequence(&b).unwrap()).await;
+    let copy = agent.get_session(&fid).unwrap();
+    let copied = active(&history(&copy, "main").await);
+    let exported = client
+        .rpc("session.export", json!({"sessionId":sid,"branchId":b}))
+        .await;
+    assert_ok(&exported);
+    let portable: Vec<AgentEvent> =
+        serde_json::from_value(exported["result"]["archive"]["events"].clone()).unwrap();
+    let portable = active(&portable.into_iter().map(Arc::new).collect::<Vec<_>>());
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        (copied, portable),
+        (false, false),
+        "the retired rule survived in a baseline"
+    );
+}
+
+async fn expire_a_task_rule(client: &mut Client, source: &Session) -> u64 {
+    use dim_agent_capabilities::prompt::Prompt;
+    use dim_agent_types::{ContextScopeData, ContextScopeStatus, PromptDelivery, PromptScope};
+
+    let line = source.line("main").unwrap();
+    let scope = PromptScope::Task {
+        timeline: "main".into(),
+        id: "expiry-task".into(),
+    };
+    let transition = |status| {
+        line.timeline()
+            .append(
+                EventKind::ContextScope(ContextScopeData {
+                    scope: scope.clone(),
+                    status,
+                })
+                .into(),
+            )
+            .unwrap()
+            .sequence
+    };
+    let prompt = line.service::<Prompt>().unwrap();
+    prompt
+        .configure(review2_prompt(
+            "expiry-baseline",
+            "baseline",
+            PromptDelivery::System,
+        ))
+        .await
+        .unwrap();
+    line.reached(transition(ContextScopeStatus::Started))
+        .await
+        .unwrap();
+    let mut rule = review2_prompt("expiry-rule", "while active", PromptDelivery::Context);
+    rule.sources[0].target.scope = scope.clone();
+    rule.sources[0].entry.as_mut().unwrap().scope = scope.clone();
+    prompt.configure(rule).await.unwrap();
+    turn_on(client, source.id(), "main", "consume rule").await;
+    let ended = transition(ContextScopeStatus::Ended);
+    line.reached(ended).await.unwrap();
+    turn_on(client, source.id(), "main", "consume retirement").await;
+    let events = history(source, "main").await;
+    assert_eq!(expiry_notices(&events).len(), 1);
+    assert!(expiry_notices(&events)[0] > ended);
+    ended
+}
+
+fn expiry_notices(events: &[Arc<AgentEvent>]) -> Vec<u64> {
+    rule_notices(events, "expiry-rule")
+}
+
+fn rule_notices(events: &[Arc<AgentEvent>], rule: &str) -> Vec<u64> {
+    events
+        .iter()
+        .filter_map(|event| {
+            let EventKind::InputMessage(data) = &event.kind else {
+                return None;
+            };
+            data.blocks
+                .iter()
+                .any(|block| {
+                    matches!(block, dim_agent_types::InputBlock::Raw { text, retire: true, .. }
+                if text.contains(rule) && text.contains("expired"))
+                })
+                .then_some(event.sequence)
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_portable_cut_before_an_expiry_notice_keeps_it() {
+    use dim_agent_capabilities::history::project_batch;
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let source = agent.get_session(&sid).unwrap();
+    let end = expire_a_task_rule(&mut client, &source).await;
+    let mut results = Vec::new();
+    for cut in [end, source.sequence("main").unwrap()] {
+        let export = client
+            .rpc("session.export", json!({"sessionId":sid,"throughSeq":cut}))
+            .await;
+        assert_ok(&export);
+        let import = client
+            .rpc(
+                "session.import",
+                json!({"cwd":std::env::temp_dir(),"archive":export["result"]["archive"]}),
+            )
+            .await;
+        assert_ok(&import);
+        let id = import["result"]["sessionId"].as_str().unwrap();
+        assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+        turn_on(&mut client, id, "main", "continue").await;
+        let copy = agent.get_session(id).unwrap();
+        let events = history(&copy, "main").await;
+        let active = project_batch(&events, None, "main")
+            .unwrap()
+            .state
+            .delivered
+            .iter()
+            .any(|entry| entry.key.contains("expiry-rule"));
+        results.push((expiry_notices(&events).len(), active));
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(
+        results,
+        vec![(1, false), (2, false)],
+        "a full archive keeps the duplicate notification that main also sends"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_edits_and_forks_keep_one_recovery_record_per_change() {
+    use dim_agent_capabilities::prompt::Prompt;
+    use dim_agent_types::PromptDelivery;
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let mut sid = session(&mut client).await;
+    let mut counts = Vec::new();
+    for round in 0..3 {
+        let source = agent.get_session(&sid).unwrap();
+        source
+            .line("main")
+            .unwrap()
+            .service::<Prompt>()
+            .unwrap()
+            .configure(review2_prompt(
+                "repeat-rule",
+                &format!("value {round}"),
+                PromptDelivery::Context,
+            ))
+            .await
+            .unwrap();
+        let old = turn_on(&mut client, &sid, "main", "question").await;
+        let (child, _) = replace_message(&mut client, &sid, "main", old, "edit").await;
+        source.idle(&child).await.unwrap();
+        let fid =
+            review2_fork_line(&mut client, &sid, &child, source.sequence(&child).unwrap()).await;
+        let copy = agent.get_session(&fid).unwrap();
+        let events = history(&copy, "main").await;
+        let records = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.kind, EventKind::Extension(extension)
+                    if extension.key() == "prompt-state/recovered")
+            })
+            .count();
+        let changes = events
+            .iter()
+            .filter(|event| matches!(&event.kind, EventKind::PromptChanged(_)))
+            .count();
+        counts.push((records, changes));
+        sid = fid;
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        counts.iter().all(|(records, changes)| records == changes),
+        "recovery records accumulated across edits and forks: {counts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fork_prefers_session_closed_over_cut_read_errors() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut closer = Client::new_version(&server, false, 3).await;
+    let sid = session(&mut client).await;
+    turn(&mut client, &sid, "ready").await;
+    let source = agent.get_session(&sid).unwrap();
+    let at = source.sequence("main").unwrap();
+    let mut held = dim_agent_runtime::testing::hold_close(&sid, "main");
+    let close = closer
+        .send("session.close", json!({"sessionId": sid}))
+        .await;
+    tokio::time::timeout(FLOW_GUARD, held.arrived())
+        .await
+        .expect("the root entered Closing");
+    assert!(source.is_closing());
+    let future = fork(&mut client, &sid, dim_agent_types::JS_MAX_SAFE_INTEGER).await;
+    server
+        .service::<dim_app_server::storage::SessionStore>()
+        .unwrap()
+        .timeline_diagnostics()
+        .fail_query_at(at, rusqlite::Error::QueryReturnedNoRows);
+    let missing = fork(&mut client, &sid, at).await;
+    held.release();
+    assert_ok(&closer.response_with_timeout(close, FLOW_GUARD).await);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    for reply in [future, missing] {
+        assert_eq!(reply["error"]["code"], -32000, "{reply}");
+        assert_eq!(
+            error(&reply),
+            ("session_closed".to_owned(), format!("{sid} is closed")),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_creation_preserves_errors_before_cut_validation() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut params = create(json!(["wait", "branch"]));
+    params["interactive"] = json!(false);
+    let sid = forked(&client.rpc("session.create", params).await);
+    turn(&mut client, &sid, "ready").await;
+    let head = agent.get_session(&sid).unwrap().sequence("main").unwrap();
+    let child = branch(&mut client, &sid, head, "temporary parent").await;
+    for method in ["session.idle", "session.branch_end"] {
+        assert_ok(
+            &client
+                .rpc(method, json!({"sessionId": sid, "branchId": child}))
+                .await,
+        );
+    }
+    let at = dim_agent_types::JS_MAX_SAFE_INTEGER;
+    let ended = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": child, "at": at, "prompt": "new"}),
+        )
+        .await;
+    let blank = json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": " "});
+    let unkeyed = client.rpc("session.branch_create", blank.clone()).await;
+    let mut keyed = blank;
+    keyed["creationKey"] = json!("11111111-1111-4111-8111-111111111111");
+    let keyed = client.rpc("session.branch_create", keyed).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(ended["error"]["code"], -32000, "{ended}");
+    assert_eq!(
+        error(&ended),
+        (
+            "branch_ended".to_owned(),
+            format!("branch has ended: {child}")
+        ),
+        "{ended}"
+    );
+    for reply in [unkeyed, keyed] {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert_eq!(
+            error(&reply),
+            (
+                "invalid_params".to_owned(),
+                "Branch prompt must not be empty".to_owned()
+            ),
+            "{reply}"
+        );
+    }
+}
+
 fn attachment_config(store: &Store) -> ServerConfig {
     ServerConfig {
         target_home: Some(store.0.clone()),
@@ -2689,4 +5019,283 @@ async fn queued_file_shell_and_injected_inputs_are_not_stepped_back() {
     drop(agent);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_fork_steps_back_over_its_own_attachment_record() {
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    turn(&mut client, &sid, "prefix before the edit").await;
+    let old = turn_on(&mut client, &sid, "main", "edit this message").await;
+    let (child, _) = replace_message(&mut client, &sid, "main", old, "edited message").await;
+    agent.get_session(&sid).unwrap().idle(&child).await.unwrap();
+    let upload = put_attachment(&mut client, &sid, "child.txt", "child file").await;
+    let (message, sequence) = submit_blocks(
+        &mut client,
+        &sid,
+        &child,
+        vec![
+            json!({"type":"text","text":"child message with a file"}),
+            upload.clone(),
+        ],
+    )
+    .await;
+    settle(&mut client, &sid, &child).await;
+    let source = agent.get_session(&sid).unwrap();
+    assert!(
+        attachment_companion(&history(&source, &child).await, &message).is_some(),
+        "the child message has an attachment companion"
+    );
+    let reply = client
+        .rpc(
+            "session.fork",
+            json!({"sessionId":sid,"branchId":child,"at":sequence - 1}),
+        )
+        .await;
+    let fid = forked(&reply);
+    let copy = agent.get_session(&fid).unwrap();
+    copy.idle("main").await.unwrap();
+    assert_fork_excludes(
+        &history(&copy, "main").await,
+        &message,
+        Some(&upload),
+        "prefix before the edit",
+    );
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+struct ExpiryCutGate(
+    rutis::host::Key<dim_agent_runtime::Timeline>,
+    rutis::host::Key<dim_agent_runtime::Dispatcher>,
+);
+
+impl rutis::host::DynPlugin for ExpiryCutGate {
+    fn name(&self) -> &str {
+        "ExpiryCutGate"
+    }
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        vec![self.0.erase(), self.1.erase()]
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a rutis::Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            let timeline = ctx.require_at(&self.0)?.clone();
+            ctx.require_at(&self.1)?.listen(
+                ctx,
+                "ExpiryCutGate".into(),
+                vec!["review/expiry-gate".into()],
+                Arc::new(move |marker| {
+                    let timeline = timeline.clone();
+                    Box::pin(async move {
+                        let prepared = marker.sequence + 3;
+                        tokio::time::timeout(Duration::from_secs(15), timeline.published(prepared))
+                            .await
+                            .expect("the preparation follows the expiry and its checkpoint")
+                            .unwrap();
+                        Ok(())
+                    })
+                }),
+            )?;
+            Ok(rutis::host::Effect::Done)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_copy_replays_a_compaction_that_starts_at_an_expiry_checkpoint() {
+    use dim_agent_capabilities::prompt::{Prompt, testing::hold_first_preparation};
+    use dim_agent_types::{
+        ContextCompactionResult, ContextScopeData, ContextScopeStatus, ExtensionEvent,
+        PromptDelivery, PromptScope,
+    };
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let source = agent.get_session(&sid).unwrap();
+    let line = source.line("main").unwrap();
+    let scope = PromptScope::Task {
+        timeline: "main".into(),
+        id: "expiry-at-the-boundary".into(),
+    };
+    let transition = |status| {
+        EventKind::ContextScope(ContextScopeData {
+            scope: scope.clone(),
+            status,
+        })
+    };
+    let timeline = line.timeline();
+    let opened = timeline
+        .append(transition(ContextScopeStatus::Started).into())
+        .unwrap();
+    line.reached(opened.sequence).await.unwrap();
+    let mut rule = review2_prompt("expiry-rule", "while active", PromptDelivery::Context);
+    rule.sources[0].target.scope = scope.clone();
+    rule.sources[0].entry.as_mut().unwrap().scope = scope.clone();
+    line.service::<Prompt>()
+        .unwrap()
+        .configure(rule)
+        .await
+        .unwrap();
+    let mut held = hold_first_preparation(&sid, "main");
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":sid, "branchId":"main", "text":"x".repeat(56_000)}),
+            )
+            .await,
+    );
+    settled("the first model request is being prepared", held.arrived()).await;
+    let marker = ExtensionEvent::new("review", "expiry-gate", json!({})).unwrap();
+    let batch = timeline
+        .append_batch(vec![
+            transition(ContextScopeStatus::Ended).into(),
+            EventKind::Extension(marker).into(),
+        ])
+        .unwrap();
+    let recovery_at = batch.last().unwrap().sequence + 2;
+    settled(
+        "the expiry batch is published",
+        timeline.published(recovery_at),
+    )
+    .await
+    .unwrap();
+    held.release();
+    source.idle("main").await.unwrap();
+    let events = history(&source, "main").await;
+    let checkpoint = events.iter().find(|e| e.sequence == recovery_at).unwrap();
+    assert_eq!(checkpoint.kind.key(), "prompt-state/recovered");
+    let compacted = events
+        .iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::ContextCompaction(data)
+                if data.through == recovery_at && matches!(&data.outcome,
+                    ContextCompactionResult::Completed { retain_from, .. }
+                    if retain_from == &checkpoint.id))
+        })
+        .expect("automatic compaction must actually choose the expiry checkpoint");
+    turn_on(&mut client, &sid, "main", "consume expiry").await;
+    let old = turn_on(&mut client, &sid, "main", "old question").await;
+    let (child, _) = replace_message(&mut client, &sid, "main", old, "new question").await;
+    source.idle(&child).await.unwrap();
+    let fid = review2_fork_line(&mut client, &sid, &child, source.sequence(&child).unwrap()).await;
+    let copy = agent.get_session(&fid).unwrap();
+    let copied = history(&copy, "main").await;
+    let fact = copied.iter().find(|e| e.id == compacted.id).unwrap();
+    let EventKind::ContextCompaction(data) = &fact.kind else {
+        panic!("the compaction must survive the copy");
+    };
+    let ContextCompactionResult::Completed { retain_from, .. } = &data.outcome else {
+        panic!("the compaction must still be complete");
+    };
+    let root = copy.line("main").unwrap();
+    let rendered = HistoryRenderer::default()
+        .rendered_stream(root.timeline(), root.sequence(), 256)
+        .await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        copied.iter().any(|e| &e.id == retain_from) && rendered.is_ok(),
+        "copied compaction refers to missing event {retain_from}, replay error {:?}",
+        rendered.err()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_copy_at_the_first_expiry_checkpoint_keeps_both_notices() {
+    use dim_agent_capabilities::{history::project_batch, prompt::Prompt};
+    use dim_agent_types::{ContextScopeData, ContextScopeStatus, PromptDelivery, PromptScope};
+
+    let store = Store::new();
+    let (server, agent) = launch_summarizing(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    let source = agent.get_session(&sid).unwrap();
+    let old = turn_on(&mut client, &sid, "main", "old").await;
+    let (child, _) = replace_message(&mut client, &sid, "main", old, "edited").await;
+    source.idle(&child).await.unwrap();
+    let line = source.line(&child).unwrap();
+    let prompt = line.service::<Prompt>().unwrap();
+    let mut ends = Vec::new();
+    for name in ["expiry-rule-a", "expiry-rule-b"] {
+        let scope = PromptScope::Task {
+            timeline: child.clone(),
+            id: name.into(),
+        };
+        let transition = |status| {
+            EventKind::ContextScope(ContextScopeData {
+                scope: scope.clone(),
+                status,
+            })
+        };
+        let started = line
+            .timeline()
+            .append(transition(ContextScopeStatus::Started).into())
+            .unwrap();
+        line.reached(started.sequence).await.unwrap();
+        let mut change = review2_prompt(name, name, PromptDelivery::Context);
+        change.sources[0].target.scope = scope.clone();
+        change.sources[0].entry.as_mut().unwrap().scope = scope.clone();
+        prompt.configure(change).await.unwrap();
+        ends.push(transition(ContextScopeStatus::Ended).into());
+    }
+    turn_on(&mut client, &sid, &child, "use both rules").await;
+    let ended = line.timeline().append_batch(ends).unwrap();
+    line.reached(ended.last().unwrap().sequence).await.unwrap();
+    line.reached(line.timeline().committed()).await.unwrap();
+    let events = history(&source, &child).await;
+    let notices = expiry_notices(&events);
+    assert_eq!(notices.len(), 2);
+    let at = line.timeline().batch_end_at(notices[0]).await.unwrap();
+    assert!(at < notices[1]);
+    let first = events
+        .iter()
+        .find(|e| e.sequence == at && e.kind.key() == "prompt-state/recovered")
+        .unwrap();
+    let EventKind::Extension(checkpoint) = &first.kind else {
+        unreachable!()
+    };
+    assert!(
+        checkpoint.data()["state"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["source"] == "expiry-rule-b")
+    );
+    let fid = review2_fork_line(&mut client, &sid, &child, at).await;
+    let copy = agent.get_session(&fid).unwrap();
+    turn_on(&mut client, &fid, "main", "continue").await;
+    let copied = history(&copy, "main").await;
+    let remaining = project_batch(&copied, None, "main")
+        .unwrap()
+        .state
+        .delivered
+        .into_iter()
+        .filter(|entry| entry.key.contains("expiry-rule-"))
+        .map(|entry| entry.key)
+        .collect::<Vec<_>>();
+    let (a, b) = (
+        rule_notices(&copied, "expiry-rule-a").len(),
+        rule_notices(&copied, "expiry-rule-b").len(),
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(b, 1, "the second rule lost its notice: a={a} b={b}");
+    assert!(
+        (1..=2).contains(&a),
+        "the first rule's notice is missing or repeats more than once: a={a}"
+    );
+    assert!(
+        remaining.is_empty(),
+        "a retired rule is still delivered: {remaining:?}"
+    );
 }

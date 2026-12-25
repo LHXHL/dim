@@ -1094,6 +1094,8 @@ pub struct SessionUnarchive {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Fork {
     pub session_id: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub branch_id: Option<String>,
     #[serde(deserialize_with = "cursor")]
     pub at: u64,
     #[serde(default, deserialize_with = "optional_non_null")]

@@ -13,6 +13,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 pub(crate) mod agents;
 pub(crate) mod catalog;
 mod files;
+#[cfg(test)]
+mod fork_branch_tests;
 pub(crate) mod import;
 mod query;
 mod request;
@@ -22,7 +24,9 @@ mod writer;
 #[cfg(feature = "testing")]
 pub use catalog::THREAD_TARGET_DEFAULT_SQL;
 pub use timeline::PostgresTimelineStore;
-pub(crate) use timeline::{append_batch, fork_timeline, insert_root, save_snapshot};
+pub(crate) use timeline::{
+    append_batch, fork_branch_timeline, fork_timeline, insert_root, save_snapshot,
+};
 
 pub const FORMAT: i32 = 12;
 

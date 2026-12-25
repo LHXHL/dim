@@ -749,6 +749,155 @@ pub(crate) async fn fork_timeline(
     Ok(())
 }
 
+async fn range_page(
+    client: &impl GenericClient,
+    key: &TimelineKey,
+    after: i64,
+    through: i64,
+) -> Result<Vec<Row>> {
+    let sql = format!(
+        "{RECORDS} WHERE e.session_id=$1 AND e.branch_id=$2 AND e.sequence>$3 AND e.sequence<=$4 ORDER BY e.sequence LIMIT 256"
+    );
+    client
+        .query(&sql, &[&key.session_id, &key.branch_id, &after, &through])
+        .await
+        .map_err(db_error)
+}
+
+pub(crate) async fn fork_branch_timeline(
+    tx: &Transaction<'_>,
+    source: &str,
+    dest: &str,
+    segments: &[(String, u64)],
+    facts: &crate::storage::fork_chain::ForkFacts,
+) -> Result<()> {
+    request::copy_chain(tx, source, dest, segments).await?;
+    let key = TimelineKey {
+        session_id: dest.into(),
+        branch_id: ROOT_BRANCH_ID.into(),
+    };
+    let mut flattener = crate::storage::fork_chain::Flattener::new(segments, facts.clone())?;
+    let mut pending: Vec<crate::storage::fork_chain::FlatEvent> = Vec::new();
+    let mut sources: std::collections::BTreeMap<usize, (Option<String>, Option<Vec<u8>>)> =
+        std::collections::BTreeMap::new();
+    let mut flat_records: Vec<StoredEvent> = Vec::new();
+    let mut flat_payloads: Vec<request::Payload> = Vec::new();
+    let mut counter = 0usize;
+    for (branch, through) in segments {
+        let source_key = TimelineKey {
+            session_id: source.into(),
+            branch_id: branch.clone(),
+        };
+        let through = integer(*through)?;
+        let mut after = 0i64;
+        while after < through {
+            let rows = range_page(tx, &source_key, after, through).await?;
+            if rows.is_empty() {
+                break;
+            }
+            let mut refs = Vec::with_capacity(rows.len());
+            let mut traces = Vec::with_capacity(rows.len());
+            let mut sequences = Vec::with_capacity(rows.len());
+            for row in &rows {
+                refs.push(row.get::<_, Option<&str>>(9).map(str::to_owned));
+                traces.push(row.get::<_, Option<Vec<u8>>>(7));
+                sequences.push(row.get::<_, i64>(2));
+            }
+            let events = records(tx, source, &[rows], false, false).await?;
+            let events = events.into_iter().next().unwrap_or_default();
+            for ((event, refs), trace) in events.into_iter().zip(refs).zip(traces) {
+                let index = counter;
+                counter += 1;
+                let batch_end = event.batch_end;
+                let event = Arc::unwrap_or_clone(event.event);
+                sources.insert(index, (refs, trace));
+                flattener.push(
+                    branch,
+                    crate::storage::fork_chain::ChainEvent {
+                        index: Some(index),
+                        id: event.id,
+                        sequence: event.sequence,
+                        create_at: event.create_at,
+                        tags: event.tags,
+                        parent_call_id: event.parent_call_id,
+                        kind: event.kind,
+                    },
+                    batch_end,
+                    &mut pending,
+                )?;
+                for flat in pending.drain(..) {
+                    let (record, payload) = flat_event(flat, &mut sources)?;
+                    flat_records.push(record);
+                    flat_payloads.push(payload);
+                }
+                for index in flattener.take_dropped() {
+                    sources.remove(&index);
+                }
+            }
+            flush_flat_events(tx, &key, &mut flat_records, &mut flat_payloads).await?;
+            after = *sequences.last().unwrap_or(&after);
+        }
+    }
+    let head = flattener.finish(&mut pending)?;
+    for flat in pending.drain(..) {
+        let (record, payload) = flat_event(flat, &mut sources)?;
+        flat_records.push(record);
+        flat_payloads.push(payload);
+    }
+    flush_flat_events(tx, &key, &mut flat_records, &mut flat_payloads).await?;
+    tx.execute(
+        "UPDATE timeline_branches SET sequence=$2 WHERE session_id=$1 AND branch_id='main'",
+        &[&dest, &integer(head)?],
+    )
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
+async fn flush_flat_events(
+    tx: &Transaction<'_>,
+    key: &TimelineKey,
+    records: &mut Vec<StoredEvent>,
+    payloads: &mut Vec<request::Payload>,
+) -> Result<()> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let payloads = std::mem::take(payloads);
+    insert_events(tx, key, records, payloads).await?;
+    records.clear();
+    Ok(())
+}
+
+fn flat_event(
+    flat: crate::storage::fork_chain::FlatEvent,
+    sources: &mut std::collections::BTreeMap<usize, (Option<String>, Option<Vec<u8>>)>,
+) -> Result<(StoredEvent, request::Payload)> {
+    let payload = match flat.index {
+        Some(index) => {
+            let (refs, trace) = sources
+                .remove(&index)
+                .ok_or_else(|| AgentError::Storage("fork event source is missing".into()))?;
+            request::Payload {
+                body: encode(&flat.event.kind)?,
+                trace,
+                refs,
+            }
+        }
+        None => request::Payload {
+            body: encode(&flat.event.kind)?,
+            trace: None,
+            refs: None,
+        },
+    };
+    let record = StoredEvent {
+        event: Arc::new(flat.event),
+        trace: None,
+        batch_end: flat.batch_end,
+    };
+    Ok((record, payload))
+}
+
 impl TimelineStore for PostgresTimelineStore {
     fn query<'a>(
         &'a self,
