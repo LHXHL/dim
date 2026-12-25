@@ -21,8 +21,8 @@ use dim_agent_types::portable::{
 };
 use dim_agent_types::{
     AgentEvent, ContextConfiguredData, EventKind, ExtensionEvent, JS_MAX_SAFE_INTEGER,
-    ModelConfiguration, ModelId, PermissionPolicy, PromptChange, PromptDelivery, PromptReference,
-    PromptScope, ROOT_BRANCH_ID, TimelinePosition,
+    ModelConfiguration, ModelId, PermissionPolicy, PromptChange, PromptChangedData, PromptDelivery,
+    PromptReference, PromptScope, ROOT_BRANCH_ID, TimelinePosition,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -568,18 +568,42 @@ fn configuration_matches_model(
 }
 
 fn folded_prompt_recovery(events: &[AgentEvent]) -> Option<Value> {
-    let mut prompt_events = 0usize;
-    let mut entries: BTreeMap<(String, PromptScope), (String, u64, PromptDelivery)> =
-        BTreeMap::new();
-    let mut revision: Option<PromptReference> = None;
-    let mut system_revision: Option<PromptReference> = None;
-    let mut changed_through: Option<TimelinePosition> = None;
-
+    let mut fold = PromptRecoveryFold::default();
     for event in events {
-        let EventKind::PromptChanged(data) = &event.kind else {
-            continue;
-        };
-        prompt_events += 1;
+        fold.push(event);
+    }
+    (fold.prompt_events >= 2).then(|| fold.snapshot())
+}
+
+#[derive(Default)]
+pub(crate) struct PromptRecoveryFold {
+    pub(crate) prompt_events: usize,
+    entries: BTreeMap<(String, PromptScope), (String, u64, PromptDelivery)>,
+    revision: Option<PromptReference>,
+    system_revision: Option<PromptReference>,
+    changed_through: Option<TimelinePosition>,
+}
+
+impl PromptRecoveryFold {
+    pub(crate) fn push(&mut self, event: &AgentEvent) {
+        if let EventKind::PromptChanged(data) = &event.kind {
+            self.changed(event.id.clone(), data, event.sequence);
+        }
+    }
+
+    pub(crate) fn retain_system(&mut self, data: &mut PromptChangedData) {
+        data.changes.retain(|change| match change {
+            PromptChange::Set { entry } => entry.delivery == PromptDelivery::System,
+            PromptChange::Revoke { source, scope } => self
+                .entries
+                .get(&(source.clone(), scope.clone()))
+                .is_some_and(|(_, _, delivery)| *delivery == PromptDelivery::System),
+        });
+        data.inputs.clear();
+    }
+
+    fn changed(&mut self, id: String, data: &PromptChangedData, sequence: u64) {
+        self.prompt_events += 1;
         let current_ref = PromptReference {
             timeline: ROOT_BRANCH_ID.to_owned(),
             revision: data.revision.clone(),
@@ -588,61 +612,56 @@ fn folded_prompt_recovery(events: &[AgentEvent]) -> Option<Value> {
         for (index, change) in data.changes.iter().enumerate() {
             match change {
                 PromptChange::Set { entry } => {
-                    if entry.delivery == PromptDelivery::System {
-                        system_changed = true;
-                    }
+                    system_changed |= entry.delivery == PromptDelivery::System;
                     let key = (entry.source.clone(), entry.scope.clone());
-                    if let Some((_, _, previous_delivery)) =
-                        entries.insert(key, (event.id.clone(), index as u64, entry.delivery))
-                        && previous_delivery == PromptDelivery::System
+                    if let Some((_, _, previous)) = self
+                        .entries
+                        .insert(key, (id.clone(), index as u64, entry.delivery))
                     {
-                        system_changed = true;
+                        system_changed |= previous == PromptDelivery::System;
                     }
                 }
                 PromptChange::Revoke { source, scope } => {
-                    if let Some((_, _, previous_delivery)) =
-                        entries.remove(&(source.clone(), scope.clone()))
-                        && previous_delivery == PromptDelivery::System
-                    {
-                        system_changed = true;
-                    }
+                    system_changed |= self
+                        .entries
+                        .remove(&(source.clone(), scope.clone()))
+                        .is_some_and(|(_, _, delivery)| delivery == PromptDelivery::System);
                 }
             }
         }
-        revision = Some(current_ref.clone());
+        self.revision = Some(current_ref.clone());
         if system_changed {
-            system_revision = Some(current_ref);
+            self.system_revision = Some(current_ref);
         }
-        changed_through = Some(TimelinePosition {
+        self.changed_through = Some(TimelinePosition {
             branch_id: ROOT_BRANCH_ID.to_owned(),
-            sequence: event.sequence,
+            sequence,
         });
     }
 
-    if prompt_events < 2 {
-        return None;
-    }
-
-    let entry_refs: Vec<Value> = entries
-        .into_iter()
-        .map(|((source, scope), (event_id, element_index, _))| {
-            serde_json::json!({
-                "source": source,
-                "scope": scope,
-                "event_id": event_id,
-                "element_index": element_index,
+    pub(crate) fn snapshot(&self) -> Value {
+        let entry_refs: Vec<Value> = self
+            .entries
+            .iter()
+            .map(|((source, scope), (event_id, element_index, _))| {
+                serde_json::json!({
+                    "source": source,
+                    "scope": scope,
+                    "event_id": event_id,
+                    "element_index": element_index,
+                })
             })
+            .collect();
+        serde_json::json!({
+            "schema": "prompt-state/v2",
+            "changed_through": self.changed_through,
+            "state": {
+                "entries": entry_refs,
+                "revision": self.revision,
+                "system_revision": self.system_revision,
+            }
         })
-        .collect();
-    Some(serde_json::json!({
-        "schema": "prompt-state/v2",
-        "changed_through": changed_through,
-        "state": {
-            "entries": entry_refs,
-            "revision": revision,
-            "system_revision": system_revision,
-        }
-    }))
+    }
 }
 
 pub(crate) async fn rpc_import(

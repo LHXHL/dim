@@ -1,8 +1,8 @@
 use crate::{
     AgentEvent, ContentBlock, ContextCompactionResult, EventKind, ExecStatus, ExtensionEvent,
     ImageSource, ImageSourceType, InputMessageData, InputMode, InterruptScope, JS_MAX_SAFE_INTEGER,
-    Message, MessageContent, MessagePart, ModelOutputOutcome, PromptChange, PromptReference,
-    PromptScope, ROOT_BRANCH_ID, RequestMetadata, ToolContent, ToolContentBlock, ToolResult,
+    Message, MessageContent, MessagePart, ModelOutputOutcome, PromptChange, PromptScope,
+    ROOT_BRANCH_ID, RequestMetadata, ToolContent, ToolContentBlock, ToolResult,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -364,12 +364,72 @@ fn sanitize_event_payload(
     stripped_positions: &BTreeMap<String, usize>,
     kept_ids: &[String],
 ) {
-    let current_seq = event.sequence;
+    let remap = PortableRemap {
+        any_shifted,
+        branch_order,
+        seq_maps,
+        stripped_positions,
+        kept_ids,
+    };
+    remap_chain_event_references(&mut event.kind, branch_id, &remap);
     match &mut event.kind {
+        EventKind::ContextConfigured(data) => {
+            sanitize_request_metadata(&mut data.settings.metadata);
+        }
+        EventKind::ContextPrepare(data) => {
+            let request = Arc::make_mut(&mut data.request);
+            sanitize_request_metadata(&mut request.metadata);
+        }
+        EventKind::ModelCall(data) => {
+            let request = Arc::make_mut(&mut data.request);
+            sanitize_request_metadata(&mut request.metadata);
+        }
+        _ => {}
+    }
+}
+
+pub trait ChainRemap {
+    fn sequence(&self, branch_id: &str, old: u64) -> u64;
+    fn retain_from(&self, stripped: &str) -> Option<String>;
+}
+
+struct PortableRemap<'a> {
+    any_shifted: bool,
+    branch_order: &'a [String],
+    seq_maps: &'a BTreeMap<String, Vec<(u64, u64)>>,
+    stripped_positions: &'a BTreeMap<String, usize>,
+    kept_ids: &'a [String],
+}
+
+impl ChainRemap for PortableRemap<'_> {
+    fn sequence(&self, branch_id: &str, old: u64) -> u64 {
+        if !self.any_shifted {
+            return old;
+        }
+        remap_sequence(branch_id, old, self.branch_order, self.seq_maps)
+    }
+    fn retain_from(&self, stripped: &str) -> Option<String> {
+        if self.kept_ids.is_empty() {
+            return None;
+        }
+        let position = *self.stripped_positions.get(stripped)?;
+        self.kept_ids
+            .get(position)
+            .or_else(|| self.kept_ids.get(position.saturating_sub(1)))
+            .cloned()
+    }
+}
+
+pub fn remap_chain_event_references(
+    kind: &mut EventKind,
+    branch_id: &str,
+    remap: &impl ChainRemap,
+) {
+    match kind {
         EventKind::PromptChanged(data) => {
             data.timeline = ROOT_BRANCH_ID.to_owned();
             if let Some(previous) = &mut data.previous {
-                normalize_prompt_ref(previous);
+                previous.timeline = ROOT_BRANCH_ID.to_owned();
             }
             for change in &mut data.changes {
                 match change {
@@ -384,85 +444,58 @@ fn sanitize_event_payload(
         EventKind::ContextConfigured(data) => {
             data.timeline = ROOT_BRANCH_ID.to_owned();
             if let Some(previous) = &mut data.previous {
-                normalize_prompt_ref(previous);
+                previous.timeline = ROOT_BRANCH_ID.to_owned();
             }
             if let Some(prompt) = &mut data.prompt {
-                normalize_prompt_ref(prompt);
+                prompt.timeline = ROOT_BRANCH_ID.to_owned();
             }
-            sanitize_request_metadata(&mut data.settings.metadata);
         }
         EventKind::ContextPrepare(data) => {
             if let Some(configuration) = &mut data.configuration {
-                normalize_prompt_ref(configuration);
+                configuration.timeline = ROOT_BRANCH_ID.to_owned();
             }
             if let Some(prompt) = &mut data.prompt {
-                normalize_prompt_ref(prompt);
+                prompt.timeline = ROOT_BRANCH_ID.to_owned();
             }
-            if any_shifted {
-                data.through =
-                    remap_sequence(branch_id, data.through, current_seq, branch_order, seq_maps);
-            }
-            let request = Arc::make_mut(&mut data.request);
-            sanitize_request_metadata(&mut request.metadata);
+            data.through = remap.sequence(branch_id, data.through);
         }
         EventKind::ModelCall(data) => {
             if let Some(configuration) = &mut data.configuration {
-                normalize_prompt_ref(configuration);
+                configuration.timeline = ROOT_BRANCH_ID.to_owned();
             }
             if let Some(prompt) = &mut data.prompt {
-                normalize_prompt_ref(prompt);
+                prompt.timeline = ROOT_BRANCH_ID.to_owned();
             }
-            let request = Arc::make_mut(&mut data.request);
-            sanitize_request_metadata(&mut request.metadata);
         }
         EventKind::ContextCompactionStart(data) => {
-            if any_shifted {
-                data.through =
-                    remap_sequence(branch_id, data.through, current_seq, branch_order, seq_maps);
-                if let Some(command) = &mut data.command {
-                    *command =
-                        remap_sequence(branch_id, *command, current_seq, branch_order, seq_maps);
-                }
+            data.through = remap.sequence(branch_id, data.through);
+            if let Some(command) = &mut data.command {
+                *command = remap.sequence(branch_id, *command);
             }
         }
         EventKind::ContextCompaction(data) => {
-            if any_shifted {
-                data.through =
-                    remap_sequence(branch_id, data.through, current_seq, branch_order, seq_maps);
-                if let Some(command) = &mut data.command {
-                    *command =
-                        remap_sequence(branch_id, *command, current_seq, branch_order, seq_maps);
-                }
-                if let Some(start) = &mut data.start {
-                    *start = remap_sequence(branch_id, *start, current_seq, branch_order, seq_maps);
-                }
+            data.through = remap.sequence(branch_id, data.through);
+            if let Some(command) = &mut data.command {
+                *command = remap.sequence(branch_id, *command);
+            }
+            if let Some(start) = &mut data.start {
+                *start = remap.sequence(branch_id, *start);
             }
             if let ContextCompactionResult::Completed {
                 retain_from,
                 diagnostics,
                 ..
             } = &mut data.outcome
-                && let Some(&position) = stripped_positions.get(retain_from.as_str())
-                && !kept_ids.is_empty()
+                && let Some(replacement) = remap.retain_from(retain_from)
             {
-                let replacement = kept_ids
-                    .get(position)
-                    .or_else(|| kept_ids.get(position.saturating_sub(1)))
-                    .cloned();
-                if let Some(replacement) = replacement {
-                    *retain_from = replacement.clone();
-                    if diagnostics.retain_from.is_some() {
-                        diagnostics.retain_from = Some(replacement);
-                    }
+                *retain_from = replacement.clone();
+                if diagnostics.retain_from.is_some() {
+                    diagnostics.retain_from = Some(replacement);
                 }
             }
         }
         _ => {}
     }
-}
-
-fn normalize_prompt_ref(reference: &mut PromptReference) {
-    reference.timeline = ROOT_BRANCH_ID.to_owned();
 }
 
 fn normalize_prompt_scope(scope: &mut PromptScope) {
@@ -478,7 +511,6 @@ fn normalize_prompt_scope(scope: &mut PromptScope) {
 fn remap_sequence(
     branch_id: &str,
     old_seq: u64,
-    current_new_seq: u64,
     branch_order: &[String],
     seq_maps: &BTreeMap<String, Vec<(u64, u64)>>,
 ) -> u64 {
@@ -488,9 +520,9 @@ fn remap_sequence(
     if let Some(entries) = seq_maps.get(branch_id) {
         let mut best = None;
         for &(old, new) in entries {
-            if old <= old_seq && new <= current_new_seq {
+            if old <= old_seq {
                 best = Some(new);
-            } else if old > old_seq {
+            } else {
                 break;
             }
         }
@@ -501,10 +533,7 @@ fn remap_sequence(
     if let Some(branch_pos) = branch_order.iter().position(|b| b == branch_id) {
         for ancestor in branch_order[..branch_pos].iter().rev() {
             if let Some(entries) = seq_maps.get(ancestor)
-                && let Some(&(_, new)) = entries
-                    .iter()
-                    .rev()
-                    .find(|&&(_, new)| new <= current_new_seq)
+                && let Some(&(_, new)) = entries.last()
             {
                 return new;
             }
