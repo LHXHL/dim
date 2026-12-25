@@ -1057,7 +1057,8 @@ async fn write_restricted_refuses_network_off_and_reports_truthful_prompt_bounda
             cancelled(&CancellationToken::new()),
         )
         .await
-        .unwrap_err();
+        .err()
+        .expect("network=false pipe launch must fail closed");
     match spawn_err {
         HostPlatformError::IsolationUnavailable(reason) => {
             assert!(
@@ -1085,7 +1086,8 @@ async fn write_restricted_refuses_network_off_and_reports_truthful_prompt_bounda
             confine: SpawnConfine::Settings,
         })
         .await
-        .unwrap_err();
+        .err()
+        .expect("network=false pipe launch must fail closed");
     assert!(
         matches!(shell_err, HostPlatformError::IsolationUnavailable(_)),
         "{shell_err:?}"
