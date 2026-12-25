@@ -1972,6 +1972,9 @@ impl Gateway {
                 };
                 match result {
                     Ok(HistoryOutcome::Page(page)) => {
+                        if session.projection.branch != ROOT_BRANCH_ID {
+                            return reply.respond_with_error(invalid_cursor());
+                        }
                         let branch = session.projection.branch.clone();
                         let cwd = session.cwd.clone();
                         let next = page
@@ -1980,7 +1983,7 @@ impl Gateway {
                         let mut projection = Projection::new(branch, cwd, self.compaction_updates);
                         for event in page.events {
                             for update in projection.event(&decode_native(event)?) {
-                                self.update(&id, update).await?;
+                                self.replay_update(&id, update).await?;
                             }
                         }
                         reply.respond(HistoryPage {

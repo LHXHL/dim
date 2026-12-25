@@ -6676,3 +6676,243 @@ async fn a_gateway_replays_a_large_image_after_a_large_text_to_a_reading_peer() 
     stop.send(()).unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn a_gateway_rejects_a_root_page_that_lands_after_the_default_moved() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let cwd = home.path().to_str().unwrap().to_owned();
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon_cwd = cwd.clone();
+    let (held_tx, held_rx) = oneshot::channel::<()>();
+    let (release, mut released) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let hello = frame(&mut read).await;
+        send(&mut write, hello_reply(&hello, DISPLAY_FEATURES)).await;
+        let mut loads = 0;
+        let mut held_request: Option<Value> = None;
+        let mut held_tx = Some(held_tx);
+        loop {
+            tokio::select! {
+                Some(()) = released.recv(), if held_request.is_some() => {
+                    let request = held_request.take().unwrap();
+                    send(&mut write,json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "items":(6..=10).map(|sequence| item(sequence,&format!("root-{sequence}"),"step","text",json!({"turn_id":"t0","request_id":format!("r0-{sequence}"),"delta":format!("root {sequence}")}))).collect::<Vec<_>>(),
+                        "through":10,"nextBefore":6,"nextAfter":10,"done":false}})).await;
+                }
+                request = read_frame(&mut read) => {
+                    let Some(request) = request else { break };
+                    let method = request["method"].as_str().unwrap_or_default().to_owned();
+                    let branch = request["params"]["branchId"].as_str().unwrap_or("main").to_owned();
+                    let through = request["params"]["through"].as_u64();
+                    let id = request["id"].clone();
+                    match method.as_str() {
+                        "session.attach" => {
+                            loads += 1;
+                            let result = if loads == 1 {
+                                json!({"sequence":10,"cwd":daemon_cwd,"defaultBranch":{"branchId":"main","sequence":10}})
+                            } else {
+                                json!({"sequence":8,"cwd":daemon_cwd,"defaultBranch":{"branchId":"child","sequence":8}})
+                            };
+                            send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":result})).await;
+                        }
+                        "session.branches" => {
+                            let result = if loads == 1 {
+                                json!({"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":10}]})
+                            } else {
+                                json!({"defaultBranchId":"child","branches":[
+                                    {"branchId":"main","state":"open","head":5},
+                                    {"branchId":"child","parentBranchId":"main","branchPoint":5,"state":"open","head":8}]})
+                            };
+                            send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":result})).await;
+                        }
+                        "session.history.display" => {
+                            if branch == "main" && through.is_some() && loads == 1 && held_request.is_none() {
+                                held_request = Some(request);
+                                held_tx.take().unwrap().send(()).unwrap();
+                            } else if branch == "main" {
+                                let items = if through == Some(5) {
+                                    (1..=5).map(|sequence| item(sequence,&format!("root-{sequence}"),"step","text",json!({"turn_id":"t0","request_id":format!("r0-{sequence}"),"delta":format!("root {sequence}")}))).collect::<Vec<_>>()
+                                } else {
+                                    Vec::new()
+                                };
+                                let pagination = if through == Some(5) {
+                                    json!({"through":5,"nextBefore":1,"nextAfter":5,"done":true})
+                                } else {
+                                    json!({"through":10,"nextBefore":null,"nextAfter":10,"done":true})
+                                };
+                                let mut page = pagination;
+                                page["items"] = json!(items);
+                                send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":page})).await;
+                            } else {
+                                send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{
+                                    "items":(1..=8).map(|sequence| item(sequence,&format!("child-{sequence}"),"step","text",json!({"turn_id":"t1","request_id":format!("r1-{sequence}"),"delta":format!("child {sequence}")}))).collect::<Vec<_>>(),
+                                    "through":8,"nextBefore":1,"nextAfter":8,"done":true}})).await;
+                            }
+                        }
+                        "session.model.get" => send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"branchId":branch,"through":through.unwrap_or(10)}})).await,
+                        "session.methods" => serve_methods(&mut write, &request).await,
+                        "session.question.pending" | "session.input.pending" | "session.exec.pending" | "session.turn.get" => {
+                            serve_empty(&mut write, &method, &request).await;
+                        }
+                        "session.detach" => {
+                            send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                            break;
+                        }
+                        other => panic!("unexpected {other}: {request}"),
+                    }
+                }
+            }
+        }
+        assert!(held_request.is_none());
+    });
+    let (stream, stop) = start_gateway(endpoint).await;
+    let (read_half, mut write) = tokio::io::split(stream);
+    let mut read = BufReader::new(read_half);
+    send(&mut write,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}})).await;
+    assert!(reply(&mut read, 1).await["error"].is_null());
+    send(&mut write,json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"session","cwd":cwd,"mcpServers":[]}})).await;
+    let loaded = reply(&mut read, 2).await;
+    assert!(loaded["error"].is_null(), "{loaded}");
+    send(&mut write,json!({"jsonrpc":"2.0","id":3,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"through":10}})).await;
+    held_rx.await.unwrap();
+    send(&mut write,json!({"jsonrpc":"2.0","id":4,"method":"session/load","params":{"sessionId":"session","cwd":cwd,"mcpServers":[]}})).await;
+    let moved = reply(&mut read, 4).await;
+    assert!(moved["error"].is_null(), "{moved}");
+    release.send(()).unwrap();
+    let mut updates = Vec::new();
+    let stale = loop {
+        let frame = frame(&mut read).await;
+        if frame["id"] == json!(3) {
+            break frame;
+        }
+        if frame["method"] == json!("session/update") {
+            updates.push(frame);
+        }
+    };
+    assert_eq!(stale["error"]["code"], -32602, "{stale}");
+    assert_eq!(stale["error"]["data"]["code"], "invalid_history_cursor");
+    assert!(
+        updates.is_empty(),
+        "the stale root page emits no update: {updates:?}"
+    );
+    send(&mut write,json!({"jsonrpc":"2.0","id":5,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"before":6,"through":13}})).await;
+    let page = reply(&mut read, 5).await;
+    assert!(page["error"].is_null(), "{page}");
+    assert_eq!(page["result"]["complete"], json!(true), "{page}");
+    drop(read);
+    let _ = write.shutdown().await;
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_root_pages_a_large_image_after_a_large_text_to_a_reading_peer() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let cwd = home.path().to_str().unwrap().to_owned();
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon_cwd = cwd.clone();
+    let text = "t".repeat(8 * 1024 * 1024);
+    let image = "a".repeat(8 * 1024 * 1024);
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let hello = frame(&mut read).await;
+        send(&mut write, hello_reply(&hello, DISPLAY_FEATURES)).await;
+        while let Some(request) = read_frame(&mut read).await {
+            let method = request["method"].as_str().unwrap_or_default().to_owned();
+            let before = request["params"]["before"].as_u64();
+            let id = request["id"].clone();
+            match method.as_str() {
+                "session.attach" => send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"sequence":6,"cwd":daemon_cwd,"defaultBranch":{"branchId":"main","sequence":6}}})).await,
+                "session.branches" => send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":6}]}})).await,
+                "session.history.display" => {
+                    let page = if before == Some(5) {
+                        json!({"items":[
+                            item(1,"text","input","message",json!({"user":{"content":[{"type":"text","text":text}]},"mode":"queue"})),
+                            item(2,"text-consumed","input","consumed",json!({"input_id":"text"})),
+                            item(3,"image","input","message",json!({"user":{"content":[{"type":"image","source":{"type":"file","fileId":"img","mediaType":"image/png"}}]},"mode":"queue"})),
+                            item(4,"image-consumed","input","consumed",json!({"input_id":"image"}))],
+                            "through":6,"nextBefore":1,"nextAfter":6,"done":true})
+                    } else {
+                        json!({"items":[],"through":6,"nextBefore":null,"nextAfter":6,"done":true})
+                    };
+                    send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":page})).await;
+                }
+                "attachment.read" => {
+                    let offset = request["params"]["offset"].as_u64().unwrap_or(0);
+                    let chunk = if offset == 0 {
+                        json!({"data":image,"eof":false})
+                    } else {
+                        json!({"data":"","eof":true})
+                    };
+                    send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":chunk})).await;
+                }
+                "session.model.get" => send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"branchId":"main","through":6}})).await,
+                "session.methods" => serve_methods(&mut write, &request).await,
+                "session.question.pending" | "session.input.pending" | "session.exec.pending" | "session.turn.get" => {
+                    serve_empty(&mut write, &method, &request).await;
+                }
+                "session.detach" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                    break;
+                }
+                other => panic!("unexpected {other}: {request}"),
+            }
+        }
+    });
+    let (stream, stop) = start_gateway(endpoint).await;
+    let (read_half, mut write) = tokio::io::split(stream);
+    let mut read = BufReader::new(read_half);
+    send(&mut write,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}})).await;
+    assert!(reply(&mut read, 1).await["error"].is_null());
+    send(&mut write,json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"session","cwd":cwd,"mcpServers":[]}})).await;
+    let loaded = reply(&mut read, 2).await;
+    assert!(loaded["error"].is_null(), "{loaded}");
+    send(&mut write,json!({"jsonrpc":"2.0","id":3,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"before":5,"through":6}})).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut texts = 0;
+    let mut images = 0;
+    let page = loop {
+        let frame = tokio::time::timeout(Duration::from_secs(30), frame(&mut read))
+            .await
+            .expect("the reading peer gets the root page");
+        if frame["id"] == json!(3) {
+            break frame;
+        }
+        let update = &frame["params"]["update"];
+        if update["sessionUpdate"] == json!("user_message_chunk") {
+            match update["content"]["type"].as_str() {
+                Some("text")
+                    if update["content"]["text"].as_str().is_some_and(|text| {
+                        text.len() == 8 * 1024 * 1024 && text.starts_with('t')
+                    }) =>
+                {
+                    texts += 1;
+                }
+                Some("image")
+                    if update["content"]["data"].as_str().is_some_and(|data| {
+                        data.len() == 8 * 1024 * 1024 && data.starts_with('a')
+                    }) =>
+                {
+                    images += 1;
+                }
+                _ => {}
+            }
+        }
+    };
+    assert!(page["error"].is_null(), "{page}");
+    assert_eq!(page["result"]["complete"], json!(true), "{page}");
+    assert_eq!((texts, images), (1, 1), "{page}");
+    drop(read);
+    let _ = write.shutdown().await;
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
