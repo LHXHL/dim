@@ -48,7 +48,8 @@ mod configuration;
 pub(crate) use configuration::check_configuration;
 mod fork;
 pub(crate) use fork::{
-    in_field, interrupted_at, read_one, running_background_filter, unconsumed_input_filter,
+    cut_before_attachment_companion, in_field, interrupted_at, read_one, running_background_filter,
+    unconsumed_input_filter,
 };
 mod launch;
 pub(crate) use launch::{LaunchClaim, LaunchStart, validate_launch_id};
@@ -3568,9 +3569,12 @@ impl AgentIndex {
             );
         }
         let root = self.line(source, ROOT_BRANCH_ID)?;
+        let tree = usage
+            .session
+            .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
         let through = root.sequence();
         let at = match anchor {
-            Some(anchor) => fork::message_cut(&root, through, anchor).await?,
+            Some(anchor) => fork::message_cut(&root, &tree, through, anchor).await?,
             None => through,
         };
         fork::validate_cut(&root, at).await?;
@@ -3618,11 +3622,18 @@ impl AgentIndex {
             ));
         }
         let root = self.line(source, ROOT_BRANCH_ID)?;
-        let checked = fork::validate_cut(&root, at).await;
+        let prepared: std::result::Result<u64, AgentError> = async {
+            let tree =
+                session.session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
+            let at = fork::cut_before_attachment_companion(&tree, ROOT_BRANCH_ID, at).await?;
+            fork::validate_cut(&root, at).await?;
+            Ok(at)
+        }
+        .await;
         if session.is_closing() {
             return Err(AgentError::Closed(source.into()).into());
         }
-        checked?;
+        let at = prepared?;
         let missing = fork::missing_creation(&root, at).await?;
         let version = self
             .version_of(source)

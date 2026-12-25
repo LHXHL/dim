@@ -686,6 +686,101 @@ async fn a_fork_of_a_fork_keeps_the_ends_it_copied() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fork_prefers_session_closed_over_cut_read_errors() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut closer = Client::new_version(&server, false, 3).await;
+    let sid = session(&mut client).await;
+    turn(&mut client, &sid, "ready").await;
+    let source = agent.get_session(&sid).unwrap();
+    let at = source.sequence("main").unwrap();
+    let mut held = dim_agent_runtime::testing::hold_close(&sid, "main");
+    let close = closer
+        .send("session.close", json!({"sessionId": sid}))
+        .await;
+    tokio::time::timeout(FLOW_GUARD, held.arrived())
+        .await
+        .expect("the root entered Closing");
+    assert!(source.is_closing());
+    let future = fork(&mut client, &sid, dim_agent_types::JS_MAX_SAFE_INTEGER).await;
+    server
+        .service::<dim_app_server::storage::SessionStore>()
+        .unwrap()
+        .timeline_diagnostics()
+        .fail_query_at(at, rusqlite::Error::QueryReturnedNoRows);
+    let missing = fork(&mut client, &sid, at).await;
+    held.release();
+    assert_ok(&closer.response_with_timeout(close, FLOW_GUARD).await);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    for reply in [future, missing] {
+        assert_eq!(reply["error"]["code"], -32000, "{reply}");
+        assert_eq!(
+            error(&reply),
+            ("session_closed".to_owned(), format!("{sid} is closed")),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn branch_creation_preserves_errors_before_cut_validation() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut params = create(json!(["wait", "branch"]));
+    params["interactive"] = json!(false);
+    let sid = forked(&client.rpc("session.create", params).await);
+    turn(&mut client, &sid, "ready").await;
+    let head = agent.get_session(&sid).unwrap().sequence("main").unwrap();
+    let child = branch(&mut client, &sid, head, "temporary parent").await;
+    for method in ["session.idle", "session.branch_end"] {
+        assert_ok(
+            &client
+                .rpc(method, json!({"sessionId": sid, "branchId": child}))
+                .await,
+        );
+    }
+    let at = dim_agent_types::JS_MAX_SAFE_INTEGER;
+    let ended = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": child, "at": at, "prompt": "new"}),
+        )
+        .await;
+    let blank = json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": " "});
+    let unkeyed = client.rpc("session.branch_create", blank.clone()).await;
+    let mut keyed = blank;
+    keyed["creationKey"] = json!("11111111-1111-4111-8111-111111111111");
+    let keyed = client.rpc("session.branch_create", keyed).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(ended["error"]["code"], -32000, "{ended}");
+    assert_eq!(
+        error(&ended),
+        (
+            "branch_ended".to_owned(),
+            format!("branch has ended: {child}")
+        ),
+        "{ended}"
+    );
+    for reply in [unkeyed, keyed] {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        assert_eq!(
+            error(&reply),
+            (
+                "invalid_params".to_owned(),
+                "Branch prompt must not be empty".to_owned()
+            ),
+            "{reply}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_branch_create_at_a_future_sequence_is_refused() {
     let store = Store::new();
     let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
@@ -2142,6 +2237,456 @@ async fn mobile_fork_rejects_withdrawn_and_replaced_message_ids_after_reconnect(
         count(&store, "SELECT count(*) FROM session_catalog", []),
         before
     );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+fn attachment_config(store: &Store) -> ServerConfig {
+    ServerConfig {
+        target_home: Some(store.0.clone()),
+        database_path: None,
+        ..store.config()
+    }
+}
+
+pub(super) async fn attachment_server(store: &Store) -> (RunningServer, dim_agent_runtime::Agent) {
+    launch_with(
+        Arc::new(MockTools),
+        attachment_config(store),
+        dim_agent_attachments::install,
+    )
+    .await
+}
+
+pub(super) async fn put_attachment(
+    client: &mut Client,
+    session: &str,
+    name: &str,
+    text: &str,
+) -> Value {
+    let put = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": session, "name": name, "text": text}),
+        )
+        .await;
+    assert_ok(&put);
+    json!({
+        "type": "attachment",
+        "fileId": put["result"]["attachmentId"],
+        "name": name,
+        "bytes": put["result"]["bytes"],
+        "text": "[file]"
+    })
+}
+
+pub(super) async fn rewritten_queue_batch(
+    client: &mut Client,
+    session: &str,
+    branch: &str,
+) -> (u64, u64) {
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session,"branchId":branch,"text":"tool:wait {\"millis\":60000}"}),
+            )
+            .await,
+    );
+    let first = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"branchId":branch,"mode":"queue","text":"queued first"}),
+        )
+        .await;
+    assert_ok(&first);
+    let first_id = first["result"]["event"]["id"].clone();
+    let file = put_attachment(client, session, "notes.txt", "uploaded notes").await;
+    let second = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session, "branchId": branch, "mode": "queue",
+                "user": {"content": [
+                    json!({"type":"text","text":"queued second with a file"}), file
+                ]}
+            }),
+        )
+        .await;
+    assert_ok(&second);
+    let updated = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": session, "branchId": branch, "inputId": first_id,
+                "user": {"content": [{"type":"text","text":"rewritten first"}]}
+            }),
+        )
+        .await;
+    assert_eq!(updated["result"]["status"], "updated", "{updated}");
+    let message = updated["result"]["sequence"].as_u64().unwrap();
+    (message, message + 1)
+}
+
+pub(super) async fn import_image(client: &mut Client, session: &str) -> Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dot.png");
+    std::fs::write(
+        &path,
+        STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+            .unwrap(),
+    )
+    .unwrap();
+    let imported = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId": session, "path": path, "image": true}),
+        )
+        .await;
+    assert_ok(&imported);
+    imported["result"]["image"].clone()
+}
+
+pub(super) async fn submit_blocks(
+    client: &mut Client,
+    session: &str,
+    branch: &str,
+    content: Vec<Value>,
+) -> (String, u64) {
+    let sent = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": branch, "user": {"content": content}}),
+        )
+        .await;
+    assert_ok(&sent);
+    (
+        sent["result"]["event"]["id"].as_str().unwrap().to_owned(),
+        sent["result"]["event"]["sequence"].as_u64().unwrap(),
+    )
+}
+
+pub(super) async fn settle(client: &mut Client, session: &str, branch: &str) {
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session, "branchId": branch}),
+            )
+            .await,
+    );
+}
+
+pub(super) fn attachment_companion(
+    events: &[Arc<AgentEvent>],
+    input_id: &str,
+) -> Option<Arc<AgentEvent>> {
+    events
+        .iter()
+        .find(|event| match &event.kind {
+            EventKind::Extension(extension) if extension.key() == "attachments/referenced" => {
+                serde_json::from_value::<dim_agent_types::ReferencedAttachments>(
+                    extension.data().clone(),
+                )
+                .is_ok_and(|refs| refs.input_id == input_id)
+            }
+            _ => false,
+        })
+        .cloned()
+}
+
+pub(super) fn events_json(events: &[Arc<AgentEvent>]) -> String {
+    let kinds: Vec<&EventKind> = events.iter().map(|event| &event.kind).collect();
+    serde_json::to_string(&kinds).unwrap()
+}
+
+fn assert_fork_excludes(
+    events: &[Arc<AgentEvent>],
+    message: &str,
+    file: Option<&Value>,
+    prefix: &str,
+) {
+    let json = events_json(events);
+    assert!(json.contains(prefix), "the fork keeps the prefix: {json}");
+    assert!(
+        events.iter().all(|event| event.id != message),
+        "the fork keeps the message out"
+    );
+    assert!(
+        attachment_companion(events, message).is_none(),
+        "the fork keeps the attachment record out"
+    );
+    if let Some(file) = file {
+        let file_id = file["fileId"].as_str().unwrap();
+        assert!(
+            !json.contains(file_id),
+            "the fork holds no event that names the file: {file_id}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forking_before_file_paste_image_or_plain_messages_copies_the_prefix_only() {
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    turn(&mut client, &sid, "prefix before every cut").await;
+    let source = agent.get_session(&sid).unwrap();
+
+    let upload = put_attachment(&mut client, &sid, "notes.txt", "uploaded notes").await;
+    let (upload_id, upload_seq) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![
+            json!({"type":"text","text":"message with an upload"}),
+            upload.clone(),
+        ],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+
+    let long_paste = "pasted line\n".repeat(4096);
+    let paste = put_attachment(&mut client, &sid, "paste.txt", &long_paste).await;
+    let (paste_id, paste_seq) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![
+            json!({"type":"text","text":"message with a long paste"}),
+            paste.clone(),
+        ],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+
+    let image = import_image(&mut client, &sid).await;
+    let (image_id, image_seq) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![json!({"type":"image","source": image})],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+
+    let (plain_id, plain_seq) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![json!({"type":"text","text":"message without a file"})],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+
+    assert!(
+        attachment_companion(&history(&source, "main").await, &image_id).is_none(),
+        "an image-only message stores no attachment companion"
+    );
+    let cases = [
+        (upload_id, upload_seq, upload_seq - 2, Some(&upload)),
+        (paste_id, paste_seq, paste_seq - 2, Some(&paste)),
+        (image_id, image_seq, image_seq - 1, None),
+        (plain_id, plain_seq, plain_seq - 1, None),
+    ];
+    for (id, sequence, cut, file) in cases {
+        let reply = fork(&mut client, &sid, sequence - 1).await;
+        let fid = forked(&reply);
+        let copy = agent.get_session(&fid).unwrap();
+        copy.idle("main").await.unwrap();
+        let copied = history(&copy, "main").await;
+        let prefix = chain_events(&source, "main", ..=cut).await.unwrap();
+        assert_eq!(
+            copied[..cut as usize]
+                .iter()
+                .map(|event| event.id.clone())
+                .collect::<Vec<_>>(),
+            prefix
+                .iter()
+                .map(|event| event.id.clone())
+                .collect::<Vec<_>>(),
+            "the fork copies exactly the prefix through {cut}"
+        );
+        assert_fork_excludes(&copied, &id, file, "prefix before every cut");
+    }
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_fork_resolves_the_position_before_a_file_message() {
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    let sid = session(&mut client).await;
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    turn(&mut client, &sid, "prefix before the file").await;
+    let upload = put_attachment(&mut client, &sid, "notes.txt", "uploaded notes").await;
+    let (message, sequence) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![
+            json!({"type":"text","text":"resolve before me"}),
+            upload.clone(),
+        ],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+    let point = client
+        .rpc(
+            "session.fork.resolve",
+            json!({"sessionId":sid,"branchId":"main","anchor":{"kind":"user","id":message}}),
+        )
+        .await;
+    assert_ok(&point);
+    assert_eq!(point["result"]["at"], sequence - 2, "{point}");
+    let reply = fork(&mut client, &sid, point["result"]["at"].as_u64().unwrap()).await;
+    let fid = forked(&reply);
+    let copy = agent.get_session(&fid).unwrap();
+    copy.idle("main").await.unwrap();
+    assert_fork_excludes(
+        &history(&copy, "main").await,
+        &message,
+        Some(&upload),
+        "prefix before the file",
+    );
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forking_inside_another_batch_keeps_the_existing_refusal() {
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut client).await;
+    turn(&mut client, &sid, "prefix before the held turn").await;
+    let source = agent.get_session(&sid).unwrap();
+    let (message, companion) = rewritten_queue_batch(&mut client, &sid, "main").await;
+    let events = history(&source, "main").await;
+    let event = |sequence| {
+        events
+            .iter()
+            .find(|event| event.sequence == sequence)
+            .unwrap()
+    };
+    assert!(matches!(
+        &event(companion).kind,
+        EventKind::Extension(extension) if extension.key() == "attachments/referenced"
+    ));
+    assert!(matches!(
+        &event(companion + 1).kind,
+        EventKind::InputMessage(_)
+    ));
+    for (position, named) in [(message, message), (companion, message)] {
+        let (code, error) = error(&fork(&mut client, &sid, position).await);
+        assert_eq!(code, "session_invalid_input", "{error}");
+        assert!(
+            error.contains(&format!("sequence {named} is inside an atomic batch")),
+            "{error}"
+        );
+    }
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_file_shell_and_injected_inputs_are_not_stepped_back() {
+    use dim_agent_types::{InputBlock, InputMessageData};
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut client =
+        Client::new_version_offering(&server, false, 4, &["session.fork.resolve"]).await;
+    let sid = session(&mut client).await;
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    turn(&mut client, &sid, "prefix before the queued file").await;
+    let source = agent.get_session(&sid).unwrap();
+
+    let queued = put_attachment(&mut client, &sid, "notes.txt", "uploaded notes").await;
+    let sent = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": sid, "branchId": "main", "mode": "queue",
+                "user": {"content": [json!({"type":"text","text":"queued file message"}), queued.clone()]}
+            }),
+        )
+        .await;
+    assert_ok(&sent);
+    let queued_id = sent["result"]["event"]["id"].as_str().unwrap().to_owned();
+    let queued_sequence = sent["result"]["event"]["sequence"].as_u64().unwrap();
+    settle(&mut client, &sid, "main").await;
+    let reply = fork(&mut client, &sid, queued_sequence - 1).await;
+    let fid = forked(&reply);
+    let copy = agent.get_session(&fid).unwrap();
+    copy.idle("main").await.unwrap();
+    assert_fork_excludes(
+        &history(&copy, "main").await,
+        &queued_id,
+        Some(&queued),
+        "prefix before the queued file",
+    );
+
+    let injected = source
+        .input(
+            InputMessageData {
+                blocks: vec![InputBlock::Raw {
+                    text: "injected context".into(),
+                    key: None,
+                    retire: false,
+                }],
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    settle(&mut client, &sid, "main").await;
+    let refused = client
+        .rpc(
+            "session.fork.resolve",
+            json!({"sessionId":sid,"branchId":"main","anchor":{"kind":"user","id":injected.id}}),
+        )
+        .await;
+    assert_eq!(error(&refused).0, "session_invalid_input", "{refused}");
+    let cut = injected.sequence - 1;
+    let reply = fork(&mut client, &sid, cut).await;
+    let fid = forked(&reply);
+    let copied = history(&agent.get_session(&fid).unwrap(), "main").await;
+    let prefix = chain_events(&source, "main", ..=cut).await.unwrap();
+    assert_eq!(
+        copied[..cut as usize]
+            .iter()
+            .map(|event| event.id.clone())
+            .collect::<Vec<_>>(),
+        prefix
+            .iter()
+            .map(|event| event.id.clone())
+            .collect::<Vec<_>>(),
+        "a raw input without an operator message is cut exactly at its previous position"
+    );
+    assert!(copied.iter().all(|event| event.id != injected.id));
+    drop(client);
+    drop(agent);
     server.shutdown();
     server.join().await.unwrap();
 }

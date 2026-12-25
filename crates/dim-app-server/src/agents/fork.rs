@@ -1,11 +1,68 @@
 use crate::protocol::ForkAnchor;
+use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_capabilities::workspace_tools::background::unposted_filter;
 use dim_agent_runtime::{
     AgentError, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
     QuerySelect, QuerySpec, Result, TimelineQuery, TimelineQueryScope,
 };
-use dim_agent_types::{AgentEvent, EventKind};
+use dim_agent_types::{AgentEvent, EventKind, ReferencedAttachments, TimelinePosition};
 use std::{num::NonZeroU64, sync::Arc};
+
+pub(crate) async fn cut_before_attachment_companion(
+    tree: &TimelineTree,
+    branch: &str,
+    at: u64,
+) -> Result<u64> {
+    let Some(cut) = at.checked_sub(1) else {
+        return Ok(at);
+    };
+    let Some(companion) = event_at(tree, branch, at).await? else {
+        return Ok(at);
+    };
+    let EventKind::Extension(extension) = &companion.kind else {
+        return Ok(at);
+    };
+    if extension.key() != "attachments/referenced" {
+        return Ok(at);
+    }
+    match tree.batch_end(branch.to_owned(), at).await {
+        Ok(()) => return Ok(at),
+        Err(AgentError::InvalidInput(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let Some(message_at) = at.checked_add(1) else {
+        return Ok(at);
+    };
+    let Some(message) = event_at(tree, branch, message_at).await? else {
+        return Ok(at);
+    };
+    if ReferencedAttachments::preceding(message.as_ref(), Some(companion.as_ref()))
+        .map_err(|error| AgentError::Storage(error.to_string()))?
+        .is_some()
+    {
+        Ok(cut)
+    } else {
+        Ok(at)
+    }
+}
+
+async fn event_at(tree: &TimelineTree, branch: &str, at: u64) -> Result<Option<Arc<AgentEvent>>> {
+    let mut query = one_event(
+        TimelineQueryScope::Branch,
+        at,
+        field("position.sequence", QueryComparison::Eq, at.into()),
+        QueryPick::First,
+    );
+    query.from = Some(TimelinePosition {
+        branch_id: branch.into(),
+        sequence: at,
+    });
+    let reply = tree.read(branch.to_owned(), query).await?;
+    let QueryOutput::Events { events } = reply.result else {
+        unreachable!("event selection returns events")
+    };
+    Ok(events.into_iter().next().map(|row| row.event))
+}
 
 pub(super) async fn validate_cut(line: &dim_agent_runtime::Line, at: u64) -> Result<()> {
     dim_agent_capabilities::history::validate_context_boundary_at(line.timeline(), at)
@@ -71,6 +128,7 @@ fn visible_rows() -> QueryFilter {
 
 pub(super) async fn message_cut(
     line: &dim_agent_runtime::Line,
+    tree: &TimelineTree,
     through: u64,
     anchor: &ForkAnchor,
 ) -> Result<u64> {
@@ -111,7 +169,8 @@ pub(super) async fn message_cut(
         {
             return Err(unavailable());
         }
-        return first.sequence.checked_sub(1).ok_or_else(unavailable);
+        let cut = first.sequence.checked_sub(1).ok_or_else(unavailable)?;
+        return cut_before_attachment_companion(tree, line.id(), cut).await;
     }
     let last = if matches!(anchor, ForkAnchor::Assistant { .. }) {
         read_one(
