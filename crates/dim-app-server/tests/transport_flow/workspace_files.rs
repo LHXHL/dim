@@ -99,6 +99,66 @@ fn candidates(value: &Value) -> &Vec<Value> {
         .unwrap_or_else(|| panic!("{value}"))
 }
 
+async fn spawn_child_home(
+    platform: &dim_agent_capabilities::host_platform::HostPlatform,
+    task_id: &str,
+    work_dir: &Path,
+) -> Option<String> {
+    let cancel = CancellationToken::new();
+    let dir = work_dir.to_string_lossy().into_owned();
+    platform
+        .spawn(
+            dim_agent_capabilities::host_platform::SpawnRequest {
+                task_id: task_id.into(),
+                command: "printf '%s' \"$HOME\"".into(),
+                cwd: dir.clone(),
+                workspace: dir.clone(),
+                roots: vec![dir.clone()],
+                grants: Vec::new(),
+                output_dir: dir,
+                timeout_ms: Some(10_000),
+                confine: dim_agent_capabilities::host_platform::SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: dim_agent_capabilities::host_platform::SpawnStdin::Null,
+                stdout: dim_agent_capabilities::host_platform::StdoutSink::Capture,
+                stderr: dim_agent_capabilities::host_platform::StderrSink::Tail { bytes: 1024 },
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            dim_agent_capabilities::host::cancelled_on(&cancel),
+        )
+        .await
+        .unwrap();
+    let reply = platform
+        .wait(
+            dim_agent_capabilities::host_platform::WaitRequest {
+                task_id: task_id.into(),
+                timeout_ms: None,
+            },
+            dim_agent_capabilities::host::cancelled_on(&cancel),
+        )
+        .await
+        .unwrap();
+    platform
+        .settle(dim_agent_capabilities::host_platform::TaskRequest {
+            task_id: task_id.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        reply.status,
+        dim_agent_capabilities::host_platform::WaitStatus::Exited,
+        "child HOME probe must exit cleanly: {reply:?}"
+    );
+    assert_eq!(
+        reply.exit_code,
+        Some(0),
+        "child HOME probe must exit with status 0: {reply:?}"
+    );
+    reply.text
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_search_matches_the_session_search_and_shares_its_index() {
     let home = home();
@@ -807,6 +867,23 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
         "workspace.files.complete ~/ must follow FileStorage boundary.home precedence: {boundary_complete}"
     );
 
+    let boundary_platform = server
+        .service::<dim_agent_capabilities::host_platform::HostPlatform>()
+        .unwrap();
+    let boundary_info = boundary_platform.info().await.unwrap();
+    assert_eq!(
+        PathBuf::from(&boundary_info.home),
+        app_home,
+        "HostPlatform info.home must preserve platform_home when boundary.home differs"
+    );
+    let boundary_child_home =
+        spawn_child_home(&boundary_platform, "boundary-home-env", &boundary_home).await;
+    assert_eq!(
+        boundary_child_home.as_deref(),
+        Some(boundary_home.to_string_lossy().as_ref()),
+        "child process $HOME must follow workspace_boundary.home over platform_home, got: {boundary_child_home:?}"
+    );
+
     server.shutdown();
     server.join().await.unwrap();
 
@@ -1451,51 +1528,11 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
     let work = temp.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     let work = work.canonicalize().unwrap();
-    let cancel = CancellationToken::new();
-    platform
-        .spawn(
-            dim_agent_capabilities::host_platform::SpawnRequest {
-                task_id: "platform-home-env".into(),
-                command: "printf '%s' \"$HOME\"".into(),
-                cwd: work.to_string_lossy().into_owned(),
-                workspace: work.to_string_lossy().into_owned(),
-                roots: vec![work.to_string_lossy().into_owned()],
-                grants: Vec::new(),
-                output_dir: work.to_string_lossy().into_owned(),
-                timeout_ms: Some(10_000),
-                confine: dim_agent_capabilities::host_platform::SpawnConfine::Settings,
-                program: None,
-                args: Vec::new(),
-                stdin: dim_agent_capabilities::host_platform::SpawnStdin::Null,
-                stdout: dim_agent_capabilities::host_platform::StdoutSink::Capture,
-                stderr: dim_agent_capabilities::host_platform::StderrSink::Merge,
-                env: Default::default(),
-                remove_env_prefixes: Vec::new(),
-            },
-            dim_agent_capabilities::host::cancelled_on(&cancel),
-        )
-        .await
-        .unwrap();
-    let reply = platform
-        .wait(
-            dim_agent_capabilities::host_platform::WaitRequest {
-                task_id: "platform-home-env".into(),
-                timeout_ms: None,
-            },
-            dim_agent_capabilities::host::cancelled_on(&cancel),
-        )
-        .await
-        .unwrap();
-    platform
-        .settle(dim_agent_capabilities::host_platform::TaskRequest {
-            task_id: "platform-home-env".into(),
-        })
-        .await
-        .unwrap();
+    let child_home = spawn_child_home(&platform, "platform-home-env", &work).await;
     assert_eq!(
-        reply.text.as_deref(),
+        child_home.as_deref(),
         Some(canonical_isolated.to_string_lossy().as_ref()),
-        "child process $HOME must resolve to platform_home, got: {reply:?}"
+        "child process $HOME must resolve to platform_home, got: {child_home:?}"
     );
     server.shutdown();
     server.join().await.unwrap();
@@ -1680,6 +1717,21 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         "NotADirectory on boundary_home without a stored legacy grant must fail: {missing_notadir_ws}"
     );
     drop(boundary_client);
+    let boundary_only_platform = boundary_server
+        .service::<dim_agent_capabilities::host_platform::HostPlatform>()
+        .unwrap();
+    let canonical_boundary_home = boundary_home_dir.canonicalize().unwrap();
+    let boundary_only_child_home = spawn_child_home(
+        &boundary_only_platform,
+        "boundary-only-home-env",
+        &canonical_grant_ws,
+    )
+    .await;
+    assert_eq!(
+        boundary_only_child_home.as_deref(),
+        Some(canonical_boundary_home.to_string_lossy().as_ref()),
+        "boundary server without platform_home must scope child process $HOME to boundary.home, got: {boundary_only_child_home:?}"
+    );
     boundary_server.shutdown();
     boundary_server.join().await.unwrap();
 
