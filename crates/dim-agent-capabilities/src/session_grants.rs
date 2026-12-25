@@ -1,5 +1,5 @@
 use crate::{
-    host::{HostError, HostFuture},
+    host::{HostError, HostFuture, SessionFiles},
     host_platform::SandboxGrant,
 };
 use dim_agent_types::grant::{GrantKind, GrantMode, GrantScope, SessionGrant};
@@ -32,6 +32,41 @@ pub trait ReadSessionGrants: Send + Sync + 'static {
 }
 
 pub struct SessionGrantsHost(pub Arc<dyn ReadSessionGrants>);
+
+pub(crate) async fn command_grants(
+    grants: &[SessionGrant],
+    files: Option<&SessionFiles>,
+    session_id: &str,
+    output_dir: &Path,
+) -> Result<Vec<SandboxGrant>, HostError> {
+    let mut entries = sandbox_grants(grants);
+    let Some(files) = files else {
+        return Ok(entries);
+    };
+    let owned = files
+        .0
+        .owned_paths(session_id.to_owned())
+        .await
+        .map_err(|error| HostError::failed(error.to_string()))?;
+    let outside_output = owned.iter().filter(|path| !path.starts_with(output_dir));
+    for path in std::iter::once(output_dir).chain(outside_output.map(PathBuf::as_path)) {
+        let (Some(text), Ok(metadata)) = (path.to_str(), tokio::fs::metadata(path).await) else {
+            continue;
+        };
+        entries.push(SandboxGrant {
+            path: text.to_owned(),
+            kind: if metadata.is_dir() {
+                GrantKind::Dir
+            } else {
+                GrantKind::File
+            },
+            mode: GrantMode::Read,
+        });
+    }
+    entries.sort();
+    entries.dedup();
+    Ok(entries)
+}
 
 pub fn sandbox_grants(grants: &[SessionGrant]) -> Vec<SandboxGrant> {
     let mut entries: Vec<SandboxGrant> = grants

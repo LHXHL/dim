@@ -965,12 +965,20 @@ impl ShellSession {
         if !self.host.is_local() {
             return Ok((0, Vec::new()));
         }
-        let Some(grants) = self.grants.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) else {
-            return Ok((0, Vec::new()));
+        let (revision, active) = match self.grants.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) {
+            Some(grants) => {
+                let revision = grants.0.revision();
+                (revision, grants.0.grants(self.lifecycle.clone()).await?)
+            }
+            None => (0, Vec::new()),
         };
-        let revision = grants.0.revision();
-        let active = grants.0.grants(self.lifecycle.clone()).await?;
-        let entries = crate::session_grants::sandbox_grants(&active);
+        let entries = crate::session_grants::command_grants(
+            &active,
+            self.owner.as_deref(),
+            &self.session_id,
+            &self.config.output_dir,
+        )
+        .await?;
         Ok((revision, entries))
     }
 

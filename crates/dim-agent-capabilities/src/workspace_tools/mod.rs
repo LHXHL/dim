@@ -154,11 +154,17 @@ impl WorkspaceTools {
         &self,
         cancel: CancellationToken,
     ) -> Result<Vec<crate::host_platform::SandboxGrant>, HostError> {
-        let Some(grants) = self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) else {
-            return Ok(Vec::new());
+        let active = match self.grants.as_ref().and_then(|key| self.ctx.get_at(key)) {
+            Some(grants) => grants.0.grants(cancel).await?,
+            None => Vec::new(),
         };
-        let active = grants.0.grants(cancel).await?;
-        Ok(crate::session_grants::sandbox_grants(&active))
+        crate::session_grants::command_grants(
+            &active,
+            self.owner.as_deref(),
+            &self.session_id,
+            &self.output_dir,
+        )
+        .await
     }
 
     fn environments(&self) -> Arc<SessionEnvironments> {
