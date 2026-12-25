@@ -4,6 +4,8 @@ mod discovery;
 mod install;
 mod management;
 mod session;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use catalog::{
     CatalogChanged, MemorySkillSettings, PluginRoot, SetSkillEnabled, SkillRoot, SkillsCatalog,

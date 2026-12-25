@@ -29,6 +29,44 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 
 pub const FLOW_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
+pub const APP_SERVER_DEFAULT_FILTER: &str =
+    "error,dim_app_server=warn,dim_agent_aimux=warn,dim_codemode=warn";
+
+#[derive(Clone, Default)]
+pub struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Logs {
+    pub fn lines(&self) -> Vec<String> {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        eprint!("{}", String::from_utf8_lossy(bytes));
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Logs;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+pub fn logs() -> Logs {
+    static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
+    LOGS.get_or_init(Logs::default).clone()
+}
+
 pub async fn settled<T>(what: &str, fact: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(FLOW_GUARD, fact)
         .await
@@ -716,6 +754,13 @@ impl DynPlugin for EnvironmentPartsPlugin {
 }
 
 pub async fn env(dirs: &Dirs, options: Options) -> Env {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(APP_SERVER_DEFAULT_FILTER)),
+        )
+        .with_writer(logs())
+        .try_init();
     let mut facts = platform(&dirs.home);
     facts.env.extend(options.platform_env.clone());
     facts.timezone = Some(options.timezone.into());

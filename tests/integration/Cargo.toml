@@ -14,6 +14,7 @@ path = "tests/integration_flow.rs"
 dim-agent-runtime = { workspace = true, features = ["testing"] }
 dim-agent-capabilities = { workspace = true, features = ["testing"] }
 dim-agent-types.workspace = true
+tracing-subscriber.workspace = true
 rutis.workspace = true
 rutis-loader.workspace = true
 rutis-bridge.workspace = true

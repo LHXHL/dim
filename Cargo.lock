@@ -1214,6 +1214,7 @@ dependencies = [
  "test-extension-b",
  "tokio",
  "tokio-util",
+ "tracing-subscriber",
  "uuid",
 ]
 
