@@ -211,7 +211,7 @@ pub(crate) fn host_error(error: crate::host::HostError) -> FileError {
 
 impl FileStorage {}
 
-pub(crate) async fn effective_resolution_home(storage: &FileStorage) -> PathBuf {
+pub async fn effective_resolution_home(storage: &FileStorage) -> PathBuf {
     if storage.resolution_home_explicit {
         return storage.resolution_home.clone();
     }

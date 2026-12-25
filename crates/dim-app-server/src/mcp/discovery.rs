@@ -196,6 +196,17 @@ impl Environment {
         Self::from_vars(std::env::vars_os())
     }
 
+    pub(crate) fn for_home(platform_home: Option<&Path>) -> Self {
+        match platform_home {
+            Some(home) => Self {
+                home: home.is_absolute().then(|| home.to_path_buf()),
+                claude_config_dir: None,
+                codex_home: None,
+            },
+            None => Self::from_process(),
+        }
+    }
+
     fn from_vars(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
         let home_key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let mut environment = Self::default();

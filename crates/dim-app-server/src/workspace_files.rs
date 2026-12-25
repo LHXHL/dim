@@ -42,6 +42,7 @@ pub(crate) struct WorkspaceFilesPlugin {
     methods: Key<ManagementMethods>,
     index: Key<MentionIndex>,
     projects: Option<(Key<Settings>, Key<FileStorage>, Key<AgentIndex>)>,
+    platform_home: Option<PathBuf>,
 }
 
 impl WorkspaceFilesPlugin {
@@ -54,7 +55,13 @@ impl WorkspaceFilesPlugin {
             } else {
                 None
             },
+            platform_home: None,
         })
+    }
+
+    pub(crate) fn with_platform_home(mut self, home: Option<PathBuf>) -> Self {
+        self.platform_home = home;
+        self
     }
 }
 
@@ -89,6 +96,8 @@ impl DynPlugin for WorkspaceFilesPlugin {
             } else {
                 None
             };
+            let platform_home = self.platform_home.clone();
+            let files = ctx.get::<FileStorage>();
             ManagementMethods::register_handler(
                 &methods,
                 ctx,
@@ -102,6 +111,8 @@ impl DynPlugin for WorkspaceFilesPlugin {
                     } = call;
                     let index = index.clone();
                     let projects = projects.clone();
+                    let platform_home = platform_home.clone();
+                    let files = files.clone();
                     Box::pin(async move {
                         if method == native_files::WORKTREES {
                             let native_files::Worktrees { cwd } = params(value)?;
@@ -110,9 +121,18 @@ impl DynPlugin for WorkspaceFilesPlugin {
                         }
                         if method == "workspace.files.complete" {
                             let request = params(value)?;
+                            let effective_home = match &files {
+                                Some(storage) => Some(
+                                    dim_agent_capabilities::file_storage::effective_resolution_home(
+                                        storage,
+                                    )
+                                    .await,
+                                ),
+                                None => platform_home.clone(),
+                            };
                             return reply(
                                 tokio::task::spawn_blocking(move || {
-                                    completion::complete(&index, request)
+                                    completion::complete(&index, request, effective_home.as_deref())
                                 })
                                 .await
                                 .map_err(|e| {

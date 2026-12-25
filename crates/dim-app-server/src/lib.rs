@@ -1040,6 +1040,28 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 .and_then(|path| path.parent().map(PathBuf::from))
         })
         .unwrap_or_else(|| config.file_roots[0].clone());
+    if let Some(home) = &config.platform_home {
+        if home.exists() && !home.is_dir() {
+            return Err(ServerError::Configuration(format!(
+                "--platform-home {} is not a directory",
+                home.display()
+            )));
+        }
+        create_private_directory(home).map_err(|error| {
+            ServerError::Configuration(format!(
+                "Cannot create --platform-home {}: {error}",
+                home.display()
+            ))
+        })?;
+        let canonical = std::fs::canonicalize(home)?;
+        if !canonical.is_dir() {
+            return Err(ServerError::Configuration(format!(
+                "--platform-home {} is not a directory",
+                home.display()
+            )));
+        }
+        config.platform_home = Some(canonical);
+    }
     let config = Arc::new(config);
     let assembly_progress = config.database_path.as_deref().map(|database| {
         Arc::new(storage::AssemblyProgress::new(
@@ -1318,13 +1340,15 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     }
     if builder.requires_part("WorkspaceTools") {
         let projects = execution_root.or(product_root).is_some();
+        let workspace_platform_home = config.platform_home.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
-                Ok(Box::new(workspace_files::WorkspaceFilesPlugin::new(
-                    names, projects,
-                )?))
+                Ok(Box::new(
+                    workspace_files::WorkspaceFilesPlugin::new(names, projects)?
+                        .with_platform_home(workspace_platform_home.clone()),
+                ))
             },
         )?);
     }
@@ -1468,10 +1492,16 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             &mut builtins,
             builder.catalog(),
         )?);
+        let mcp_platform_home = platform_home.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
-            move |names| Ok(Box::new(mcp::McpPlugin::new(names, home_root)?)),
+            move |names| {
+                Ok(Box::new(
+                    mcp::McpPlugin::new(names, home_root)?
+                        .with_platform_home(mcp_platform_home.clone()),
+                ))
+            },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(execution_settings::ExecutionSettingsPlugin::new(

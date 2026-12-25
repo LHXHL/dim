@@ -5,7 +5,7 @@ use crate::{
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled, read_until_cancelled},
     host_platform::HostPlatform,
     mcp_names::LegacyAlias,
-    session_grants::{BoundGrantTarget, SessionGrantsHost, resolve_grant_path},
+    session_grants::{BoundGrantTarget, SessionGrantsHost, resolve_grant_path_with_home},
     tool_binding::ToolBinding,
     workspace_tools::{
         REQUEST_RESOURCE_ACCESS_TOOL,
@@ -562,9 +562,14 @@ impl Permission {
                 "Approval call has no grantable path",
             ));
         };
+        let effective_home = match self.ctx.get::<crate::file_storage::FileStorage>() {
+            Some(storage) => Some(crate::file_storage::effective_resolution_home(&storage).await),
+            None => None,
+        };
         let task = tokio::task::spawn_blocking(move || {
             let workspace = canonical_prefix(local_cwd.clone()).unwrap_or(local_cwd);
-            let resolved = resolve_grant_path(&workspace, &raw_path)?;
+            let resolved =
+                resolve_grant_path_with_home(&workspace, effective_home.as_deref(), &raw_path)?;
             Ok::<_, String>((workspace, resolved))
         });
         let resolved = tokio::select! {
@@ -1212,9 +1217,17 @@ impl Permission {
             })
             .unwrap_or_else(|| self.cwd.clone());
         let raw_path = request.path.clone();
+        let effective_home = match self.ctx.get::<crate::file_storage::FileStorage>() {
+            Some(storage) => Some(crate::file_storage::effective_resolution_home(&storage).await),
+            None => None,
+        };
         let resolved_task = tokio::task::spawn_blocking(move || {
             let workspace_root = canonical_prefix(cwd.clone()).unwrap_or(cwd);
-            let resolved = resolve_grant_path(&workspace_root, &raw_path)?;
+            let resolved = resolve_grant_path_with_home(
+                &workspace_root,
+                effective_home.as_deref(),
+                &raw_path,
+            )?;
             Ok::<_, String>((workspace_root, resolved))
         });
         let (workspace_root, resolved) = tokio::select! {
