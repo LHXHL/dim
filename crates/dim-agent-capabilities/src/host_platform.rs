@@ -974,6 +974,9 @@ impl HostPlatform {
     pub fn has_strict_boundary(&self) -> bool {
         self.strict_boundary
     }
+    pub(crate) fn os(&self) -> Os {
+        self.os
+    }
     pub(crate) fn process_home(&self) -> Option<&Path> {
         self.process_home.as_deref()
     }
