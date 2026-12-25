@@ -112,29 +112,36 @@ impl PromptSetting {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SandboxBackend {
-    Available,
-    Unavailable { reason: String },
+pub struct SandboxBackend {
+    pub unavailable: Option<String>,
+    pub strict_workspace: Option<bool>,
 }
 
 impl<'de> serde::Deserialize<'de> for SandboxBackend {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Reply {
             available: bool,
+            #[serde(default)]
+            strict_workspace: Option<bool>,
             #[serde(default)]
             reason: Option<String>,
         }
         let reply = Reply::deserialize(deserializer)?;
-        if reply.available {
-            Ok(Self::Available)
+        let unavailable = if reply.available {
+            None
         } else {
-            Ok(Self::Unavailable {
-                reason: reply
+            Some(
+                reply
                     .reason
                     .ok_or_else(|| serde::de::Error::missing_field("reason"))?,
-            })
-        }
+            )
+        };
+        Ok(Self {
+            unavailable,
+            strict_workspace: reply.strict_workspace,
+        })
     }
 }
 
@@ -345,7 +352,6 @@ pub enum Command {
         sandbox: bool,
         network: bool,
     },
-    ResetIsolation(String),
     ReadAutoReview,
     SaveAutoReview {
         expected_revision: String,
@@ -1298,6 +1304,7 @@ pub enum Update {
     ModelPolicy(ModelPolicyUpdate),
     Isolation(Result<ExecutionSnapshot, String>),
     IsolationBackend(Result<SandboxBackend, String>),
+    AutoReviewSupported(bool),
     AutoReview(Result<AutoReviewSnapshot, String>),
     SuggestionMethods(bool),
     SuggestionSetting(Result<SuggestionSetting, String>),

@@ -230,13 +230,11 @@ pub enum Effect {
         value: String,
     },
     ReadModelPolicy,
-    ReadIsolation,
     SaveIsolation {
         expected_revision: String,
         sandbox: bool,
         network: bool,
     },
-    ResetIsolation(String),
     ReadAutoReview,
     SaveAutoReview {
         expected_revision: String,

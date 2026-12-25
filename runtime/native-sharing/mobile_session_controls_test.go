@@ -234,6 +234,8 @@ func TestMobileSteerHistoryRecoversOnlyForTheSubmittingGrant(t *testing.T) {
 				return fmt.Sprintf(`{"sessions":[{"sessionId":"s","cwd":%q,"createdAt":1,"updatedAt":2,"closed":false,"running":true,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, dir)
 			case "session.attach":
 				return fmt.Sprintf(`{"sessionId":"s","cwd":%q,"defaultBranch":{"branchId":"real-branch","sequence":7}}`, dir)
+			case "session.branches":
+				return `{"branches":[{"branchId":"real-branch"}],"defaultBranchId":"real-branch"}`
 			case "session.history":
 				return `{"events":[` + event + `],"through":7,"nextAfter":7,"done":true}`
 			case "session.input_lookup":

@@ -98,7 +98,7 @@ func mobileToolResultText(result v4MobileToolResult) string {
 
 // Track dispatch and terminal facts by the original batch. A model-generated
 // call alone does not mean a tool started. Both result paths may report the same call.
-func (active *mobileSubscription) toolFacts(event v4MobileFact, send func(mobileNotification) error) error {
+func (active *mobileSubscription) toolFacts(event v4MobileFact, send func(mobileNotification) error, lenient bool) error {
 	switch event.Kind {
 	case "turn_start":
 		active.tools = nil
@@ -126,8 +126,11 @@ func (active *mobileSubscription) toolFacts(event v4MobileFact, send func(mobile
 	case "tool_start":
 		key := mobileToolKey{event.CallEventID, event.RequestID, event.CallID, event.TurnID}
 		state, known := active.tools[key]
-		if !known {
+		if !known && !lenient {
 			return errMobileHistoryIncomplete
+		}
+		if !known {
+			return nil
 		}
 		if state.started || state.ended {
 			return nil
@@ -158,8 +161,13 @@ func (active *mobileSubscription) toolFacts(event v4MobileFact, send func(mobile
 		for _, result := range results {
 			key := mobileToolKey{event.CallEventID, event.RequestID, result.CallID, event.TurnID}
 			state, known := active.tools[key]
-			result.summarize(state.call.Name)
-			if !known || !result.valid() {
+			if !known {
+				if lenient {
+					continue
+				}
+				return errMobileHistoryIncomplete
+			}
+			if result.summarize(state.call.Name); !result.valid() && !lenient {
 				return errMobileHistoryIncomplete
 			}
 			if state.ended {

@@ -58,7 +58,7 @@ export function ErrorReport({ sessionId, branchId, target, connected, close }: {
           observedAt: new Date(failure.at).toISOString(), clientVersion,
         }
         const reference = "sequence" in failure
-          ? { kind: "timeline", branchId, sequence: failure.sequence, observed }
+          ? { kind: "timeline", branchId: failure.line ?? branchId, sequence: failure.sequence, observed }
           : { kind: "observed", observed }
         const prepared = await connection.client.call("session.report.prepare", { sessionId, error: reference }, readPreparedReport)
         if (signal.aborted) return discard(prepared.reportId)

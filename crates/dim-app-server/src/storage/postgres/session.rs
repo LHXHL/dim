@@ -1,4 +1,7 @@
-use super::{PostgresStorage, agents, append_batch, catalog, db_error, fork_timeline, insert_root};
+use super::{
+    PostgresStorage, agents, append_batch, catalog, db_error, fork_branch_timeline, fork_timeline,
+    insert_root,
+};
 use crate::protocol::SessionOrigin;
 use crate::storage::sqlite::LaunchKeyInput;
 use crate::storage::timeline::{output_root_destinations, shares_output_directory};
@@ -18,6 +21,49 @@ use tokio_util::sync::CancellationToken;
 fn now_ms() -> Result<i64> {
     i64::try_from(dim_agent_runtime::core::unix_millis())
         .map_err(|e| AgentError::Storage(e.to_string()))
+}
+
+async fn begin_fork(
+    db: &PostgresStorage,
+    tx: &Transaction<'_>,
+    source: &str,
+    dest: &str,
+    config: &str,
+) -> Result<()> {
+    tx.query_opt(
+        "SELECT 1 FROM agent_sessions WHERE session_id=$1 FOR UPDATE",
+        &[&source],
+    )
+    .await
+    .map_err(db_error)?
+    .ok_or_else(|| AgentError::Closed(source.into()))?;
+    insert_session(db, tx, dest, config, None, SessionOrigin::Client).await?;
+    tx.execute(
+        "INSERT INTO session_owners(session_id, agent_id, protocol_version)
+         SELECT $2, agent_id, protocol_version FROM session_owners WHERE session_id=$1",
+        &[&source, &dest],
+    )
+    .await
+    .map_err(db_error)?;
+    Ok(())
+}
+
+async fn finish_fork(tx: &Transaction<'_>, source: &str, dest: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO session_file_owners(session_id, file_id)
+         SELECT $2, file_id FROM session_file_owners WHERE session_id=$1",
+        &[&source, &dest],
+    )
+    .await
+    .map_err(db_error)?;
+    tx.execute(
+        "INSERT INTO session_output_owners(session_id, path)
+         SELECT $2, path FROM session_output_owners WHERE session_id=$1",
+        &[&source, &dest],
+    )
+    .await
+    .map_err(db_error)?;
+    catalog::refresh(tx, dest, ROOT_BRANCH_ID).await
 }
 
 pub(super) async fn insert_session(
@@ -273,37 +319,25 @@ impl PostgresStorage {
     ) -> Result<()> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(db_error)?;
-        tx.query_opt(
-            "SELECT 1 FROM agent_sessions WHERE session_id=$1 FOR UPDATE",
-            &[&source],
-        )
-        .await
-        .map_err(db_error)?
-        .ok_or_else(|| AgentError::Closed(source.into()))?;
-        insert_session(self, &tx, dest, config, None, SessionOrigin::Client).await?;
-        tx.execute(
-            "INSERT INTO session_owners(session_id, agent_id, protocol_version)
-             SELECT $2, agent_id, protocol_version FROM session_owners WHERE session_id=$1",
-            &[&source, &dest],
-        )
-        .await
-        .map_err(db_error)?;
+        begin_fork(self, &tx, source, dest, config).await?;
         fork_timeline(&tx, source, dest, at).await?;
-        tx.execute(
-            "INSERT INTO session_file_owners(session_id, file_id)
-             SELECT $2, file_id FROM session_file_owners WHERE session_id=$1",
-            &[&source, &dest],
-        )
-        .await
-        .map_err(db_error)?;
-        tx.execute(
-            "INSERT INTO session_output_owners(session_id, path)
-             SELECT $2, path FROM session_output_owners WHERE session_id=$1",
-            &[&source, &dest],
-        )
-        .await
-        .map_err(db_error)?;
-        catalog::refresh(&tx, dest, ROOT_BRANCH_ID).await?;
+        finish_fork(&tx, source, dest).await?;
+        tx.commit().await.map_err(db_error)
+    }
+
+    pub(in crate::storage) async fn fork_branch_session(
+        &self,
+        source: &str,
+        dest: &str,
+        segments: &[(String, u64)],
+        facts: &crate::storage::fork_chain::ForkFacts,
+        config: &str,
+    ) -> Result<()> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(db_error)?;
+        begin_fork(self, &tx, source, dest, config).await?;
+        fork_branch_timeline(&tx, source, dest, segments, facts).await?;
+        finish_fork(&tx, source, dest).await?;
         tx.commit().await.map_err(db_error)
     }
 

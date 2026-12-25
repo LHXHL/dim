@@ -810,7 +810,7 @@ export function SessionPane({ id, active, branch, readOnly, memberParentId, sess
 }
 
 type ConversationAction =
-  | { kind: "branch"; cut: number; text: string }
+  | { kind: "branch"; cut: number; text: string; line?: string }
   | { kind: "fork"; cut: number; scope: "before-message" | "after-turn" | "latest-turn"; onApply?: () => void }
 
 function BranchConversation({ session, branchId, active, sessionReadOnly, connected, openLine, openSession, newSession, scheduled, openSettings, showLines, taskChips, taskReference }: {
@@ -853,7 +853,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
 
   async function perform(selected: ConversationAction, prompt: string, title: string | undefined, form: HTMLFormElement) {
     if (selected.kind === "branch") {
-      const child = await chat.createLine(session.sessionId, branchId, selected.cut, prompt, title)
+      const child = await chat.createLine(session.sessionId, selected.line ?? branchId, selected.cut, prompt, title)
       if (form.isConnected) openLine(child)
     } else {
       const forked = await chat.fork(session.sessionId, selected.cut)
@@ -870,7 +870,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
       taskReference, openLine,
       report: canReport ? setReport : undefined,
       quote: canCompose ? (text, origin) => composer.current?.quote(text, origin) : undefined,
-      branch: canBranch ? (cut, text) => setAction({ kind: "branch", cut, text }) : undefined,
+      branch: canBranch ? (cut, text, line) => setAction({ kind: "branch", cut, text, line }) : undefined,
       fork: canForkMessage ? (cut) => setAction({ kind: "fork", cut, scope: "before-message" }) : undefined,
       forkTurn: canForkMessage ? (cut) => setAction({ kind: "fork", cut, scope: "after-turn" }) : undefined,
     }}

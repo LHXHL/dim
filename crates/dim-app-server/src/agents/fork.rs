@@ -1,11 +1,144 @@
 use crate::protocol::ForkAnchor;
-use dim_agent_capabilities::workspace_tools::background::unposted_filter;
+use dim_agent_capabilities::timeline_tree::TimelineTree;
+use dim_agent_capabilities::workspace_tools::background::{
+    WAKE_RESULT_TAG, tagged, unposted_filter,
+};
 use dim_agent_runtime::{
     AgentError, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
-    QuerySelect, QuerySpec, Result, TimelineQuery, TimelineQueryScope,
+    QuerySelect, QuerySpec, Result, Session, TimelineQuery, TimelineQueryScope,
 };
-use dim_agent_types::{AgentEvent, EventKind};
-use std::{num::NonZeroU64, sync::Arc};
+use dim_agent_types::{
+    AgentEvent, EventKind, ROOT_BRANCH_ID, ReferencedAttachments, TimelinePosition,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroU64,
+    sync::Arc,
+};
+
+const FACTS_PAGE: u64 = 128;
+
+pub(super) fn fork_branch(session: &Session, requested: &str) -> Result<String> {
+    if requested == ROOT_BRANCH_ID {
+        return Ok(ROOT_BRANCH_ID.to_owned());
+    }
+    let refused = || {
+        AgentError::InvalidInput(
+            "only the root branch or the current default branch can be forked".into(),
+        )
+    };
+    let directory = session.session_service::<TimelineTree>()?.directory();
+    let entry = directory
+        .lines
+        .iter()
+        .find(|line| line.info.id == requested)
+        .ok_or_else(refused)?;
+    if matches!(
+        entry.info.source,
+        Some(dim_agent_types::BranchSource::Tool { .. })
+    ) {
+        return Err(AgentError::InvalidInput(
+            "a tool branch cannot be forked even when it is the default branch; select the root branch or a default branch the operator edited".into(),
+        ));
+    }
+    if requested == directory.default {
+        return Ok(requested.to_owned());
+    }
+    Err(refused())
+}
+
+pub(super) fn branch_chain(session: &Session, target: &str, at: u64) -> Result<Vec<(String, u64)>> {
+    let directory = session.session_service::<TimelineTree>()?.directory();
+    let mut chain = Vec::new();
+    let mut current = target.to_owned();
+    let mut through = at;
+    loop {
+        let entry = directory
+            .lines
+            .iter()
+            .find(|line| line.info.id == current)
+            .ok_or_else(|| {
+                AgentError::InvalidInput("the fork branch is not in the directory".into())
+            })?;
+        if through > entry.head {
+            return Err(AgentError::InvalidInput(
+                "fork cut exceeds branch head".into(),
+            ));
+        }
+        chain.push((current.clone(), through));
+        let Some(parent) = entry.info.parent.clone() else {
+            break;
+        };
+        through = entry
+            .info
+            .branch_point
+            .ok_or_else(|| AgentError::Storage("a child branch has no inherited cut".into()))?;
+        current = parent;
+    }
+    chain.reverse();
+    match chain.first() {
+        Some((branch, _)) if branch == ROOT_BRANCH_ID => Ok(chain),
+        _ => Err(AgentError::InvalidInput(
+            "the fork branch is not rooted at the root branch".into(),
+        )),
+    }
+}
+
+pub(crate) async fn cut_before_attachment_companion(
+    tree: &TimelineTree,
+    branch: &str,
+    at: u64,
+) -> Result<u64> {
+    let Some(cut) = at.checked_sub(1) else {
+        return Ok(at);
+    };
+    let Some(companion) = event_at(tree, branch, at).await? else {
+        return Ok(at);
+    };
+    let EventKind::Extension(extension) = &companion.kind else {
+        return Ok(at);
+    };
+    if extension.key() != "attachments/referenced" {
+        return Ok(at);
+    }
+    match tree.batch_end(branch.to_owned(), at).await {
+        Ok(()) => return Ok(at),
+        Err(AgentError::InvalidInput(_)) => {}
+        Err(error) => return Err(error),
+    }
+    let Some(message_at) = at.checked_add(1) else {
+        return Ok(at);
+    };
+    let Some(message) = event_at(tree, branch, message_at).await? else {
+        return Ok(at);
+    };
+    if ReferencedAttachments::preceding(message.as_ref(), Some(companion.as_ref()))
+        .map_err(|error| AgentError::Storage(error.to_string()))?
+        .is_some()
+    {
+        Ok(cut)
+    } else {
+        Ok(at)
+    }
+}
+
+async fn event_at(tree: &TimelineTree, branch: &str, at: u64) -> Result<Option<Arc<AgentEvent>>> {
+    let mut query = one_event(
+        TimelineQueryScope::Branch,
+        at,
+        field("position.sequence", QueryComparison::Eq, at.into()),
+        QueryPick::First,
+    );
+    query.from = Some(TimelinePosition {
+        branch_id: branch.into(),
+        sequence: at,
+    });
+    let reply = tree.read(branch.to_owned(), query).await?;
+    let QueryOutput::Events { events } = reply.result else {
+        unreachable!("event selection returns events")
+    };
+    Ok(events.into_iter().next().map(|row| row.event))
+}
 
 pub(super) async fn validate_cut(line: &dim_agent_runtime::Line, at: u64) -> Result<()> {
     dim_agent_capabilities::history::validate_context_boundary_at(line.timeline(), at)
@@ -71,6 +204,7 @@ fn visible_rows() -> QueryFilter {
 
 pub(super) async fn message_cut(
     line: &dim_agent_runtime::Line,
+    tree: &TimelineTree,
     through: u64,
     anchor: &ForkAnchor,
 ) -> Result<u64> {
@@ -111,7 +245,8 @@ pub(super) async fn message_cut(
         {
             return Err(unavailable());
         }
-        return first.sequence.checked_sub(1).ok_or_else(unavailable);
+        let cut = first.sequence.checked_sub(1).ok_or_else(unavailable)?;
+        return cut_before_attachment_companion(tree, line.id(), cut).await;
     }
     let last = if matches!(anchor, ForkAnchor::Assistant { .. }) {
         read_one(
@@ -374,6 +509,191 @@ pub(crate) fn running_background_filter(after: Option<u64>) -> QueryFilter {
     QueryFilter::And { conditions }
 }
 
+async fn read_all(
+    line: &dim_agent_runtime::Line,
+    scope: TimelineQueryScope,
+    at: u64,
+    filter: QueryFilter,
+) -> Result<Vec<Arc<AgentEvent>>> {
+    let mut events = Vec::new();
+    let mut after = None;
+    loop {
+        let reply = line
+            .query(TimelineQuery {
+                scope,
+                from: None,
+                through: Some(at),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: Some(filter.clone()),
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::new(FACTS_PAGE).expect("pages have a size"),
+                    after,
+                }),
+            })
+            .await?;
+        let QueryOutput::Events { events: page } = reply.result else {
+            unreachable!("event selection returns events")
+        };
+        events.extend(page.into_iter().map(|row| row.event));
+        after = reply.next;
+        if after.is_none() {
+            return Ok(events);
+        }
+    }
+}
+
+pub(super) async fn consumed_inputs(
+    line: &dim_agent_runtime::Line,
+    through: u64,
+) -> Result<BTreeSet<String>> {
+    Ok(read_all(
+        line,
+        TimelineQueryScope::Branch,
+        through,
+        in_field("kind", &["input/consumed"]),
+    )
+    .await?
+    .into_iter()
+    .filter_map(|event| match &event.kind {
+        EventKind::InputConsumed(data) => Some(data.input_id.clone()),
+        _ => None,
+    })
+    .collect())
+}
+
+pub(super) async fn unfinished_execs(
+    line: &dim_agent_runtime::Line,
+    through: u64,
+    consumed: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let mut tasks = BTreeSet::new();
+    if through == 0 {
+        return Ok(tasks);
+    }
+    for event in read_all(
+        line,
+        TimelineQueryScope::Branch,
+        through,
+        QueryFilter::And {
+            conditions: vec![
+                in_field("kind", &["input/message"]),
+                QueryFilter::Present {
+                    value: QueryOperand::Field {
+                        path: "tags".into(),
+                    },
+                },
+            ],
+        },
+    )
+    .await?
+    {
+        if consumed.contains(&event.id) {
+            continue;
+        }
+        if let Some(ended) = tagged(&event, WAKE_RESULT_TAG)
+            && let Some(task) = wake_task(line, through, ended).await?
+        {
+            tasks.insert(task);
+        }
+    }
+    for event in read_all(
+        line,
+        TimelineQueryScope::Branch,
+        through,
+        running_background_filter(None),
+    )
+    .await?
+    {
+        if let EventKind::ExecStarted(data) = &event.kind {
+            tasks.insert(data.task_id.clone());
+        }
+    }
+    for event in read_all(line, TimelineQueryScope::Branch, through, unposted_filter()).await? {
+        if let EventKind::ExecEnded(data) = &event.kind {
+            tasks.insert(data.task_id.clone());
+        }
+    }
+    Ok(tasks)
+}
+
+async fn wake_task(
+    line: &dim_agent_runtime::Line,
+    through: u64,
+    ended_id: &str,
+) -> Result<Option<String>> {
+    let filter = QueryFilter::And {
+        conditions: vec![
+            in_field("kind", &["exec/ended"]),
+            field("id", QueryComparison::Eq, ended_id.into()),
+        ],
+    };
+    let Some(event) = read_one(
+        line,
+        TimelineQueryScope::Branch,
+        through,
+        filter,
+        QueryPick::First,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let EventKind::ExecEnded(data) = &event.kind else {
+        return Ok(None);
+    };
+    Ok(Some(data.task_id.clone()))
+}
+
+pub(super) async fn host_updates(
+    target: &dim_agent_runtime::Line,
+    root: &dim_agent_runtime::Line,
+    at: u64,
+    root_through: u64,
+) -> Result<BTreeMap<u64, AgentEvent>> {
+    let mut wanted = BTreeSet::new();
+    for event in read_all(
+        target,
+        TimelineQueryScope::Chain,
+        at,
+        in_field("kind", &["host-config/adopted"]),
+    )
+    .await?
+    {
+        if let EventKind::Extension(extension) = &event.kind
+            && extension.key() == "host-config/adopted"
+            && let Some(version) = extension
+                .data()
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+            && version > root_through
+        {
+            wanted.insert(version);
+        }
+    }
+    let mut updates = BTreeMap::new();
+    for version in wanted {
+        if let Some(event) = read_one(
+            root,
+            TimelineQueryScope::Branch,
+            version,
+            in_field("kind", &["host-config/updated"]),
+            QueryPick::Last,
+        )
+        .await?
+            && event.sequence == version
+        {
+            updates.insert(version, (*event).clone());
+        }
+    }
+    Ok(updates)
+}
+
 fn reject(cause: &str) -> Result<()> {
     Err(AgentError::InvalidInput(format!(
         "the fork position is not a rest point: {cause}"
@@ -444,7 +764,7 @@ pub(crate) async fn read_one(
 pub(super) async fn missing_creation(
     line: &dim_agent_runtime::Line,
     at: u64,
-) -> Result<Option<dim_agent_capabilities::host_config::Creation>> {
+) -> Result<Option<(dim_agent_capabilities::host_config::Creation, AgentEvent)>> {
     let through = line.sequence();
     if through <= at {
         return Ok(None);
@@ -469,7 +789,7 @@ pub(super) async fn missing_creation(
     let EventKind::Extension(extension) = &event.kind else {
         unreachable!()
     };
-    serde_json::from_value(extension.data().clone())
-        .map(Some)
-        .map_err(|error| AgentError::Storage(format!("host prompt boundary: {error}")))
+    let boundary = serde_json::from_value(extension.data().clone())
+        .map_err(|error| AgentError::Storage(format!("host prompt boundary: {error}")))?;
+    Ok(Some((boundary, (*event).clone())))
 }

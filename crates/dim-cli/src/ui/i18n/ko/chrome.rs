@@ -1119,13 +1119,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "↑↓/Tab move · Enter select · Esc close" => "↑↓/Tab 이동 · Enter 선택 · Esc 닫기",
         "Permission mode" => "권한 모드",
         "Related settings" => "관련 설정",
-        "Process isolation" => "프로세스 격리",
         "open" => "열기",
         "User-wide command rules. Allow skips asks, never denials." => {
             "사용자 전체 명령 규칙. 허용은 확인을 건너뛰지만 거부를 넘지 않습니다."
-        }
-        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
-            "설정을 엽니다. 제한된 모드용 호스트 샌드박스 옵션이며 전체 액세스는 제한하지 않습니다."
         }
         "keep mode" => "모드 유지",
         "use mode" => "모드 사용",
@@ -1138,36 +1134,66 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "쓰기와 명령은 거부됩니다. 외부 읽기는 확인을 요청할 수 있습니다."
         }
-        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
-            "작업 공간 및 허용된 경로 쓰기 가능(파일과 명령 모두 적용). 기타 위험은 보통 확인을 요청합니다."
-        }
-        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
-            "확인 없이 파일과 명령을 무제한 실행(로컬 샌드박스 없음). 명시적 거부는 유지됩니다."
+        "Files and commands run without prompts. Explicit denies remain." => {
+            "파일 작업과 명령을 확인 없이 실행합니다. 명시적 거부는 유지됩니다."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ 이동 · Enter 선택 · Esc 닫기",
-        "Loading process isolation…" => "프로세스 격리를 불러오는 중…",
         "Sandbox is unavailable on this host: {reason}" => {
             "이 호스트에서는 샌드박스를 사용할 수 없습니다: {reason}"
         }
-        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
-            "제한된 권한 모드의 새 프로세스와 셸에 적용됩니다. 전체 액세스는 샌드박스 없이 실행됩니다."
-        }
-        "Off: commands use your OS permissions, not file-tool limits." => {
-            "끔: 명령은 파일 도구 제한이 아니라 OS 권한을 사용합니다."
-        }
         "Off" => "끔",
-        "Sandboxed · No network" => "샌드박스 · 네트워크 없음",
-        "Sandboxed · Network allowed" => "샌드박스 · 네트워크 허용",
         "selected" => "선택됨",
         "Save" => "저장",
         "Reset to defaults" => "기본값으로 초기화",
         "Reload" => "다시 로드",
         "Discard edits and read the current settings" => "편집을 버리고 현재 설정 읽기",
-        "Reset the execution switches to defaults?" => "실행 스위치를 기본값으로 초기화할까요?",
-        "Discard unsaved changes?" => "저장하지 않은 변경을 버릴까요?",
         "Yes (y)" => "예 (y)",
         "Cancel (n)" => "취소 (n)",
         "y confirm · Enter/Esc cancel" => "y 확인 · Enter/Esc 취소",
+        "On" => "켬",
+        "Sandbox" => "샌드박스",
+        "Network access" => "네트워크 액세스",
+        "switch" => "전환",
+        "Sandbox off" => "샌드박스 꺼짐",
+        "No network" => "네트워크 없음",
+        "Not used in Full access" => "전체 액세스에서는 적용되지 않음",
+        "Not used while the sandbox is off" => "샌드박스가 꺼져 있으면 적용되지 않음",
+        "Command sandbox" => "명령 샌드박스",
+        "Command sandbox · all sessions on this computer" => {
+            "명령 샌드박스 · 이 컴퓨터의 모든 세션"
+        }
+        "Command sandbox · all sessions on {computer}" => "명령 샌드박스 · {computer}의 모든 세션",
+        "Confines commands in Workspace write and Auto review. Applies to new commands." => {
+            "작업 공간 쓰기와 자동 검토에서 명령을 제한합니다. 새 명령에 적용됩니다."
+        }
+        "Network access for sandboxed commands. Applies to new commands." => {
+            "샌드박스 안 명령의 네트워크 액세스입니다. 새 명령에 적용됩니다."
+        }
+        "The connected server is too old for Auto review. Update Dim there to use it." => {
+            "연결된 서버가 오래되어 자동 검토를 지원하지 않습니다. 해당 컴퓨터의 Dim을 업데이트하세요."
+        }
+        "Now: this server keeps commands inside its workspace in every mode." => {
+            "현재: 이 서버는 모든 모드에서 명령을 작업 공간 안으로 제한합니다."
+        }
+        "Confines commands in every mode on this server. Applies to new commands." => {
+            "이 서버에서는 모든 모드에서 명령을 제한합니다. 새 명령에 적용됩니다."
+        }
+        "Now: commands run without a sandbox, unless this server confines them to a workspace." => {
+            "현재: 이 서버가 작업 공간으로 제한하지 않는 한 명령이 샌드박스 없이 실행됩니다."
+        }
+        "Now: commands run without a sandbox." => "현재: 명령이 샌드박스 없이 실행됩니다.",
+        "Now: commands run without a sandbox; only file tools stay in the workspace." => {
+            "현재: 명령이 샌드박스 없이 실행되며 파일 도구만 작업 공간으로 제한됩니다."
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and can use the network." => {
+            "현재: 명령은 작업 공간과 허용된 경로에만 쓸 수 있고, 자격 증명은 읽을 수 없으며, 네트워크를 사용할 수 있습니다."
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and have no network." => {
+            "현재: 명령은 작업 공간과 허용된 경로에만 쓸 수 있고, 자격 증명을 읽을 수 없으며, 네트워크도 사용할 수 없습니다."
+        }
+        "Workspace and granted paths writable; other risks usually ask." => {
+            "작업 공간 및 허용된 경로 쓰기 가능. 기타 위험은 보통 확인을 요청합니다."
+        }
         "No sandbox" => "샌드박스 없음",
         "Read only" => "읽기 전용",
         "Workspace write" => "작업 공간 쓰기",

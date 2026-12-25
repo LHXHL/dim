@@ -490,6 +490,16 @@ impl SessionEnvironmentResolver {
             .cloned()
     }
 
+    pub fn members_of(&self, leader: &str) -> Vec<String> {
+        self.families
+            .lock()
+            .expect("session environment families")
+            .iter()
+            .filter(|(_, parent)| parent.as_str() == leader)
+            .map(|(member, _)| member.clone())
+            .collect()
+    }
+
     pub fn live_state(&self, key: &str) -> Option<Arc<Mutex<SessionEnvState>>> {
         let mut states = self.states.lock().expect("session environment states");
         if let Some(state) = states.get(key).and_then(Weak::upgrade) {

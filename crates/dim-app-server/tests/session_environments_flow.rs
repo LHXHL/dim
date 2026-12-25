@@ -11170,9 +11170,41 @@ async fn wait_for_prompt_change_applied(
     .unwrap_or_else(|_| panic!("timed out waiting for prompt source {source} containing {needle}"));
 }
 
+async fn wait_for_project_rule(server: &RunningServer, session: &str, after: u64, needle: &str) {
+    let project_source = dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        loop {
+            let events = session_events(server, session).await;
+            if events.iter().any(|event| {
+                event.sequence > after
+                    && matches!(
+                        &event.kind,
+                        EventKind::PromptChanged(data)
+                            if data.changes.iter().any(|change| matches!(
+                                change,
+                                dim_agent_types::PromptChange::Set { entry }
+                                    if entry.source == project_source
+                                        && entry.body.contains(needle)
+                            ))
+                    )
+            }) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for the parent project rule containing {needle}")
+    });
+}
+
 struct RemoteReadGate {
     arrived: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<()>>,
-    release: tokio::sync::watch::Sender<bool>,
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+    hold_at: Arc<std::sync::atomic::AtomicUsize>,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
+    release: tokio::sync::watch::Sender<u64>,
 }
 
 impl RemoteReadGate {
@@ -11181,7 +11213,17 @@ impl RemoteReadGate {
     }
 
     fn release(&self) {
-        self.release.send_replace(true);
+        self.enabled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.release.send_modify(|generation| *generation += 1);
+    }
+
+    fn hold_after(&self, passes: usize) {
+        let current = self.reads.load(std::sync::atomic::Ordering::SeqCst);
+        self.hold_at
+            .store(current + passes + 1, std::sync::atomic::Ordering::SeqCst);
+        self.enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -11215,22 +11257,26 @@ async fn mount_gated_remote(
     use rutis_bridge::session::{
         HostDispatch, Reply as BridgeReply, Value as BridgeValue, host_key, settle,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let exact_agents = format!("\"{}\"", root_dir.join("AGENTS.md").display());
     let backing_name = format!("{target}-backing");
     let (backing_view, backing_task) =
         mount_remote_with_home(server, &backing_name, vec![root_dir.clone()], root_dir).await;
     let (arrived_tx, arrived_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(0u64);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let hold_at = Arc::new(AtomicUsize::new(hold_on_agents_read));
+    let enabled = Arc::new(AtomicBool::new(true));
 
     struct GatedFsHost {
         inner: Arc<dyn HostDispatch>,
         exact_agents: String,
-        hold_on_agents_read: usize,
-        reads: AtomicUsize,
+        hold_at: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+        enabled: Arc<AtomicBool>,
         arrived: tokio::sync::mpsc::UnboundedSender<()>,
-        release: tokio::sync::watch::Receiver<bool>,
+        release: tokio::sync::watch::Receiver<u64>,
     }
 
     impl HostDispatch for GatedFsHost {
@@ -11247,15 +11293,17 @@ async fn mount_gated_remote(
                     .and_then(|value| serde_json::to_string(&value).ok())
                     .is_some_and(|text| text.contains(&self.exact_agents));
             if is_agents_read {
+                let start = *self.release.borrow();
                 let count = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-                if self.hold_on_agents_read == 0 || count == self.hold_on_agents_read {
+                let hold_at = self.hold_at.load(Ordering::SeqCst);
+                if self.enabled.load(Ordering::SeqCst) && (hold_at == 0 || count == hold_at) {
                     let inner = self.inner.clone();
                     let method = method.to_owned();
                     let arrived = self.arrived.clone();
                     let mut release = self.release.clone();
                     return Ok(BridgeValue::cancellable_future(async move {
                         let _ = arrived.send(());
-                        while !*release.borrow_and_update() {
+                        while *release.borrow() == start {
                             if release.changed().await.is_err() {
                                 break;
                             }
@@ -11273,9 +11321,11 @@ async fn mount_gated_remote(
         target: &'static str,
         backing_name: String,
         exact_agents: String,
-        hold_on_agents_read: usize,
+        hold_at: Arc<AtomicUsize>,
+        reads: Arc<AtomicUsize>,
+        enabled: Arc<AtomicBool>,
         arrived: tokio::sync::mpsc::UnboundedSender<()>,
-        release: tokio::sync::watch::Receiver<bool>,
+        release: tokio::sync::watch::Receiver<u64>,
     }
 
     impl DynPlugin for ProxyEnvPlugin {
@@ -11291,7 +11341,9 @@ async fn mount_gated_remote(
             let target = self.target;
             let backing_name = self.backing_name.clone();
             let exact_agents = self.exact_agents.clone();
-            let hold_on_agents_read = self.hold_on_agents_read;
+            let hold_at = self.hold_at.clone();
+            let reads = self.reads.clone();
+            let enabled = self.enabled.clone();
             let arrived = self.arrived.clone();
             let release = self.release.clone();
             Box::pin(async move {
@@ -11309,8 +11361,9 @@ async fn mount_gated_remote(
                     Arc::new(GatedFsHost {
                         inner: backing_fs,
                         exact_agents,
-                        hold_on_agents_read,
-                        reads: AtomicUsize::new(0),
+                        hold_at,
+                        reads,
+                        enabled,
                         arrived,
                         release,
                     }),
@@ -11332,7 +11385,9 @@ async fn mount_gated_remote(
         target,
         backing_name,
         exact_agents,
-        hold_on_agents_read,
+        hold_at: hold_at.clone(),
+        reads: reads.clone(),
+        enabled: enabled.clone(),
         arrived: arrived_tx,
         release: release_rx,
     });
@@ -11356,6 +11411,9 @@ async fn mount_gated_remote(
         },
         RemoteReadGate {
             arrived: tokio::sync::Mutex::new(arrived_rx),
+            reads,
+            hold_at,
+            enabled,
             release: release_tx,
         },
     )
@@ -12078,7 +12136,7 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
     std::fs::write(home.worker_a().join("AGENTS.md"), "STALLED_REMOTE_RULE").unwrap();
     let server =
         launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
-    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 0).await;
+    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 2).await;
     let mut first = Client::connect(&server).await;
     let mut other = Client::connect(&server).await;
     let reply = first
@@ -12089,19 +12147,10 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
         let reply = other.rpc("session.attach", json!({"sessionId": id})).await;
         assert!(reply.get("error").is_none(), "{reply}");
     }
-    let changed = other
-        .rpc(
-            "session.host_config.update",
-            json!({
-                "sessionId": lead,
-                "expectedVersion": 0,
-                "projectInstructions": "off",
-                "userInstructions": "off"
-            }),
-        )
-        .await;
-    assert!(changed.get("error").is_none(), "{changed}");
-
+    let before_parent_read = session_events(&server, &lead)
+        .await
+        .last()
+        .map_or(0, |event| event.sequence);
     let mut switch = Box::pin(first.rpc(
         "session.env.attach",
         json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
@@ -12109,9 +12158,10 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
     tokio::select! {
         result = &mut switch => panic!("parent returned before a blocked member read: {result}"),
         arrived = tokio::time::timeout(WAIT_TIMEOUT, gate.arrived()) => {
-            arrived.expect("member must reach remote AGENTS.md with both parent sources off");
+            arrived.expect("the member must reach remote AGENTS.md while the parent read is allowed");
         }
     }
+    wait_for_project_rule(&server, &lead, before_parent_read, "STALLED_REMOTE_RULE").await;
     let mut parent_undo_hold = dim_app_server::storage::timeline_testing::hold_publication(
         &lead,
         "main",
@@ -12145,6 +12195,11 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
         "late first reply must reflect the current shared version: {attached} vs {switched_back}"
     );
 
+    let before_second_parent_read = session_events(&server, &lead)
+        .await
+        .last()
+        .map_or(0, |event| event.sequence);
+    gate.hold_after(1);
     let mut switch_remote = Box::pin(other.rpc(
         "session.env.set_default",
         json!({"sessionId": lead, "target": "worker-a"}),
@@ -12155,6 +12210,13 @@ async fn stalled_member_remote_read_does_not_block_parent_switch_or_detach() {
             arrived.expect("second member remote AGENTS.md read must be blocked");
         }
     }
+    wait_for_project_rule(
+        &server,
+        &lead,
+        before_second_parent_read,
+        "STALLED_REMOTE_RULE",
+    )
+    .await;
     let bounded_reply = tokio::time::timeout(WAIT_TIMEOUT, switch_remote)
         .await
         .expect("parent switch must return within the bounded member refresh deadline");
@@ -12278,7 +12340,7 @@ async fn late_parent_switch_reply_returns_current_state_not_older_than_notice() 
     std::fs::write(home.worker_a().join("AGENTS.md"), "LATE_REPLY_REMOTE").unwrap();
     let server =
         launch_stored_server(&home, model.clone(), home.0.join("sessions.sqlite"), None).await;
-    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 0).await;
+    let (backing, gate) = mount_gated_remote(&server, "worker-a", home.worker_a(), 2).await;
     let mut first = Client::connect(&server).await;
     let mut other = Client::connect(&server).await;
     let reply = first
@@ -12289,19 +12351,10 @@ async fn late_parent_switch_reply_returns_current_state_not_older_than_notice() 
         let reply = other.rpc("session.attach", json!({"sessionId": id})).await;
         assert!(reply.get("error").is_none(), "{reply}");
     }
-    let update = first
-        .rpc(
-            "session.host_config.update",
-            json!({
-                "sessionId": lead,
-                "expectedVersion": 0,
-                "projectInstructions": "off",
-                "userInstructions": "off"
-            }),
-        )
-        .await;
-    assert!(update.get("error").is_none(), "{update}");
-
+    let before_parent_read = session_events(&server, &lead)
+        .await
+        .last()
+        .map_or(0, |event| event.sequence);
     let mut attach = Box::pin(first.rpc(
         "session.env.attach",
         json!({"sessionId": lead, "target": "worker-a", "makeDefault": true}),
@@ -12310,6 +12363,7 @@ async fn late_parent_switch_reply_returns_current_state_not_older_than_notice() 
         reply = &mut attach => panic!("no blocked read before reply: {reply}"),
         arrived = tokio::time::timeout(WAIT_TIMEOUT, gate.arrived()) => arrived.unwrap(),
     }
+    wait_for_project_rule(&server, &lead, before_parent_read, "LATE_REPLY_REMOTE").await;
     let mut held = dim_app_server::storage::timeline_testing::hold_publication(
         member,
         "main",

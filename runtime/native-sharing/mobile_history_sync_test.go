@@ -34,6 +34,8 @@ func TestMobileHistoryCheckpointSurvivesReconnectDuringEmptyPage(t *testing.T) {
 			return fmt.Sprintf(`{"sessions":[{"sessionId":"s","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":true,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
 		case "session.attach":
 			return fmt.Sprintf(`{"sessionId":"s","cwd":%q,"defaultBranch":{"branchId":"real-branch","sequence":100}}`, workspace)
+		case "session.branches":
+			return `{"branches":[{"branchId":"real-branch"}],"defaultBranchId":"real-branch"}`
 		case "session.history":
 			var params v4MobileHistoryParams
 			if err := json.Unmarshal(request.Params, &params); err != nil || params.v4MobileTarget != target {
@@ -90,6 +92,9 @@ func TestMobileHistoryCheckpointSurvivesReconnectDuringEmptyPage(t *testing.T) {
 	}
 
 	reopened := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
+		if request.Method == "session.branches" {
+			return `{"branches":[{"branchId":"real-branch"}],"defaultBranchId":"real-branch"}`
+		}
 		var params v4MobileHistoryParams
 		if err := json.Unmarshal(request.Params, &params); err == nil && request.Method == "session.history" && params.v4MobileTarget == target {
 			switch {
@@ -264,7 +269,7 @@ func TestMobileAttachedHistoryFindsLaterReceiptsWithoutResubmitting(t *testing.T
 				if err != nil {
 					t.Fatal(err)
 				}
-				rows, err := mobileHistoryRows(target, []v4MobileFact{fact})
+				rows, err := mobileHistoryRows(target, []v4MobileFact{fact}, 0)
 				if err != nil {
 					t.Fatal(err)
 				}

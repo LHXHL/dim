@@ -8,14 +8,15 @@ use dim_agent_capabilities::input_queue::{
     SubmitCheckAnswer, SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
 };
 use dim_agent_capabilities::prompt::Prompt;
-use dim_agent_capabilities::timeline_tree::TimelineTree;
+use dim_agent_capabilities::timeline_tree::{TimelineTree, lock_default};
 use dim_agent_runtime::{
-    AgentError, BranchOptions, InputCommit, QueryComparison, QueryFilter, QueryOperand, QueryOrder,
-    QueryOrderKey, QueryOutput, QueryPage, QueryPick, QueryRow, QuerySelect, QuerySpec, QueryValue,
-    TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
+    AgentError, BranchOptions, InputCommit, Line, QueryComparison, QueryFilter, QueryOperand,
+    QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick, QueryRow, QuerySelect, QuerySpec,
+    QueryValue, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
-    AgentEvent, BranchSource, EventKind, InputBlock, InputMode, McpToolIdentity, TimelinePosition,
+    AgentEvent, BranchSource, EventKind, InputBlock, InputMode, McpToolIdentity, SubmitWarning,
+    TimelinePosition,
 };
 use std::collections::{BTreeMap, HashMap};
 
@@ -24,6 +25,14 @@ fn publication_unknown() -> RpcError {
         -32000,
         "submission_unknown",
         "Input was queued but publication could not be confirmed",
+    )
+}
+
+fn branch_not_default() -> RpcError {
+    RpcError::app(
+        -32000,
+        "branch_not_default",
+        "The branch is no longer the default",
     )
 }
 
@@ -223,6 +232,24 @@ impl Connection {
         })))
     }
 
+    fn submitted(&self, event: Arc<AgentEvent>, warnings: Vec<SubmitWarning>) -> Reply {
+        Reply::Submit(SubmitResult {
+            event: wire::ProductEvent::input_message(
+                event,
+                self.protocol_version(),
+                self.web_search_input(),
+                self.thread_ref_input(),
+            ),
+            warnings,
+        })
+    }
+
+    async fn receipt(&self, line: &Line, id: Option<&str>) -> Result<Option<Reply>, RpcError> {
+        let Some(id) = id else { return Ok(None) };
+        let event = line.context().lookup(id.to_owned()).await?;
+        Ok(event.map(|event| self.submitted(event, Vec::new())))
+    }
+
     pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
         if params.text.is_some() && params.user.is_some() {
             return Err(RpcError::invalid("text and user are mutually exclusive"));
@@ -233,6 +260,15 @@ impl Connection {
             None => self.unnamed_branch(&session).map_err(RpcError::from)?,
         };
         let line = self.line_ended_aware(&session, &branch)?;
+        let tree = crate::session_tree::tree(&session)?;
+        let require_default = params.require_default;
+        let submission = params.submission_id.clone();
+        if require_default && tree.directory().default != branch {
+            return match self.receipt(&line, submission.as_deref()).await? {
+                Some(reply) => Ok(reply),
+                None => Err(branch_not_default()),
+            };
+        }
         let publication = line.publication();
         let unavailable = || {
             RpcError::app(
@@ -244,15 +280,7 @@ impl Connection {
         let (adopted, guard) = if let Some(authorization) = params.authorization {
             let id = params.submission_id.as_ref().ok_or_else(unavailable)?;
             if let Some(event) = line.context().lookup(id.clone()).await? {
-                return Ok(Reply::Submit(SubmitResult {
-                    event: wire::ProductEvent::input_message(
-                        event,
-                        self.protocol_version(),
-                        self.web_search_input(),
-                        self.thread_ref_input(),
-                    ),
-                    warnings: Vec::new(),
-                }));
+                return Ok(self.submitted(event, Vec::new()));
             }
             let prompt = line.service::<dim_agent_capabilities::prompt::Prompt>()?;
             let (config, through) =
@@ -293,18 +321,10 @@ impl Connection {
         {
             PreparedInput::Ready(ready) => (ready.data, ready.warnings, ready.target),
             PreparedInput::AlreadyQueued(event) => {
-                return Ok(Reply::Submit(SubmitResult {
-                    event: wire::ProductEvent::input_message(
-                        event,
-                        self.protocol_version(),
-                        self.web_search_input(),
-                        self.thread_ref_input(),
-                    ),
-                    warnings: Vec::new(),
-                }));
+                return Ok(self.submitted(event, Vec::new()));
             }
         };
-        let written = if let Some((through, authorization)) = guard {
+        let prepared = if let Some((through, authorization)) = guard {
             use dim_agent_capabilities::host::{HostError, HostErrorKind};
             let provider = rpc
                 .ctx
@@ -332,20 +352,54 @@ impl Connection {
             if rpc.index.is_draining() || self.closed.is_cancelled() || cancel.is_cancelled() {
                 return Err(unavailable());
             }
-            match dim_agent_capabilities::agent_loop::submit_prepared(
-                &line, through, data, target, connection,
-            )
-            .await?
-            {
-                Some(written) => written,
-                None => return Err(unavailable()),
+            Some((through, connection))
+        } else {
+            None
+        };
+        let locked = if require_default {
+            let admitted = tokio::select! {
+                biased;
+                _ = self.closed.cancelled() => return Err(RpcError::interrupted()),
+                _ = rpc.unloading.cancelled() => return Err(RpcError::interrupted()),
+                admitted = lock_default(&tree, &branch) => admitted,
+            };
+            let Some(guard) = admitted else {
+                return match self.receipt(&line, submission.as_deref()).await? {
+                    Some(reply) => Ok(reply),
+                    None => Err(branch_not_default()),
+                };
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        let writing = async move {
+            let written = match prepared {
+                Some((through, connection)) => dim_agent_capabilities::agent_loop::submit_prepared(
+                    &line, through, data, target, connection,
+                )
+                .await?
+                .ok_or_else(unavailable)?,
+                None => {
+                    self.line_ended_aware(&session, &branch)?
+                        .context()
+                        .input(data)
+                        .await?
+                }
+            };
+            Ok::<_, RpcError>(written)
+        };
+        let written = if locked.is_some() {
+            tokio::select! {
+                biased;
+                written = writing => written?,
+                _ = self.closed.cancelled() => return Err(RpcError::interrupted()),
+                _ = rpc.unloading.cancelled() => return Err(RpcError::interrupted()),
             }
         } else {
-            self.line_ended_aware(&session, &branch)?
-                .context()
-                .input(data)
-                .await?
+            writing.await?
         };
+        drop(locked);
         let (event, commit) = (
             written.event,
             if written.written {
@@ -378,15 +432,7 @@ impl Connection {
                 return Err(publication_unknown());
             }
         }
-        Ok(Reply::Submit(SubmitResult {
-            event: wire::ProductEvent::input_message(
-                event,
-                self.protocol_version(),
-                self.web_search_input(),
-                self.thread_ref_input(),
-            ),
-            warnings,
-        }))
+        Ok(self.submitted(event, warnings))
     }
 
     pub(super) async fn input_lookup(
@@ -1057,7 +1103,7 @@ impl Connection {
     pub(super) async fn create_branch(
         &self,
         rpc: &RpcService,
-        params: BranchCreate,
+        mut params: BranchCreate,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
         let tree = crate::session_tree::tree(&session)?;
@@ -1089,6 +1135,19 @@ impl Connection {
             .is_none_or(|tools| tools.iter().any(|name| name == "branch"))
         {
             return Err(RpcError::invalid("Branch tool is not enabled"));
+        }
+        match crate::agents::cut_before_attachment_companion(
+            &tree,
+            &params.parent_branch_id,
+            params.at,
+        )
+        .await
+        {
+            Ok(at) => params.at = at,
+            Err(
+                AgentError::InvalidInput(_) | AgentError::UnknownBranch(_) | AgentError::Closed(_),
+            ) => {}
+            Err(error) => return Err(RpcError::from(error)),
         }
         let line = dim_agent_capabilities::timeline_tree::CreateLine {
             creation_key: params.creation_key.clone(),

@@ -50,7 +50,6 @@ pub mod config;
 mod device_panel;
 pub mod env_panel;
 pub mod i18n;
-pub mod isolation_panel;
 pub mod keys;
 pub mod language_panel;
 pub mod line_input;

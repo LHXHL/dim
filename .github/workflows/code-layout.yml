@@ -119,7 +119,8 @@ jobs:
       DIM_LAYOUT_PLATFORM: ${{ matrix.platform }}
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: "2"
-      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.platform == 'darwin-arm64' && 'thin' || 'fat' }}
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
       RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

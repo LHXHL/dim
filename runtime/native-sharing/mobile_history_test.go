@@ -56,6 +56,8 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 					replayApprovals = params.SessionID == "a"
 					result = fmt.Sprintf(`{"sessionId":%q,"cwd":%q,"defaultBranch":{"branchId":"selected","sequence":20}}`, params.SessionID, workspace)
 				}
+			case "session.branches":
+				result = `{"branches":[{"branchId":"selected"}],"defaultBranchId":"selected"}`
 			case "session.history":
 				historyCalls++
 				var params v4MobileHistoryParams
@@ -191,7 +193,7 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 		{ID: "completion", Sequence: 5, Created: &created, Kind: "tool_completed", RequestID: "request", CallEventID: "dispatch", ToolResult: &textResult},
 		{ID: "batch", Sequence: 6, Created: &created, Kind: "tool_results", RequestID: "request", CallEventID: "dispatch", Results: []v4MobileToolResult{textResult}},
 	}
-	rows, err := mobileHistoryRows(target, facts)
+	rows, err := mobileHistoryRows(target, facts, 0)
 	if err != nil || len(rows) != 2 || rows[0].Role != "assistant" || len(rows[0].Parts) != 1 || rows[0].Parts[0].Name != "read" || string(rows[0].Parts[0].Input) != `{"path":"notes.md"}` || rows[1].Role != "tool_result" {
 		t.Fatalf("tool history is incomplete or contains duplicate calls: %+v, %v", rows, err)
 	}
@@ -202,7 +204,7 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 	h := uint64(3)
 	business := mobileBusiness{active: &mobileSubscription{v4MobileTarget: target, history: mobileHistoryCursor{through: &h}, lastSequence: h}}
 	for _, fact := range facts[:3] {
-		if err := business.active.toolFacts(fact, nil); err != nil {
+		if err := business.active.toolFacts(fact, nil, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -232,27 +234,27 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 		settled := v4MobileFact{ID: "other", Sequence: 7, Created: &created, Kind: "tool_results", RequestID: "request", CallEventID: "dispatch", Results: []v4MobileToolResult{productResult{Structured: raw(metadata)}.pending("call")}}
 		dispatch := facts[2]
 		dispatch.Calls = []v4MobileCall{{ID: "call", Name: tc.name, Input: raw("{}")}}
-		projected, err := mobileHistoryRows(target, []v4MobileFact{dispatch, settled})
+		projected, err := mobileHistoryRows(target, []v4MobileFact{dispatch, settled}, 0)
 		want, _ := json.Marshal(tc.want)
 		if err != nil || len(projected) != 2 || string(projected[1].Parts[0].Content) != string(want) || string(projected[1].Parts[0].Structured) != tc.metadata {
 			t.Fatalf("incorrect history for %s: %+v, %v", tc.name, projected, err)
 		}
 		active := mobileSubscription{v4MobileTarget: target}
-		if err := active.toolFacts(dispatch, nil); err != nil {
+		if err := active.toolFacts(dispatch, nil, false); err != nil {
 			t.Fatal(err)
 		}
-		if err := active.toolFacts(facts[3], nil); err != nil {
+		if err := active.toolFacts(facts[3], nil, false); err != nil {
 			t.Fatal(err)
 		}
 		var completed []mobileToolNotice
 		if err := active.toolFacts(settled, func(n mobileNotification) error {
 			completed = append(completed, n.Params.(mobileToolNotice))
 			return nil
-		}); err != nil || len(completed) != 1 || completed[0].Result != tc.want {
+		}, false); err != nil || len(completed) != 1 || completed[0].Result != tc.want {
 			t.Fatalf("incorrect live result for %s: %+v, %v", tc.name, completed, err)
 		}
 	}
-	if rows, err := mobileHistoryRows(target, append(facts, v4MobileFact{Kind: "incomplete"})); err == nil || rows != nil {
+	if rows, err := mobileHistoryRows(target, append(facts, v4MobileFact{Kind: "incomplete"}), 0); err == nil || rows != nil {
 		t.Fatalf("an unrepresentable native result yielded a successful partial page: %+v, %v", rows, err)
 	}
 }
@@ -285,7 +287,7 @@ func TestMobileToolFieldsRequireTheOriginalDispatch(t *testing.T) {
 				}
 				facts = append(facts, f)
 			}
-			rows, err := mobileHistoryRows(target, facts)
+			rows, err := mobileHistoryRows(target, facts, 0)
 			if err != nil || len(rows) != 2 {
 				t.Fatalf("history: %+v %v", rows, err)
 			}
@@ -316,12 +318,15 @@ func TestMobileHistoryRowFrameBoundary(t *testing.T) {
 		text = strings.Repeat("a", n-len(encoded))
 		b := mobileBusiness{}
 		reply, _, err := b.historyPage(t.Context(), v4MobileTarget{}, mobileHistoryCursor{done: true, older: []mobileMessage{row}}, 80, nil)
-		if n < mobileReplyBytes {
-			if err != nil || len(reply.Messages) != 1 {
-				t.Fatalf("fitting row: %v", err)
-			}
-		} else if err != errMobileHistoryIncomplete {
+		if err != nil || len(reply.Messages) != 1 {
 			t.Fatalf("row of %d bytes: %v", n, err)
+		}
+		fitted := reply.Messages[0]
+		if wire, err := json.Marshal(fitted); err != nil || len(wire)+1 > mobileReplyBytes {
+			t.Fatalf("row of %d bytes was not bounded: %d", n, len(wire))
+		}
+		if n >= mobileReplyBytes && !strings.Contains(testMobileRowText(fitted), "[Message truncated; full content is available on the host.]") {
+			t.Fatalf("row of %d bytes carries no truncation notice", n)
 		}
 	}
 }
@@ -336,7 +341,7 @@ func TestMobileProjectedEventBudget(t *testing.T) {
 		b := mobileBusiness{reader: frames, writer: json.NewEncoder(io.Discard)}
 		id := uint64(1)
 		frames <- mobileBackendMessage{ID: &id, Result: json.RawMessage(`{"through":2,"nextAfter":2,"nextBefore":1,"done":true,"events":[` + call + "," + result + "]}")}
-		reply, _, err := b.historyPage(t.Context(), target, mobileHistoryCursor{}, 80, nil)
+		reply, _, err := b.historyPage(t.Context(), target, mobileHistoryCursor{segments: []mobileHistorySegment{{target: target}}}, 80, nil)
 		if err != nil || len(reply.Messages) != 2 || string(reply.Messages[1].Parts[0].Structured) != `{"kind":"text","size":7}` {
 			t.Fatalf("filtered history: %v rows=%d", err, len(reply.Messages))
 		}
@@ -401,6 +406,7 @@ func TestMobileSessionSwitchDuringQuestionRefresh(t *testing.T) {
 			}
 			reply(fmt.Sprintf(`{"sessions":[{"sessionId":"b","cwd":%q,"title":"Example","createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace))
 			reply(fmt.Sprintf(`{"sessionId":"b","cwd":%q,"defaultBranch":{"branchId":"selected","sequence":20}}`, workspace))
+			reply(`{"branches":[{"branchId":"selected"}],"defaultBranchId":"selected"}`)
 			reply(`{"events":[],"through":20,"nextAfter":20,"done":true}`)
 			if scenario == "before detach" {
 				reply("")

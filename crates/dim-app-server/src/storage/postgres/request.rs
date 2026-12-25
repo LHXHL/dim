@@ -1,6 +1,6 @@
 use super::{
     db_error,
-    timeline::{decode, encode},
+    timeline::{decode, encode, integer},
 };
 use crate::storage::codec::{self, ContentRow, ListReferences, Node};
 use dim_agent_runtime::{AgentError, Result, TimelineTrace};
@@ -222,6 +222,30 @@ pub(super) async fn copy(tx: &Transaction<'_>, source: &str, dest: &str, cut: i6
         WHERE e.session_id=$1 AND e.branch_id='main' AND e.sequence<=$3 AND h IS NOT NULL
         {ANCESTORS}) INSERT INTO timeline_request_content SELECT $2,c.hash,c.kind,c.parent,c.body FROM reach r JOIN timeline_request_content c ON c.session_id=$1 AND c.hash=r.hash");
     tx.execute(&sql, &[&source, &dest, &cut])
+        .await
+        .map_err(db_error)?;
+    Ok(())
+}
+
+pub(super) async fn copy_chain(
+    tx: &Transaction<'_>,
+    source: &str,
+    dest: &str,
+    segments: &[(String, u64)],
+) -> Result<()> {
+    let branches: Vec<String> = segments.iter().map(|(branch, _)| branch.clone()).collect();
+    let throughs: Vec<i64> = segments
+        .iter()
+        .map(|(_, through)| integer(*through))
+        .collect::<Result<_>>()?;
+    let sql = format!("WITH RECURSIVE reach(hash) AS (
+        SELECT h COLLATE \"C\" FROM timeline_events e CROSS JOIN LATERAL jsonb_array_elements(e.request_refs) l
+        CROSS JOIN LATERAL (VALUES (l->>'list'),(l->>'tools'),(l->>'system')) refs(h)
+        WHERE e.session_id=$1 AND h IS NOT NULL
+        AND EXISTS (SELECT 1 FROM unnest($3::text[],$4::bigint[]) AS segment(branch_id,through)
+                    WHERE e.branch_id=segment.branch_id AND e.sequence<=segment.through)
+        {ANCESTORS}) INSERT INTO timeline_request_content SELECT $2,c.hash,c.kind,c.parent,c.body FROM reach r JOIN timeline_request_content c ON c.session_id=$1 AND c.hash=r.hash");
+    tx.execute(&sql, &[&source, &dest, &branches, &throughs])
         .await
         .map_err(db_error)?;
     Ok(())

@@ -1,7 +1,50 @@
 use super::deletion::Store;
+use super::fork::{
+    attachment_companion, attachment_server, events_json, import_image, put_attachment,
+    rewritten_queue_batch, settle, submit_blocks,
+};
 use super::*;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
+use dim_agent_runtime::testing::chain_events;
+use dim_agent_types::AgentEvent;
+
+async fn turn_on(client: &mut Client, session: &str, branch: &str, text: &str) {
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session,"branchId":branch,"text":text}),
+            )
+            .await,
+    );
+    settle(client, session, branch).await;
+}
+
+fn assert_branch_excludes(
+    events: &[Arc<AgentEvent>],
+    message: &str,
+    file: Option<&Value>,
+    prefix: &str,
+) {
+    let json = events_json(events);
+    assert!(json.contains(prefix), "the branch keeps the prefix: {json}");
+    assert!(
+        events.iter().all(|event| event.id != message),
+        "the branch keeps the message out"
+    );
+    assert!(
+        attachment_companion(events, message).is_none(),
+        "the branch keeps the attachment record out"
+    );
+    if let Some(file) = file {
+        let file_id = file["fileId"].as_str().unwrap();
+        assert!(
+            !json.contains(file_id),
+            "the branch holds no event that names the file: {file_id}"
+        );
+    }
+}
 
 fn create_with_branch() -> Value {
     json!({
@@ -2753,6 +2796,431 @@ async fn background_instruction_checks_only_read_enabled_sources() {
     .await;
     assert_eq!(instruction_reads(&project), 0);
     assert!(instruction_reads(&user) >= 2);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_creation_before_file_paste_image_or_plain_messages_starts_after_the_previous_batch()
+{
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let source = agent.get_session(&sid).unwrap();
+    turn_on(&mut client, &sid, "main", "prefix before every branch").await;
+
+    let upload = put_attachment(&mut client, &sid, "notes.txt", "uploaded notes").await;
+    let (upload_id, upload_seq) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![
+            json!({"type":"text","text":"branch after this upload"}),
+            upload.clone(),
+        ],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+
+    let paste = put_attachment(
+        &mut client,
+        &sid,
+        "paste.txt",
+        &"pasted line\n".repeat(4096),
+    )
+    .await;
+    let (paste_id, paste_seq) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![
+            json!({"type":"text","text":"branch after this paste"}),
+            paste.clone(),
+        ],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+
+    let image = import_image(&mut client, &sid).await;
+    let (image_id, image_seq) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![json!({"type":"image","source": image})],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+
+    let (plain_id, plain_seq) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![json!({"type":"text","text":"branch after this plain message"})],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+
+    let cases = [
+        (upload_id, upload_seq, upload_seq - 2, Some(&upload)),
+        (paste_id, paste_seq, paste_seq - 2, Some(&paste)),
+        (image_id, image_seq, image_seq - 1, None),
+        (plain_id, plain_seq, plain_seq - 1, None),
+    ];
+    for (id, sequence, cut, file) in cases {
+        let created = client
+            .rpc(
+                "session.branch_create",
+                json!({"sessionId":sid,"parentBranchId":"main","at":sequence - 1,"prompt":"open after the batch"}),
+            )
+            .await;
+        assert_ok(&created);
+        assert_eq!(
+            created["result"]["branch"]["branchPoint"], cut,
+            "the branch starts at {cut}: {created}"
+        );
+        let child = created["result"]["branch"]["branchId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        settle(&mut client, &sid, &child).await;
+        assert_branch_excludes(
+            &chain_events(&source, &child, ..).await.unwrap(),
+            &id,
+            file,
+            "prefix before every branch",
+        );
+    }
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_creation_from_an_inherited_file_or_plain_message_uses_the_parent_branch() {
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let source = agent.get_session(&sid).unwrap();
+    turn_on(
+        &mut client,
+        &sid,
+        "main",
+        "prefix before the inherited cuts",
+    )
+    .await;
+    let upload = put_attachment(&mut client, &sid, "notes.txt", "uploaded notes").await;
+    let (upload_id, upload_seq) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![
+            json!({"type":"text","text":"inherited upload"}),
+            upload.clone(),
+        ],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+    let (plain_id, plain_seq) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![json!({"type":"text","text":"inherited plain message"})],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+
+    let head = through(&mut client, &sid, "main").await;
+    let default_child = open_line_at(&mut client, &sid, "main", head, "inherit both").await;
+    settle(&mut client, &sid, &default_child).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":sid,"branchId":default_child}),
+            )
+            .await,
+    );
+
+    let cases = [
+        (upload_id, upload_seq, upload_seq - 2, Some(&upload)),
+        (plain_id, plain_seq, plain_seq - 1, None),
+    ];
+    for (id, sequence, cut, file) in cases {
+        let created = client
+            .rpc(
+                "session.branch_create",
+                json!({"sessionId":sid,"parentBranchId":"main","at":sequence - 1,"prompt":"open from the inherited message"}),
+            )
+            .await;
+        assert_ok(&created);
+        assert_eq!(
+            created["result"]["branch"]["branchPoint"], cut,
+            "the inherited cut starts at {cut}: {created}"
+        );
+        let child = created["result"]["branch"]["branchId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        settle(&mut client, &sid, &child).await;
+        assert_branch_excludes(
+            &chain_events(&source, &child, ..).await.unwrap(),
+            &id,
+            file,
+            "prefix before the inherited cuts",
+        );
+    }
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_creation_key_retries_resolve_the_attachment_cut_before_lookup() {
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    turn_on(&mut client, &sid, "main", "prefix before the keyed cuts").await;
+    let upload = put_attachment(&mut client, &sid, "notes.txt", "uploaded notes").await;
+    let (_, sequence) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![
+            json!({"type":"text","text":"keyed attachment message"}),
+            upload,
+        ],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+    let (raw, cut) = (sequence - 1, sequence - 2);
+
+    let key = "11111111-1111-4111-8111-111111111111";
+    let params = json!({
+        "sessionId": sid, "parentBranchId": "main", "at": raw,
+        "prompt": "keyed from the file message", "creationKey": key
+    });
+    let first = client.rpc("session.branch_create", params.clone()).await;
+    assert_ok(&first);
+    assert_eq!(first["result"]["branch"]["branchPoint"], cut, "{first}");
+    let line = first["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settle(&mut client, &sid, &line).await;
+
+    let retry = client.rpc("session.branch_create", params.clone()).await;
+    assert_ok(&retry);
+    assert_eq!(retry["result"]["branch"]["branchId"], line);
+    let conflict = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": sid, "parentBranchId": "main", "at": sequence,
+                "prompt": "keyed from the file message", "creationKey": key
+            }),
+        )
+        .await;
+    assert_eq!(
+        conflict["error"]["data"]["appError"], "branch_creation_conflict",
+        "{conflict}"
+    );
+
+    let (_, plain_sequence) = submit_blocks(
+        &mut client,
+        &sid,
+        "main",
+        vec![json!({"type":"text","text":"a plain keyed message"})],
+    )
+    .await;
+    settle(&mut client, &sid, "main").await;
+    let plain_raw = plain_sequence - 1;
+    let plain_key = "44444444-4444-4444-8444-444444444444";
+    let plain_params = json!({
+        "sessionId": sid, "parentBranchId": "main", "at": plain_raw,
+        "prompt": "keyed before the upgrade", "creationKey": plain_key
+    });
+    let plain = client
+        .rpc("session.branch_create", plain_params.clone())
+        .await;
+    assert_ok(&plain);
+    assert_eq!(
+        plain["result"]["branch"]["branchPoint"], plain_raw,
+        "{plain}"
+    );
+    let plain_line = plain["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settle(&mut client, &sid, &plain_line).await;
+    let plain_retry = client.rpc("session.branch_create", plain_params).await;
+    assert_ok(&plain_retry);
+    assert_eq!(plain_retry["result"]["branch"]["branchId"], plain_line);
+
+    let old_key = "22222222-2222-4222-8222-222222222222";
+    let old = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": sid, "parentBranchId": "main", "at": cut,
+                "prompt": "recorded before the upgrade", "creationKey": old_key
+            }),
+        )
+        .await;
+    assert_ok(&old);
+    let old_line = old["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settle(&mut client, &sid, &old_line).await;
+    let old_retry = client
+        .rpc(
+            "session.branch_create",
+            json!({
+                "sessionId": sid, "parentBranchId": "main", "at": raw,
+                "prompt": "recorded before the upgrade", "creationKey": old_key
+            }),
+        )
+        .await;
+    assert_ok(&old_retry);
+    assert_eq!(old_retry["result"]["branch"]["branchId"], old_line);
+
+    let head = through(&mut client, &sid, "main").await;
+    let parent = open_line_at(&mut client, &sid, "main", head, "parent with a file").await;
+    settle(&mut client, &sid, &parent).await;
+    let parent_upload = put_attachment(&mut client, &sid, "notes.txt", "uploaded notes").await;
+    let (_, parent_sequence) = submit_blocks(
+        &mut client,
+        &sid,
+        &parent,
+        vec![
+            json!({"type":"text","text":"attachment on the parent line"}),
+            parent_upload,
+        ],
+    )
+    .await;
+    settle(&mut client, &sid, &parent).await;
+    let parent_key = "33333333-3333-4333-8333-333333333333";
+    let parent_params = json!({
+        "sessionId": sid, "parentBranchId": parent, "at": parent_sequence - 1,
+        "prompt": "child of the file message", "creationKey": parent_key
+    });
+    let child = client
+        .rpc("session.branch_create", parent_params.clone())
+        .await;
+    assert_ok(&child);
+    assert_eq!(
+        child["result"]["branch"]["branchPoint"],
+        parent_sequence - 2,
+        "{child}"
+    );
+    let child_line = child["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settle(&mut client, &sid, &child_line).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId": sid, "branchId": parent}),
+            )
+            .await,
+    );
+    let after_end = client.rpc("session.branch_create", parent_params).await;
+    assert_ok(&after_end);
+    assert_eq!(after_end["result"]["branch"]["branchId"], child_line);
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = attachment_server(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let restored = client.rpc("session.branch_create", params).await;
+    assert_ok(&restored);
+    assert_eq!(restored["result"]["branch"]["branchId"], line);
+    let created_lines: i64 = store
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM timeline_events WHERE session_id=?1 AND branch_id='main' AND kind='branch/create'",
+            [&sid],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(created_lines, 4, "the retries create no fifth line");
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_creation_inside_another_batch_keeps_the_existing_refusal() {
+    let store = Store::new();
+    let (server, agent) = attachment_server(&store).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(), "tools": ["wait", "branch"],
+                "permissionPolicy": {"allowedTools": ["wait", "branch"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    turn_on(&mut client, &sid, "main", "prefix before the held turn").await;
+    let source = agent.get_session(&sid).unwrap();
+    let (message, companion) = rewritten_queue_batch(&mut client, &sid, "main").await;
+    let events = chain_events(&source, "main", ..).await.unwrap();
+    let event = |sequence| {
+        events
+            .iter()
+            .find(|event| event.sequence == sequence)
+            .unwrap()
+    };
+    assert!(matches!(
+        &event(companion).kind,
+        EventKind::Extension(extension) if extension.key() == "attachments/referenced"
+    ));
+    assert!(matches!(
+        &event(companion + 1).kind,
+        EventKind::InputMessage(_)
+    ));
+    for (position, named) in [(message, message), (companion, message)] {
+        let refused = client
+            .rpc(
+                "session.branch_create",
+                json!({"sessionId":sid,"parentBranchId":"main","at":position,"prompt":"inside a batch"}),
+            )
+            .await;
+        assert_eq!(refused["error"]["code"], -32000, "{refused}");
+        assert_eq!(
+            refused["error"]["data"]["appError"], "session_invalid_input",
+            "{refused}"
+        );
+        assert!(
+            refused["error"]["message"].as_str().is_some_and(
+                |error| error.contains(&format!("sequence {named} is inside an atomic batch"))
+            ),
+            "{refused}"
+        );
+    }
+    drop(client);
+    drop(agent);
     server.shutdown();
     server.join().await.unwrap();
 }

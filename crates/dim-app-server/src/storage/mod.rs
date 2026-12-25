@@ -8,6 +8,7 @@ mod export;
 mod face;
 mod files;
 pub(crate) use files::MAX_BYTES as MAX_SESSION_FILE_BYTES;
+pub(crate) mod fork_chain;
 #[cfg(any(test, feature = "testing"))]
 pub use files::ReadGapGuard;
 mod identities;
@@ -77,8 +78,8 @@ pub fn rebuild_text_index(connection: &rusqlite::Connection) -> dim_agent_runtim
     text::backfill(connection, None)
 }
 pub(crate) use timeline::{
-    ArchiveStoreOutcome, RemovalError, UnarchiveStoreOutcome, archive_session, session_archived_at,
-    session_protocol_version, unarchive_session,
+    ArchiveStoreOutcome, RemovalError, UnarchiveStoreOutcome, archive_session, fork_branch_session,
+    session_archived_at, session_protocol_version, unarchive_session,
 };
 pub use timeline::{
     PreparedWorktree, SessionStore, SessionStorePlugin, SqliteTimelineStore, TurnWindow,

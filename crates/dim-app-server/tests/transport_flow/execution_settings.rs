@@ -139,6 +139,37 @@ async fn execution_settings_decide_the_next_process_boundary() {
         }};
     }
 
+    macro_rules! sandbox_state {
+        ($expected:expr) => {{
+            let marker = "<dim-state source=\"dim/settings/execution\">";
+            let mut latest = None;
+            for _ in 0..200 {
+                latest = chain_events(&session, "main", ..)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find_map(|event| match &event.kind {
+                        EventKind::InputMessage(data) => data.blocks.iter().find_map(|block| {
+                            matches!(block, dim_agent_types::InputBlock::Raw { text, .. }
+                                if text.starts_with(marker))
+                            .then(|| format!("{block:?}"))
+                        }),
+                        _ => None,
+                    });
+                if latest.as_ref().is_some_and(|text| text.contains($expected)) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert!(
+                latest.as_ref().is_some_and(|text| text.contains($expected)),
+                "expected {:?} in {latest:?}",
+                $expected
+            );
+        }};
+    }
+
     let unconfigured = run!(json!({"command":"printf x"}));
     assert_eq!(unconfigured.is_error, Some(true));
     assert_eq!(
@@ -155,6 +186,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     let backend = client.rpc("host.execution.backend", json!({})).await;
     assert_ok(&backend);
     let available = backend["result"]["available"].as_bool().unwrap();
+    assert_eq!(backend["result"]["strictWorkspace"], false, "{backend}");
     #[cfg(target_os = "macos")]
     assert!(available, "macOS has the seatbelt backend: {backend}");
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -226,6 +258,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
 
     let mut revision = sandboxed["result"]["revision"].clone();
     if available {
+        sandbox_state!("Network: off");
         let denied = run!(json!({"command": format!(
             "printf hidden > {} && printf inside > inside.txt",
             outside.display()
@@ -233,6 +266,11 @@ async fn execution_settings_decide_the_next_process_boundary() {
         assert_eq!(denied.is_error, Some(true));
         assert!(!outside.exists(), "the sandbox let a write out");
         assert!(!work.join("inside.txt").exists());
+        assert!(
+            !format!("{:?}", denied.content).contains("sandbox"),
+            "command output is not annotated: {:?}",
+            denied.content
+        );
 
         let allowed = run!(json!({"command":"printf inside > inside.txt"}));
         assert_eq!(allowed.is_error, None);
@@ -253,6 +291,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
             json!({"sandbox": true, "network": true, "strict": false})
         );
         revision = networked["result"]["revision"].clone();
+        sandbox_state!("Network: on");
         let denied = run!(json!({"command": format!(
             "printf hidden > {} && printf inside > networked.txt",
             outside.display()
@@ -383,6 +422,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
                 )
                 .await,
         );
+        sandbox_state!("run without a sandbox");
         let full_outside = root.join("full-access-outside.txt");
         let full_written =
             run!(json!({"command": format!("printf full > {}", full_outside.display())}));

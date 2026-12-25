@@ -652,6 +652,7 @@ async fn an_empty_tool_line_is_dated_by_its_opening_in_both_listings() {
 }
 
 struct SummaryHoldStore {
+    hold_submission: bool,
     memory: dim_agent_runtime::MemoryTimelineStore,
     entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     release: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -668,6 +669,7 @@ impl SummaryHoldStore {
         let (release, release_rx) = tokio::sync::oneshot::channel();
         (
             Arc::new(Self {
+                hold_submission: false,
                 memory: dim_agent_runtime::MemoryTimelineStore::default(),
                 entered: std::sync::Mutex::new(Some(entered)),
                 release: tokio::sync::Mutex::new(Some(release_rx)),
@@ -683,6 +685,17 @@ impl SummaryHoldStore {
         scope: &dim_agent_runtime::TimelineReadScope,
         query: &dim_agent_runtime::QuerySpec,
     ) -> bool {
+        if self.hold_submission {
+            return scope.key.branch_id == ROOT_BRANCH_ID
+                && matches!(&query.select, dim_agent_runtime::QuerySelect::Fields { fields }
+                    if fields.len() == 2 && fields[0] == "id" && fields[1] == "position.sequence")
+                && matches!(&query.filter, Some(dim_agent_runtime::QueryFilter::And { conditions })
+                    if conditions.iter().any(|item| matches!(item,
+                        dim_agent_runtime::QueryFilter::Compare {
+                            left: dim_agent_runtime::QueryOperand::Field { path }, ..
+                        } if path == "data.submission_id")))
+                && self.armed.swap(false, Ordering::SeqCst);
+        }
         scope.key.branch_id != ROOT_BRANCH_ID
             && query.pick == Some(dim_agent_runtime::QueryPick::Last)
             && matches!(
@@ -1067,4 +1080,78 @@ async fn a_storeless_summary_reclassifies_a_line_ended_mid_lookup() {
     drop(agent);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disconnected_mobile_read_does_not_hold_default_moves() {
+    let (mut store, entered, release) = SummaryHoldStore::new();
+    Arc::get_mut(&mut store).unwrap().hold_submission = true;
+    let (server, _agent) = launch_holding_tool_line_with(ServerConfig::default(), store).await;
+    let mut mover = Client::new_version(&server, false, 3).await;
+    let mut phone = Client::new_version(&server, false, 3).await;
+    let created = mover
+        .rpc(
+            "session.create",
+            json!({"cwd": std::env::temp_dir(), "tools": ["branch"]}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    let history = mover
+        .rpc(
+            "session.history",
+            json!({"sessionId": id, "branchId": "main", "after": 0}),
+        )
+        .await;
+    assert_ok(&history);
+    let child = mover
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": id, "parentBranchId": "main",
+                "at": history["result"]["through"], "prompt": "other conversation"}),
+        )
+        .await;
+    assert_ok(&child);
+    let target = child["result"]["branch"]["branchId"].as_str().unwrap();
+    let submission = uuid::Uuid::new_v4().to_string();
+    phone
+        .send(
+            "session.submit",
+            json!({"sessionId": id, "branchId": "main", "submissionId": submission,
+                "mode": "queue", "text": "pending", "requireDefault": true}),
+        )
+        .await;
+    settled("the mobile submission is in its storage read", entered)
+        .await
+        .unwrap();
+    drop(phone);
+    settled("the server observes the phone disconnect", async {
+        while mover.rpc("daemon.ping", json!({})).await["result"]["connections"] != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        mover.rpc(
+            "session.branch_set_default",
+            json!({"sessionId": id, "branchId": target}),
+        ),
+    )
+    .await;
+    let lookup = mover
+        .rpc(
+            "session.input_lookup",
+            json!({"sessionId": id, "branchId": "main", "submissionId": submission}),
+        )
+        .await;
+    let _ = release.send(());
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_ok(&result.expect("a disconnected phone kept the tree locked during its storage read"));
+    assert_ok(&lookup);
+    assert_eq!(
+        lookup["result"]["status"], "unknown",
+        "the cancelled submission must not report a written input: {lookup}"
+    );
 }

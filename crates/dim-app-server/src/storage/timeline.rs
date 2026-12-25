@@ -5,6 +5,7 @@ use super::{
         Values, WireEvent,
     },
     files,
+    fork_chain::{ChainEvent, FlatEvent, Flattener},
     metadata::Titles,
     postgres::{PostgresStorage, PostgresTimelineStore},
     sqlite::{LaunchKeyInput, error, record_launch_key},
@@ -4674,20 +4675,300 @@ fn copy_fork(
         &committed,
     );
     if copied.is_err() && committed.get() {
-        match drop_fork_rows(connection, fork) {
-            Ok(true) => {}
-            Ok(false) => {
-                tracing::error!(
-                    session_id = fork,
-                    "Incomplete fork rows were kept: a Session of that id was committed during the copy"
-                )
-            }
-            Err(cleanup) => {
-                tracing::error!(session_id = fork, error = %cleanup, "Incomplete fork rows were kept")
-            }
-        }
+        discard_failed_fork(connection, fork);
     }
     copied
+}
+
+fn discard_failed_fork(connection: &mut Connection, fork: &str) {
+    match drop_fork_rows(connection, fork) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::error!(
+                session_id = fork,
+                "Incomplete fork rows were kept: a Session of that id was committed during the copy"
+            )
+        }
+        Err(error) => {
+            tracing::error!(session_id = fork, error = %error, "Incomplete fork rows were kept")
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per piece of the fork"
+)]
+fn copy_branch_fork(
+    connection: &mut Connection,
+    output_root: &Path,
+    source: &str,
+    fork: &str,
+    segments: &[(String, u64)],
+    facts: &super::fork_chain::ForkFacts,
+    config: &str,
+    budget: usize,
+    binary_hashes: bool,
+    encoded: bool,
+) -> Result<()> {
+    let committed = Cell::new(false);
+    let copied = copy_branch_fork_rows(
+        connection,
+        output_root,
+        source,
+        fork,
+        segments,
+        facts,
+        config,
+        budget,
+        binary_hashes,
+        encoded,
+        &committed,
+    );
+    if copied.is_err() && committed.get() {
+        discard_failed_fork(connection, fork);
+    }
+    copied
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per piece of the fork plus its commit report"
+)]
+fn copy_branch_fork_rows(
+    connection: &mut Connection,
+    output_root: &Path,
+    source: &str,
+    fork: &str,
+    segments: &[(String, u64)],
+    facts: &super::fork_chain::ForkFacts,
+    config: &str,
+    budget: usize,
+    binary_hashes: bool,
+    encoded: bool,
+    committed: &Cell<bool>,
+) -> Result<()> {
+    connection
+        .pragma_update(None, "synchronous", "NORMAL")
+        .map_err(error)?;
+    let mut resolved = None;
+    admission_chunk(connection, output_root, &mut resolved, |tx, root| {
+        if reject_conflicting_id(tx, root, fork)? {
+            return Ok(((), true));
+        }
+        fork_branch_skeleton(tx, source, fork, segments)?;
+        Ok(((), false))
+    })?;
+    committed.set(true);
+    let mut reader = Reader::without_request_bodies_with_format(budget, binary_hashes, encoded);
+    let mut flattener = Flattener::new(segments, facts.clone())?;
+    let mut sources: BTreeMap<usize, WireEvent> = BTreeMap::new();
+    let mut pending: Vec<FlatEvent> = Vec::new();
+    let mut counter = 0usize;
+    for (branch, through) in segments {
+        let mut after = 0u64;
+        while after < *through {
+            after = chunk(connection, |tx| {
+                let page = read_fork_page(tx, source, branch, after, *through)?;
+                let Some(last) = page.last().map(|row| row.last) else {
+                    return Ok(*through);
+                };
+                let mut hashes = BTreeMap::new();
+                for row in page {
+                    for mut wire in row.wires {
+                        let batch_end = wire.batch_end;
+                        inline_fork_changes(tx, source, &mut wire, &mut reader, binary_hashes)?;
+                        let value = std::mem::take(&mut wire.event);
+                        let event: AgentEvent = serde_json::from_value(value).map_err(error)?;
+                        let index = counter;
+                        sources.insert(index, wire);
+                        counter += 1;
+                        flattener.push(
+                            branch,
+                            ChainEvent {
+                                index: Some(index),
+                                id: event.id,
+                                sequence: event.sequence,
+                                create_at: event.create_at,
+                                tags: event.tags,
+                                parent_call_id: event.parent_call_id,
+                                kind: event.kind,
+                            },
+                            batch_end,
+                            &mut pending,
+                        )?;
+                        for flat in pending.drain(..) {
+                            write_flat_event(tx, fork, &mut sources, flat, &mut hashes)?;
+                        }
+                        for index in flattener.take_dropped() {
+                            sources.remove(&index);
+                        }
+                    }
+                }
+                copy_fork_content(tx, source, fork, &hashes)?;
+                Ok(last)
+            })?;
+        }
+    }
+    let head = chunk(connection, |tx| {
+        let head = flattener.finish(&mut pending)?;
+        let mut hashes = BTreeMap::new();
+        for flat in pending.drain(..) {
+            write_flat_event(tx, fork, &mut sources, flat, &mut hashes)?;
+        }
+        copy_fork_content(tx, source, fork, &hashes)?;
+        Ok(head)
+    })?;
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(error)?;
+    admission_chunk(connection, output_root, &mut resolved, |tx, root| {
+        if reject_conflicting_id(tx, root, fork)? {
+            return Ok(((), true));
+        }
+        fork_branch_rows_finish(tx, source, fork, config, head)?;
+        Ok(((), false))
+    })
+}
+
+fn fork_branch_skeleton(
+    connection: &Connection,
+    source: &str,
+    fork: &str,
+    segments: &[(String, u64)],
+) -> Result<()> {
+    let stored: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id=?1)",
+            [source],
+            |row| row.get(0),
+        )
+        .map_err(error)?;
+    if !stored {
+        return Err(AgentError::Closed(source.to_owned()));
+    }
+    let mut previous: Option<(&str, u64)> = None;
+    for (branch, through) in segments {
+        if previous.is_none() && branch != ROOT_BRANCH_ID {
+            return Err(AgentError::InvalidInput(
+                "a fork chain starts at the root branch".into(),
+            ));
+        }
+        let row: Option<(String, i64)> = connection
+            .prepare_cached(
+                "SELECT info, sequence FROM timeline_branches \
+                 WHERE session_id=?1 AND branch_id=?2",
+            )
+            .map_err(error)?
+            .query_row(params![source, branch], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_err(error)?;
+        let Some((info, head)) = row else {
+            return Err(AgentError::Closed(source.to_owned()));
+        };
+        if *through > u64::try_from(head).map_err(error)? {
+            return Err(AgentError::InvalidInput(
+                "fork cut exceeds branch head".into(),
+            ));
+        }
+        let record: BranchRecord = serde_json::from_str(&info).map_err(error)?;
+        if let Some((parent, cut)) = previous
+            && (record.parent.as_deref() != Some(parent) || record.branch_point != Some(cut))
+        {
+            return Err(AgentError::InvalidInput(
+                "the fork chain does not follow branch ancestry".into(),
+            ));
+        }
+        previous = Some((branch, *through));
+    }
+    connection
+        .execute(
+            "INSERT INTO timeline_branches VALUES (?1, 'main', '{\"id\":\"main\"}', 0)",
+            [fork],
+        )
+        .map_err(error)?;
+    super::members::branch(connection, fork, ROOT_BRANCH_ID)?;
+    super::text::seed_watermark(connection, fork, ROOT_BRANCH_ID)?;
+    Ok(())
+}
+
+fn fork_branch_rows_finish(
+    connection: &Connection,
+    source: &str,
+    fork: &str,
+    config: &str,
+    head: u64,
+) -> Result<()> {
+    insert_fork_session(connection, source, fork, config)?;
+    set_root_head(connection, fork, head)?;
+    finish_fork_session(connection, source, fork)
+}
+
+fn insert_fork_session(
+    connection: &Connection,
+    source: &str,
+    fork: &str,
+    config: &str,
+) -> Result<()> {
+    connection
+        .execute(
+            "INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                fork,
+                config,
+                sql_sequence(dim_agent_runtime::core::unix_millis())?,
+                SessionOrigin::Client.as_str()
+            ],
+        )
+        .map_err(error)?;
+    let stored: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id=?1)",
+            [source],
+            |row| row.get(0),
+        )
+        .map_err(error)?;
+    if !stored {
+        return Err(AgentError::Closed(source.to_owned()));
+    }
+    let owner: Option<(String, u32)> = connection
+        .query_row(
+            "SELECT agent_id, protocol_version FROM session_owners WHERE session_id=?1",
+            [source],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(error)?;
+    if let Some((agent_id, protocol_version)) = owner {
+        connection
+            .execute(
+                "INSERT INTO session_owners VALUES (?1, ?2, ?3)",
+                params![fork, agent_id, protocol_version],
+            )
+            .map_err(error)?;
+    }
+    Ok(())
+}
+
+fn set_root_head(connection: &Connection, fork: &str, head: u64) -> Result<()> {
+    connection
+        .execute(
+            "UPDATE timeline_branches SET sequence=?2 \
+             WHERE session_id=?1 AND branch_id='main'",
+            params![fork, sql_sequence(head)?],
+        )
+        .map_err(error)?;
+    Ok(())
+}
+
+fn finish_fork_session(connection: &Connection, source: &str, fork: &str) -> Result<()> {
+    super::catalog::initialize_session_catalog(connection, fork)?;
+    files::share(connection, source, fork).map_err(error)?;
+    files::share_output(connection, source, fork).map_err(error)?;
+    Ok(())
 }
 
 fn reject_conflicting_id(
@@ -4903,42 +5184,7 @@ fn copy_fork_rows(
         if reject_conflicting_id(tx, root, fork)? {
             return Ok(((), true));
         }
-        tx.execute(
-            "INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) \
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                fork,
-                config,
-                sql_sequence(dim_agent_runtime::core::unix_millis())?,
-                SessionOrigin::Client.as_str()
-            ],
-        )
-        .map_err(error)?;
-        let stored: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id=?1)",
-                [source],
-                |row| row.get(0),
-            )
-            .map_err(error)?;
-        if !stored {
-            return Err(AgentError::Closed(source.to_owned()));
-        }
-        let owner: Option<(String, u32)> = tx
-            .query_row(
-                "SELECT agent_id, protocol_version FROM session_owners WHERE session_id=?1",
-                [source],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(error)?;
-        if let Some((agent_id, protocol_version)) = owner {
-            tx.execute(
-                "INSERT INTO session_owners VALUES (?1, ?2, ?3)",
-                params![fork, agent_id, protocol_version],
-            )
-            .map_err(error)?;
-        }
+        insert_fork_session(tx, source, fork, config)?;
         if at > 0 {
             let forked = StoredEvent {
                 event: Arc::new(AgentEvent {
@@ -4973,11 +5219,179 @@ fn copy_fork_rows(
             )
             .map_err(error)?;
         }
-        super::catalog::initialize_session_catalog(tx, fork)?;
-        files::share(tx, source, fork).map_err(error)?;
-        files::share_output(tx, source, fork).map_err(error)?;
+        finish_fork_session(tx, source, fork)?;
         Ok(((), false))
     })
+}
+
+struct ForkRow {
+    last: u64,
+    wires: Vec<WireEvent>,
+}
+
+fn read_fork_page(
+    connection: &Connection,
+    session: &str,
+    branch: &str,
+    after: u64,
+    through: u64,
+) -> Result<Vec<ForkRow>> {
+    let rows: Vec<(u64, String)> = {
+        let mut statement = connection
+            .prepare_cached(
+                "SELECT last_sequence, body FROM timeline_events \
+                 WHERE session_id=?1 AND branch_id=?2 AND sequence>?3 AND sequence<=?4 \
+                 ORDER BY sequence LIMIT 256",
+            )
+            .map_err(error)?;
+        statement
+            .query_map(
+                params![
+                    session,
+                    branch,
+                    sql_sequence(after)?,
+                    sql_sequence(through)?
+                ],
+                |row| Ok((read_sequence(row, 0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(error)?
+    };
+    rows.into_iter()
+        .map(|(last, body)| {
+            let row: Row = serde_json::from_str(&body).map_err(error)?;
+            let wires = match row {
+                Row::Event { record } => vec![*record],
+                Row::Output {
+                    turn_id,
+                    request_id,
+                    mut records,
+                    ..
+                } => {
+                    if records.is_empty() {
+                        return Err(error("output row has no records"));
+                    }
+                    for wire in &mut records {
+                        let data = wire
+                            .event
+                            .get_mut("data")
+                            .and_then(serde_json::Value::as_object_mut)
+                            .ok_or_else(|| error("output data is missing"))?;
+                        data.insert("turn_id".into(), turn_id.clone().into());
+                        data.insert("request_id".into(), request_id.clone().into());
+                    }
+                    records
+                }
+            };
+            Ok(ForkRow { last, wires })
+        })
+        .collect()
+}
+
+fn write_flat_event(
+    connection: &Connection,
+    session: &str,
+    sources: &mut BTreeMap<usize, WireEvent>,
+    flat: FlatEvent,
+    hashes: &mut BTreeMap<String, &'static str>,
+) -> Result<()> {
+    let FlatEvent {
+        index,
+        event,
+        batch_end,
+        rewritten,
+    } = flat;
+    let mut wire = match index {
+        Some(index) => sources
+            .remove(&index)
+            .ok_or_else(|| error("fork event source is missing"))?,
+        None => WireEvent::plain(serde_json::Value::Null, batch_end),
+    };
+    wire.event = serde_json::to_value(&event).map_err(error)?;
+    wire.batch_end = batch_end;
+    if rewritten {
+        wire.changes = None;
+    }
+    wire.externalize_arrays(connection, session)?;
+    wire.externalize_response_output(connection, session)?;
+    let row = Row::Event {
+        record: Box::new(wire),
+    };
+    let body = serde_json::to_string(&row).map_err(error)?;
+    let kind = event.kind.key();
+    for (kind, hash) in row.wires()[0].references() {
+        hashes.insert(hash.to_owned(), kind);
+    }
+    let columns = super::compact::EventColumns::from_row(kind, &row)?;
+    insert_timeline_event_row(
+        connection,
+        session,
+        ROOT_BRANCH_ID,
+        event.sequence,
+        event.sequence,
+        batch_end,
+        kind,
+        &body,
+        event.context_flags(),
+        &columns,
+    )?;
+    if super::members::needs_kind(kind) {
+        super::members::row(connection, session, ROOT_BRANCH_ID, kind, &body)?;
+    }
+    Ok(())
+}
+
+fn inline_fork_changes(
+    connection: &Connection,
+    session: &str,
+    wire: &mut WireEvent,
+    reader: &mut Reader,
+    binary_hashes: bool,
+) -> Result<()> {
+    for (event, reference) in wire.arrays_mut() {
+        let Some(array) = reference.take() else {
+            continue;
+        };
+        super::arrays::check(connection, session, &array, binary_hashes)?;
+        let changes = loop {
+            if let Some(changes) = reader.array(connection, session, &array)? {
+                break changes;
+            }
+            reader.begin_hold();
+        };
+        event
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| error("event with changes has no data"))?
+            .insert("changes".into(), changes);
+    }
+    Ok(())
+}
+
+fn copy_fork_content(
+    connection: &Connection,
+    source: &str,
+    fork: &str,
+    roots: &BTreeMap<String, &'static str>,
+) -> Result<()> {
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let closure = super::reclaim::closure(connection, source, roots)?;
+    let hashes: Vec<&String> = closure.keys().collect();
+    for chunk in hashes.chunks(COPY_CONTENT) {
+        let encoded = serde_json::to_string(chunk).map_err(error)?;
+        connection
+            .execute(
+                "INSERT OR IGNORE INTO timeline_content (session_id, hash, kind, body, refs, encoding) \
+                 SELECT ?2, hash, kind, body, refs, encoding FROM timeline_content \
+                 WHERE session_id=?1 AND hash IN (SELECT unhex(value) FROM json_each(?3) WHERE unhex(value) IS NOT NULL)",
+                params![source, fork, encoded],
+            )
+            .map_err(error)?;
+    }
+    Ok(())
 }
 
 fn drop_visible_rows(tx: &Connection, session: &str) -> Result<usize> {
@@ -5156,6 +5570,55 @@ async fn fork_references(
         }
     }
     Ok((references, arrays))
+}
+
+impl SqliteTimelineStore {
+    pub(crate) async fn fork_branch_session(
+        &self,
+        source: &str,
+        fork: &str,
+        segments: &[(String, u64)],
+        facts: &super::fork_chain::ForkFacts,
+        config: &str,
+    ) -> Result<()> {
+        let (source, fork, config, segments, facts) = (
+            source.to_owned(),
+            fork.to_owned(),
+            config.to_owned(),
+            segments.to_vec(),
+            facts.clone(),
+        );
+        let reset = fork.clone();
+        let output_root = self.db.output_root.clone();
+        let binary_hashes = self.db.format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION;
+        let encoded = self.db.format > super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION;
+        let budget = self.content_budget;
+        let copied = self
+            .db
+            .run_copy(move |connection| {
+                copy_branch_fork(
+                    connection,
+                    &output_root,
+                    &source,
+                    &fork,
+                    &segments,
+                    &facts,
+                    &config,
+                    budget,
+                    binary_hashes,
+                    encoded,
+                )
+            })
+            .await;
+        if copied.is_ok() {
+            self.db
+                .defaults
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(reset, ROOT_BRANCH_ID.into());
+        }
+        copied
+    }
 }
 
 async fn content_closure(
@@ -5592,6 +6055,33 @@ pub(super) fn validate_directory(
         }
     }
     Ok(branches.into_values().collect())
+}
+
+pub(crate) async fn fork_branch_session(
+    store: &SessionStore,
+    source: &str,
+    fork: &str,
+    segments: &[(String, u64)],
+    facts: &super::fork_chain::ForkFacts,
+    config: &str,
+) -> Result<()> {
+    dim_agent_runtime::check_session_id(source)?;
+    dim_agent_runtime::check_session_id(fork)?;
+    dim_agent_runtime::check_new_session_id(fork)?;
+    let ownership = store.ownership.lock().await;
+    if let Some(cwd) = config_cwd(config) {
+        store.reject_deletion(&cwd, &ownership).await?;
+    }
+    match &store.backend {
+        SessionBackend::Sqlite(t) => {
+            t.fork_branch_session(source, fork, segments, facts, config)
+                .await
+        }
+        SessionBackend::Postgres(t) => {
+            t.db.fork_branch_session(source, fork, segments, facts, config)
+                .await
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6046,4 +6536,1361 @@ async fn read_stored_page_preserves_trace_id_and_batch_end_across_128_event_boun
     store.close().await.unwrap();
     db.close().await.unwrap();
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(test)]
+mod fork_branch_tests {
+    use super::*;
+    use crate::storage::fork_chain::ForkFacts;
+    use dim_agent_types::InputMessageData;
+
+    struct Fixture {
+        directory: std::path::PathBuf,
+        db: Arc<SqliteStorage>,
+        store: Arc<SqliteTimelineStore>,
+    }
+
+    impl Fixture {
+        async fn new() -> Fixture {
+            let directory =
+                std::env::temp_dir().join(format!("dim-fork-branch-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&directory).unwrap();
+            let db = SqliteStorage::open(directory.join("dimcode.sqlite")).unwrap();
+            let store = SqliteTimelineStore::new(db.clone());
+            store
+                .create_session("source", &SessionConfig::default())
+                .await
+                .unwrap();
+            Fixture {
+                directory,
+                db,
+                store,
+            }
+        }
+
+        async fn append(&self, branch: &str, events: Vec<AgentEvent>) {
+            let events = events
+                .into_iter()
+                .map(|event| {
+                    let end = event.sequence;
+                    (event, end)
+                })
+                .collect();
+            self.append_batch(branch, events).await;
+        }
+
+        async fn append_batch(&self, branch: &str, events: Vec<(AgentEvent, u64)>) {
+            let records = events
+                .into_iter()
+                .map(|(event, batch_end)| StoredEvent {
+                    batch_end,
+                    event: Arc::new(event),
+                    trace: None,
+                })
+                .collect();
+            self.append_records(branch, records).await;
+        }
+
+        async fn append_records(&self, branch: &str, records: Vec<StoredEvent>) {
+            let key = TimelineKey {
+                session_id: "source".into(),
+                branch_id: branch.into(),
+            };
+            let (done, published) = tokio::sync::oneshot::channel();
+            self.store
+                .append(
+                    key,
+                    records,
+                    Box::new(move |result| {
+                        let _ = done.send(result);
+                    }),
+                )
+                .unwrap();
+            published.await.unwrap().unwrap();
+        }
+
+        fn event(id: &str, sequence: u64, kind: EventKind) -> AgentEvent {
+            AgentEvent {
+                id: id.into(),
+                sequence,
+                create_at: sequence,
+                tags: None,
+                parent_call_id: None,
+                kind,
+            }
+        }
+
+        async fn rows(&self, sql: &'static str, session: &str) -> Vec<String> {
+            let session = session.to_owned();
+            self.db
+                .run_read(move |connection| {
+                    connection
+                        .prepare(sql)
+                        .map_err(error)?
+                        .query_map([&session], |row| row.get(0))
+                        .map_err(error)?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                        .map_err(error)
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn count(&self, sql: &'static str, session: &str) -> i64 {
+            let session = session.to_owned();
+            self.db
+                .run_read(move |connection| {
+                    connection
+                        .query_row(sql, [&session], |row| row.get(0))
+                        .map_err(error)
+                })
+                .await
+                .unwrap()
+        }
+
+        fn close(self) {
+            std::fs::remove_dir_all(self.directory).unwrap();
+        }
+
+        async fn shut(&self) {
+            self.store.close().await.unwrap();
+            self.db.close().await.unwrap();
+        }
+
+        async fn export(&self, session: &str) -> Result<Vec<serde_json::Value>> {
+            let mut out = Vec::new();
+            crate::storage::export_timeline(
+                self.directory.join("dimcode.sqlite"),
+                session,
+                &mut out,
+            )
+            .await?;
+            Ok(String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect())
+        }
+
+        async fn arrays(&self, session: &str) -> Vec<String> {
+            self.rows(
+                "SELECT hex(array_id) || ':' || COUNT(*) FROM timeline_array_elements \
+                 WHERE session_id=?1 GROUP BY array_id ORDER BY 1",
+                session,
+            )
+            .await
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_fork_keeps_an_event_level_provider_output() {
+        use dim_agent_types::{
+            BranchCreateAt, BranchCreateData, BranchSource, BranchStartData, MessagePart,
+            ModelContentData, ProviderResponseOutput,
+        };
+        let fixture = Fixture::new().await;
+        fixture
+            .append(
+                "main",
+                vec![Fixture::event(
+                    "create",
+                    1,
+                    EventKind::BranchCreate(BranchCreateData {
+                        at: BranchCreateAt::Sequence { sequence: 0 },
+                        source: BranchSource::User {
+                            operation_id: "edit".into(),
+                        },
+                        branch: "child".into(),
+                        prompt: "edited".into(),
+                        title: None,
+                        creation_key: None,
+                        replace: true,
+                    }),
+                )],
+            )
+            .await;
+        let output = ProviderResponseOutput {
+            model_id: "test".into(),
+            endpoint: "mock/endpoint".into(),
+            items: vec![
+                serde_json::json!({"type": "message", "payload": "o".repeat(3000)})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ],
+        };
+        fixture
+            .append(
+                "child",
+                vec![
+                    Fixture::event(
+                        "opening",
+                        1,
+                        EventKind::BranchStart(BranchStartData {
+                            parent: Some("main".into()),
+                            create_event: Some(1),
+                        }),
+                    ),
+                    Fixture::event(
+                        "final",
+                        2,
+                        EventKind::ModelContent(ModelContentData {
+                            turn_id: "turn".into(),
+                            request_id: "request".into(),
+                            content: vec![MessagePart::Text {
+                                text: "done".into(),
+                                start_time: None,
+                                end_time: None,
+                                provider_metadata: None,
+                            }],
+                            response_output: Some(output),
+                        }),
+                    ),
+                ],
+            )
+            .await;
+        let sql =
+            "SELECT hex(hash) FROM timeline_content WHERE session_id=?1 AND kind='response-output'";
+        let original = fixture.rows(sql, "source").await;
+        assert_eq!(original.len(), 1);
+        let config = serde_json::to_string(&SessionConfig::default()).unwrap();
+        fixture
+            .store
+            .fork_branch_session(
+                "source",
+                "fork",
+                &[("main".into(), 0), ("child".into(), 2)],
+                &ForkFacts::default(),
+                &config,
+            )
+            .await
+            .unwrap();
+        let copied = fixture.rows(sql, "fork").await;
+        fixture.close();
+        assert_eq!(
+            copied, original,
+            "a final response has no later request to keep its output alive"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_fork_settles_attachment_records_with_their_inputs() {
+        let fixture = Fixture::new().await;
+        let companion = |name: &str, field: &str, id: &str| {
+            EventKind::Extension(
+                dim_agent_types::ExtensionEvent::new(
+                    "attachments",
+                    name,
+                    serde_json::json!({field: id, "attachments": []}),
+                )
+                .unwrap(),
+            )
+        };
+        fixture
+            .append_batch(
+                "main",
+                vec![
+                    (
+                        Fixture::event(
+                            "kept-attachments",
+                            1,
+                            companion("referenced", "inputId", "kept"),
+                        ),
+                        2,
+                    ),
+                    (
+                        Fixture::event(
+                            "kept",
+                            2,
+                            EventKind::InputMessage(InputMessageData::text("kept", None)),
+                        ),
+                        2,
+                    ),
+                    (
+                        Fixture::event(
+                            "queued-attachments",
+                            3,
+                            companion("referenced", "inputId", "queued"),
+                        ),
+                        4,
+                    ),
+                    (
+                        Fixture::event(
+                            "queued",
+                            4,
+                            EventKind::InputMessage(InputMessageData::text(
+                                "queued",
+                                Some(dim_agent_types::InputMode::Queue),
+                            )),
+                        ),
+                        4,
+                    ),
+                    (
+                        Fixture::event(
+                            "queued-steer",
+                            5,
+                            companion("steer-candidate", "withdrawId", "queued-withdraw"),
+                        ),
+                        6,
+                    ),
+                    (
+                        Fixture::event(
+                            "queued-withdraw",
+                            6,
+                            EventKind::InputWithdraw(dim_agent_types::InputWithdrawData {
+                                input_id: "queued".into(),
+                                reason: None,
+                                steer: None,
+                            }),
+                        ),
+                        6,
+                    ),
+                    (
+                        Fixture::event(
+                            "kept-steer",
+                            7,
+                            companion("steer-candidate", "withdrawId", "kept-withdraw"),
+                        ),
+                        8,
+                    ),
+                    (
+                        Fixture::event(
+                            "kept-withdraw",
+                            8,
+                            EventKind::InputWithdraw(dim_agent_types::InputWithdrawData {
+                                input_id: "kept".into(),
+                                reason: None,
+                                steer: None,
+                            }),
+                        ),
+                        8,
+                    ),
+                    (
+                        Fixture::event(
+                            "main-9",
+                            9,
+                            EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                                at: dim_agent_types::BranchCreateAt::Sequence { sequence: 8 },
+                                source: dim_agent_types::BranchSource::User {
+                                    operation_id: "edit".into(),
+                                },
+                                branch: "child".into(),
+                                prompt: "edited".into(),
+                                title: None,
+                                creation_key: None,
+                                replace: true,
+                            }),
+                        ),
+                        9,
+                    ),
+                ],
+            )
+            .await;
+        fixture
+            .append_batch(
+                "child",
+                vec![
+                    (
+                        Fixture::event(
+                            "child-1",
+                            1,
+                            EventKind::BranchStart(dim_agent_types::BranchStartData {
+                                parent: Some("main".into()),
+                                create_event: Some(9),
+                            }),
+                        ),
+                        1,
+                    ),
+                    (
+                        Fixture::event(
+                            "child-2",
+                            2,
+                            EventKind::InputMessage(InputMessageData::text("edited", None)),
+                        ),
+                        2,
+                    ),
+                ],
+            )
+            .await;
+        let mut facts = ForkFacts::default();
+        facts.consumed_inputs.insert("kept".into());
+        let segments = vec![("main".to_owned(), 8), ("child".to_owned(), 2)];
+        let config = serde_json::to_string(&SessionConfig::default()).unwrap();
+        fixture
+            .store
+            .fork_branch_session("source", "fork", &segments, &facts, &config)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .rows(
+                    "SELECT json_extract(body,'$.record.event.data.inputId') FROM timeline_events \
+                     WHERE session_id=?1 AND kind='attachments/referenced'",
+                    "fork"
+                )
+                .await,
+            vec!["kept"],
+            "an attachment record follows the input it names"
+        );
+        assert_eq!(
+            fixture
+                .rows(
+                    "SELECT json_extract(body,'$.record.event.data.withdrawId') FROM timeline_events \
+                     WHERE session_id=?1 AND kind='attachments/steer-candidate'",
+                    "fork"
+                )
+                .await,
+            vec!["kept-withdraw"],
+            "a steer candidate follows the withdrawal it belongs to"
+        );
+        fixture.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_fork_settles_unfinished_ancestor_work() {
+        let fixture = Fixture::new().await;
+        fixture
+            .append_batch(
+                "main",
+                vec![
+                    Fixture::event(
+                        "main-1",
+                        1,
+                        EventKind::InputMessage(InputMessageData::text("kept question", None)),
+                    ),
+                    Fixture::event(
+                        "main-2",
+                        2,
+                        EventKind::TurnStart(dim_agent_types::TurnStartData {
+                            turn_id: "t1".into(),
+                        }),
+                    ),
+                    Fixture::event(
+                        "queued-attachments",
+                        3,
+                        EventKind::Extension(
+                            dim_agent_types::ExtensionEvent::new(
+                                "attachments",
+                                "referenced",
+                                serde_json::json!({
+                                    "inputId": "queued",
+                                    "attachments": [{"id": "file", "name": "note.txt"}]
+                                }),
+                            )
+                            .unwrap(),
+                        ),
+                    ),
+                    Fixture::event(
+                        "queued",
+                        4,
+                        EventKind::InputMessage(InputMessageData::text(
+                            "queued before the cut",
+                            Some(dim_agent_types::InputMode::Queue),
+                        )),
+                    ),
+                    Fixture::event(
+                        "main-4",
+                        5,
+                        EventKind::ExecStarted(dim_agent_types::ExecStartedData {
+                            turn_id: "t1".into(),
+                            request_id: "r1".into(),
+                            call_id: "call".into(),
+                            task_id: "running".into(),
+                            description: "sleep".into(),
+                            title: None,
+                            output_path: String::new(),
+                            env: None,
+                        }),
+                    ),
+                    Fixture::event(
+                        "main-5",
+                        6,
+                        EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                            at: dim_agent_types::BranchCreateAt::Sequence { sequence: 5 },
+                            source: dim_agent_types::BranchSource::User {
+                                operation_id: "operation".into(),
+                            },
+                            branch: "child".into(),
+                            prompt: "child prompt".into(),
+                            title: None,
+                            creation_key: None,
+                            replace: true,
+                        }),
+                    ),
+                    Fixture::event(
+                        "main-6",
+                        7,
+                        EventKind::Extension(
+                            dim_agent_types::ExtensionEvent::new(
+                                "host-config",
+                                "updated",
+                                serde_json::json!({"settings": {"tools": ["read"]}}),
+                            )
+                            .unwrap(),
+                        ),
+                    ),
+                    Fixture::event(
+                        "main-8",
+                        8,
+                        EventKind::Extension(
+                            dim_agent_types::ExtensionEvent::new(
+                                "host-config",
+                                "updated",
+                                serde_json::json!({"settings": {"tools": ["wait"]}}),
+                            )
+                            .unwrap(),
+                        ),
+                    ),
+                ]
+                .into_iter()
+                .map(|event| {
+                    let end = if (3..=4).contains(&event.sequence) {
+                        4
+                    } else {
+                        event.sequence
+                    };
+                    (event, end)
+                })
+                .collect(),
+            )
+            .await;
+        fixture
+            .append_batch(
+                "child",
+                vec![
+                    (
+                        Fixture::event(
+                            "child-1",
+                            1,
+                            EventKind::BranchStart(dim_agent_types::BranchStartData {
+                                parent: Some("main".into()),
+                                create_event: Some(6),
+                            }),
+                        ),
+                        1,
+                    ),
+                    (
+                        Fixture::event(
+                            "child-2",
+                            2,
+                            EventKind::InputMessage(InputMessageData::text("edited question", None)),
+                        ),
+                        2,
+                    ),
+                    (
+                        Fixture::event(
+                            "child-3",
+                            3,
+                            EventKind::PromptChanged(dim_agent_types::PromptChangedData {
+                                timeline: "child".into(),
+                                revision: "prompt-1".into(),
+                                previous: None,
+                                reason: dim_agent_types::PromptChangeReason::Initialize,
+                                changes: vec![dim_agent_types::PromptChange::Set {
+                                    entry: dim_agent_types::PromptEntry {
+                                        source: "dim/session".into(),
+                                        version: "prompt-1".into(),
+                                        body: "child prompt".into(),
+                                        scope: dim_agent_types::PromptScope::Branch {
+                                            timeline: "child".into(),
+                                        },
+                                        delivery: dim_agent_types::PromptDelivery::System,
+                                        order: 0,
+                                    },
+                                }],
+                                inputs: vec![],
+                            }),
+                        ),
+                        5,
+                    ),
+                    (
+                        Fixture::event(
+                            "child-4",
+                            4,
+                            EventKind::Extension(
+                                dim_agent_types::ExtensionEvent::new(
+                                    "host-config",
+                                    "adopted",
+                                    serde_json::json!({"separated": true, "version": 7, "tools": null}),
+                                )
+                                .unwrap(),
+                            ),
+                        ),
+                        5,
+                    ),
+                    (
+                        Fixture::event(
+                            "child-4b",
+                            5,
+                            EventKind::Extension(
+                                dim_agent_types::ExtensionEvent::new(
+                                    "host-config",
+                                    "adopted",
+                                    serde_json::json!({"separated": true, "version": 8, "tools": null}),
+                                )
+                                .unwrap(),
+                            ),
+                        ),
+                        5,
+                    ),
+                    (
+                        Fixture::event(
+                            "child-5",
+                            6,
+                            EventKind::TurnStart(dim_agent_types::TurnStartData {
+                                turn_id: "t2".into(),
+                            }),
+                        ),
+                        6,
+                    ),
+                    (
+                        Fixture::event(
+                            "child-6",
+                            7,
+                            EventKind::ContextPrepare(dim_agent_types::ContextPrepareData {
+                                turn_id: "t2".into(),
+                                request_id: "r2".into(),
+                                through: 3,
+                                request: Arc::new(dim_agent_types::ModelRequest::new(
+                                    "provider",
+                                    "model",
+                                    vec![dim_agent_types::Message::text(
+                                        dim_agent_types::Role::User,
+                                        "edited question",
+                                    )],
+                                )),
+                                configuration: None,
+                                prompt: None,
+                                recovery: None,
+                                failure_chain: None,
+                            }),
+                        ),
+                        7,
+                    ),
+                    (
+                        Fixture::event(
+                            "child-7",
+                            8,
+                            EventKind::ContextPrepare(dim_agent_types::ContextPrepareData {
+                                turn_id: "t2".into(),
+                                request_id: "r2".into(),
+                                through: 7,
+                                request: Arc::new(dim_agent_types::ModelRequest::new(
+                                    "provider",
+                                    "model",
+                                    vec![dim_agent_types::Message::text(
+                                        dim_agent_types::Role::User,
+                                        "edited question",
+                                    )],
+                                )),
+                                configuration: None,
+                                prompt: None,
+                                recovery: None,
+                                failure_chain: None,
+                            }),
+                        ),
+                        8,
+                    ),
+                ],
+            )
+            .await;
+
+        let mut facts = ForkFacts::default();
+        facts.consumed_inputs.insert("main-1".into());
+        facts.unfinished_execs.insert("running".into());
+        facts.host_updates.insert(
+            7,
+            Fixture::event(
+                "main-6",
+                7,
+                EventKind::Extension(
+                    dim_agent_types::ExtensionEvent::new(
+                        "host-config",
+                        "updated",
+                        serde_json::json!({"settings": {"tools": ["read"]}}),
+                    )
+                    .unwrap(),
+                ),
+            ),
+        );
+        facts.host_updates.insert(
+            8,
+            Fixture::event(
+                "main-8",
+                8,
+                EventKind::Extension(
+                    dim_agent_types::ExtensionEvent::new(
+                        "host-config",
+                        "updated",
+                        serde_json::json!({"settings": {"tools": ["wait"]}}),
+                    )
+                    .unwrap(),
+                ),
+            ),
+        );
+        let segments = vec![("main".to_owned(), 5), ("child".to_owned(), 8)];
+        let config = serde_json::to_string(&SessionConfig::default()).unwrap();
+        fixture
+            .store
+            .fork_branch_session("source", "fork", &segments, &facts, &config)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fixture
+                .rows(
+                    "SELECT kind FROM timeline_events WHERE session_id=?1 ORDER BY sequence",
+                    "fork"
+                )
+                .await,
+            vec![
+                "input/message",
+                "turn/start",
+                "turn/end",
+                "branch/start",
+                "input/message",
+                "host-config/updated",
+                "host-config/updated",
+                "prompt/changed",
+                "host-config/adopted",
+                "host-config/adopted",
+                "prompt-state/recovered",
+                "turn/start",
+                "context/prepare",
+                "context/prepare",
+                "turn/end",
+                "session/forked",
+            ]
+        );
+        assert_eq!(
+            fixture
+                .rows(
+                    "SELECT CAST(json_extract(body,'$.record.event.data.through') AS TEXT) \
+                     FROM timeline_events WHERE session_id=?1 AND kind='context/prepare' \
+                     ORDER BY sequence",
+                    "fork"
+                )
+                .await,
+            vec!["8", "13"],
+            "each copied update and recovery record shifts every later reference"
+        );
+        assert_eq!(
+            fixture
+                .rows(
+                    "SELECT json_extract(body,'$.record.event.id') FROM timeline_events \
+                     WHERE session_id=?1 AND sequence IN (8, 13) ORDER BY sequence",
+                    "fork"
+                )
+                .await,
+            vec!["child-3", "child-6"],
+            "the shifted references name the events they came from"
+        );
+        assert_eq!(
+            fixture
+                .count(
+                    "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 \
+                     AND json_extract(body,'$.record.event.data.version')=6",
+                    "fork"
+                )
+                .await,
+            1,
+            "the adopted version is rewritten to the copied update"
+        );
+        assert_eq!(
+            fixture
+                .count(
+                    "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 \
+                     AND json_extract(body,'$.record.event.data.version')=7",
+                    "fork"
+                )
+                .await,
+            1,
+            "a second adoption in the same batch names its own copied update"
+        );
+        assert_eq!(
+            fixture
+                .count(
+                    "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 AND kind LIKE 'exec/%'",
+                    "fork"
+                )
+                .await,
+            0,
+            "a running ancestor command does not carry over"
+        );
+        assert_eq!(
+            fixture
+                .count(
+                    "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 AND branch_id<>'main'",
+                    "fork"
+                )
+                .await,
+            0
+        );
+        assert_eq!(
+            fixture
+                .count(
+                    "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 \
+                     AND kind='attachments/referenced'",
+                    "source"
+                )
+                .await,
+            1
+        );
+        assert_eq!(
+            fixture
+                .count(
+                    "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 \
+                     AND kind='attachments/referenced'",
+                    "fork"
+                )
+                .await,
+            0,
+            "the stripped input takes its attachment record with it"
+        );
+        assert_eq!(
+            fixture
+                .count(
+                    "SELECT COUNT(*) FROM timeline_branches WHERE session_id=?1",
+                    "fork"
+                )
+                .await,
+            1
+        );
+
+        fixture
+            .db
+            .run(|connection| {
+                connection
+                    .execute_batch(
+                        "CREATE TRIGGER fail_fork_publish BEFORE INSERT ON agent_sessions \
+                         WHEN NEW.session_id='late_failure' AND EXISTS \
+                         (SELECT 1 FROM timeline_events WHERE session_id=NEW.session_id \
+                          AND kind='session/forked') \
+                         BEGIN SELECT RAISE(ABORT, 'fork publication failure'); END;",
+                    )
+                    .map_err(error)
+            })
+            .await
+            .unwrap();
+        let late = fixture
+            .store
+            .fork_branch_session("source", "late_failure", &segments, &facts, &config)
+            .await
+            .unwrap_err();
+        assert!(
+            late.to_string().contains("fork publication failure"),
+            "{late}"
+        );
+        for sql in [
+            "SELECT COUNT(*) FROM agent_sessions WHERE session_id=?1",
+            "SELECT COUNT(*) FROM timeline_branches WHERE session_id=?1",
+            "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1",
+            "SELECT COUNT(*) FROM timeline_content WHERE session_id=?1",
+            "SELECT COUNT(*) FROM session_file_owners WHERE session_id=?1",
+            "SELECT COUNT(*) FROM session_output_owners WHERE session_id=?1",
+        ] {
+            assert_eq!(fixture.count(sql, "late_failure").await, 0, "{sql}");
+        }
+        fixture
+            .db
+            .run(|connection| {
+                connection
+                    .execute_batch("DROP TRIGGER fail_fork_publish;")
+                    .map_err(error)
+            })
+            .await
+            .unwrap();
+        fixture
+            .store
+            .fork_branch_session("source", "late_failure", &segments, &facts, &config)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .count(
+                    "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 AND kind='session/forked'",
+                    "late_failure",
+                )
+                .await,
+            1
+        );
+
+        let failed = fixture
+            .store
+            .fork_branch_session(
+                "source",
+                "half",
+                &[("child".to_owned(), 4)],
+                &ForkFacts::default(),
+                &config,
+            )
+            .await;
+        assert!(failed.is_err(), "a chain without its root is refused");
+        assert_eq!(
+            fixture
+                .count(
+                    "SELECT COUNT(*) FROM agent_sessions WHERE session_id=?1",
+                    "half"
+                )
+                .await,
+            0,
+            "a refused fork leaves no Session behind"
+        );
+        assert_eq!(
+            fixture
+                .count(
+                    "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1",
+                    "half"
+                )
+                .await,
+            0
+        );
+        fixture.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_fork_rewrites_child_branch_keys() {
+        let key = "state:review2-scope:{\"kind\":\"branch\",\"timeline\":\"child\"}";
+        let task = "state:review-child-scope:{\"kind\":\"task\",\"timeline\":\"child\",\"id\":\"task-child\"}";
+        let tools = "state:dim/codemode/tools:branch:child";
+        let fixture = Fixture::new().await;
+        fixture
+            .append(
+                "main",
+                vec![Fixture::event(
+                    "main-1",
+                    1,
+                    EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                        at: dim_agent_types::BranchCreateAt::Sequence { sequence: 0 },
+                        source: dim_agent_types::BranchSource::User {
+                            operation_id: "edit".into(),
+                        },
+                        branch: "child".into(),
+                        prompt: "edited".into(),
+                        title: None,
+                        creation_key: None,
+                        replace: true,
+                    }),
+                )],
+            )
+            .await;
+        let compaction: AgentEvent = serde_json::from_value(serde_json::json!({
+            "id": "child-compaction",
+            "sequence": 8,
+            "create_at": 8,
+            "type": "context",
+            "name": "compaction",
+            "data": {
+                "through": 7,
+                "status": "completed",
+                "retain_from": "child-rule",
+                "replacement": [{"role": "user", "content": "summary"}],
+                "strategy": "summary",
+                "diagnostics": {
+                    "reason": "manual",
+                    "trigger": "manual",
+                    "estimatedInputTokens": 1.0,
+                    "entriesReplaced": 1,
+                    "modelCallCount": 0,
+                    "durationMs": 0,
+                    "strategy": {"kind": "summary"}
+                },
+                "context_baseline": [{
+                    "key": key,
+                    "sourceEvent": "child-consumed",
+                    "message": {"role": "user", "content": "rule"}
+                }]
+            }
+        }))
+        .unwrap();
+        fixture
+            .append(
+                "child",
+                vec![
+                    Fixture::event(
+                        "child-opening",
+                        1,
+                        EventKind::BranchStart(dim_agent_types::BranchStartData {
+                            parent: Some("main".into()),
+                            create_event: Some(1),
+                        }),
+                    ),
+                    Fixture::event(
+                        "child-rule",
+                        2,
+                        EventKind::InputMessage(dim_agent_types::InputMessageData {
+                            blocks: vec![dim_agent_types::InputBlock::Raw {
+                                text: "rule".into(),
+                                key: Some(key.into()),
+                                retire: false,
+                            }],
+                            ..Default::default()
+                        }),
+                    ),
+                    Fixture::event(
+                        "child-consumed",
+                        3,
+                        EventKind::InputConsumed(dim_agent_types::InputConsumedData {
+                            input_id: "child-rule".into(),
+                        }),
+                    ),
+                    Fixture::event(
+                        "child-task",
+                        4,
+                        EventKind::InputMessage(dim_agent_types::InputMessageData {
+                            blocks: vec![dim_agent_types::InputBlock::Raw {
+                                text: "task".into(),
+                                key: Some(task.into()),
+                                retire: false,
+                            }],
+                            ..Default::default()
+                        }),
+                    ),
+                    Fixture::event(
+                        "child-task-consumed",
+                        5,
+                        EventKind::InputConsumed(dim_agent_types::InputConsumedData {
+                            input_id: "child-task".into(),
+                        }),
+                    ),
+                    Fixture::event(
+                        "child-tools",
+                        6,
+                        EventKind::InputMessage(dim_agent_types::InputMessageData {
+                            blocks: vec![dim_agent_types::InputBlock::Raw {
+                                text: "tools".into(),
+                                key: Some(tools.into()),
+                                retire: false,
+                            }],
+                            ..Default::default()
+                        }),
+                    ),
+                    Fixture::event(
+                        "child-tools-consumed",
+                        7,
+                        EventKind::InputConsumed(dim_agent_types::InputConsumedData {
+                            input_id: "child-tools".into(),
+                        }),
+                    ),
+                    compaction,
+                ],
+            )
+            .await;
+        let mut facts = ForkFacts::default();
+        facts.consumed_inputs.insert("child-rule".into());
+        facts.consumed_inputs.insert("child-task".into());
+        facts.consumed_inputs.insert("child-tools".into());
+        let segments = vec![("main".to_owned(), 0), ("child".to_owned(), 8)];
+        let config = serde_json::to_string(&SessionConfig::default()).unwrap();
+        fixture
+            .store
+            .fork_branch_session("source", "fork", &segments, &facts, &config)
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture
+                .rows(
+                    "SELECT json_extract(body,'$.record.event.data.context_baseline[0].key') \
+                     FROM timeline_events WHERE session_id=?1 AND kind='context/compaction'",
+                    "source"
+                )
+                .await,
+            vec![key],
+            "the source records the child branch in its baseline"
+        );
+        let expected = key.replace("child", "main");
+        let expected_task = "state:review-child-scope:{\"kind\":\"task\",\"timeline\":\"main\",\"id\":\"task-child\"}";
+        let expected_tools = "state:dim/codemode/tools:branch:main";
+        assert_eq!(
+            fixture
+                .rows(
+                    "SELECT json_extract(body,'$.record.event.data.context_baseline[0].key') \
+                     FROM timeline_events WHERE session_id=?1 AND kind='context/compaction'",
+                    "fork"
+                )
+                .await,
+            vec![expected.as_str()],
+            "the copied baseline names the root branch"
+        );
+        assert_eq!(
+            fixture
+                .rows(
+                    "SELECT json_extract(body,'$.record.event.data.blocks[0].key') \
+                     FROM timeline_events WHERE session_id=?1 AND kind='input/message' \
+                     ORDER BY sequence",
+                    "source"
+                )
+                .await,
+            vec![key, task, tools],
+            "the source keeps the child branch and the names that contain it"
+        );
+        assert_eq!(
+            fixture
+                .rows(
+                    "SELECT json_extract(body,'$.record.event.data.blocks[0].key') \
+                     FROM timeline_events WHERE session_id=?1 AND kind='input/message' \
+                     ORDER BY sequence",
+                    "fork"
+                )
+                .await,
+            vec![expected.as_str(), expected_task, expected_tools],
+            "the copied inputs name the root branch and keep their sources and task ids"
+        );
+        fixture.close();
+    }
+
+    fn change_kind(label: &str) -> EventKind {
+        let changes = (0..20)
+            .map(|index| dim_agent_types::PromptChange::Set {
+                entry: dim_agent_types::PromptEntry {
+                    source: format!("{label}-{index}"),
+                    version: "v1".into(),
+                    body: format!("{label} {}", "b".repeat(240)),
+                    scope: dim_agent_types::PromptScope::Branch {
+                        timeline: "main".into(),
+                    },
+                    delivery: dim_agent_types::PromptDelivery::Context,
+                    order: index,
+                },
+            })
+            .collect();
+        EventKind::PromptChanged(dim_agent_types::PromptChangedData {
+            timeline: "main".into(),
+            revision: label.into(),
+            previous: None,
+            reason: dim_agent_types::PromptChangeReason::Refresh,
+            changes,
+            inputs: vec![],
+        })
+    }
+
+    fn draft(label: &str) -> dim_agent_types::EventDraft {
+        dim_agent_types::EventDraft {
+            id: None,
+            tags: None,
+            parent_call_id: None,
+            kind: change_kind(label),
+        }
+    }
+
+    async fn traced_fixture() -> Fixture {
+        let fixture = Fixture::new().await;
+        let custom = (0..20)
+            .map(|index| serde_json::json!({"index": index, "body": "c".repeat(240)}))
+            .collect::<Vec<_>>();
+        fixture
+            .append_records(
+                "main",
+                vec![
+                    StoredEvent {
+                        event: Arc::new(Fixture::event("traced", 1, change_kind("committed"))),
+                        trace: Some(TimelineTrace {
+                            event_id: "traced".into(),
+                            original: draft("original"),
+                            steps: vec![dim_agent_runtime::TraceStep {
+                                handler: "rewritten".into(),
+                                result: Some(draft("step")),
+                            }],
+                        }),
+                        batch_end: 1,
+                    },
+                    StoredEvent {
+                        event: Arc::new(Fixture::event(
+                            "custom",
+                            2,
+                            EventKind::Extension(
+                                dim_agent_types::ExtensionEvent::new(
+                                    "custom",
+                                    "array",
+                                    serde_json::json!({"changes": custom}),
+                                )
+                                .unwrap(),
+                            ),
+                        )),
+                        trace: None,
+                        batch_end: 2,
+                    },
+                    StoredEvent {
+                        event: Arc::new(Fixture::event(
+                            "create",
+                            3,
+                            EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                                at: dim_agent_types::BranchCreateAt::Sequence { sequence: 2 },
+                                source: dim_agent_types::BranchSource::User {
+                                    operation_id: "edit".into(),
+                                },
+                                branch: "child".into(),
+                                prompt: "edited".into(),
+                                title: None,
+                                creation_key: None,
+                                replace: true,
+                            }),
+                        )),
+                        trace: None,
+                        batch_end: 3,
+                    },
+                ],
+            )
+            .await;
+        fixture
+            .append(
+                "child",
+                vec![Fixture::event(
+                    "child-1",
+                    1,
+                    EventKind::BranchStart(dim_agent_types::BranchStartData {
+                        parent: Some("main".into()),
+                        create_event: Some(3),
+                    }),
+                )],
+            )
+            .await;
+        let config = serde_json::to_string(&SessionConfig::default()).unwrap();
+        fixture
+            .store
+            .fork_branch_session(
+                "source",
+                "fork",
+                &[("main".into(), 2), ("child".into(), 1)],
+                &ForkFacts::default(),
+                &config,
+            )
+            .await
+            .unwrap();
+        fixture
+            .store
+            .fork_session("source", "root", 2, &config)
+            .await
+            .unwrap();
+        fixture
+    }
+
+    fn traced_changes(events: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        events
+            .iter()
+            .filter_map(|line| line.get("trace"))
+            .filter(|trace| !trace.is_null())
+            .map(|trace| {
+                serde_json::json!([
+                    trace["original"]["data"]["changes"],
+                    trace["steps"][0]["result"]["data"]["changes"],
+                ])
+            })
+            .collect()
+    }
+
+    fn event_changes(
+        events: &[serde_json::Value],
+        domain: &str,
+        name: &str,
+    ) -> Vec<serde_json::Value> {
+        events
+            .iter()
+            .filter_map(|line| line.get("event"))
+            .filter(|event| event["type"] == domain && event["name"] == name)
+            .map(|event| event["data"]["changes"].clone())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_fork_copies_the_arrays_its_trace_drafts_reference() {
+        let fixture = traced_fixture().await;
+        let source_arrays = fixture.arrays("source").await;
+        let root_arrays = fixture.arrays("root").await;
+        let fork_arrays = fixture.arrays("fork").await;
+        assert_eq!(
+            source_arrays.len(),
+            4,
+            "the source stores an array for the event, both drafts and the extension"
+        );
+        fixture.shut().await;
+        let source = fixture.export("source").await.expect("the source exports");
+        let root = fixture
+            .export("root")
+            .await
+            .expect("the root fork exports its trace drafts");
+        let fork = fixture
+            .export("fork")
+            .await
+            .expect("the branch fork exports its trace drafts");
+        fixture.close();
+        assert_eq!(
+            root_arrays, source_arrays,
+            "the root copy stores every array its rows name"
+        );
+        assert_eq!(
+            fork_arrays, source_arrays,
+            "the branch copy stores every array its rows name"
+        );
+        let drafts = traced_changes(&source);
+        assert_eq!(drafts.len(), 1, "the source keeps one traced event");
+        let committed = event_changes(&source, "prompt", "changed");
+        assert_eq!(committed.len(), 1);
+        let (original, step) = (&drafts[0][0], &drafts[0][1]);
+        for (name, array) in [("original", original), ("step", step)] {
+            assert_eq!(
+                array.as_array().map(Vec::len),
+                Some(20),
+                "the {name} draft carries its own array"
+            );
+        }
+        assert_ne!(
+            original, step,
+            "the two draft arrays hold different changes"
+        );
+        assert_ne!(
+            original, &committed[0],
+            "the original differs from the event"
+        );
+        assert_ne!(
+            step, &committed[0],
+            "the step result differs from the event"
+        );
+        assert_eq!(
+            traced_changes(&root),
+            drafts,
+            "the root copy keeps the same trace drafts"
+        );
+        assert_eq!(
+            traced_changes(&fork),
+            drafts,
+            "the branch copy keeps the same trace drafts"
+        );
+        for (name, copied) in [("root", &root), ("fork", &fork)] {
+            assert_eq!(
+                event_changes(copied, "prompt", "changed"),
+                committed,
+                "the {name} copy keeps the committed change"
+            );
+            assert_eq!(
+                event_changes(copied, "custom", "array"),
+                event_changes(&source, "custom", "array"),
+                "the {name} copy keeps the array another event names"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_fork_exports_after_the_source_is_deleted() {
+        let fixture = traced_fixture().await;
+        fixture.shut().await;
+        let before = fixture
+            .export("fork")
+            .await
+            .expect("the branch fork exports its trace drafts");
+        let db = SqliteStorage::open(fixture.directory.join("dimcode.sqlite")).unwrap();
+        db.run_copy(|connection| drop_session(connection, "source"))
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let after = fixture
+            .export("fork")
+            .await
+            .expect("the branch fork exports after its source is gone");
+        fixture.close();
+        assert_eq!(
+            after, before,
+            "a fork keeps the arrays and content its own rows name"
+        );
+    }
 }

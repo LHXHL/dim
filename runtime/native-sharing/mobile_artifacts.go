@@ -136,7 +136,7 @@ func mobileArtifactType(file *os.File, info os.FileInfo, relative string) string
 	return ""
 }
 
-func (active *mobileSubscription) registerArtifact(relative string, window mobileArtifactWindow) (mobilePart, bool) {
+func (active *mobileSubscription) registerArtifact(relative string, window mobileArtifactWindow, branch string) (mobilePart, bool) {
 	file, info, err := openMobileArtifact(active.cwd, relative)
 	if err != nil {
 		return mobilePart{}, false
@@ -148,7 +148,7 @@ func (active *mobileSubscription) registerArtifact(relative string, window mobil
 		return mobilePart{}, false
 	}
 	version := fmt.Sprintf("%d-%d", info.ModTime().UnixNano(), info.Size())
-	key := sha256.Sum256([]byte(strings.Join([]string{active.SessionID, active.BranchID, active.cwd, relative, version}, "\x00")))
+	key := sha256.Sum256([]byte(strings.Join([]string{active.SessionID, branch, active.cwd, relative, version}, "\x00")))
 	id := fmt.Sprintf("ws_%x", key[:16])
 	artifact, exists := active.artifacts[id]
 	if !exists {
@@ -208,7 +208,7 @@ func (active *mobileSubscription) projectArtifacts(ctx context.Context, messages
 					continue
 				}
 				relative := line[match[4]:match[5]]
-				artifact, registered := active.registerArtifact(relative, *row.artifactWindow)
+				artifact, registered := active.registerArtifact(relative, *row.artifactWindow, row.branch)
 				if !registered {
 					continue
 				}

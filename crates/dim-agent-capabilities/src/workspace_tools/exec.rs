@@ -12,9 +12,9 @@ use crate::{
     },
     host::{HostError, ToolExecutionContext},
     host_platform::{
-        HostInfo, HostPlatform, HostPlatformError, ISOLATION_SUMMARY, Os, ShellEdition, ShellKind,
-        ShellStatus, SpawnConfine, SpawnReply, SpawnRequest, SpawnStdin, StderrSink, StdoutSink,
-        TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus,
+        HostInfo, HostPlatform, HostPlatformError, Os, ShellEdition, ShellKind, ShellStatus,
+        SpawnConfine, SpawnReply, SpawnRequest, SpawnStdin, StderrSink, StdoutSink, TaskFailure,
+        TaskRequest, WaitReply, WaitRequest, WaitStatus,
     },
     tool_registry::definition,
 };
@@ -37,18 +37,15 @@ const MAX_EXEC_TIMEOUT_MS: u64 = 3_600_000;
 const DESCRIPTION_CHARS: usize = 200;
 
 pub fn definition_for(platform: &HostInfo) -> ToolDefinition {
-    let mut env_line = format!(
+    let env_line = format!(
         "Environment: {}/{}",
         platform.os.node_platform(),
         platform.arch
     );
-    if let Some(isolation) = ISOLATION_SUMMARY {
-        env_line = format!("{env_line}\n{isolation}");
-    }
     let mut definition = definition(
         "exec",
         &format!(
-            "{env_line}\n\nExecute a command using the shell shown in the environment context. stdout and stderr are merged. Long-running commands automatically move to background.\n\n- Local sandboxed commands can write inside the workspace, active worktrees, `$TMPDIR`, and explicitly granted write paths, and can read host paths except sensitive credential/config directories unless explicitly granted.\n- Sandboxed commands are never automatically re-run after a permission denial. If a command fails because a required local path is blocked by the sandbox, use `request_resource_access` to request access (when available), then run the command again.\n- Use read, write, and edit for known-path text file operations. Read an existing file before editing it, and derive edit replacements from the latest read result.\n- Do not use shell commands, Python, or sed for ordinary text editing when a dedicated file tool can perform the operation. Use exec for project scripts, data processing, and commands that require shell semantics.\n- Prefer scoped rg/grep/find searches when the target area is known. Avoid scanning /, home, node_modules, .git, dist, build, target, and cache directories.\n- Set timeoutMs when a command has an expected upper bound. Use a narrow timeout for searches and one-shot checks; use the default only when the command duration is uncertain.\n- exec refuses POSIX shell background markers such as `&`. Set runInBackground: true for tasks that don't need immediate results. For intentional long-running background processes such as dev servers, also set timeoutMs: -1.\n- With runInBackground, do not pipe into tail/head: the task already keeps the output tail, and a pipe hides live output until the command ends.\n- Use wait tool to wait a result. Do not run sleep to wait a result."
+            "{env_line}\n\nExecute a command using the shell shown in the environment context. stdout and stderr are merged. Long-running commands automatically move to background.\n\n- Use read, write, and edit for known-path text file operations. Read an existing file before editing it, and derive edit replacements from the latest read result.\n- Do not use shell commands, Python, or sed for ordinary text editing when a dedicated file tool can perform the operation. Use exec for project scripts, data processing, and commands that require shell semantics.\n- Prefer scoped rg/grep/find searches when the target area is known. Avoid scanning /, home, node_modules, .git, dist, build, target, and cache directories.\n- Set timeoutMs when a command has an expected upper bound. Use a narrow timeout for searches and one-shot checks; use the default only when the command duration is uncertain.\n- exec refuses POSIX shell background markers such as `&`. Set runInBackground: true for tasks that don't need immediate results. For intentional long-running background processes such as dev servers, also set timeoutMs: -1.\n- With runInBackground, do not pipe into tail/head: the task already keeps the output tail, and a pipe hides live output until the command ends.\n- Use wait tool to wait a result. Do not run sleep to wait a result."
         ),
         json!({
             "type": "object",

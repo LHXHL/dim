@@ -33,6 +33,7 @@ type mobileHistoryPosition struct {
 	v4MobileTarget
 	After   uint64 `json:"after"`
 	Through uint64 `json:"through,omitempty"`
+	Order   uint64 `json:"order,omitempty"`
 	Link    string `json:"link,omitempty"`
 }
 
@@ -128,6 +129,9 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 		return nil, errMobileHistoryAuthorization
 	}
 	target := params.v4MobileTarget
+	if b.active != nil && b.active.SessionID == target.SessionID && !b.isCurrentTarget(target) {
+		return mobileHistoryReset{"reset", "target_changed"}, nil
+	}
 	checkpoint, ok := b.historyTokens.open(params.Checkpoint)
 	if !ok || checkpoint.Link != "" || checkpoint.Through != 0 {
 		return mobileHistoryReset{"reset", "checkpoint_invalid"}, nil
@@ -143,7 +147,7 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 			return nil, errMobileDirectoryParams
 		}
 		page, ok := b.historyTokens.open(token)
-		if !ok || page.Link != b.historyTokens.link || page.v4MobileTarget != target || page.After != after || page.Through <= after {
+		if !ok || page.Link != b.historyTokens.link || page.v4MobileTarget != target || page.After != after || page.Through <= after || page.Order != checkpoint.Order {
 			return mobileHistoryReset{"reset", "page_expired"}, nil
 		}
 		request.Through = &page.Through
@@ -195,25 +199,29 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 	if len(changed) != 0 || endedAfter {
 		var rows []mobileMessage
 		if needsContext || endedAfter {
-			// A delta can start halfway through an assistant row. Rebuild its
-			// complete contents at the end of this page.
-			window, _, err := b.historyPage(ctx, target, mobileHistoryCursor{through: &next}, mobileHistoryLimit, nil)
+			window := mobileHistoryCursor{through: &next, segments: []mobileHistorySegment{{target: target, through: &next, order: checkpoint.Order}}}
+			reply, _, err := b.historyPage(ctx, target, window, mobileHistoryLimit, nil)
 			if errors.Is(err, errMobileHistoryIncomplete) {
 				return mobileHistoryReset{"reset", "window_required"}, nil
 			}
 			if err != nil {
 				return nil, err
 			}
-			rows = window.Messages
+			rows = reply.Messages
 		} else {
 			var err error
-			rows, err = mobileHistoryRows(target, page.Items)
+			rows, err = mobileHistoryRows(target, page.Items, checkpoint.Order)
 			if err != nil {
 				return nil, err
 			}
 			b.projectInputIDs(ctx, target, rows)
 		}
 		for _, row := range rows {
+			fitted, _, err := fitMobileRow(row)
+			if err != nil {
+				return nil, err
+			}
+			row = fitted
 			published := endedAfter && row.artifactWindow != nil && row.artifactWindow.sequence > after &&
 				slices.ContainsFunc(row.Parts, func(part mobilePart) bool { return part.Type == "file" || part.Type == "image" })
 			if changed[row.ID] || published {
@@ -225,18 +233,28 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 			return mobileHistoryReset{"reset", "window_required"}, nil
 		}
 	}
+	if err := b.historyAuthorize(ctx); err != nil {
+		return nil, errMobileHistoryAuthorization
+	}
+	order, current, err := b.targetState(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	if !current {
+		return mobileHistoryReset{"reset", "target_changed"}, nil
+	}
+	if order != checkpoint.Order {
+		return mobileHistoryReset{"reset", "projection_changed"}, nil
+	}
 	delta := mobileHistoryDelta{
 		Kind: "delta", BaseCheckpoint: params.Checkpoint, Changes: changes,
-		Checkpoint: b.historyTokens.seal(mobileHistoryPosition{v4MobileTarget: target, After: next}),
+		Checkpoint: b.historyTokens.seal(mobileHistoryPosition{v4MobileTarget: target, After: next, Order: order}),
 	}
 	if !*page.Done {
-		delta.NextPage = b.historyTokens.seal(mobileHistoryPosition{v4MobileTarget: target, After: next, Through: *page.Through, Link: b.historyTokens.link})
+		delta.NextPage = b.historyTokens.seal(mobileHistoryPosition{v4MobileTarget: target, After: next, Through: *page.Through, Order: order, Link: b.historyTokens.link})
 	}
 	if wire, err := json.Marshal(delta); err != nil || len(wire) > mobileReplyBytes {
 		return mobileHistoryReset{"reset", "window_required"}, nil
-	}
-	if err := b.historyAuthorize(ctx); err != nil {
-		return nil, errMobileHistoryAuthorization
 	}
 	return delta, nil
 }

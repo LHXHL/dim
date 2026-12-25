@@ -7,7 +7,7 @@ use dim_agent_capabilities::{
 const FEATURE: &str = "session.host_config.instructions";
 const UPDATE_FEATURE: &str = "session.host_config.update.instructions";
 
-async fn negotiated(server: &RunningServer, version: u32) -> Client {
+pub(super) async fn negotiated(server: &RunningServer, version: u32) -> Client {
     let client = Client::new_version_offering(server, false, version, &[FEATURE]).await;
     assert!(
         client
@@ -19,7 +19,7 @@ async fn negotiated(server: &RunningServer, version: u32) -> Client {
     client
 }
 
-async fn instruction_updates(server: &RunningServer, version: u32) -> Client {
+pub(super) async fn instruction_updates(server: &RunningServer, version: u32) -> Client {
     let client =
         Client::new_version_offering(server, false, version, &[FEATURE, UPDATE_FEATURE]).await;
     assert!(
@@ -276,7 +276,7 @@ async fn instruction_negotiation_covers_creation_queries_and_updates() {
     server.join().await.unwrap();
 }
 
-async fn turn_messages(
+pub(super) async fn turn_messages(
     client: &mut Client,
     model: &Recorder,
     id: &str,
@@ -314,7 +314,7 @@ async fn turn_messages(
     body
 }
 
-fn files(home: &Path) -> (PathBuf, PathBuf) {
+pub(super) fn files(home: &Path) -> (PathBuf, PathBuf) {
     let project = home.join("work/AGENTS.md");
     let user = home.join("user/AGENTS.md");
     std::fs::write(&project, "PROJECT_RULE_2986").unwrap();
@@ -624,7 +624,7 @@ async fn postgres_instruction_fork_cuts_and_legacy_boundaries() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn member_sessions_load_their_own_instruction_sources() {
+async fn member_sessions_do_not_read_sources_their_parent_turned_off() {
     use dim_agent_types::{CollaborationDeliveredData, CollaborationDelivery};
 
     fn session_id(request: &ModelRequest) -> &str {
@@ -676,18 +676,17 @@ async fn member_sessions_load_their_own_instruction_sources() {
     .await;
     let requests = model.requests.lock().unwrap().clone();
     let mut member = false;
-    for request in requests {
-        let sender = session_id(&request);
-        let leader = sender == id;
-        member |= sender == member_id;
+    for request in requests.into_iter().skip(start) {
+        member |= session_id(&request) == member_id;
         let body = serde_json::to_string(&request.messages).unwrap();
-        assert_eq!(body.contains("PROJECT_RULE_2986"), !leader);
-        assert_eq!(body.contains("USER_RULE_2986"), !leader);
+        assert!(!body.contains("PROJECT_RULE_2986"), "{body}");
+        assert!(!body.contains("USER_RULE_2986"), "{body}");
     }
     assert!(member);
     assert_eq!(
         (instruction_reads(&project), instruction_reads(&user)),
-        (before.0 + 1, before.1 + 1)
+        before,
+        "a member of a fully switched-off parent reads neither source"
     );
     server.shutdown();
     server.join().await.unwrap();
@@ -858,7 +857,7 @@ fn replace_with_fifo(path: &Path) {
     );
 }
 
-fn rule_revoked(body: &str, source: &str) -> bool {
+pub(super) fn rule_revoked(body: &str, source: &str) -> bool {
     body.contains(&format!(
         "<dim-rule source=\\\"{source}\\\" scope=\\\"branch\\\" op=\\\"revoke\\\">"
     ))
@@ -1686,7 +1685,7 @@ async fn postgres_in_place_modes_survive_restart_and_reload() {
     .await;
 }
 
-async fn set_project_mode(client: &mut Client, id: &str, mode: &str) {
+pub(super) async fn set_project_mode(client: &mut Client, id: &str, mode: &str) {
     let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
     let change = client
         .rpc(
@@ -1697,7 +1696,7 @@ async fn set_project_mode(client: &mut Client, id: &str, mode: &str) {
     assert_ok(&change);
 }
 
-async fn refresh_main(client: &mut Client, id: &str) -> Value {
+pub(super) async fn refresh_main(client: &mut Client, id: &str) -> Value {
     let result = client
         .rpc(
             "session.prompt.refresh",
@@ -1708,7 +1707,11 @@ async fn refresh_main(client: &mut Client, id: &str) -> Value {
     result["result"].clone()
 }
 
-fn active_instruction_body(server: &RunningServer, id: &str, source: &str) -> Option<String> {
+pub(super) fn active_instruction_body(
+    server: &RunningServer,
+    id: &str,
+    source: &str,
+) -> Option<String> {
     server
         .agent()
         .unwrap()
@@ -1724,7 +1727,10 @@ fn active_instruction_body(server: &RunningServer, id: &str, source: &str) -> Op
         .map(|entry| entry.body)
 }
 
-async fn product_with_poll(home: &Path, every: Duration) -> (RunningServer, Client, Arc<Recorder>) {
+pub(super) async fn product_with_poll(
+    home: &Path,
+    every: Duration,
+) -> (RunningServer, Client, Arc<Recorder>) {
     product_with_poll_and_clock(
         home,
         every,
@@ -2855,6 +2861,11 @@ async fn r3_compact_after_revoke_then_restart_and_fork() {
             "branch={branch}"
         );
         assert!(next.contains("PROJECT_RULE_2986"));
+        assert_eq!(
+            next.matches("dim/settings/execution").count(),
+            1,
+            "compaction keeps the current execution state: {next}"
+        );
         assert_eq!(
             instruction_revokes(
                 &chain_events(&session, branch, ..).await.unwrap(),
@@ -5222,4 +5233,439 @@ async fn periodic_check_applies_user_revoke_and_date_when_single_source_project_
     assert!(rule_revoked(&next, USER_INSTRUCTIONS), "{next}");
     assert!(next.contains("2026-12-25"), "{next}");
     assert!(next.contains("VALID_POLL_PROJECT"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steer_after_a_disable_does_not_adopt_twice() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    use dim_app_server::storage::timeline_testing::hold_publication;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let (_project, _user) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    set_project_mode(&mut client, &id, "off").await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let count = |events: &[Arc<dim_agent_types::AgentEvent>], key: &str| {
+        events
+            .iter()
+            .filter(|event| event.kind.key() == key)
+            .count()
+    };
+    let turns_before = count(&events, "turn/start");
+    let adopted_before = count(&events, "host-config/adopted");
+    let requests_before = model.requests.lock().unwrap().len();
+
+    let mut mounted = hold_read_after_check(&id, "host-mounted:main");
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":"initial"}),
+            )
+            .await,
+    );
+    settled("after mount, before origin scan", mounted.arrived()).await;
+    let mut cancelled = hold_publication(&id, "main", "step/model-output-end");
+    let steer = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","mode":"steer","text":"replacement"}),
+        )
+        .await;
+    settled("steer cancelled preparation", cancelled.arrived()).await;
+    mounted.release();
+    cancelled.release();
+    assert_ok(&client.response(steer).await);
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(count(&events, "turn/start"), turns_before + 1);
+    assert_eq!(model.requests.lock().unwrap().len(), requests_before + 1);
+    assert_eq!(
+        count(&events, "host-config/adopted"),
+        adopted_before + 1,
+        "same turn adopted twice"
+    );
+    assert_eq!(
+        instruction_revokes(&events, PROJECT_INSTRUCTIONS),
+        1,
+        "same turn revoked twice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_write_cannot_land_after_its_parent_disable_acknowledges() {
+    use dim_agent_capabilities::prompt::testing::hold_read;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: true,
+        marker: "MEMBER_LATE_PROJECT",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(rx)),
+    });
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, _) = files(&root);
+    let lead = super::members::create_leader(&mut client, &root.join("work"), None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) = super::members::delegate(&mut client, &server, &model, &lead, "hello").await;
+    std::fs::write(project, gate.marker).unwrap();
+    let refresh = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":member,"branchId":"main"}),
+        )
+        .await;
+    settled("member entered timeline commit", gate.entered.notified()).await;
+    let mut waiting = hold_read(&member, dim_agent_types::ROOT_BRANCH_ID);
+    let disable = r3_mode(&mut updates, &lead, "projectInstructions", "off");
+    tokio::pin!(disable);
+    tokio::select! {
+        result = &mut disable => panic!("parent returned before waiting for the member write: {result}"),
+        _ = waiting.arrived() => {}
+    }
+    tx.send(()).unwrap();
+    let disabled = disable.await;
+    assert_eq!(disabled["projectInstructions"], "off");
+    assert_ok(&client.response(refresh).await);
+    let after = turn_messages(&mut client, &model, &member, "main", "after").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    let written = after
+        .find(gate.marker)
+        .expect("the write inside the gate is part of the member history");
+    let revoked = after
+        .rfind("revoke")
+        .expect("the next turn revokes the disabled project source");
+    assert!(written < revoked, "{after}");
+    assert!(rule_revoked(&after, PROJECT_INSTRUCTIONS), "{after}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_returns_one_published_host_config() {
+    use dim_app_server::storage::timeline_testing::hold_publication;
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, _) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut reader = instruction_updates(&server, 4).await;
+    files(&root);
+    let id = create_host(&mut client, &root).await;
+    let before = reader.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&before);
+    let mut writing = hold_publication(&id, "main", "host-config/updated");
+    let update = client
+        .send(
+            UPDATE,
+            json!({
+                "sessionId":id, "expectedVersion":before["result"]["version"],
+                "tools":[], "projectInstructions":"off"
+            }),
+        )
+        .await;
+    settled(
+        "the mixed update is awaiting publication",
+        writing.arrived(),
+    )
+    .await;
+    let during = reader.rpc(GET, json!({"sessionId":id})).await;
+    writing.release();
+    let after = client.response(update).await;
+    assert_ok(&during);
+    assert_ok(&after);
+    server.shutdown();
+    server.join().await.unwrap();
+    for field in ["version", "tools", "projectInstructions"] {
+        assert_eq!(during["result"][field], before["result"][field], "{during}");
+    }
+    assert_eq!(after["result"]["tools"], json!([]));
+    assert_eq!(after["result"]["projectInstructions"], "off");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_second_member_cannot_restore_a_rule_after_its_revoke() {
+    use dim_agent_capabilities::{
+        environment::SessionEnvironmentResolver, prompt::testing::hold_read,
+    };
+    use dim_agent_types::ROOT_BRANCH_ID;
+
+    let (release, blocked) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: true,
+        marker: "AWAITING_WRITER_A",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(blocked)),
+    });
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut first = instruction_updates(&server, 4).await;
+    let mut second = instruction_updates(&server, 4).await;
+    let mut parent = instruction_updates(&server, 4).await;
+    let (project, _) = files(&root);
+    let lead = super::members::create_leader(&mut first, &root.join("work"), None, None).await;
+    turn_messages(&mut first, &model, &lead, "main", "warm").await;
+    super::members::delegate(&mut first, &server, &model, &lead, "one").await;
+    super::members::delegate(&mut first, &server, &model, &lead, "two").await;
+    let family = server.service::<SessionEnvironmentResolver>().unwrap();
+    let ids = family.members_of(&lead);
+    let [writer, other] = ids.as_slice() else {
+        panic!("{ids:?}")
+    };
+    std::fs::write(&project, gate.marker).unwrap();
+    let refresh = first
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":writer,"branchId":"main"}),
+        )
+        .await;
+    settled(
+        "the first writer has passed validation",
+        gate.entered.notified(),
+    )
+    .await;
+    let mut waiting = hold_read(writer, ROOT_BRANCH_ID);
+    let disable = r3_mode(&mut parent, &lead, "projectInstructions", "off");
+    tokio::pin!(disable);
+    tokio::select! {
+        value = &mut disable => panic!("disable returned while the first writer was held: {value}"),
+        _ = waiting.arrived() => {}
+    }
+    drop(waiting);
+    let during = second.rpc(GET, json!({"sessionId":other})).await;
+    assert_ok(&during);
+    let during_turn = turn_messages(&mut second, &model, other, "main", "during").await;
+    std::fs::write(&project, "AWAITING_RESTORED_RULE_B").unwrap();
+    let reads = instruction_reads(&project);
+    refresh_main(&mut second, other).await;
+    let reread = instruction_reads(&project) > reads;
+    release.send(()).unwrap();
+    let ack = disable.await;
+    assert_eq!(ack["projectInstructions"], "off");
+    assert_ok(&first.response(refresh).await);
+    let after = turn_messages(&mut second, &model, other, "main", "after").await;
+    let now = second.rpc(GET, json!({"sessionId":other})).await;
+    server.shutdown();
+    server.join().await.unwrap();
+
+    assert_eq!(now["result"]["projectInstructions"], "off");
+    assert!(rule_revoked(&after, PROJECT_INSTRUCTIONS), "{after}");
+    if let Some((_, later)) = after.rsplit_once("AWAITING_RESTORED_RULE_B") {
+        assert!(
+            rule_revoked(later, PROJECT_INSTRUCTIONS),
+            "body remained active after success: during={during}, reread={reread}, turn={during_turn}, after={after}"
+        );
+    }
+    assert!(
+        !(during["result"]["projectInstructions"] == "off" && reread),
+        "member GET reported off but a subsequent idle refresh still read that source"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_disable_waits_for_the_previous_propagation() {
+    use dim_agent_capabilities::{
+        host_config::{Patch, get_view, update_view},
+        prompt::testing::hold_read,
+    };
+    use dim_agent_runtime::InstructionMode;
+    use dim_agent_types::ROOT_BRANCH_ID;
+
+    let (release, blocked) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: true,
+        marker: "AWAITING_REPEAT_ORDER",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(blocked)),
+    });
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut parent = instruction_updates(&server, 4).await;
+    let (project, _) = files(&root);
+    let lead = super::members::create_leader(&mut client, &root.join("work"), None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) = super::members::delegate(&mut client, &server, &model, &lead, "hello").await;
+    let session = server.agent().unwrap().get_session(&lead).unwrap();
+    std::fs::write(&project, gate.marker).unwrap();
+    let refresh = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":member,"branchId":"main"}),
+        )
+        .await;
+    settled("a member is inside commit", gate.entered.notified()).await;
+    let mut waiting = hold_read(&member, ROOT_BRANCH_ID);
+    let disable = r3_mode(&mut parent, &lead, "projectInstructions", "off");
+    tokio::pin!(disable);
+    tokio::select! {
+        value = &mut disable => panic!("first disable returned too early: {value}"),
+        _ = waiting.arrived() => {}
+    }
+    drop(waiting);
+    let (view, _) = get_view(&session).unwrap();
+    let version = view.version;
+    let retry = update_view(
+        &session,
+        view,
+        version,
+        Patch {
+            project_instructions: Some(InstructionMode::Off),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(retry);
+    let early = futures_util::poll!(&mut retry);
+    assert!(
+        early.is_pending(),
+        "retry completed before the writer was released: {early:?}"
+    );
+    release.send(()).unwrap();
+    let _ = disable.await;
+    let (confirmed, modes) = retry.await.unwrap();
+    assert_eq!(confirmed.version, version);
+    assert_eq!(modes.project_instructions, InstructionMode::Off);
+    assert_ok(&client.response(refresh).await);
+    let history = super::members::history_text(&mut client, &member).await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(history.contains(gate.marker), "{history}");
+    assert!(
+        !matches!(&early, std::task::Poll::Ready(Ok(_))),
+        "an off reply escaped while the member was still before sequence allocation: {early:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_parent_disable_waits_for_a_reloaded_member_generation_before_acknowledging() {
+    use dim_agent_capabilities::{
+        prompt::testing::{hold_member_order, hold_read},
+        tool_registry::ToolRegistry,
+    };
+    use dim_agent_types::ROOT_BRANCH_ID;
+
+    let (release, blocked) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: true,
+        marker: "RELOADED_MEMBER_PROJECT",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(blocked)),
+    });
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, _) = files(&root);
+    let lead = super::members::create_leader(&mut client, &root.join("work"), None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) =
+        super::members::delegate_default(&mut client, &server, &model, &lead, "hello").await;
+    let load = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":member,"branchId":"main"}),
+        )
+        .await;
+    settled("the member is loaded for restart", async {
+        loop {
+            if server.agent().unwrap().get_session(&member).is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let session = server.agent().unwrap().get_session(&member).unwrap();
+    let old = session.session_service::<ToolRegistry>().unwrap();
+    let part = session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|part| part.name == "ToolRegistry")
+        .unwrap()
+        .id;
+    let view = server.root().view(part).unwrap();
+    assert_ok(&client.response(load).await);
+    let mut held = hold_member_order(&member);
+    let disable = r3_mode(&mut updates, &lead, "projectInstructions", "off");
+    tokio::pin!(disable);
+    tokio::select! {
+        _ = held.arrived() => {}
+        result = &mut disable => panic!("parent returned before the member order hook: {result:?}"),
+    }
+    settled("member registry restarted", view.restart())
+        .await
+        .unwrap();
+    settled("the restarted member has a fresh registry", async {
+        loop {
+            if let Ok(fresh) = session.session_service::<ToolRegistry>()
+                && !Arc::ptr_eq(&fresh, &old)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let params = json!({"sessionId":member,"branchId":"main"});
+    let mut last_refresh = None;
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let probe = client.send("session.prompt.refresh", params.clone()).await;
+            let reply = client.response(probe).await;
+            if reply.get("error").is_none() {
+                break;
+            }
+            last_refresh = Some(reply);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the restarted member never accepted a refresh; last reply: {last_refresh:?}")
+    });
+    std::fs::write(&project, gate.marker).unwrap();
+    let refresh = client.send("session.prompt.refresh", params).await;
+    settled(
+        "the restarted generation reached its write",
+        gate.entered.notified(),
+    )
+    .await;
+    let mut waiting = hold_read(&member, ROOT_BRANCH_ID);
+    held.release();
+    tokio::select! {
+        result = &mut disable => panic!("parent disable acknowledged before the restarted member write: {result}"),
+        _ = waiting.arrived() => {}
+    }
+    assert!(
+        futures_util::poll!(&mut disable).is_pending(),
+        "parent disable acknowledged before the restarted member write"
+    );
+    release.send(()).unwrap();
+    let disabled = disable.await;
+    assert_eq!(disabled["projectInstructions"], "off");
+    assert_ok(&client.response(refresh).await);
+    let after = turn_messages(&mut client, &model, &member, "main", "after reload").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    let written = after
+        .find(gate.marker)
+        .expect("the restarted generation's write is part of the member history");
+    let revoked = after
+        .rfind("revoke")
+        .expect("the next turn revokes the disabled project source");
+    assert!(written < revoked, "{after}");
+    assert!(rule_revoked(&after, PROJECT_INSTRUCTIONS), "{after}");
 }

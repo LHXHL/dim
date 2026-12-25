@@ -87,7 +87,8 @@ try {
     run('rustup', ['target', 'add', triple], { stdio: ['ignore', 'ignore', 'inherit'] });
     run('cargo', [zig === undefined ? 'build' : 'zigbuild', '--release', '--locked',
       '--target', `${triple}${zig ?? ''}`, '-p', 'dimcode'],
-    { cwd: repo, env: { ...process.env, DIM_RELEASE_BUILD: '1', DIM_BUILD_ID: buildId } });
+    { cwd: repo, env: { ...process.env, DIM_RELEASE_BUILD: '1', DIM_BUILD_ID: buildId,
+      CARGO_PROFILE_RELEASE_LTO: 'off', CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16' } });
     run('node', ['scripts/stage-release.mjs', path.join(repo, 'target', triple, 'release'),
       path.join(staging, 'stage', platform), version, sourceCommit, ...(account ? ['--account'] : []),
       '--plugins', plugins, '--rust-notices', rustNotices],
