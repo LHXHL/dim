@@ -146,6 +146,16 @@ async fn spawn_child_home(
         })
         .await
         .unwrap();
+    assert_eq!(
+        reply.status,
+        dim_agent_capabilities::host_platform::WaitStatus::Exited,
+        "child HOME probe must exit cleanly: {reply:?}"
+    );
+    assert_eq!(
+        reply.exit_code,
+        Some(0),
+        "child HOME probe must exit with status 0: {reply:?}"
+    );
     reply.text
 }
 
