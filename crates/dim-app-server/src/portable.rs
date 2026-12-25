@@ -749,9 +749,7 @@ pub(crate) async fn rpc_import(
     if let Some(tools) = &params.tools {
         config.tools = Some(tools.clone());
     }
-    if protocol_version < 4 && !config.excluded_tools.iter().any(|name| name == "run_js") {
-        config.excluded_tools.push("run_js".into());
-    }
+    config.exclude_codemode_below(protocol_version);
     if let Some(interactive) = params.interactive {
         config.interactive = interactive;
     }

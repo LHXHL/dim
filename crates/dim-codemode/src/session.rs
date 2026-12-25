@@ -16,11 +16,7 @@ const DESCRIPTION: &str = "Run a raw JavaScript async function body in a fresh c
 
 Give every program a title: one short line, at most 20 characters, saying what it does. The transcript shows it instead of `Ran code`, so write it for the person watching.
 
-Write `code` as a JSON string value: JSON string rules encode quotes, line
-breaks, and backslashes. Text the program carries — file contents, shell
-commands, patterns — is read again by JavaScript string or template literal
-rules. Choose a literal form that fits the text and write it so it survives
-both readings; prefer plain quoted strings when in doubt.
+Write `code` as a JSON string value: JSON string rules encode quotes, line breaks, and backslashes. Text the program carries — file contents, shell commands, patterns — is read again by JavaScript string or template literal rules. Choose a literal form that fits the text and write it so it survives both readings; prefer plain quoted strings when in doubt.
 
 All tools are discovered and called through `run_js`.
 Delegated core builtin tool signatures are already provided in `<dim-state source=\"dim/codemode/core-tools\">` and can be called directly with `tools.call(name, args)` (use `tools.schema` if you need full details).
