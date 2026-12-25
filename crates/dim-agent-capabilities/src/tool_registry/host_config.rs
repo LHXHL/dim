@@ -1,3 +1,5 @@
+#[cfg(feature = "testing")]
+use crate::prompt::testing::{Stage, member_order_blocked};
 use crate::{
     prompt::{Prompt, PromptConfigure, PromptSourceAdoption},
     prompt_sources::{self, BASE, SESSION, sha256_version},
@@ -18,8 +20,9 @@ use dim_agent_types::{
 use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     num::NonZeroU64,
-    sync::{Arc, Mutex, RwLock, TryLockError},
+    sync::{Arc, Mutex, RwLock, TryLockError, Weak},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -59,6 +62,23 @@ impl InstructionSource {
             Self::User => "userInstructions",
         }
     }
+
+    pub(crate) fn mode(self, modes: InstructionSources) -> InstructionMode {
+        [modes.project_instructions, modes.user_instructions][self.index()]
+    }
+}
+
+pub fn union_off(left: InstructionSources, right: InstructionSources) -> InstructionSources {
+    let mut merged = left;
+    for source in InstructionSource::ALL {
+        if source.mode(left) == InstructionMode::Off || source.mode(right) == InstructionMode::Off {
+            match source {
+                InstructionSource::Project => merged.project_instructions = InstructionMode::Off,
+                InstructionSource::User => merged.user_instructions = InstructionMode::Off,
+            }
+        }
+    }
+    merged
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -392,6 +412,7 @@ pub(crate) struct Shared {
     pending: Option<(Timeline, Arc<Snapshot>)>,
     off_tokens: [CancellationToken; 2],
     instruction_order: Arc<RwLock<()>>,
+    pub(crate) inheritance: Option<Arc<SessionInstructionInheritance>>,
     base_prompt_refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -401,10 +422,7 @@ fn reloading() -> AgentError {
 
 impl Shared {
     fn is_off(&self, config: &SessionConfig, source: InstructionSource) -> bool {
-        let initial = match source {
-            InstructionSource::Project => config.instructions.project_instructions,
-            InstructionSource::User => config.instructions.user_instructions,
-        };
+        let initial = source.mode(config.instructions);
         initial == InstructionMode::Off
             || self
                 .published
@@ -422,6 +440,28 @@ impl Shared {
                 self.off_tokens[source.index()].cancel();
             }
         }
+    }
+
+    fn inherit(&mut self, modes: InstructionSources) {
+        for source in InstructionSource::ALL {
+            if source.mode(modes) == InstructionMode::Off {
+                self.off_tokens[source.index()].cancel();
+            }
+        }
+    }
+
+    pub(crate) fn published_instructions(
+        &self,
+        config: &SessionConfig,
+        inherited: InstructionSources,
+    ) -> InstructionSources {
+        let own = self
+            .published
+            .as_ref()
+            .map_or(config.instructions, |snapshot| {
+                snapshot.effective_instructions(config)
+            });
+        union_off(own, inherited)
     }
 
     fn active_generation(&self) -> Result<CancellationToken> {
@@ -477,6 +517,167 @@ impl Shared {
     }
 }
 
+fn inherited_modes(state: &Shared, session: &str) -> InstructionSources {
+    state
+        .inheritance
+        .as_ref()
+        .and_then(|inheritance| inheritance.inherited(session))
+        .unwrap_or_default()
+}
+
+pub struct SessionInstructionInheritance {
+    families: Arc<crate::environment::SessionEnvironmentResolver>,
+    inner: Mutex<Inheritance>,
+}
+
+#[derive(Default)]
+struct Inheritance {
+    tokens: HashMap<String, [CancellationToken; 2]>,
+    orders: HashMap<String, Arc<RwLock<()>>>,
+    seeds: HashMap<String, InstructionSources>,
+    registries: HashMap<String, Vec<Weak<crate::tool_registry::ToolRegistry>>>,
+}
+
+impl SessionInstructionInheritance {
+    pub fn new(families: Arc<crate::environment::SessionEnvironmentResolver>) -> Arc<Self> {
+        Arc::new(Self {
+            families,
+            inner: Mutex::default(),
+        })
+    }
+
+    pub fn inherited(&self, session: &str) -> Option<InstructionSources> {
+        self.inner.lock().unwrap().seeds.get(session).copied()
+    }
+
+    pub fn seed(&self, session: &str, modes: InstructionSources) {
+        let mut inner = self.inner.lock().unwrap();
+        let seed = inner.seeds.entry(session.to_owned()).or_default();
+        *seed = union_off(*seed, modes);
+    }
+
+    pub(crate) fn register(
+        &self,
+        session: &str,
+        state: &mut Shared,
+        registry: Weak<crate::tool_registry::ToolRegistry>,
+    ) -> Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if self.families.leader_of(session).is_none() {
+            return Ok(());
+        }
+        let Some(inherited) = inner.seeds.get(session).copied() else {
+            return Err(AgentError::Storage(format!(
+                "the parent Session's instruction switches are unavailable for {session}"
+            )));
+        };
+        state.inherit(inherited);
+        let order = inner
+            .orders
+            .entry(session.to_owned())
+            .or_insert_with(|| state.instruction_order.clone())
+            .clone();
+        state.instruction_order = order;
+        inner
+            .tokens
+            .insert(session.to_owned(), state.off_tokens.clone());
+        inner
+            .registries
+            .entry(session.to_owned())
+            .or_default()
+            .push(registry);
+        Ok(())
+    }
+
+    pub(crate) fn unregister(
+        &self,
+        session: &str,
+        registry: &Weak<crate::tool_registry::ToolRegistry>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(registries) = inner.registries.get_mut(session) {
+            registries.retain(|candidate| !Weak::ptr_eq(candidate, registry));
+            if registries.is_empty() {
+                inner.registries.remove(session);
+            }
+        }
+        if let Some(tokens) = inner.tokens.remove(session) {
+            tokens.into_iter().for_each(|token| token.cancel());
+        }
+        drop(inner);
+        #[cfg(feature = "testing")]
+        member_order_blocked(session, Stage::MemberOrder);
+    }
+
+    pub fn forget(&self, session: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.tokens.remove(session);
+        inner.orders.remove(session);
+        inner.seeds.remove(session);
+        inner.registries.remove(session);
+    }
+
+    pub(crate) fn turn_off(&self, session: &str, modes: InstructionSources) {
+        for member in self.families.members_of(session) {
+            let order = {
+                let mut inner = self.inner.lock().unwrap();
+                if self.families.leader_of(&member).as_deref() != Some(session) {
+                    continue;
+                }
+                let Some(order) = inner.orders.get(&member).cloned() else {
+                    let seed = inner.seeds.entry(member).or_default();
+                    *seed = union_off(*seed, modes);
+                    continue;
+                };
+                order
+            };
+            #[cfg(feature = "testing")]
+            crate::prompt::testing::member_order_held(&member);
+            let _order = match order.try_write() {
+                Ok(guard) => guard,
+                Err(TryLockError::WouldBlock) => {
+                    #[cfg(feature = "testing")]
+                    member_order_blocked(&member, Stage::Captured);
+                    order.write().unwrap()
+                }
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            };
+            let registries = {
+                let mut inner = self.inner.lock().unwrap();
+                if self.families.leader_of(&member).as_deref() != Some(session) {
+                    continue;
+                }
+                let seed = inner.seeds.entry(member.clone()).or_default();
+                *seed = union_off(*seed, modes);
+                if let Some(tokens) = inner.tokens.get(&member).cloned() {
+                    for source in InstructionSource::ALL {
+                        if source.mode(modes) == InstructionMode::Off {
+                            tokens[source.index()].cancel();
+                        }
+                    }
+                }
+                inner.registries.get(&member).cloned().unwrap_or_default()
+            };
+            drop(_order);
+            for registry in registries {
+                let Some(registry) = registry.upgrade() else {
+                    continue;
+                };
+                let host = match registry.host_config.try_lock() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::WouldBlock) => {
+                        #[cfg(feature = "testing")]
+                        member_order_blocked(&member, Stage::TurnFence);
+                        registry.host_config.lock().unwrap()
+                    }
+                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                };
+                drop(host);
+            }
+        }
+    }
+}
+
 pub(crate) fn instruction_gate(
     registry: &ToolRegistry,
     source: InstructionSource,
@@ -524,6 +725,8 @@ pub(crate) struct HostAdoption {
     pub mount: Arc<Mount>,
     pub pin: TurnPin,
     pub split_creation: bool,
+    pub apply: bool,
+    pub instructions: Option<[InstructionMode; 2]>,
 }
 
 fn adopted_body(prompts: &PromptSnapshot, source: &str, target: Option<&String>) -> bool {
@@ -560,6 +763,7 @@ pub(crate) fn at_turn_start<T>(
     root: bool,
     previous: &Mount,
     prompts: impl FnOnce() -> PromptSnapshot,
+    settled: Option<[InstructionMode; 2]>,
     on_pin: impl FnOnce(TurnPin),
     write: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<HostAdoption>)> {
@@ -573,30 +777,50 @@ pub(crate) fn at_turn_start<T>(
         Some((_, next)) if root => Some(next.clone()),
         _ => state.current(),
     };
-    let effective = snapshot.as_ref().map_or(registry.config.instructions, |s| {
+    let inherited = inherited_modes(&state, &registry.session_id);
+    let modes = snapshot.as_ref().map_or(registry.config.instructions, |s| {
         s.effective_instructions(&registry.config)
     });
-    let pending_snapshot =
-        snapshot.filter(|s| s.version > 0 && !branch_adopted(registry, previous, s, prompts));
+    let modes = union_off(modes, inherited);
     let turn_pin = TurnPin {
-        modes: [effective.project_instructions, effective.user_instructions],
+        modes: [modes.project_instructions, modes.user_instructions],
     };
-    let adoption = pending_snapshot.map(|snapshot| HostAdoption {
-        mount: Arc::new(Mount {
-            version: snapshot.version,
-            tools: snapshot.effective_tools(&registry.config),
-            separated: previous.separated || snapshot.creation.is_some(),
-        }),
-        split_creation: !previous.separated
-            && snapshot
-                .creation
-                .is_some_and(|creation| creation.append_bytes.is_some()),
-        pin: turn_pin,
-        snapshot,
-        config: registry.config.clone(),
+    let instructions = (Some(turn_pin.modes) != settled
+        && turn_pin.modes.contains(&InstructionMode::Off))
+    .then_some(turn_pin.modes);
+    let snapshot = match (snapshot, instructions.is_some()) {
+        (None, true) => Some(Arc::new(Snapshot::initial(&registry.config, None)?)),
+        (snapshot, _) => snapshot,
+    };
+    let adopted = snapshot.as_ref().is_none_or(|snapshot| {
+        snapshot.version == 0 || branch_adopted(registry, previous, snapshot, prompts)
     });
+    let apply = !adopted;
+    let adoption = snapshot
+        .filter(|_| apply || instructions.is_some())
+        .map(|snapshot| HostAdoption {
+            mount: Arc::new(Mount {
+                version: snapshot.version,
+                tools: snapshot.effective_tools(&registry.config),
+                separated: previous.separated || snapshot.creation.is_some(),
+            }),
+            split_creation: !previous.separated
+                && snapshot
+                    .creation
+                    .is_some_and(|creation| creation.append_bytes.is_some()),
+            pin: turn_pin,
+            snapshot,
+            config: registry.config.clone(),
+            apply,
+            instructions,
+        });
     on_pin(turn_pin);
-    Ok((write()?, adoption))
+    #[cfg(feature = "testing")]
+    crate::prompt::testing::turn_start_captured(&registry.session_id);
+    let written = write()?;
+    #[cfg(feature = "testing")]
+    member_order_blocked(&registry.session_id, Stage::TurnWritten);
+    Ok((written, adoption))
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -781,7 +1005,7 @@ pub(crate) async fn restore(
                 let EventKind::Extension(extension) = &event.kind else {
                     unreachable!()
                 };
-                let (result, notify) = {
+                let (result, notify, propagate) = {
                     let mut state = live.host_config.lock().unwrap();
                     let before = state.published.as_ref().map_or_else(
                         || live.config.tools.clone(),
@@ -797,18 +1021,42 @@ pub(crate) async fn restore(
                         || live.config.tools.clone(),
                         |snapshot| snapshot.effective_tools(&live.config),
                     );
+                    let propagate = state.inheritance.clone().map(|inheritance| {
+                        let modes = state.published_instructions(
+                            &live.config,
+                            inherited_modes(&state, &live.session_id),
+                        );
+                        (inheritance, modes)
+                    });
                     (
                         result,
                         extension.key() == "host-config/updated" && before != after,
+                        propagate,
                     )
                 };
-                if result.is_ok() && notify {
-                    live.mode_changes.send_replace(live.mode());
+                if result.is_ok() {
+                    if let Some((inheritance, modes)) = propagate {
+                        inheritance.turn_off(&live.session_id, modes);
+                    }
+                    if notify {
+                        live.mode_changes.send_replace(live.mode());
+                    }
                 }
                 Box::pin(async move { result })
             }),
         )
         .await?;
+    let inheritance = registry.host_config.lock().unwrap().inheritance.clone();
+    if let Some(inheritance) = inheritance {
+        let modes = {
+            let state = registry.host_config.lock().unwrap();
+            state.published_instructions(
+                &registry.config,
+                inherited_modes(&state, &registry.session_id),
+            )
+        };
+        inheritance.turn_off(&registry.session_id, modes);
+    }
     {
         let mut state = registry.host_config.lock().unwrap();
         state.sync_tokens(&registry.config);
@@ -829,7 +1077,18 @@ pub enum UpdateError {
     Runtime(#[from] AgentError),
 }
 
-pub fn get(session: &Session) -> Result<Snapshot> {
+pub type HostConfigView = (Snapshot, InstructionSources);
+
+impl Shared {
+    fn published_snapshot(&self, config: &SessionConfig) -> Result<Snapshot> {
+        match &self.published {
+            Some(snapshot) => Ok((**snapshot).clone()),
+            None => Snapshot::initial(config, None),
+        }
+    }
+}
+
+pub fn get_view(session: &Session) -> Result<HostConfigView> {
     let registry = session.session_service::<ToolRegistry>()?;
     if let Some(error) = session.failure() {
         return Err(error);
@@ -839,10 +1098,26 @@ pub fn get(session: &Session) -> Result<Snapshot> {
     }
     let state = registry.host_config.lock().unwrap();
     state.active_generation()?;
-    match state.current() {
-        Some(state) => Ok((*state).clone()),
-        None => Snapshot::initial(session.config(), None),
-    }
+    let snapshot = state.published_snapshot(&registry.config)?;
+    let instructions = state.published_instructions(
+        &registry.config,
+        inherited_modes(&state, &registry.session_id),
+    );
+    Ok((snapshot, instructions))
+}
+
+pub fn get(session: &Session) -> Result<Snapshot> {
+    Ok(get_view(session)?.0)
+}
+
+pub fn effective_instructions(session: &Session) -> Result<InstructionSources> {
+    let registry = session.session_service::<ToolRegistry>()?;
+    let state = registry.host_config.lock().unwrap();
+    state.active_generation()?;
+    Ok(state.published_instructions(
+        &registry.config,
+        inherited_modes(&state, &registry.session_id),
+    ))
 }
 
 fn ensure_open(session: &Session, root: &Line, registry: &ToolRegistry) -> Result<()> {
@@ -861,10 +1136,19 @@ fn ensure_open(session: &Session, root: &Line, registry: &ToolRegistry) -> Resul
 
 pub async fn update(
     session: &Session,
-    mut current: Snapshot,
+    current: Snapshot,
     expected: u64,
     patch: Patch,
 ) -> std::result::Result<Snapshot, UpdateError> {
+    Ok(update_view(session, current, expected, patch).await?.0)
+}
+
+pub async fn update_view(
+    session: &Session,
+    mut current: Snapshot,
+    expected: u64,
+    patch: Patch,
+) -> std::result::Result<(Snapshot, InstructionSources), UpdateError> {
     let root = session.line(ROOT_BRANCH_ID)?;
     let registry = session.session_service::<ToolRegistry>()?;
     ensure_open(session, &root, &registry)?;
@@ -880,6 +1164,10 @@ pub async fn update(
         }
     }
     let original = current.settings.clone();
+    let effective = {
+        let state = registry.host_config.lock().unwrap();
+        state.published_instructions(&registry.config, inherited_modes(&state, session.id()))
+    };
     if let Some(names) = patch.tools {
         current.settings.tools = Some(names);
     }
@@ -897,7 +1185,7 @@ pub async fn update(
         (InstructionSource::User, patch.user_instructions),
     ] {
         if let Some(mode) = requested {
-            let current_mode = current.instruction_mode(&registry.config, source);
+            let current_mode = source.mode(effective);
             if current_mode == InstructionMode::Off && mode == InstructionMode::Auto {
                 return Err(AgentError::InvalidInput(format!(
                     "{} cannot be re-enabled in place; create a new session",
@@ -915,7 +1203,7 @@ pub async fn update(
         current.settings.origin = Origin::Update;
     }
     let generation = registry.host_config.lock().unwrap().active_generation()?;
-    let (snapshot, written) = commit(
+    let (_, instructions, written) = commit(
         session,
         &root,
         &registry,
@@ -931,7 +1219,12 @@ pub async fn update(
         },
     )
     .await?;
-    Ok(if written { snapshot } else { current })
+    if written {
+        let (snapshot, instructions) = get_view(session)?;
+        Ok((snapshot, instructions))
+    } else {
+        Ok((current, instructions))
+    }
 }
 
 async fn commit(
@@ -941,7 +1234,7 @@ async fn commit(
     generation: CancellationToken,
     expected: Option<u64>,
     next: impl Fn(&Snapshot) -> std::result::Result<Option<Snapshot>, UpdateError>,
-) -> std::result::Result<(Snapshot, bool), UpdateError> {
+) -> std::result::Result<(Snapshot, InstructionSources, bool), UpdateError> {
     let consumed = |sequence| {
         let generation = &generation;
         async move {
@@ -965,14 +1258,14 @@ async fn commit(
         }
     };
     loop {
-        let (wait, committed) = {
+        let (wait, committed, unchanged) = {
             let mut state = registry.host_config.lock().unwrap();
             ensure_open(session, root, registry)?;
             if generation.is_cancelled() {
                 return Err(reloading().into());
             }
             if let Some((_, pending)) = &state.pending {
-                (pending.version, None)
+                (pending.version, None, None)
             } else {
                 let version = state.published.as_ref().map_or(0, |v| v.version);
                 if expected.is_some_and(|expected| expected != version) {
@@ -982,30 +1275,49 @@ async fn commit(
                     Some(snapshot) => (*snapshot).clone(),
                     None => Snapshot::initial(&registry.config, None)?,
                 };
-                let Some(mut next) = next(&current)? else {
-                    return Ok((current, false));
-                };
-                let order = state.instruction_order.clone();
-                let _order = match order.try_write() {
-                    Ok(guard) => guard,
-                    Err(TryLockError::WouldBlock) => {
-                        #[cfg(feature = "testing")]
-                        crate::prompt::testing::host_order_blocked(&registry.session_id);
-                        order.write().unwrap()
-                    }
-                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-                };
-                let event = root.timeline().append(draft("updated", &next))?;
-                next.version = event.sequence;
-                state.pending = Some((root.timeline().clone(), Arc::new(next.clone())));
-                state.sync_tokens(&registry.config);
-                (event.sequence, Some(next))
+                if let Some(mut next) = next(&current)? {
+                    let order = state.instruction_order.clone();
+                    let _order = match order.try_write() {
+                        Ok(guard) => guard,
+                        Err(TryLockError::WouldBlock) => {
+                            #[cfg(feature = "testing")]
+                            crate::prompt::testing::host_order_blocked(&registry.session_id);
+                            order.write().unwrap()
+                        }
+                        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    };
+                    let event = root.timeline().append(draft("updated", &next))?;
+                    next.version = event.sequence;
+                    state.pending = Some((root.timeline().clone(), Arc::new(next.clone())));
+                    state.sync_tokens(&registry.config);
+                    (event.sequence, Some(next), None)
+                } else {
+                    let instructions = union_off(
+                        current.effective_instructions(&registry.config),
+                        inherited_modes(&state, &registry.session_id),
+                    );
+                    let wait = state
+                        .published
+                        .as_ref()
+                        .map_or(0, |snapshot| snapshot.version);
+                    (wait, None, Some((current, instructions)))
+                }
             }
         };
-        consumed(wait).await?;
+        if wait > 0 {
+            consumed(wait).await?;
+        }
+        if let Some((current, instructions)) = unchanged {
+            return Ok((current, instructions, false));
+        }
         if let Some(next) = committed {
             ensure_open(session, root, registry)?;
-            return Ok((next, true));
+            let state = registry.host_config.lock().unwrap();
+            let instructions = union_off(
+                next.effective_instructions(&registry.config),
+                inherited_modes(&state, &registry.session_id),
+            );
+            return Ok((next, instructions, true));
         }
     }
 }
@@ -1122,7 +1434,7 @@ async fn stable_prompt_inputs(
 > {
     let root = session.line(ROOT_BRANCH_ID)?;
     let generation = registry.host_config.lock().unwrap().active_generation()?;
-    let (settings, _) = commit(session, &root, registry, generation.clone(), None, |_| {
+    let (settings, _, _) = commit(session, &root, registry, generation.clone(), None, |_| {
         Ok(None)
     })
     .await?;
@@ -1228,7 +1540,7 @@ pub async fn base_prompt_refresh(
     };
     let base = branch_adoptions(&branches, BASE);
     let skills = branch_adoptions(&branches, INSTRUCTIONS_SOURCE);
-    let (committed, written) = commit(session, &root, &registry, generation, None, |latest| {
+    let (committed, _, written) = commit(session, &root, &registry, generation, None, |latest| {
         let state = base_prompt_state(latest, &resolved, &base, &skills);
         let changed = !state.base.current()
             || state

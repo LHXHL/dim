@@ -1839,6 +1839,17 @@ impl DynPlugin for ToolRegistryPlugin {
                 closed: generation.clone(),
             });
             let listener = registry.clone();
+            if let Some(inheritance) = ctx
+                .root_ctx()
+                .get::<host_config::SessionInstructionInheritance>()
+            {
+                let registration = Arc::downgrade(&registry);
+                let mut state = registry.host_config.lock().unwrap();
+                inheritance
+                    .register(&registry.session_id, &mut state, registration)
+                    .map_err(|error| rutis::Error::msg(error.to_string()))?;
+                state.inheritance = Some(inheritance);
+            }
             ctx.listen::<ToolProviderChanged>()
                 .name(tool_provider_changes(self.session))
                 .on(move |_, _| {
@@ -1882,6 +1893,7 @@ impl DynPlugin for ToolRegistryPlugin {
                 }
             });
             let closing = registry.clone();
+            let registration = Arc::downgrade(&closing);
             ctx.effect(move || async move {
                 task.abort();
                 let _ = task.await;
@@ -1893,6 +1905,11 @@ impl DynPlugin for ToolRegistryPlugin {
                 for (_, entry) in drained_claims {
                     entry.cleanup.dispose();
                 }
+                let host = closing.host_config.lock().unwrap();
+                if let Some(inheritance) = host.inheritance.clone() {
+                    inheritance.unregister(&closing.session_id, &registration);
+                }
+                drop(host);
                 Ok(())
             })?;
             registry.refresh();

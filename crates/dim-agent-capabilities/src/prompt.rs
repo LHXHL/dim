@@ -161,6 +161,12 @@ enum Adoption {
         cancel: CancellationToken,
         reply: oneshot::Sender<Result<ToolAdoptOutcome>>,
     },
+    Instructions {
+        host: HostAdoption,
+        delivery: Option<TurnDelivery>,
+        cancel: CancellationToken,
+        reply: oneshot::Sender<Result<ToolAdoptOutcome>>,
+    },
 }
 
 struct Pending {
@@ -726,6 +732,10 @@ impl Prompt {
             let mut changes = host
                 .snapshot
                 .changes(config, &current.snapshot, split_root)?;
+            let model = current
+                .configuration
+                .is_none()
+                .then(|| config.model.clone());
             if crate::prompt_sources::has_builtin_instructions(&self.sources) {
                 for source in InstructionSource::ALL {
                     if host.pin.mode(source) == InstructionMode::Off {
@@ -733,13 +743,7 @@ impl Prompt {
                     }
                 }
             }
-            (
-                changes,
-                current
-                    .configuration
-                    .is_none()
-                    .then(|| config.model.clone()),
-            )
+            (changes, model)
         } else {
             (Vec::new(), None)
         };
@@ -756,6 +760,55 @@ impl Prompt {
                     }
                     if cancel.is_cancelled() {
                         Err(AgentError::Cancelled("tool adoption superseded".into()))
+                    } else {
+                        self.write(drafts)
+                    }
+                },
+            )
+            .await;
+        match published {
+            Ok(Some(sequence)) => Ok(ToolAdoptOutcome::Adopted { sequence }),
+            Ok(None) => Ok(ToolAdoptOutcome::Unchanged),
+            Err(AgentError::Cancelled(_)) => Ok(ToolAdoptOutcome::Superseded),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn publish_instructions(
+        &self,
+        host: HostAdoption,
+        delivery: Option<TurnDelivery>,
+        cancel: &CancellationToken,
+    ) -> Result<ToolAdoptOutcome> {
+        if cancel.is_cancelled() {
+            return Ok(ToolAdoptOutcome::Superseded);
+        }
+        let through = self.timeline.sequence();
+        self.advance(through).await?;
+        let changes = {
+            let current = self.projection.lock().unwrap();
+            let mut changes = Vec::new();
+            if crate::prompt_sources::has_builtin_instructions(&self.sources) {
+                for source in InstructionSource::ALL {
+                    if host.pin.mode(source) == InstructionMode::Off {
+                        push_revoke_all(&current.snapshot.entries, &mut changes, source.name());
+                    }
+                }
+            }
+            changes
+        };
+        let published = self
+            .adopt(
+                changes,
+                None,
+                None,
+                delivery.as_ref(),
+                context_rules,
+                |drafts| {
+                    if cancel.is_cancelled() {
+                        Err(AgentError::Cancelled(
+                            "instruction adoption superseded".into(),
+                        ))
                     } else {
                         self.write(drafts)
                     }
@@ -1500,6 +1553,23 @@ impl DynPlugin for PromptPlugin {
                             let _ = reply.send(result.clone());
                             result.map(|_| ())
                         }
+                        Some(Adoption::Instructions {
+                            host,
+                            delivery,
+                            cancel,
+                            reply,
+                        }) => {
+                            let result = AssertUnwindSafe(
+                                owner.publish_instructions(host, delivery, &cancel),
+                            )
+                            .catch_unwind()
+                            .await
+                            .unwrap_or_else(|panic| {
+                                Err(AgentError::fault("Prompt", panic_message(panic)))
+                            });
+                            let _ = reply.send(result.clone());
+                            result.map(|_| ())
+                        }
                     };
                     if let Err(error) = result
                         && !matches!(
@@ -1989,6 +2059,29 @@ pub(crate) fn adopt_tools<'a>(
             .adoption
             .send(Adoption::Tools {
                 tools,
+                host,
+                delivery,
+                cancel,
+                reply,
+            })
+            .map_err(|_| AgentError::Closed("Prompt".into()))?;
+        result
+            .await
+            .map_err(|_| AgentError::Closed("Prompt".into()))?
+    })
+}
+
+pub(crate) fn adopt_instructions<'a>(
+    prompt: &'a Prompt,
+    host: HostAdoption,
+    delivery: Option<TurnDelivery>,
+    cancel: CancellationToken,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolAdoptOutcome>> + Send + 'a>> {
+    Box::pin(async move {
+        let (reply, result) = oneshot::channel();
+        prompt
+            .adoption
+            .send(Adoption::Instructions {
                 host,
                 delivery,
                 cancel,

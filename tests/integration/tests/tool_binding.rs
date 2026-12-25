@@ -1775,3 +1775,116 @@ async fn a_persisted_contributed_version_names_one_generation_across_restores() 
     );
     agent.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn an_off_source_keeps_a_source_tool_added_during_instruction_only_adoption() {
+    use dim_agent_capabilities::prompt::testing::{
+        hold_tool_adopt, hold_tool_adopted, hold_tool_watch, tool_applied,
+    };
+
+    let log = Arc::new(Log::default());
+    let source = TestSource::new();
+    source.seed(vec![set("mcp:a", "v1", &["alpha"], &log, None)]);
+    let env = env(source.clone(), None).await;
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                instructions: InstructionSources {
+                    project_instructions: InstructionMode::Off,
+                    ..Default::default()
+                },
+                tools: Some(vec!["gate".into()]),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let source = session.session_service::<TestSource>().unwrap();
+    let id = session.id().to_owned();
+    let mut adopt = hold_tool_adopt(&id, "main");
+    let mut watch = hold_tool_watch(&id);
+    let mut adopted = hold_tool_adopted(&id);
+    env.model.push(Step::Text("first"));
+    session
+        .submit("first".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    settled(
+        "the instruction-only adoption holds the tool admission",
+        adopt.arrived(),
+    )
+    .await;
+    assert_eq!(
+        tool_applied(&id),
+        Some(false),
+        "the source Off case entered a full host adoption"
+    );
+    source.offer(vec![set(
+        "mcp:a",
+        "v2",
+        &["alpha", "late_tool"],
+        &log,
+        None,
+    )]);
+    settled("the tool watcher is waiting for adoption", watch.arrived()).await;
+    adopt.release();
+    watch.release();
+    settled("the tool watcher finished", adopted.arrived()).await;
+    session.idle("main").await.unwrap();
+    env.model.push(Step::Text("second"));
+    session
+        .submit("second".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let requests = requests(&session).await;
+    let request = requests.last().expect("the second model request");
+    assert!(
+        declared(request).iter().any(|tool| tool == "late_tool"),
+        "the new source tool is missing from the second request: {:?}",
+        declared(request)
+    );
+}
+
+#[tokio::test]
+async fn an_auto_source_adopts_a_new_source_tool() {
+    let log = Arc::new(Log::default());
+    let source = TestSource::new();
+    source.seed(vec![set("mcp:a", "v1", &["alpha"], &log, None)]);
+    let env = env(source, None).await;
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                instructions: InstructionSources {
+                    project_instructions: InstructionMode::Auto,
+                    ..Default::default()
+                },
+                tools: Some(vec!["gate".into()]),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let source = session.session_service::<TestSource>().unwrap();
+    env.turn(&session, "main", &[]).await;
+    source.offer(vec![set(
+        "mcp:a",
+        "v2",
+        &["alpha", "late_tool"],
+        &log,
+        None,
+    )]);
+    adopted(&session, "main", &[("mcp:a", "v2")]).await;
+    env.turn(&session, "main", &[]).await;
+    let requests = requests(&session).await;
+    let request = requests.last().expect("the second model request");
+    assert!(
+        declared(request).iter().any(|tool| tool == "late_tool"),
+        "the new source tool is missing from the second request: {:?}",
+        declared(request)
+    );
+}

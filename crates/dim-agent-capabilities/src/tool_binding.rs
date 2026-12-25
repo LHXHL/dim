@@ -9,9 +9,9 @@ use crate::{
     },
 };
 use dim_agent_runtime::{
-    AgentError, BRANCH_GROUP, BranchLifecycle, BranchOpening, Dispatcher, Names, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Timeline,
-    TimelineQuery, TimelineQueryScope,
+    AgentError, BRANCH_GROUP, BranchLifecycle, BranchOpening, Dispatcher, InstructionMode, Names,
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
+    QueryValue, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -39,6 +39,7 @@ struct State {
     pins: Vec<(u64, AdoptionId)>,
     adopted: Option<ToolSetAdoption>,
     declares_tools: bool,
+    instructions: Option<[InstructionMode; 2]>,
     snapshots: HashMap<String, Snapshot>,
 }
 
@@ -71,6 +72,8 @@ pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
     ctx: Ctx,
     branch_id: String,
+    #[cfg(feature = "testing")]
+    session_id: String,
     origins: Arc<crate::mcp_names::LegacyOrigins>,
     state: Mutex<State>,
     adoption: tokio::sync::Mutex<()>,
@@ -147,11 +150,13 @@ impl ToolBinding {
         on_pin: impl FnOnce(crate::host_config::TurnPin),
         write: impl FnOnce() -> dim_agent_runtime::Result<T>,
     ) -> dim_agent_runtime::Result<(T, Option<HostAdoption>)> {
+        let settled = self.state.lock().unwrap().instructions;
         crate::host_config::at_turn_start(
             &self.registry,
             self.branch_id == dim_agent_types::ROOT_BRANCH_ID,
             &self.mount(),
             || crate::prompt::snapshot(prompt),
+            settled,
             on_pin,
             write,
         )
@@ -762,12 +767,15 @@ impl ToolBinding {
         delivery: crate::prompt::TurnDelivery,
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
+        let instructions_settled = snapshot.instructions.is_none()
+            || self.state.lock().unwrap().instructions == snapshot.instructions;
         if crate::host_config::branch_adopted(
             &self.registry,
             &self.mount(),
             snapshot.snapshot.as_ref(),
             || crate::prompt::snapshot(prompt),
-        ) {
+        ) && instructions_settled
+        {
             return Ok(());
         }
         self.adopt(prompt, timeline, cancel, Some(snapshot), Some(delivery))
@@ -783,6 +791,33 @@ impl ToolBinding {
         delivery: Option<crate::prompt::TurnDelivery>,
     ) -> dim_agent_runtime::Result<()> {
         let _admission = self.adoption.lock().await;
+        #[cfg(feature = "testing")]
+        if let Some(host) = host.as_ref() {
+            crate::prompt::testing::tool_apply(&self.session_id, host.apply);
+            crate::prompt::testing::tool_adopt(&self.session_id, &self.branch_id).await;
+        }
+        let host = match host {
+            Some(host) if !host.apply => {
+                let instructions = host.pin.modes;
+                let outcome =
+                    crate::prompt::adopt_instructions(prompt, host, delivery, cancel.clone())
+                        .await?;
+                match outcome {
+                    ToolAdoptOutcome::Superseded if cancel.is_cancelled() => {
+                        return Err(AgentError::Cancelled(
+                            "instruction adoption cancelled".into(),
+                        ));
+                    }
+                    ToolAdoptOutcome::Superseded => {}
+                    _ => {
+                        self.state.lock().unwrap().instructions = Some(instructions);
+                    }
+                }
+                return Ok(());
+            }
+            host => host,
+        };
+        let instructions = host.as_ref().map(|host| host.pin.modes);
         let mount = match &host {
             Some(host) => host.mount.clone(),
             None => self.mount(),
@@ -811,6 +846,9 @@ impl ToolBinding {
                     state.pins.push((sequence, pin.keep()));
                     state.declares_tools = true;
                     state.adopted = None;
+                    if let Some(instructions) = instructions {
+                        state.instructions = Some(instructions);
+                    }
                 }
                 #[cfg(feature = "testing")]
                 if host_mounted {
@@ -823,6 +861,9 @@ impl ToolBinding {
                 {
                     let mut state = self.state.lock().unwrap();
                     state.pins.push((0, pin.keep()));
+                    if let Some(instructions) = instructions {
+                        state.instructions = Some(instructions);
+                    }
                 }
                 self.restore_origins(timeline).await?;
                 self.state.lock().unwrap().adopted = Some(adoption);
@@ -930,6 +971,8 @@ impl DynPlugin for ToolBindingPlugin {
                 registry: registry.clone(),
                 ctx: ctx.clone(),
                 branch_id: phase.identity().branch_id,
+                #[cfg(feature = "testing")]
+                session_id: phase.identity().session_id,
                 origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
                 state: Mutex::new(State {
                     mount: Arc::new(mount),
@@ -1022,10 +1065,14 @@ impl DynPlugin for ToolBindingPlugin {
                         _ = phase.closing() => return,
                         _ = watcher.changed.notified() => {},
                     }
-                    if let Err(error) = watcher
+                    #[cfg(feature = "testing")]
+                    crate::prompt::testing::tool_watch(&watcher.session_id).await;
+                    let adopted = watcher
                         .adopt(&prompt, &watcher_timeline, &cancel, None, None)
-                        .await
-                    {
+                        .await;
+                    #[cfg(feature = "testing")]
+                    crate::prompt::testing::tool_adopted(&watcher.session_id);
+                    if let Err(error) = adopted {
                         if matches!(error, AgentError::Closed(_)) {
                             return;
                         }
@@ -1225,6 +1272,8 @@ mod tests {
             registry: Arc::new(ToolRegistry::empty_for_test()),
             ctx: rutis::Ctx::root().unwrap(),
             branch_id: ROOT_BRANCH_ID.into(),
+            #[cfg(feature = "testing")]
+            session_id: "session".into(),
             origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
             state: Mutex::default(),
             adoption: tokio::sync::Mutex::default(),

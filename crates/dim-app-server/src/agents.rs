@@ -11,16 +11,17 @@ use crate::{
 };
 use dim_agent_capabilities::{
     approval::Approval,
+    host_config::SessionInstructionInheritance,
     methods::RpcError,
     prompt_sources::{self, PromptSources},
     provider_service::ProviderService,
 };
 use dim_agent_runtime::{
     AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
-    Modules, Names, NoConfig, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
-    QueryRow, QuerySelect, QuerySpec, QueryValue, RestoreSessionOptions, RouteError, Session,
-    SessionConfig, TimelineKey, TimelineQuery, TimelineQueryScope, TimelineReadScope,
-    TimelineReadSegment,
+    InstructionSources, Modules, Names, NoConfig, QueryFilter, QueryOperand, QueryOutput,
+    QueryPage, QueryPick, QueryRow, QuerySelect, QuerySpec, QueryValue, RestoreSessionOptions,
+    RouteError, Session, SessionConfig, TimelineKey, TimelineQuery, TimelineQueryScope,
+    TimelineReadScope, TimelineReadSegment,
 };
 pub use dim_agent_types::AgentProfile;
 use dim_agent_types::{ROOT_BRANCH_ID, TimelinePosition};
@@ -650,6 +651,7 @@ pub(crate) struct MemberEnvironment {
 pub(crate) struct AgentDirectory {
     pub(crate) attention_changes: tokio::sync::broadcast::Sender<String>,
     family_environments: Arc<dim_agent_capabilities::environment::SessionEnvironmentResolver>,
+    session_instructions: Arc<SessionInstructionInheritance>,
     lineage: Mutex<HashMap<String, MemberLineage>>,
     inner: Mutex<Inner>,
     settings: Mutex<Weak<Settings>>,
@@ -751,6 +753,7 @@ impl AgentDirectory {
     pub(crate) fn forget_member(&self, member: &str) {
         self.lineage.lock().expect("member lineage").remove(member);
         self.family_environments.unlink(member);
+        self.session_instructions.forget(member);
         self.family_environments.prune();
     }
 
@@ -960,9 +963,12 @@ impl Plugin for AgentDirectoryPlugin {
         ctx.provide_as::<dim_agent_capabilities::environment::SessionEnvironmentResolver>(
             family_environments.clone(),
         )?;
+        let session_instructions = SessionInstructionInheritance::new(family_environments.clone());
+        ctx.provide_as::<SessionInstructionInheritance>(session_instructions.clone())?;
         ctx.provide_as::<AgentDirectory>(Arc::new(AgentDirectory {
             attention_changes,
             family_environments,
+            session_instructions,
             lineage: Mutex::new(HashMap::new()),
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
@@ -1987,6 +1993,92 @@ impl AgentIndex {
             }))
     }
 
+    async fn seed_member_instructions(
+        &self,
+        id: &str,
+        parent: &str,
+    ) -> dim_agent_runtime::Result<()> {
+        let modes = match self.session(parent) {
+            Some((_, session)) => {
+                match dim_agent_capabilities::host_config::effective_instructions(&session) {
+                    Ok(modes) => modes,
+                    Err(AgentError::Reloading(_) | AgentError::Closed(_)) => {
+                        self.stored_instructions(parent).await?
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            None => self.stored_instructions(parent).await?,
+        };
+        self.directory.session_instructions.seed(id, modes);
+        #[cfg(feature = "testing")]
+        dim_agent_capabilities::prompt::testing::member_seeded(id).await;
+        Ok(())
+    }
+
+    async fn stored_instructions(
+        &self,
+        parent: &str,
+    ) -> dim_agent_runtime::Result<InstructionSources> {
+        let store = self.session_store.as_ref().ok_or_else(|| {
+            AgentError::Storage(format!("the parent Session {parent} is not readable"))
+        })?;
+        let config = store.session_config(parent).await?.ok_or_else(|| {
+            AgentError::Storage(format!("the parent Session {parent} is not readable"))
+        })?;
+        let key = TimelineKey {
+            session_id: parent.to_owned(),
+            branch_id: ROOT_BRANCH_ID.to_owned(),
+        };
+        use dim_agent_runtime::TimelineStore;
+        let through = store.timeline_store().head(&key).await?;
+        let query = TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: Some(through),
+            include_publishing: false,
+            query: QuerySpec {
+                filter: Some(QueryFilter::In {
+                    value: QueryOperand::Field {
+                        path: "kind".into(),
+                    },
+                    values: vec!["host-config/updated".into()],
+                }),
+                select: QuerySelect::Fields {
+                    fields: vec!["data".into()],
+                },
+                group_by: vec![],
+                pick: Some(QueryPick::Last),
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
+        };
+        let output = self
+            .branch_query(parent, ROOT_BRANCH_ID, through, query)
+            .await?;
+        let QueryOutput::Rows { rows } = output else {
+            return Ok(config.instructions);
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(config.instructions);
+        };
+        let [QueryValue::Value { value }] = row.values.as_slice() else {
+            return Err(AgentError::Storage(
+                "the parent Session's instruction switches are unreadable".into(),
+            ));
+        };
+        let snapshot: dim_agent_capabilities::host_config::Snapshot =
+            serde_json::from_value(value.clone()).map_err(|error| {
+                AgentError::Storage(format!(
+                    "the parent Session's instruction switches are unreadable: {error}"
+                ))
+            })?;
+        Ok(snapshot.effective_instructions(&config))
+    }
+
     pub(crate) async fn acquire(&self, id: &str) -> dim_agent_runtime::Result<SessionUse> {
         self.acquire_checked(id, None).await
     }
@@ -2060,6 +2152,9 @@ impl AgentIndex {
                     .await?
                     .ok_or_else(|| AgentError::Storage(format!("unknown session {id}")))?;
                 let member = self.member_environment(id, &config).await?;
+                if let Some(member) = &member {
+                    self.seed_member_instructions(id, &member.leader).await?;
+                }
                 let inherited = member.as_ref().map(|member| {
                     crate::session_environments::inherited_from_state(&config, &member.state)
                 });
@@ -3035,6 +3130,9 @@ impl AgentIndex {
                         config.collaboration_role,
                         member.as_ref(),
                     );
+                    if let Some(member) = member.as_ref() {
+                        self.seed_member_instructions(&id, &member.leader).await?;
+                    }
                     let creation = run_session_creation(host.clone(), config, options, guard);
                     self.admit(host, &id, &host.agent_id, version, creation, ownership)
                         .await
@@ -3046,6 +3144,9 @@ impl AgentIndex {
                         config.collaboration_role,
                         member.as_ref(),
                     );
+                    if let Some(member) = member.as_ref() {
+                        self.seed_member_instructions(&id, &member.leader).await?;
+                    }
                     let options = CreateSessionOptions::default().id(id);
                     let session =
                         run_session_creation(host.clone(), config, options, guard).await?;
