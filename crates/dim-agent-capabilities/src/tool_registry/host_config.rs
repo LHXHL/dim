@@ -659,12 +659,20 @@ impl SessionInstructionInheritance {
                 inner.registries.get(&member).cloned().unwrap_or_default()
             };
             drop(_order);
-            #[cfg(feature = "testing")]
-            member_order_blocked(&member, Stage::TurnFence);
             for registry in registries {
-                if let Some(registry) = registry.upgrade() {
-                    drop(registry.host_config.lock().unwrap());
-                }
+                let Some(registry) = registry.upgrade() else {
+                    continue;
+                };
+                let host = match registry.host_config.try_lock() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::WouldBlock) => {
+                        #[cfg(feature = "testing")]
+                        member_order_blocked(&member, Stage::TurnFence);
+                        registry.host_config.lock().unwrap()
+                    }
+                    Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                };
+                drop(host);
             }
         }
     }
