@@ -89,6 +89,17 @@ pub(super) struct WireTrace {
     original: WireDraft,
     steps: Vec<WireStep>,
 }
+
+fn draft_parts(trace: &mut Option<WireTrace>) -> impl Iterator<Item = &mut WireDraft> {
+    trace.iter_mut().flat_map(|trace| {
+        std::iter::once(&mut trace.original).chain(
+            trace
+                .steps
+                .iter_mut()
+                .filter_map(|step| step.result.as_mut()),
+        )
+    })
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireStep {
@@ -265,14 +276,15 @@ impl WireEvent {
     }
 
     fn drafts_mut(&mut self) -> impl Iterator<Item = &mut WireDraft> {
-        self.trace.iter_mut().flat_map(|trace| {
-            std::iter::once(&mut trace.original).chain(
-                trace
-                    .steps
-                    .iter_mut()
-                    .filter_map(|step| step.result.as_mut()),
-            )
-        })
+        draft_parts(&mut self.trace)
+    }
+
+    pub(super) fn arrays_mut(
+        &mut self,
+    ) -> impl Iterator<Item = (&mut Value, &mut Option<arrays::Reference>)> {
+        let drafts =
+            draft_parts(&mut self.trace).map(|draft| (&mut draft.event, &mut draft.changes));
+        std::iter::once((&mut self.event, &mut self.changes)).chain(drafts)
     }
 
     pub(super) fn externalize_arrays(

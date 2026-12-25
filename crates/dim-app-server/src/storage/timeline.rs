@@ -5349,22 +5349,23 @@ fn inline_fork_changes(
     reader: &mut Reader,
     binary_hashes: bool,
 ) -> Result<()> {
-    let Some(array) = wire.changes.take() else {
-        return Ok(());
-    };
-    super::arrays::check(connection, session, &array, binary_hashes)?;
-    let changes = loop {
-        if let Some(changes) = reader.array(connection, session, &array)? {
-            break changes;
-        }
-        reader.begin_hold();
-    };
-    let data = wire
-        .event
-        .get_mut("data")
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(|| error("event with changes has no data"))?;
-    data.insert("changes".into(), changes);
+    for (event, reference) in wire.arrays_mut() {
+        let Some(array) = reference.take() else {
+            continue;
+        };
+        super::arrays::check(connection, session, &array, binary_hashes)?;
+        let changes = loop {
+            if let Some(changes) = reader.array(connection, session, &array)? {
+                break changes;
+            }
+            reader.begin_hold();
+        };
+        event
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| error("event with changes has no data"))?
+            .insert("changes".into(), changes);
+    }
     Ok(())
 }
 
@@ -6579,10 +6580,6 @@ mod fork_branch_tests {
         }
 
         async fn append_batch(&self, branch: &str, events: Vec<(AgentEvent, u64)>) {
-            let key = TimelineKey {
-                session_id: "source".into(),
-                branch_id: branch.into(),
-            };
             let records = events
                 .into_iter()
                 .map(|(event, batch_end)| StoredEvent {
@@ -6591,6 +6588,14 @@ mod fork_branch_tests {
                     trace: None,
                 })
                 .collect();
+            self.append_records(branch, records).await;
+        }
+
+        async fn append_records(&self, branch: &str, records: Vec<StoredEvent>) {
+            let key = TimelineKey {
+                session_id: "source".into(),
+                branch_id: branch.into(),
+            };
             let (done, published) = tokio::sync::oneshot::channel();
             self.store
                 .append(
@@ -6645,6 +6650,35 @@ mod fork_branch_tests {
 
         fn close(self) {
             std::fs::remove_dir_all(self.directory).unwrap();
+        }
+
+        async fn shut(&self) {
+            self.store.close().await.unwrap();
+            self.db.close().await.unwrap();
+        }
+
+        async fn export(&self, session: &str) -> Result<Vec<serde_json::Value>> {
+            let mut out = Vec::new();
+            crate::storage::export_timeline(
+                self.directory.join("dimcode.sqlite"),
+                session,
+                &mut out,
+            )
+            .await?;
+            Ok(String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect())
+        }
+
+        async fn arrays(&self, session: &str) -> Vec<String> {
+            self.rows(
+                "SELECT hex(array_id) || ':' || COUNT(*) FROM timeline_array_elements \
+                 WHERE session_id=?1 GROUP BY array_id ORDER BY 1",
+                session,
+            )
+            .await
         }
     }
 
@@ -7603,5 +7637,260 @@ mod fork_branch_tests {
             "the copied inputs name the root branch and keep their sources and task ids"
         );
         fixture.close();
+    }
+
+    fn change_kind(label: &str) -> EventKind {
+        let changes = (0..20)
+            .map(|index| dim_agent_types::PromptChange::Set {
+                entry: dim_agent_types::PromptEntry {
+                    source: format!("{label}-{index}"),
+                    version: "v1".into(),
+                    body: format!("{label} {}", "b".repeat(240)),
+                    scope: dim_agent_types::PromptScope::Branch {
+                        timeline: "main".into(),
+                    },
+                    delivery: dim_agent_types::PromptDelivery::Context,
+                    order: index,
+                },
+            })
+            .collect();
+        EventKind::PromptChanged(dim_agent_types::PromptChangedData {
+            timeline: "main".into(),
+            revision: label.into(),
+            previous: None,
+            reason: dim_agent_types::PromptChangeReason::Refresh,
+            changes,
+            inputs: vec![],
+        })
+    }
+
+    fn draft(label: &str) -> dim_agent_types::EventDraft {
+        dim_agent_types::EventDraft {
+            id: None,
+            tags: None,
+            parent_call_id: None,
+            kind: change_kind(label),
+        }
+    }
+
+    async fn traced_fixture() -> Fixture {
+        let fixture = Fixture::new().await;
+        let custom = (0..20)
+            .map(|index| serde_json::json!({"index": index, "body": "c".repeat(240)}))
+            .collect::<Vec<_>>();
+        fixture
+            .append_records(
+                "main",
+                vec![
+                    StoredEvent {
+                        event: Arc::new(Fixture::event("traced", 1, change_kind("committed"))),
+                        trace: Some(TimelineTrace {
+                            event_id: "traced".into(),
+                            original: draft("original"),
+                            steps: vec![dim_agent_runtime::TraceStep {
+                                handler: "rewritten".into(),
+                                result: Some(draft("step")),
+                            }],
+                        }),
+                        batch_end: 1,
+                    },
+                    StoredEvent {
+                        event: Arc::new(Fixture::event(
+                            "custom",
+                            2,
+                            EventKind::Extension(
+                                dim_agent_types::ExtensionEvent::new(
+                                    "custom",
+                                    "array",
+                                    serde_json::json!({"changes": custom}),
+                                )
+                                .unwrap(),
+                            ),
+                        )),
+                        trace: None,
+                        batch_end: 2,
+                    },
+                    StoredEvent {
+                        event: Arc::new(Fixture::event(
+                            "create",
+                            3,
+                            EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                                at: dim_agent_types::BranchCreateAt::Sequence { sequence: 2 },
+                                source: dim_agent_types::BranchSource::User {
+                                    operation_id: "edit".into(),
+                                },
+                                branch: "child".into(),
+                                prompt: "edited".into(),
+                                title: None,
+                                creation_key: None,
+                                replace: true,
+                            }),
+                        )),
+                        trace: None,
+                        batch_end: 3,
+                    },
+                ],
+            )
+            .await;
+        fixture
+            .append(
+                "child",
+                vec![Fixture::event(
+                    "child-1",
+                    1,
+                    EventKind::BranchStart(dim_agent_types::BranchStartData {
+                        parent: Some("main".into()),
+                        create_event: Some(3),
+                    }),
+                )],
+            )
+            .await;
+        let config = serde_json::to_string(&SessionConfig::default()).unwrap();
+        fixture
+            .store
+            .fork_branch_session(
+                "source",
+                "fork",
+                &[("main".into(), 2), ("child".into(), 1)],
+                &ForkFacts::default(),
+                &config,
+            )
+            .await
+            .unwrap();
+        fixture
+            .store
+            .fork_session("source", "root", 2, &config)
+            .await
+            .unwrap();
+        fixture
+    }
+
+    fn traced_changes(events: &[serde_json::Value]) -> Vec<serde_json::Value> {
+        events
+            .iter()
+            .filter_map(|line| line.get("trace"))
+            .filter(|trace| !trace.is_null())
+            .map(|trace| {
+                serde_json::json!([
+                    trace["original"]["data"]["changes"],
+                    trace["steps"][0]["result"]["data"]["changes"],
+                ])
+            })
+            .collect()
+    }
+
+    fn event_changes(
+        events: &[serde_json::Value],
+        domain: &str,
+        name: &str,
+    ) -> Vec<serde_json::Value> {
+        events
+            .iter()
+            .filter_map(|line| line.get("event"))
+            .filter(|event| event["type"] == domain && event["name"] == name)
+            .map(|event| event["data"]["changes"].clone())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_fork_copies_the_arrays_its_trace_drafts_reference() {
+        let fixture = traced_fixture().await;
+        let source_arrays = fixture.arrays("source").await;
+        let root_arrays = fixture.arrays("root").await;
+        let fork_arrays = fixture.arrays("fork").await;
+        assert_eq!(
+            source_arrays.len(),
+            4,
+            "the source stores an array for the event, both drafts and the extension"
+        );
+        fixture.shut().await;
+        let source = fixture.export("source").await.expect("the source exports");
+        let root = fixture
+            .export("root")
+            .await
+            .expect("the root fork exports its trace drafts");
+        let fork = fixture
+            .export("fork")
+            .await
+            .expect("the branch fork exports its trace drafts");
+        fixture.close();
+        assert_eq!(
+            root_arrays, source_arrays,
+            "the root copy stores every array its rows name"
+        );
+        assert_eq!(
+            fork_arrays, source_arrays,
+            "the branch copy stores every array its rows name"
+        );
+        let drafts = traced_changes(&source);
+        assert_eq!(drafts.len(), 1, "the source keeps one traced event");
+        let committed = event_changes(&source, "prompt", "changed");
+        assert_eq!(committed.len(), 1);
+        let (original, step) = (&drafts[0][0], &drafts[0][1]);
+        for (name, array) in [("original", original), ("step", step)] {
+            assert_eq!(
+                array.as_array().map(Vec::len),
+                Some(20),
+                "the {name} draft carries its own array"
+            );
+        }
+        assert_ne!(
+            original, step,
+            "the two draft arrays hold different changes"
+        );
+        assert_ne!(
+            original, &committed[0],
+            "the original differs from the event"
+        );
+        assert_ne!(
+            step, &committed[0],
+            "the step result differs from the event"
+        );
+        assert_eq!(
+            traced_changes(&root),
+            drafts,
+            "the root copy keeps the same trace drafts"
+        );
+        assert_eq!(
+            traced_changes(&fork),
+            drafts,
+            "the branch copy keeps the same trace drafts"
+        );
+        for (name, copied) in [("root", &root), ("fork", &fork)] {
+            assert_eq!(
+                event_changes(copied, "prompt", "changed"),
+                committed,
+                "the {name} copy keeps the committed change"
+            );
+            assert_eq!(
+                event_changes(copied, "custom", "array"),
+                event_changes(&source, "custom", "array"),
+                "the {name} copy keeps the array another event names"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_branch_fork_exports_after_the_source_is_deleted() {
+        let fixture = traced_fixture().await;
+        fixture.shut().await;
+        let before = fixture
+            .export("fork")
+            .await
+            .expect("the branch fork exports its trace drafts");
+        let db = SqliteStorage::open(fixture.directory.join("dimcode.sqlite")).unwrap();
+        db.run_copy(|connection| drop_session(connection, "source"))
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let after = fixture
+            .export("fork")
+            .await
+            .expect("the branch fork exports after its source is gone");
+        fixture.close();
+        assert_eq!(
+            after, before,
+            "a fork keeps the arrays and content its own rows name"
+        );
     }
 }

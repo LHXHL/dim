@@ -472,3 +472,160 @@ async fn a_branch_fork_flattens_the_chain_and_settles_unfinished_ancestor_work()
         .await
         .unwrap();
 }
+
+fn traced_change(label: &str) -> EventKind {
+    let changes = (0..20)
+        .map(|index| dim_agent_types::PromptChange::Set {
+            entry: dim_agent_types::PromptEntry {
+                source: format!("{label}-{index}"),
+                version: "v1".into(),
+                body: format!("{label} {}", "b".repeat(240)),
+                scope: dim_agent_types::PromptScope::Branch {
+                    timeline: ROOT_BRANCH_ID.into(),
+                },
+                delivery: dim_agent_types::PromptDelivery::Context,
+                order: index,
+            },
+        })
+        .collect();
+    EventKind::PromptChanged(dim_agent_types::PromptChangedData {
+        timeline: ROOT_BRANCH_ID.into(),
+        revision: label.into(),
+        previous: None,
+        reason: dim_agent_types::PromptChangeReason::Refresh,
+        changes,
+        inputs: vec![],
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database via DIM_TEST_POSTGRES_URL_FILE"]
+async fn a_branch_fork_keeps_the_arrays_its_trace_drafts_carry() {
+    let (pg, schema) = isolated_schema().await;
+    let config = serde_json::to_string(&SessionConfig {
+        cwd: "/tmp".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut client = pg.client().await.unwrap();
+    let tx = client.transaction().await.unwrap();
+    session::insert_session(&pg, &tx, "source", &config, None, SessionOrigin::Client)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let draft = |label: &str| dim_agent_types::EventDraft {
+        id: None,
+        tags: None,
+        parent_call_id: None,
+        kind: traced_change(label),
+    };
+    let traced = StoredEvent {
+        event: Arc::new(AgentEvent {
+            id: "traced".into(),
+            sequence: 1,
+            create_at: 1,
+            tags: None,
+            parent_call_id: None,
+            kind: traced_change("committed"),
+        }),
+        trace: Some(dim_agent_runtime::TimelineTrace {
+            event_id: "traced".into(),
+            original: draft("original"),
+            steps: vec![dim_agent_runtime::TraceStep {
+                handler: "rewritten".into(),
+                result: Some(draft("step")),
+            }],
+        }),
+        batch_end: 1,
+    };
+    let main = TimelineKey {
+        session_id: "source".into(),
+        branch_id: ROOT_BRANCH_ID.into(),
+    };
+    append(
+        &pg,
+        &main,
+        vec![
+            traced,
+            event(
+                "create",
+                2,
+                EventKind::BranchCreate(BranchCreateData {
+                    at: BranchCreateAt::Sequence { sequence: 1 },
+                    source: BranchSource::User {
+                        operation_id: "edit".into(),
+                    },
+                    branch: "child".into(),
+                    prompt: "edited".into(),
+                    title: None,
+                    creation_key: None,
+                    replace: true,
+                }),
+            ),
+        ],
+    )
+    .await;
+    let child = TimelineKey {
+        session_id: "source".into(),
+        branch_id: "child".into(),
+    };
+    append(
+        &pg,
+        &child,
+        vec![event(
+            "child-1",
+            1,
+            EventKind::BranchStart(BranchStartData {
+                parent: Some(ROOT_BRANCH_ID.into()),
+                create_event: Some(2),
+            }),
+        )],
+    )
+    .await;
+    pg.fork_branch_session(
+        "source",
+        "fork",
+        &[(ROOT_BRANCH_ID.into(), 1), ("child".into(), 1)],
+        &ForkFacts::default(),
+        &config,
+    )
+    .await
+    .unwrap();
+    let trace = |session: &'static str| {
+        let client = &client;
+        async move {
+            let row = client
+                .query_one(
+                    "SELECT e.trace FROM timeline_events e \
+                     WHERE e.session_id=$1 AND e.kind='prompt/changed'",
+                    &[&session],
+                )
+                .await
+                .unwrap();
+            row.get::<_, Option<Vec<u8>>>(0)
+        }
+    };
+    let original = trace("source").await.expect("the source stores the trace");
+    let copied = trace("fork").await.expect("the copy keeps the trace");
+    let drafts = |trace: &[u8]| {
+        let trace: serde_json::Value = serde_json::from_slice(trace).unwrap();
+        serde_json::json!([
+            trace["original"]["data"]["changes"],
+            trace["steps"][0]["result"]["data"]["changes"],
+        ])
+    };
+    let drafts = drafts(&copied);
+    assert_eq!(copied, original, "the copy keeps the stored trace whole");
+    for (name, index) in [("original", 0), ("step", 1)] {
+        assert_eq!(
+            drafts[index].as_array().map(Vec::len),
+            Some(20),
+            "the {name} draft keeps its array"
+        );
+    }
+    assert_ne!(drafts[0], drafts[1], "the two drafts differ");
+    client
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}
