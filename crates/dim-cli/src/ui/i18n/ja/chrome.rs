@@ -1168,8 +1168,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "書き込みとコマンドは拒否されます。外部の読み取りは確認を求めることがあります。"
         }
-        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
-            "確認なしでファイルとコマンドを無制限に実行（ローカルサンドボックスなし）。明示的な拒否は有効です。"
+        "Files and commands run without prompts. Explicit denies remain." => {
+            "ファイル操作とコマンドを確認なしで実行します。明示的な拒否は有効なままです。"
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ 移動 · Enter 選択 · Esc 閉じる",
         "Sandbox is unavailable on this host: {reason}" => {
@@ -1213,6 +1213,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Confines commands in every mode on this server. Applies to new commands." => {
             "このサーバーではすべてのモードでコマンドを制限します。新しいコマンドに適用されます。"
+        }
+        "Now: commands run without a sandbox, unless this server confines them to a workspace." => {
+            "現在：このサーバーがワークスペース内に制限していない限り、コマンドはサンドボックスなしで実行されます。"
         }
         "Now: commands run without a sandbox." => {
             "現在：コマンドはサンドボックスなしで実行されます。"

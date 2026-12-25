@@ -17571,6 +17571,17 @@ mod tests {
             assert!(render(&mut drawn).contains("have no network."));
 
             drawn.app.apply(mode(PermissionPreset::FullAccess));
+            let reports = |strict_workspace| {
+                Update::IsolationBackend(Ok(SandboxBackend {
+                    unavailable: None,
+                    strict_workspace,
+                }))
+            };
+            drawn.app.apply(reports(None));
+            let unknown = render(&mut drawn);
+            assert!(unknown.contains("unless this server confines"), "{unknown}");
+            assert!(!unknown.contains("Not used"), "{unknown}");
+            drawn.app.apply(reports(Some(false)));
             let full = render(&mut drawn);
             assert_eq!(full.matches("Not used in Full access").count(), 2, "{full}");
             drawn.key(KeyCode::Enter);
@@ -17579,7 +17590,7 @@ mod tests {
             drawn.app.apply(mode(PermissionPreset::WorkspaceWrite));
             drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
                 unavailable: Some("bubblewrap not found".into()),
-                strict_workspace: false,
+                strict_workspace: Some(false),
             })));
             assert!(render(&mut drawn).contains("bubblewrap not found"));
             drawn.key(KeyCode::Up);
@@ -17614,13 +17625,20 @@ mod tests {
             drawn.app.apply(mode(PermissionPreset::FullAccess));
             drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
                 unavailable: None,
-                strict_workspace: true,
+                strict_workspace: Some(true),
             })));
             let strict = render(&mut drawn);
             assert!(strict.contains("in every mode."), "{strict}");
             assert!(strict.contains("Network access Off"), "{strict}");
             assert!(!strict.contains("Not used"), "{strict}");
             assert!(strict.contains("in every mode on this server"), "{strict}");
+            drawn.key(KeyCode::Up);
+            let focused = render(&mut drawn);
+            assert!(focused.contains("Enter keep mode"), "{focused}");
+            assert!(focused.contains("in every mode."), "{focused}");
+            assert!(!focused.contains("without a sandbox"), "{focused}");
+            assert!(!focused.contains("no local sandbox"), "{focused}");
+            drawn.key(KeyCode::Down);
             drawn.app.apply(execution("r6", false, false));
             let open = render(&mut drawn);
             assert!(open.contains("commands run without a sandbox."), "{open}");
@@ -17753,7 +17771,7 @@ mod tests {
                     assert!(refreshed.contains("(*) Full access"), "{refreshed}");
                     action_hint(&refreshed, "Enter keep mode");
                     if size.1 >= 24 {
-                        assert!(refreshed.contains("Unrestricted files and commands"));
+                        assert!(refreshed.contains("Files and commands run"));
                         assert!(!refreshed.contains("Writes and commands denied;"));
                     }
                     drawn.key(KeyCode::Down);
@@ -17765,7 +17783,7 @@ mod tests {
                     action_hint(&rules, "Enter open");
                     if size.1 >= 24 {
                         assert!(rules.contains("User-wide command rules."));
-                        assert!(!rules.contains("Unrestricted files and commands"));
+                        assert!(!rules.contains("Files and commands run"));
                     }
                     drawn.app.apply(Update::Permissions(Ok(PermissionPolicy {
                         preset: PermissionPreset::WorkspaceWrite,
@@ -17924,7 +17942,7 @@ mod tests {
         app.apply(Update::IsolationBackend(Ok(
             crate::model::session::SandboxBackend {
                 unavailable: Some("bubblewrap not found".into()),
-                strict_workspace: false,
+                strict_workspace: Some(false),
             },
         )));
         let (_, _, footer) = composer_chrome(&mut app, 100);
@@ -17933,7 +17951,7 @@ mod tests {
         app.apply(Update::IsolationBackend(Ok(
             crate::model::session::SandboxBackend {
                 unavailable: None,
-                strict_workspace: false,
+                strict_workspace: Some(false),
             },
         )));
         for (sandbox, network, expected) in [
@@ -17964,7 +17982,7 @@ mod tests {
         app.apply(Update::IsolationBackend(Ok(
             crate::model::session::SandboxBackend {
                 unavailable: None,
-                strict_workspace: false,
+                strict_workspace: Some(false),
             },
         )));
 

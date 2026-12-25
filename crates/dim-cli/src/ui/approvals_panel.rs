@@ -33,10 +33,12 @@ impl CommandBoundary {
         self.backend.as_ref()?.unavailable.as_deref()
     }
 
+    fn reported_strict_workspace(&self) -> Option<bool> {
+        self.backend.as_ref()?.strict_workspace
+    }
+
     fn strict_workspace(&self) -> bool {
-        self.backend
-            .as_ref()
-            .is_some_and(|backend| backend.strict_workspace)
+        self.reported_strict_workspace() == Some(true)
     }
 
     fn confines(&self, preset: PermissionPreset) -> bool {
@@ -68,7 +70,14 @@ impl CommandBoundary {
             return None;
         }
         if !self.confines(preset) {
-            return Some(t("Now: commands run without a sandbox.").into());
+            return self.backend.as_ref().map(|backend| {
+                t(if backend.strict_workspace.is_some() {
+                    "Now: commands run without a sandbox."
+                } else {
+                    "Now: commands run without a sandbox, unless this server confines them to a workspace."
+                })
+                .into()
+            });
         }
         let execution = self.execution.as_ref();
         if execution.is_some_and(|execution| !execution.sandbox) {
@@ -161,7 +170,8 @@ impl ApprovalsPanel {
     }
 
     fn unused(&self) -> bool {
-        self.preset == Some(PermissionPreset::FullAccess) && !self.boundary.strict_workspace()
+        self.preset == Some(PermissionPreset::FullAccess)
+            && self.boundary.reported_strict_workspace() == Some(false)
     }
 
     fn switches(&self) -> Option<&ExecutionSnapshot> {
@@ -369,7 +379,7 @@ fn consequence(preset: PermissionPreset) -> &'static str {
             "Safe asks are auto-reviewed; risky actions escalate to you with a summary."
         }
         PermissionPreset::FullAccess => {
-            "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain."
+            "Files and commands run without prompts. Explicit denies remain."
         }
     })
 }

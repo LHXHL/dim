@@ -1224,8 +1224,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "Escrituras y comandos denegados; las lecturas externas pueden preguntar."
         }
-        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
-            "Archivos y comandos sin restricciones ni confirmaciones (sin sandbox local). Las denegaciones explícitas siguen activas."
+        "Files and commands run without prompts. Explicit denies remain." => {
+            "Archivos y comandos sin confirmación. Las denegaciones explícitas se mantienen."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ mover · Enter elegir · Esc cerrar",
         "Sandbox is unavailable on this host: {reason}" => {
@@ -1271,6 +1271,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Confines commands in every mode on this server. Applies to new commands." => {
             "Limita los comandos en todos los modos en este servidor. Se aplica a comandos nuevos."
+        }
+        "Now: commands run without a sandbox, unless this server confines them to a workspace." => {
+            "Ahora: los comandos se ejecutan sin sandbox, salvo que este servidor los limite a un espacio de trabajo."
         }
         "Now: commands run without a sandbox." => "Ahora: los comandos se ejecutan sin sandbox.",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {

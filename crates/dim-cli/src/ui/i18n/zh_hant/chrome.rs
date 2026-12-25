@@ -1072,8 +1072,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "寫入和指令一律拒絕；外部讀取可能會詢問。"
         }
-        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
-            "不限路徑、跳過審批，且本機命令無沙箱執行；明確的拒絕仍然有效。"
+        "Files and commands run without prompts. Explicit denies remain." => {
+            "檔案操作和指令無需審批；明確的拒絕仍然有效。"
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ 移動 · Enter 選擇 · Esc 關閉",
         "Sandbox is unavailable on this host: {reason}" => "此主機上沙箱不可用：{reason}",
@@ -1111,6 +1111,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Confines commands in every mode on this server. Applies to new commands." => {
             "在此伺服器上，所有模式都會限制指令。對新指令生效。"
+        }
+        "Now: commands run without a sandbox, unless this server confines them to a workspace." => {
+            "目前：指令在無沙箱環境中執行，除非此伺服器將其限制在工作區內。"
         }
         "Now: commands run without a sandbox." => "目前：指令在無沙箱環境中執行。",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {

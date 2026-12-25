@@ -1134,8 +1134,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "쓰기와 명령은 거부됩니다. 외부 읽기는 확인을 요청할 수 있습니다."
         }
-        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
-            "확인 없이 파일과 명령을 무제한 실행(로컬 샌드박스 없음). 명시적 거부는 유지됩니다."
+        "Files and commands run without prompts. Explicit denies remain." => {
+            "파일 작업과 명령을 확인 없이 실행합니다. 명시적 거부는 유지됩니다."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ 이동 · Enter 선택 · Esc 닫기",
         "Sandbox is unavailable on this host: {reason}" => {
@@ -1177,6 +1177,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Confines commands in every mode on this server. Applies to new commands." => {
             "이 서버에서는 모든 모드에서 명령을 제한합니다. 새 명령에 적용됩니다."
+        }
+        "Now: commands run without a sandbox, unless this server confines them to a workspace." => {
+            "현재: 이 서버가 작업 공간으로 제한하지 않는 한 명령이 샌드박스 없이 실행됩니다."
         }
         "Now: commands run without a sandbox." => "현재: 명령이 샌드박스 없이 실행됩니다.",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {

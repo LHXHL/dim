@@ -114,7 +114,7 @@ impl PromptSetting {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SandboxBackend {
     pub unavailable: Option<String>,
-    pub strict_workspace: bool,
+    pub strict_workspace: Option<bool>,
 }
 
 impl<'de> serde::Deserialize<'de> for SandboxBackend {
@@ -124,7 +124,7 @@ impl<'de> serde::Deserialize<'de> for SandboxBackend {
         struct Reply {
             available: bool,
             #[serde(default)]
-            strict_workspace: bool,
+            strict_workspace: Option<bool>,
             #[serde(default)]
             reason: Option<String>,
         }

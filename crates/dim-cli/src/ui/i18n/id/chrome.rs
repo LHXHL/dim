@@ -1190,8 +1190,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "Penulisan dan perintah ditolak; pembacaan eksternal bisa meminta izin."
         }
-        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
-            "Berkas dan perintah tanpa batas dan tanpa konfirmasi (tanpa sandbox lokal). Penolakan eksplisit tetap berlaku."
+        "Files and commands run without prompts. Explicit denies remain." => {
+            "Berkas dan perintah berjalan tanpa konfirmasi. Penolakan eksplisit tetap berlaku."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ pindah · Enter pilih · Esc tutup",
         "Sandbox is unavailable on this host: {reason}" => {
@@ -1237,6 +1237,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Confines commands in every mode on this server. Applies to new commands." => {
             "Membatasi perintah pada semua mode di server ini. Berlaku untuk perintah baru."
+        }
+        "Now: commands run without a sandbox, unless this server confines them to a workspace." => {
+            "Saat ini: perintah berjalan tanpa sandbox, kecuali server ini membatasinya ke ruang kerja."
         }
         "Now: commands run without a sandbox." => "Saat ini: perintah berjalan tanpa sandbox.",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {
