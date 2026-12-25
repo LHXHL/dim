@@ -1025,9 +1025,19 @@ export const useChatStore = defineStore("chat", () => {
   function projectSegment(inherited: Inherited, segment: EarlierSegment): readonly TimelineRow[] {
     const consumed = consumedInChain(inherited)
     const projection = new Projection(true)
+    const results = new Map<string, NonNullable<ToolRow["result"]>>()
     for (const event of segment.events) {
       if (!segmentEvent(event, consumed)) continue
-      for (const tool of hydratedAt(segment, projection, event)) projection.rows.push(tool)
+      const content = event.content
+      if (content.kind === "tool-completed") {
+        if (!results.has(content.callId)) results.set(content.callId, content.result)
+      } else if (content.kind === "tool-result") {
+        for (const result of content.results) if (!results.has(result.callId)) results.set(result.callId, result.result)
+      }
+      for (const tool of hydratedAt(segment, projection, event)) {
+        const result = results.get(tool.callId)
+        projection.rows.push({ ...tool, pending: result === undefined, ...(result === undefined ? {} : { result }) })
+      }
       projection.apply(event)
     }
     return projection.rows.map(row => inheritedRow(segment, row))

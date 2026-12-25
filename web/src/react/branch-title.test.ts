@@ -1792,6 +1792,8 @@ describe("workspace UI", () => {
       historyError: undefined,
       rows: [
         { kind: "user", key: "main:user-4", text: "inherited message", at: 1000, sequence: 4, cut: 3, inputId: "in-main", settled: true, line: ROOT_BRANCH_ID },
+        { kind: "user", key: "main:user-32", text: "inherited file", at: 1500, sequence: 32, cut: 31, inputId: "in-file", settled: true, line: ROOT_BRANCH_ID,
+          images: [{ type: "image", source: { type: "file", mediaType: "image/png", fileId: "file-1" } }] },
         { kind: "user", key: "user-2", text: "child message", at: 2000, sequence: 2, cut: 1, inputId: "in-child", settled: true },
       ],
       queued: [],
@@ -1826,8 +1828,11 @@ describe("workspace UI", () => {
     expect(branchCalls[0]!.parentBranchId).toBe(ROOT_BRANCH_ID)
     expect(branchCalls[0]!.at).toBe(3)
     await start(1)
-    expect(branchCalls[1]!.parentBranchId).toBe("child")
-    expect(branchCalls[1]!.at).toBe(1)
+    expect(branchCalls[1]!.parentBranchId).toBe(ROOT_BRANCH_ID)
+    expect(branchCalls[1]!.at).toBe(31)
+    await start(2)
+    expect(branchCalls[2]!.parentBranchId).toBe("child")
+    expect(branchCalls[2]!.at).toBe(1)
   })
 
   it.each(["model_generation", "branch_create", "queue", "assistant"] as const)("an inherited %s keeps its own line on the display path", async operation => {

@@ -3230,6 +3230,53 @@ const longTurn = () => [
   event(16, { kind: "turn-end", turnId: "long", outcome: "completed" }),
 ]
 
+async function openToolSplit(t, events, points, cut, toolCalls) {
+  const child = Array.from({ length: 10 }, (_, index) => input(index + 1, "child " + index))
+  const chat = session(t, params => params.branchId === "main"
+    ? longSlices(events, points, cut)(params)
+    : page(child, 10), {
+    ...inheritedDirectory(cut, 10),
+    "session.tool.get": params => {
+      toolCalls.push([params.branchId, params.through])
+      return { callId: "tool-c", name: "exec", input: {} }
+    },
+  }, true, true, true)
+  const view = chat.views.session
+  await eventually(() => view.status === "ready", "the centre")
+  return { chat, view }
+}
+
+test("an ancestor tool result follows the first result event", async t => {
+  const results = [
+    [{ parent: "driver", result: { text: "ok", isError: false } }, { result: { text: "driver failed", isError: true } }],
+    [{ parent: "driver", result: { text: "driver failed", isError: true } }, { result: { text: "ok", isError: false } }],
+  ]
+  for (const outcome of results) {
+    const events = [
+      event(1, { kind: "turn-start", turnId: "tool" }),
+      event(2, { kind: "tool-use", requestId: "req", callId: "tool-c", name: "exec", input: {} }),
+      ...outcome.map((entry, index) => ({ id: "e" + (3 + index), sequence: 3 + index, createAt: 3 + index,
+        ...(entry.parent === undefined ? {} : { parentCallId: entry.parent }),
+        content: { kind: "tool-completed", requestId: "req", callId: "tool-c", result: entry.result } })),
+      event(5, { kind: "turn-end", turnId: "tool", outcome: "completed" }),
+    ]
+    const calls = []
+    const split = await openToolSplit(t, events, [3], 5, calls)
+    assert.equal(await split.chat.loadEarlier("session", "worker"), true)
+    const hydrated = split.view.rows.find(row => row.kind === "tool")
+    const whole = await openToolSplit(t, events, [], 5, [])
+    assert.equal(await whole.chat.loadEarlier("session", "worker"), true)
+    const complete = whole.view.rows.find(row => row.kind === "tool")
+    assert.deepEqual(hydrated, complete, JSON.stringify(outcome))
+    assert.deepEqual(hydrated.result, outcome[0].result)
+    assert.equal(await split.chat.loadEarlier("session", "worker"), true)
+    assert.deepEqual(split.view.rows.find(row => row.kind === "tool"), complete)
+    assert.deepEqual(calls, [["main", 4]])
+    split.chat.$dispose()
+    whole.chat.$dispose()
+  }
+})
+
 test("an ancestor thought keeps its key when an earlier page adds its beginning", async t => {
   const { chat, view, calls } = await openLong(t, longTurn(), [7], 16)
   assert.equal(await chat.loadEarlier("session", "worker"), true)
