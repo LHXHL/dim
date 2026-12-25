@@ -139,7 +139,12 @@ pub async fn serve_home(
         startup_timeout: Duration::from_secs(60),
         ..Default::default()
     };
-    config.platform_home = Some(home.clone());
+    config.platform_home = Some(
+        run.boundary
+            .as_ref()
+            .map(|boundary| boundary.home.clone())
+            .unwrap_or_else(|| home.clone()),
+    );
     config.workspace_boundary = run.boundary.clone();
     config.session_defaults.cwd = cwd.to_string_lossy().into_owned();
     dim_app_server::cli::product_session_defaults(&mut config.session_defaults);

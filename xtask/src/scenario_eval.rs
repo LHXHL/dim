@@ -4339,6 +4339,7 @@ async fn run_once(
     )?;
     let env_home = run_directory.join("env/home");
     private_directory(&env_home)?;
+    let env_home = std::fs::canonicalize(&env_home)?;
     private_directory(&run_directory.join("env/tmp"))?;
     private_directory(&run_directory.join("env/xdg-config"))?;
     private_directory(&run_directory.join("env/xdg-cache"))?;
@@ -4563,6 +4564,7 @@ async fn native_probe(
     private_directory(&workspace)?;
     let env_home = root.join("env/home");
     private_directory(&env_home)?;
+    let env_home = std::fs::canonicalize(&env_home)?;
     for directory in ["tmp", "xdg-config", "xdg-cache", "xdg-data"] {
         private_directory(&root.join("env").join(directory))?;
     }

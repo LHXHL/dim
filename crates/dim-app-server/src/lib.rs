@@ -1598,6 +1598,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             Ok(Box::new(prompt_settings::PromptSettingsPlugin::new(names)?))
         })?);
         let strict_boundary = config.workspace_boundary.is_some();
+        let child_home = config.workspace_boundary.as_ref().map(|boundary| {
+            std::fs::canonicalize(&boundary.home).unwrap_or_else(|_| boundary.home.clone())
+        });
         let protected_files = protected_secret_files.clone();
         rows.push(register_part(
             &mut builtins,
@@ -1614,6 +1617,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                         },
                     )?
                     .with_product_home(product_home.clone())
+                    .with_child_home(child_home.clone())
                     .with_protected_files(protected_files.clone())
                     .with_strict_boundary(strict_boundary),
                 ))
