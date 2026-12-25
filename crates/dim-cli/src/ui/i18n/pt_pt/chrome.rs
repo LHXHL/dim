@@ -1265,6 +1265,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Now: this server keeps commands inside its workspace in every mode." => {
             "Agora: este servidor mantém os comandos no seu espaço de trabalho em todos os modos."
         }
+        "Confines commands in every mode on this server. Applies to new commands." => {
+            "Limita os comandos em todos os modos neste servidor. Aplica-se a comandos novos."
+        }
         "Now: commands run without a sandbox." => "Agora: os comandos correm sem sandbox.",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {
             "Agora: os comandos correm sem sandbox; só as ferramentas de ficheiros ficam no espaço de trabalho."

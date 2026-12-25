@@ -17620,6 +17620,12 @@ mod tests {
             assert!(strict.contains("in every mode."), "{strict}");
             assert!(strict.contains("Network access Off"), "{strict}");
             assert!(!strict.contains("Not used"), "{strict}");
+            assert!(strict.contains("in every mode on this server"), "{strict}");
+            drawn.app.apply(execution("r6", false, false));
+            let open = render(&mut drawn);
+            assert!(open.contains("commands run without a sandbox."), "{open}");
+            assert!(!open.contains("only file tools"), "{open}");
+            drawn.app.apply(execution("r7", true, false));
             assert_eq!(
                 drawn
                     .app

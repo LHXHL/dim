@@ -73,8 +73,12 @@ impl CommandBoundary {
         let execution = self.execution.as_ref();
         if execution.is_some_and(|execution| !execution.sandbox) {
             return Some(
-                t("Now: commands run without a sandbox; only file tools stay in the workspace.")
-                    .into(),
+                t(if preset == PermissionPreset::FullAccess {
+                    "Now: commands run without a sandbox."
+                } else {
+                    "Now: commands run without a sandbox; only file tools stay in the workspace."
+                })
+                .into(),
             );
         }
         if let Some(reason) = self.unavailable_reason() {
@@ -251,8 +255,12 @@ impl ApprovalsPanel {
             ),
             Some(SANDBOX) => (
                 t("switch"),
-                t("Confines commands in Workspace write and Auto review. Applies to new commands.")
-                    .to_owned(),
+                t(if self.boundary.strict_workspace() {
+                    "Confines commands in every mode on this server. Applies to new commands."
+                } else {
+                    "Confines commands in Workspace write and Auto review. Applies to new commands."
+                })
+                .to_owned(),
             ),
             Some(NETWORK) => (
                 t("switch"),

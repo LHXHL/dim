@@ -1211,6 +1211,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Now: this server keeps commands inside its workspace in every mode." => {
             "現在：このサーバーはすべてのモードでコマンドをワークスペース内に制限します。"
         }
+        "Confines commands in every mode on this server. Applies to new commands." => {
+            "このサーバーではすべてのモードでコマンドを制限します。新しいコマンドに適用されます。"
+        }
         "Now: commands run without a sandbox." => {
             "現在：コマンドはサンドボックスなしで実行されます。"
         }

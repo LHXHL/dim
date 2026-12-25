@@ -52,7 +52,7 @@ const SHELL_COMMAND_STOP_WAIT_MS: u64 = 2_000;
 
 #[cfg(windows)]
 const WINDOWS_SANDBOX_UNAVAILABLE: &str =
-    "The sandbox has no backend on Windows; select Off in /settings > Process isolation";
+    "The sandbox has no backend on Windows; turn it off in /settings > Command sandbox";
 
 pub(crate) const ISOLATION_SUMMARY: Option<&str> = if cfg!(unix) {
     Some(

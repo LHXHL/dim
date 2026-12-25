@@ -1175,6 +1175,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Now: this server keeps commands inside its workspace in every mode." => {
             "현재: 이 서버는 모든 모드에서 명령을 작업 공간 안으로 제한합니다."
         }
+        "Confines commands in every mode on this server. Applies to new commands." => {
+            "이 서버에서는 모든 모드에서 명령을 제한합니다. 새 명령에 적용됩니다."
+        }
         "Now: commands run without a sandbox." => "현재: 명령이 샌드박스 없이 실행됩니다.",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {
             "현재: 명령이 샌드박스 없이 실행되며 파일 도구만 작업 공간으로 제한됩니다."

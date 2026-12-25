@@ -7,7 +7,7 @@ use std::path::Path;
 use std::{ffi::OsString, path::PathBuf};
 
 #[cfg(not(target_os = "macos"))]
-pub(super) const BWRAP_UNAVAILABLE: &str = "bubblewrap (bwrap) is not installed on the captured host PATH. Install bubblewrap, or select Off in /settings > Process isolation";
+pub(super) const BWRAP_UNAVAILABLE: &str = "bubblewrap (bwrap) is not installed on the captured host PATH. Install bubblewrap, or turn the sandbox off in /settings > Command sandbox";
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn bubblewrap(env: &[(OsString, OsString)]) -> Option<PathBuf> {
@@ -388,7 +388,7 @@ impl HostPlatform {
             .map_err(|error| ProcessSpecError {
                 code: "isolation_unavailable",
                 reason: format!(
-                    "Isolated temporary directory: {error}; select Off in /settings > Process isolation"
+                    "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
                 ),
             })?;
         #[cfg(target_os = "macos")]
@@ -525,7 +525,7 @@ impl HostPlatform {
             ProcessSpecError {
                 code: "isolation_unavailable",
                 reason: format!(
-                    "Isolated temporary directory: {error}; select Off in /settings > Process isolation"
+                    "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
                 ),
             }
         })?;

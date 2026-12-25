@@ -1107,6 +1107,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Now: this server keeps commands inside its workspace in every mode." => {
             "当前：此服务器在所有模式下都将命令限制在其工作区内。"
         }
+        "Confines commands in every mode on this server. Applies to new commands." => {
+            "在此服务器上，所有模式都会限制命令。对新命令生效。"
+        }
         "Now: commands run without a sandbox." => "当前：命令在无沙箱环境中运行。",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {
             "当前：命令在无沙箱环境中运行；仅文件工具受工作区限制。"
