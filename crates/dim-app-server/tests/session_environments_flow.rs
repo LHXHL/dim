@@ -11171,6 +11171,7 @@ async fn wait_for_prompt_change_applied(
 }
 
 async fn wait_for_project_rule(server: &RunningServer, session: &str, after: u64, needle: &str) {
+    let project_source = dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
     tokio::time::timeout(WAIT_TIMEOUT, async {
         loop {
             let events = session_events(server, session).await;
@@ -11182,8 +11183,7 @@ async fn wait_for_project_rule(server: &RunningServer, session: &str, after: u64
                             if data.changes.iter().any(|change| matches!(
                                 change,
                                 dim_agent_types::PromptChange::Set { entry }
-                                    if entry.source
-                                        == dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS
+                                    if entry.source == project_source
                                         && entry.body.contains(needle)
                             ))
                     )
@@ -11194,7 +11194,9 @@ async fn wait_for_project_rule(server: &RunningServer, session: &str, after: u64
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for the parent project rule containing {needle}"));
+    .unwrap_or_else(|_| {
+        panic!("timed out waiting for the parent project rule containing {needle}")
+    });
 }
 
 struct RemoteReadGate {
