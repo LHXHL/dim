@@ -122,7 +122,7 @@ async fn spawn_child_home(
                 args: Vec::new(),
                 stdin: dim_agent_capabilities::host_platform::SpawnStdin::Null,
                 stdout: dim_agent_capabilities::host_platform::StdoutSink::Capture,
-                stderr: dim_agent_capabilities::host_platform::StderrSink::Merge,
+                stderr: dim_agent_capabilities::host_platform::StderrSink::Tail { bytes: 1024 },
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
             },
