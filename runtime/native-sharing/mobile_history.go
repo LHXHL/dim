@@ -617,13 +617,6 @@ func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget,
 			return mobileLoadReply{}, saved, err
 		}
 		rows[i] = fitted
-		if len(encoded)+1 > mobileReplyBytes {
-			if i < len(rows)-1 || seed != nil && rows[i].branch != target.BranchID {
-				start = i + 1
-				break
-			}
-			return mobileLoadReply{}, saved, errMobileHistoryIncomplete
-		}
 		bytes += len(encoded) + 1
 		if bytes > mobileReplyBytes {
 			start = i + 1
@@ -1166,13 +1159,13 @@ func (active *mobileSubscription) project(event v4MobileFact) (*mobileNotificati
 		}
 	case "user":
 		message, err := event.user(active.order, active.v4MobileTarget)
-		if err == nil {
-			message, _, err = fitMobileRow(message)
-		}
 		if err != nil {
 			return nil, err
 		}
 		message.ClientMessageID = active.clientIDs[message.ID]
+		if message, _, err = fitMobileRow(message); err != nil {
+			return nil, err
+		}
 		method, params = "event/message:user", mobileUserNotice{active.SessionID, message}
 	case "input_removed":
 		id, err := event.removedMessageID(active.v4MobileTarget)

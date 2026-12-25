@@ -1434,7 +1434,8 @@ async function exerciseStandaloneMobilePlugin(t, product, history = false) {
     started = running.promise;
     release = gate.resolve;
     const fixture = await startModelFixture({ respond: async (request, { index }) => {
-      if (JSON.stringify(request.messages ?? []).includes('LONG-TURN')) {
+      const current = request.messages?.at(-1);
+      if (JSON.stringify(current?.content ?? current ?? '').includes('LONG-TURN')) {
         return { text: 'L'.repeat(520 * 1024), chunkSize: 4096 };
       }
       if (index === 0) {
@@ -1738,6 +1739,7 @@ async function exerciseStandaloneMobilePlugin(t, product, history = false) {
       streamEnded = (await viewer.call('next', { connectionId: view.connectionId })).ended === true;
     }
     assert.ok(streamEnded, 'the stream of the former default ends');
+    await call('session.idle', { branchId: child });
 
     const reloaded = await plugin();
     const back = await reloaded.call('open', admission);
