@@ -228,7 +228,8 @@ jobs:
       DIM_BUILD_TARGET: ${{ matrix.target }}
       CARGO_INCREMENTAL: '0'
       CARGO_BUILD_JOBS: '2'
-      CARGO_PROFILE_RELEASE_LTO: ${{ (matrix.platform == 'darwin-arm64' || matrix.platform == 'linux-arm64') && 'thin' || 'fat' }}
+      CARGO_PROFILE_RELEASE_LTO: ${{ needs.preflight.outputs.channel == 'alpha' && 'off' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.preflight.outputs.channel == 'alpha' && '16' || '1' }}
     steps:
       - *clear-git-lock
       - name: Clear stale git config lock
@@ -350,7 +351,7 @@ jobs:
             docker run --rm --user "$(id -u):$(id -g)" --workdir /src --entrypoint /bin/bash \
               --mount "type=bind,src=$PWD,dst=/src" \
               --mount "type=bind,src=$(rustc --print sysroot),dst=/opt/rust,readonly" \
-              --env HOME=/tmp --env CARGO_INCREMENTAL --env CARGO_BUILD_JOBS --env CARGO_PROFILE_RELEASE_LTO \
+              --env HOME=/tmp --env CARGO_INCREMENTAL --env CARGO_BUILD_JOBS --env CARGO_PROFILE_RELEASE_LTO --env CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
               --env DIM_RELEASE_BUILD=1 --env DIM_BUILD_TARGET --env DIM_BUILD_ID --env BIN_DIR="$bin_dir" --env NATIVE_DIR="$native_dir" \
               --env DIM_OAUTH_CLIENT_ID_CN --env DIM_OAUTH_CLIENT_ID_GLOBAL --env DIM_REMOTE_ACCESS_PROFILES "$LINUX_IMAGE" -ec '
                 export PATH="/opt/rust/bin:$PATH"
