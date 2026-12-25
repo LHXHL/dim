@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::{collections::BTreeMap, sync::Mutex};
 use tokio::sync::{mpsc, watch};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,6 +32,7 @@ static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 pub struct HeldRead {
     session: String,
     branch: String,
+    stage: Stage,
     arrived: mpsc::UnboundedReceiver<()>,
     waiting: mpsc::UnboundedReceiver<()>,
     publishing: mpsc::UnboundedReceiver<()>,
@@ -39,13 +40,22 @@ pub struct HeldRead {
 }
 impl HeldRead {
     pub async fn arrived(&mut self) {
-        let _ = self.arrived.recv().await;
+        self.arrived
+            .recv()
+            .await
+            .expect("hold arrived without a sender");
     }
     pub async fn waiting(&mut self) {
-        let _ = self.waiting.recv().await;
+        self.waiting
+            .recv()
+            .await
+            .expect("hold started waiting without a sender");
     }
     pub async fn publishing(&mut self) {
-        let _ = self.publishing.recv().await;
+        self.publishing
+            .recv()
+            .await
+            .expect("hold reached publishing without a sender");
     }
     pub fn release(&self) {
         self.release.send_replace(true);
@@ -59,8 +69,8 @@ impl Drop for HeldRead {
         HOLDS
             .lock()
             .unwrap()
-            .retain(|(held_session, held_branch, ..)| {
-                *held_session != session || *held_branch != branch
+            .retain(|(held_session, held_branch, held_stage, ..)| {
+                *held_session != session || *held_branch != branch || *held_stage != self.stage
             });
     }
 }
@@ -68,12 +78,16 @@ impl Drop for HeldRead {
 pub struct HeldRebuild {
     session: String,
     branch: String,
+    stage: Stage,
     arrived: mpsc::UnboundedReceiver<()>,
     release: watch::Sender<bool>,
 }
 impl HeldRebuild {
     pub async fn arrived(&mut self) {
-        let _ = self.arrived.recv().await;
+        self.arrived
+            .recv()
+            .await
+            .expect("hold arrived without a sender");
     }
     pub fn release(&self) {
         self.release.send_replace(true);
@@ -87,8 +101,8 @@ impl Drop for HeldRebuild {
         HOLDS
             .lock()
             .unwrap()
-            .retain(|(held_session, held_branch, ..)| {
-                *held_session != session || *held_branch != branch
+            .retain(|(held_session, held_branch, held_stage, ..)| {
+                *held_session != session || *held_branch != branch || *held_stage != self.stage
             });
     }
 }
@@ -156,6 +170,19 @@ pub fn hold_turn_written(session_id: &str) -> HeldRebuild {
     hold_stage(session_id, MEMBER_BRANCH, Stage::TurnWritten)
 }
 
+static TOOL_APPLY: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn tool_apply(session_id: &str, apply: bool) {
+    TOOL_APPLY
+        .lock()
+        .unwrap()
+        .insert(session_id.to_owned(), apply);
+}
+
+pub fn tool_applied(session_id: &str) -> Option<bool> {
+    TOOL_APPLY.lock().unwrap().get(session_id).copied()
+}
+
 pub fn hold_tool_adopt(session_id: &str, branch_id: &str) -> HeldRebuild {
     hold_stage(session_id, branch_id, Stage::ToolAdopt)
 }
@@ -172,8 +199,8 @@ pub(crate) async fn tool_adopt(session_id: &str, branch_id: &str) {
     stop(session_id, branch_id, Stage::ToolAdopt).await;
 }
 
-pub(crate) fn tool_watch(session_id: &str) {
-    member_order_blocked(session_id, Stage::ToolWatch);
+pub(crate) async fn tool_watch(session_id: &str) {
+    stop(session_id, MEMBER_BRANCH, Stage::ToolWatch).await;
 }
 
 pub(crate) fn tool_adopted(session_id: &str) {
@@ -200,6 +227,7 @@ fn hold_stage(session_id: &str, branch_id: &str, stage: Stage) -> HeldRebuild {
     HeldRebuild {
         session: session_id.to_owned(),
         branch: branch_id.to_owned(),
+        stage,
         arrived,
         release,
     }
@@ -210,6 +238,7 @@ pub fn hold_read(session_id: &str, branch_id: &str) -> HeldRead {
     HeldRead {
         session: session_id.to_owned(),
         branch: branch_id.to_owned(),
+        stage: Stage::Captured,
         arrived,
         waiting,
         publishing,
@@ -222,6 +251,7 @@ pub fn hold_read_after_check(session_id: &str, branch_id: &str) -> HeldRead {
     HeldRead {
         session: session_id.to_owned(),
         branch: branch_id.to_owned(),
+        stage: Stage::Checked,
         arrived,
         waiting,
         publishing,
@@ -242,7 +272,9 @@ fn hold(session_id: &str, branch_id: &str, stage: Stage) -> Receivers {
     let (publishing, publishes) = mpsc::unbounded_channel();
     let (release, released) = watch::channel(false);
     let mut holds = HOLDS.lock().unwrap();
-    holds.retain(|(session, branch, ..)| session != session_id || branch != branch_id);
+    holds.retain(|(session, branch, held, ..)| {
+        session != session_id || branch != branch_id || *held != stage
+    });
     holds.push((
         session_id.to_owned(),
         branch_id.to_owned(),

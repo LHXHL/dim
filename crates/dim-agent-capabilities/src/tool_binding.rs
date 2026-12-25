@@ -72,6 +72,7 @@ pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
     ctx: Ctx,
     branch_id: String,
+    #[cfg(feature = "testing")]
     session_id: String,
     origins: Arc<crate::mcp_names::LegacyOrigins>,
     state: Mutex<State>,
@@ -791,7 +792,8 @@ impl ToolBinding {
     ) -> dim_agent_runtime::Result<()> {
         let _admission = self.adoption.lock().await;
         #[cfg(feature = "testing")]
-        if host.is_some() {
+        if let Some(host) = host.as_ref() {
+            crate::prompt::testing::tool_apply(&self.session_id, host.apply);
             crate::prompt::testing::tool_adopt(&self.session_id, &self.branch_id).await;
         }
         let host = match host {
@@ -800,8 +802,16 @@ impl ToolBinding {
                 let outcome =
                     crate::prompt::adopt_instructions(prompt, host, delivery, cancel.clone())
                         .await?;
-                if !matches!(outcome, ToolAdoptOutcome::Superseded) {
-                    self.state.lock().unwrap().instructions = Some(instructions);
+                match outcome {
+                    ToolAdoptOutcome::Superseded if cancel.is_cancelled() => {
+                        return Err(AgentError::Cancelled(
+                            "instruction adoption cancelled".into(),
+                        ));
+                    }
+                    ToolAdoptOutcome::Superseded => {}
+                    _ => {
+                        self.state.lock().unwrap().instructions = Some(instructions);
+                    }
                 }
                 return Ok(());
             }
@@ -961,6 +971,7 @@ impl DynPlugin for ToolBindingPlugin {
                 registry: registry.clone(),
                 ctx: ctx.clone(),
                 branch_id: phase.identity().branch_id,
+                #[cfg(feature = "testing")]
                 session_id: phase.identity().session_id,
                 origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
                 state: Mutex::new(State {
@@ -1055,7 +1066,7 @@ impl DynPlugin for ToolBindingPlugin {
                         _ = watcher.changed.notified() => {},
                     }
                     #[cfg(feature = "testing")]
-                    crate::prompt::testing::tool_watch(&watcher.session_id);
+                    crate::prompt::testing::tool_watch(&watcher.session_id).await;
                     let adopted = watcher
                         .adopt(&prompt, &watcher_timeline, &cancel, None, None)
                         .await;
@@ -1261,6 +1272,7 @@ mod tests {
             registry: Arc::new(ToolRegistry::empty_for_test()),
             ctx: rutis::Ctx::root().unwrap(),
             branch_id: ROOT_BRANCH_ID.into(),
+            #[cfg(feature = "testing")]
             session_id: "session".into(),
             origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
             state: Mutex::default(),

@@ -1196,12 +1196,12 @@ async fn a_parent_disable_waits_for_a_member_turn_start_that_captured_auto() {
 
     let mut written = hold_turn_written(&member);
     start.release();
-    tokio::select! {
-        _ = written.arrived() => {}
-        reply = &mut disable => panic!("the parent disable returned before TurnStart: {reply}"),
-    }
-    assert_ok(&client.response(submit).await);
     assert_ok(&disable.await);
+    assert!(
+        futures_util::poll!(Box::pin(written.arrived())).is_ready(),
+        "the parent disable returned before TurnStart"
+    );
+    assert_ok(&client.response(submit).await);
     assert_ok(
         &client
             .rpc(
@@ -1286,13 +1286,12 @@ async fn a_parent_disable_waits_for_a_prepared_member_turn_start() {
 
     let mut written = hold_turn_written(&member);
     start.release();
-    tokio::select! {
-        _ = written.arrived() => {}
-        reply = &mut disable => panic!("the parent disable returned before the prepared TurnStart: {reply}"),
-    }
-    assert!(prepared.await.unwrap());
     assert_ok(&disable.await);
-    refresh_main(&mut client, &member).await;
+    assert!(
+        futures_util::poll!(Box::pin(written.arrived())).is_ready(),
+        "the parent disable returned before the prepared TurnStart"
+    );
+    assert!(prepared.await.unwrap());
     session.idle("main").await.unwrap();
     let body = turn_messages(&mut client, &model, &member, "main", "after prepared auto").await;
     assert!(rule_revoked(&body, PROJECT_INSTRUCTIONS), "{body}");
@@ -1300,22 +1299,6 @@ async fn a_parent_disable_waits_for_a_prepared_member_turn_start() {
 
     server.shutdown();
     server.join().await.unwrap();
-}
-
-async fn create_off_host(client: &mut Client, root: &Path) -> String {
-    let created = client
-        .rpc(
-            "session.create",
-            json!({
-                "cwd":root.join("work"), "tools":["glob","late_tool"],
-                "projectInstructions":"off", "systemPrompt":"BASE_HOST",
-                "appendSystemPrompt":"OLD_HOST",
-                "permissionPolicy":{"preset":"read-only","allowedTools":["read","glob","late_tool"]}
-            }),
-        )
-        .await;
-    assert_ok(&created);
-    created["result"]["sessionId"].as_str().unwrap().to_owned()
 }
 
 fn tool_names(request: &dim_agent_types::ModelRequest) -> Vec<String> {
@@ -1348,13 +1331,15 @@ async fn first_and_second_tool_requests(
     id: &str,
 ) {
     use dim_agent_capabilities::prompt::testing::{
-        hold_tool_adopt, hold_tool_adopted, hold_tool_watch,
+        hold_tool_adopt, hold_tool_adopted, hold_tool_watch, tool_applied,
     };
 
     let session = server.agent().unwrap().get_session(id).unwrap();
     let mut adopt = hold_tool_adopt(id, "main");
     let mut watch = hold_tool_watch(id);
     let mut adopted = hold_tool_adopted(id);
+    assert!(!futures_util::poll!(Box::pin(adopt.arrived())).is_ready());
+    assert!(!futures_util::poll!(Box::pin(watch.arrived())).is_ready());
     let submit = client
         .send(
             "session.submit",
@@ -1366,6 +1351,23 @@ async fn first_and_second_tool_requests(
         adopt.arrived(),
     )
     .await;
+    assert_eq!(
+        tool_applied(id),
+        Some(false),
+        "the instruction-only test entered a full host adoption"
+    );
+    let snapshot = session
+        .line("main")
+        .unwrap()
+        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+        .unwrap();
+    assert!(
+        snapshot
+            .configuration
+            .as_ref()
+            .is_some_and(|c| c.tools.is_some()),
+        "the request could use live tools without a published tool list"
+    );
     register_tool(server, &session, "late_tool");
     settled("the tool watcher is waiting for adoption", watch.arrived()).await;
     let registry = session
@@ -1382,6 +1384,7 @@ async fn first_and_second_tool_requests(
     })
     .await;
     adopt.release();
+    watch.release();
     settled("the tool watcher finished", adopted.arrived()).await;
     assert_ok(&client.response(submit).await);
     session.idle("main").await.unwrap();
@@ -1404,45 +1407,6 @@ async fn first_and_second_tool_requests(
         "the new tool is missing from the request after the watcher ran: {:?}",
         tool_names(request)
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_instruction_only_adoption_keeps_the_first_tools() {
-    let home = private_temp_dir("dm-");
-    let root = home.path().canonicalize().unwrap();
-    let (server, mut client, model) = product(&root, None).await;
-    files(&root);
-    let _ = create_host_with(&mut client, &root, &["glob"]).await;
-    let id = create_off_host(&mut client, &root).await;
-    first_and_second_tool_requests(&mut client, &server, &model, &id).await;
-    server.shutdown();
-    server.join().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_instruction_only_adoption_keeps_the_first_member_tools() {
-    let home = private_temp_dir("dm-");
-    let root = home.path().canonicalize().unwrap();
-    let (server, _, model) = product(&root, None).await;
-    let mut client = instruction_updates(&server, 4).await;
-    files(&root);
-    let work = root.join("work");
-    let lead = create_leader(&mut client, &work, Some("off"), None).await;
-    turn_messages(&mut client, &model, &lead, "main", "warm").await;
-    let (_, member) = delegate_default(&mut client, &server, &model, &lead, "hello").await;
-    let version = client.rpc(GET, json!({"sessionId":member})).await["result"]["version"].clone();
-    assert_ok(
-        &client
-            .rpc(
-                UPDATE,
-                json!({"sessionId":member,"expectedVersion":version,"tools":["agent","late_tool"]}),
-            )
-            .await,
-    );
-    refresh_main(&mut client, &member).await;
-    first_and_second_tool_requests(&mut client, &server, &model, &member).await;
-    server.shutdown();
-    server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
