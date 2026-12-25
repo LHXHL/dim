@@ -8,7 +8,7 @@ use dim_agent_capabilities::input_queue::{
     SubmitCheckAnswer, SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
 };
 use dim_agent_capabilities::prompt::Prompt;
-use dim_agent_capabilities::timeline_tree::TimelineTree;
+use dim_agent_capabilities::timeline_tree::{TimelineTree, lock_default};
 use dim_agent_runtime::{
     AgentError, BranchOptions, InputCommit, Line, QueryComparison, QueryFilter, QueryOperand,
     QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick, QueryRow, QuerySelect, QuerySpec,
@@ -361,7 +361,7 @@ impl Connection {
                 biased;
                 _ = self.closed.cancelled() => return Err(RpcError::interrupted()),
                 _ = rpc.unloading.cancelled() => return Err(RpcError::interrupted()),
-                admitted = dim_agent_capabilities::timeline_tree::lock_default(&tree, &branch) => admitted,
+                admitted = lock_default(&tree, &branch) => admitted,
             };
             let Some(guard) = admitted else {
                 return match self.receipt(&line, submission.as_deref()).await? {
