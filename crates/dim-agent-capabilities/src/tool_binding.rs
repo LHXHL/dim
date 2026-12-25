@@ -789,6 +789,27 @@ impl ToolBinding {
         delivery: Option<crate::prompt::TurnDelivery>,
     ) -> dim_agent_runtime::Result<()> {
         let _admission = self.adoption.lock().await;
+        let host = match host {
+            Some(host) if !host.apply => {
+                let instructions = host.pin.modes;
+                let outcome = crate::prompt::adopt_tools(
+                    prompt,
+                    ToolSetAdoption {
+                        tools: Vec::new(),
+                        tool_sources: Vec::new(),
+                    },
+                    Some(host),
+                    delivery,
+                    cancel.clone(),
+                )
+                .await?;
+                if !matches!(outcome, ToolAdoptOutcome::Superseded) {
+                    self.state.lock().unwrap().instructions = Some(instructions);
+                }
+                return Ok(());
+            }
+            host => host,
+        };
         let instructions = host.as_ref().map(|host| host.pin.modes);
         let mount = match &host {
             Some(host) => host.mount.clone(),
