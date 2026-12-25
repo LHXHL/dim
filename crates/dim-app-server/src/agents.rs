@@ -3560,6 +3560,7 @@ impl AgentIndex {
     pub(crate) async fn resolve_fork_point(
         &self,
         source: &str,
+        branch_id: &str,
         anchor: Option<&crate::protocol::ForkAnchor>,
     ) -> Result<u64, RpcError> {
         let usage = self.acquire(source).await?;
@@ -3568,16 +3569,18 @@ impl AgentIndex {
                 AgentError::InvalidInput("a member conversation cannot be forked".into()).into(),
             );
         }
-        let root = self.line(source, ROOT_BRANCH_ID)?;
+        let target = fork::fork_branch(&usage.session, branch_id)
+            .map_err(|error| RpcError::invalid(error.to_string()))?;
+        let line = self.line(source, &target)?;
         let tree = usage
             .session
             .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
-        let through = root.sequence();
+        let through = line.sequence();
         let at = match anchor {
-            Some(anchor) => fork::message_cut(&root, &tree, through, anchor).await?,
+            Some(anchor) => fork::message_cut(&line, &tree, through, anchor).await?,
             None => through,
         };
-        fork::validate_cut(&root, at).await?;
+        fork::validate_cut(&line, at).await?;
         if usage.session.is_closing() {
             return Err(AgentError::Closed(source.into()).into());
         }
@@ -3587,6 +3590,7 @@ impl AgentIndex {
     pub(crate) async fn fork(
         &self,
         source: &str,
+        branch_id: Option<&str>,
         at: u64,
         expected: Option<&dim_agent_types::SessionConfigExpectation>,
         scope: Option<(&crate::provider::ProviderService, &str)>,
@@ -3621,12 +3625,14 @@ impl AgentIndex {
                 ),
             ));
         }
-        let root = self.line(source, ROOT_BRANCH_ID)?;
+        let target = fork::fork_branch(session, branch_id.unwrap_or(ROOT_BRANCH_ID))
+            .map_err(|error| RpcError::invalid(error.to_string()))?;
+        let branch = self.line(source, &target)?;
         let prepared: std::result::Result<u64, AgentError> = async {
             let tree =
                 session.session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?;
-            let at = fork::cut_before_attachment_companion(&tree, ROOT_BRANCH_ID, at).await?;
-            fork::validate_cut(&root, at).await?;
+            let at = fork::cut_before_attachment_companion(&tree, &target, at).await?;
+            fork::validate_cut(&branch, at).await?;
             Ok(at)
         }
         .await;
@@ -3634,7 +3640,44 @@ impl AgentIndex {
             return Err(AgentError::Closed(source.into()).into());
         }
         let at = prepared?;
-        let missing = fork::missing_creation(&root, at).await?;
+        let chain = if target == ROOT_BRANCH_ID {
+            None
+        } else {
+            Some(fork::branch_chain(session, &target, at)?)
+        };
+        let creation_below = chain.as_ref().map_or(at, |segments| {
+            segments.first().map_or(at, |(_, through)| *through)
+        });
+        let root = match &chain {
+            Some(_) => Some(self.line(source, ROOT_BRANCH_ID)?),
+            None => None,
+        };
+        let mut missing =
+            fork::missing_creation(root.as_ref().unwrap_or(&branch), creation_below).await?;
+        let facts = match &chain {
+            Some(segments) => {
+                let mut consumed = BTreeSet::new();
+                for (branch, through) in segments {
+                    let line = self.line(source, branch)?;
+                    consumed.extend(fork::consumed_inputs(&line, *through).await?);
+                }
+                let mut facts = crate::storage::fork_chain::ForkFacts::default();
+                for (branch, through) in &segments[..segments.len() - 1] {
+                    let line = self.line(source, branch)?;
+                    facts
+                        .unfinished_execs
+                        .extend(fork::unfinished_execs(&line, *through, &consumed).await?);
+                }
+                facts.consumed_inputs = consumed;
+                let root = root.as_ref().expect("branch forks hold the root line");
+                facts.host_updates = fork::host_updates(&branch, root, at, segments[0].1).await?;
+                if !facts.host_updates.is_empty() {
+                    facts.missing_creation = missing.take().map(|(_, event)| event);
+                }
+                facts
+            }
+            None => crate::storage::fork_chain::ForkFacts::default(),
+        };
         let version = self
             .version_of(source)
             .ok_or_else(|| AgentError::Closed(source.into()))?;
@@ -3646,7 +3689,7 @@ impl AgentIndex {
             .map_err(|error| AgentError::Storage(format!("the source configuration: {error}")))?;
         if let Some(expected) = expected {
             let line = crate::protocol::BranchCursor {
-                branch_id: ROOT_BRANCH_ID.into(),
+                branch_id: target.clone(),
                 sequence: at,
             };
             check_configuration(session, &config, &line, expected, RpcError::from).await?;
@@ -3656,7 +3699,7 @@ impl AgentIndex {
         {
             let adopted = session
                 .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
-                .adopted_configuration(ROOT_BRANCH_ID.into(), Some(at))
+                .adopted_configuration(target, Some(at))
                 .await?
                 .configuration;
             let (provider_id, metadata) = match &adopted {
@@ -3687,12 +3730,22 @@ impl AgentIndex {
             local_project_cwd(&config),
             &usage.host.agent_id,
             move |fork| {
-                Box::pin(async move { store.fork_session(&source, &fork, at, &record).await })
+                Box::pin(async move {
+                    match chain {
+                        Some(segments) => {
+                            crate::storage::fork_branch_session(
+                                &store, &source, &fork, &segments, &facts, &record,
+                            )
+                            .await
+                        }
+                        None => store.fork_session(&source, &fork, at, &record).await,
+                    }
+                })
             },
         );
         let creation = async {
             let fork = usage.host.agent.create_session(config, options).await?;
-            if let Some(boundary) = missing
+            if let Some((boundary, _)) = missing
                 && let Err(error) = boundary.record(&fork).await
             {
                 use dim_agent_runtime::TimelineStore;

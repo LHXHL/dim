@@ -965,6 +965,9 @@ impl Connection {
                                             }
                                             if self.hub.config().database_path.is_some() {
                                                 features.push("session.fork");
+                                                if params.protocol_version >= 4 {
+                                                    features.push("session.fork.branch");
+                                                }
                                                 features.push("session.fork.expectedConfig");
                                                 features.push("session.import");
                                                 features.push("session.history.latestTurn");
@@ -1930,6 +1933,9 @@ impl Connection {
                         "Method requires native storage",
                     ));
                 }
+                if p.branch_id.as_deref().is_some_and(str::is_empty) {
+                    return Err(RpcError::invalid("branchId must not be empty"));
+                }
                 (Some(&p.session_id), None)
             }
             Call::Export(p) => {
@@ -1959,9 +1965,9 @@ impl Connection {
                         "Fork resolution requires a local v4 connection with native storage",
                     ));
                 }
-                if p.branch_id != ROOT_BRANCH_ID || !self.is_attached(&p.session_id) {
+                if p.branch_id.is_empty() || !self.is_attached(&p.session_id) {
                     return Err(RpcError::invalid(
-                        "The fork position must belong to an attached root branch",
+                        "The fork position must belong to an attached branch",
                     ));
                 }
                 (Some(&p.session_id), None)
@@ -5462,6 +5468,7 @@ impl RpcService {
                 .index
                 .fork(
                     &params.session_id,
+                    params.branch_id.as_deref(),
                     params.at,
                     params.expected_config.as_ref(),
                     self.ctx
@@ -5483,7 +5490,11 @@ impl RpcService {
             },
             Call::ForkPoint(params) => self
                 .index
-                .resolve_fork_point(&params.session_id, params.anchor.as_ref())
+                .resolve_fork_point(
+                    &params.session_id,
+                    &params.branch_id,
+                    params.anchor.as_ref(),
+                )
                 .await
                 .map(|at| Reply::ForkPoint(ForkPointResult { at })),
             Call::Export(params) => crate::portable::rpc_export(self, params)

@@ -1421,7 +1421,7 @@ pub fn unposted_filter() -> QueryFilter {
 pub const WAKE_TASK_TAG: &str = "exec-wake-task:";
 pub const WAKE_RESULT_TAG: &str = "exec-wake-result:";
 
-pub(crate) fn tagged<'a>(event: &'a AgentEvent, prefix: &str) -> Option<&'a str> {
+pub fn tagged<'a>(event: &'a AgentEvent, prefix: &str) -> Option<&'a str> {
     event
         .tags
         .iter()
