@@ -315,12 +315,117 @@ struct CreationContent<'a> {
     source: &'a BranchSource,
     replace: bool,
 }
-struct RecordedCreation {
+pub(crate) struct RecordedCreation {
     prompt: String,
     title: Option<String>,
     source: BranchSource,
     creation_key: Option<String>,
     replace: bool,
+}
+
+impl RecordedCreation {
+    pub(crate) fn replaces(&self) -> bool {
+        self.replace
+    }
+}
+
+pub(crate) async fn creation_at(
+    store: &dyn TimelineStore,
+    scope: dim_agent_runtime::TimelineReadScope,
+    child: &str,
+) -> Result<Option<RecordedCreation>> {
+    let reply = store
+        .query(
+            &scope,
+            &QuerySpec {
+                filter: Some(QueryFilter::And {
+                    conditions: vec![
+                        QueryFilter::In {
+                            value: QueryOperand::Field {
+                                path: "kind".into(),
+                            },
+                            values: vec!["branch/create".into()],
+                        },
+                        QueryFilter::In {
+                            value: QueryOperand::Field {
+                                path: "data.branch".into(),
+                            },
+                            values: vec![child.into()],
+                        },
+                    ],
+                }),
+                select: QuerySelect::Fields {
+                    fields: vec![
+                        "data.prompt".into(),
+                        "data.title".into(),
+                        "data.source".into(),
+                        "data.creation_key".into(),
+                        "data.replace".into(),
+                    ],
+                },
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            Some(&QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
+        )
+        .await?;
+    let QueryOutput::Rows { rows } = reply.result else {
+        unreachable!("field selection returns rows")
+    };
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let [prompt, title, source, creation_key, replace] = row.values.as_slice() else {
+        return Err(AgentError::Storage(
+            "branch/create carries no creation content".into(),
+        ));
+    };
+    let QueryValue::Value {
+        value: serde_json::Value::String(prompt),
+    } = prompt
+    else {
+        return Err(AgentError::Storage(
+            "branch/create carries no prompt".into(),
+        ));
+    };
+    let optional_text = |value: &QueryValue| -> Result<Option<String>> {
+        match value {
+            QueryValue::Missing => Ok(None),
+            QueryValue::Value {
+                value: serde_json::Value::String(text),
+            } => Ok(Some(text.clone())),
+            _ => Err(AgentError::Storage(
+                "branch/create carries an invalid text field".into(),
+            )),
+        }
+    };
+    let title = optional_text(title)?;
+    let creation_key = optional_text(creation_key)?;
+    let replace = matches!(
+        replace,
+        QueryValue::Value {
+            value: serde_json::Value::Bool(true)
+        }
+    );
+    let QueryValue::Value { value: source } = source else {
+        return Err(AgentError::Storage(
+            "branch/create carries no source".into(),
+        ));
+    };
+    let source = serde_json::from_value(source.clone()).map_err(|error| {
+        AgentError::Storage(format!("branch/create source is invalid: {error}"))
+    })?;
+    Ok(Some(RecordedCreation {
+        prompt: prompt.clone(),
+        title,
+        source,
+        creation_key,
+        replace,
+    }))
 }
 struct PendingEnd {
     sequence: u64,
@@ -3218,100 +3323,9 @@ impl TimelineTree {
         anchor: u64,
     ) -> Result<Option<RecordedCreation>> {
         let scope = self.stored_scope(parent, anchor, anchor);
-        let reply = self
-            .store
-            .query(
-                &scope,
-                &QuerySpec {
-                    filter: Some(QueryFilter::And {
-                        conditions: vec![
-                            QueryFilter::In {
-                                value: QueryOperand::Field {
-                                    path: "kind".into(),
-                                },
-                                values: vec!["branch/create".into()],
-                            },
-                            QueryFilter::In {
-                                value: QueryOperand::Field {
-                                    path: "data.branch".into(),
-                                },
-                                values: vec![child.into()],
-                            },
-                        ],
-                    }),
-                    select: QuerySelect::Fields {
-                        fields: vec![
-                            "data.prompt".into(),
-                            "data.title".into(),
-                            "data.source".into(),
-                            "data.creation_key".into(),
-                            "data.replace".into(),
-                        ],
-                    },
-                    group_by: vec![],
-                    pick: None,
-                    order_by: vec![],
-                },
-                Some(&QueryPage {
-                    limit: NonZeroU64::MIN,
-                    after: None,
-                }),
-            )
-            .await?;
-        let QueryOutput::Rows { rows } = reply.result else {
-            unreachable!("field selection returns rows")
-        };
-        let Some(row) = rows.into_iter().next() else {
-            return Ok(None);
-        };
-        let [prompt, title, source, creation_key, replace] = row.values.as_slice() else {
-            return Err(AgentError::Storage(
-                "branch/create carries no creation content".into(),
-            ));
-        };
-        let QueryValue::Value {
-            value: serde_json::Value::String(prompt),
-        } = prompt
-        else {
-            return Err(AgentError::Storage(
-                "branch/create carries no prompt".into(),
-            ));
-        };
-        let optional_text = |value: &QueryValue| -> Result<Option<String>> {
-            match value {
-                QueryValue::Missing => Ok(None),
-                QueryValue::Value {
-                    value: serde_json::Value::String(text),
-                } => Ok(Some(text.clone())),
-                _ => Err(AgentError::Storage(
-                    "branch/create carries an invalid text field".into(),
-                )),
-            }
-        };
-        let title = optional_text(title)?;
-        let creation_key = optional_text(creation_key)?;
-        let replace = matches!(
-            replace,
-            QueryValue::Value {
-                value: serde_json::Value::Bool(true)
-            }
-        );
-        let QueryValue::Value { value: source } = source else {
-            return Err(AgentError::Storage(
-                "branch/create carries no source".into(),
-            ));
-        };
-        let source = serde_json::from_value(source.clone()).map_err(|error| {
-            AgentError::Storage(format!("branch/create source is invalid: {error}"))
-        })?;
-        Ok(Some(RecordedCreation {
-            prompt: prompt.clone(),
-            title,
-            source,
-            creation_key,
-            replace,
-        }))
+        creation_at(self.store.as_ref(), scope, child).await
     }
+
     fn create_child(
         &self,
         parent: String,
