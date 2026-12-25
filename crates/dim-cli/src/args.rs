@@ -375,7 +375,7 @@ Interaction:
 
   /permissions (aliases /approvals, /approval) selects a permission preset
     in the terminal UI (Read only, Workspace write, Auto review, Full access),
-    with a Command rules row. Process isolation is in Settings.
+    with a Command rules row. The command sandbox is there too.
   The line prompt accepts PRESET, allow|deny exact|prefix COMMAND, or remove N.
   Approval accepts only y/yes; empty input denies. For a simple exec command,
     a/always also saves a command rule. Noninteractive approval exits 3.

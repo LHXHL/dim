@@ -153,7 +153,7 @@ async fn show(
     } else {
         display.record("Command rules: this daemon does not provide them")?;
     }
-    display.record("Process isolation is configured in /settings > Process isolation.")?;
+    display.record("The command sandbox is configured in /settings > Command sandbox.")?;
     display.record(USAGE)
 }
 

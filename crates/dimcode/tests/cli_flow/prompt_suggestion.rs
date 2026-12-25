@@ -19,6 +19,17 @@ fn opened_with_methods(wire: &mut Wire, features: &[&str], history: Vec<Value>, 
     let attach = wire.read("session.attach");
     wire.reply(&attach, attach_record(&attach));
     methods(wire, listed);
+    if features.contains(&"settings.read") {
+        let execution = wire.read("settings.read");
+        assert_eq!(execution["params"]["source"], "execution");
+        wire.reply(
+            &execution,
+            json!({"revision":"r1","document":{"sandbox":true,"network":true}}),
+        );
+        let review = wire.read("settings.read");
+        assert_eq!(review["params"]["source"], "approval-review");
+        wire.reply(&review, json!({"revision":"r1","document":{}}));
+    }
     let page = wire.read("session.history");
     wire.reply(
         &page,

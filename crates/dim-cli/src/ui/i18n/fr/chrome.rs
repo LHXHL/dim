@@ -1205,13 +1205,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Permission mode" => "Mode d'autorisation",
         "Related settings" => "Paramètres associés",
-        "Process isolation" => "Isolation des processus",
         "open" => "ouvrir",
         "User-wide command rules. Allow skips asks, never denials." => {
             "Règles de commande pour tout l'utilisateur. Autoriser saute les demandes, jamais les refus."
-        }
-        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
-            "Ouvre les Paramètres ; options de bac à sable hôte pour les modes limités ; ne restreint pas l'Accès complet."
         }
         "keep mode" => "garder le mode",
         "use mode" => "utiliser le mode",
@@ -1224,26 +1220,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "Écritures et commandes refusées ; les lectures externes peuvent demander."
         }
-        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
-            "Écriture dans l'espace de travail et les chemins autorisés (appliquée aux fichiers et commandes) ; les autres risques demandent généralement confirmation."
-        }
-        "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
-            "Fichiers et commandes sans restriction ni confirmation (sans bac à sable local). Les refus explicites restent actifs."
+        "Files and commands run without prompts. Explicit denies remain." => {
+            "Fichiers et commandes sans confirmation. Les refus explicites restent."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ déplacer · Enter choisir · Esc fermer",
-        "Loading process isolation…" => "Chargement de l'isolation des processus…",
         "Sandbox is unavailable on this host: {reason}" => {
             "Le bac à sable n'est pas disponible sur cet hôte : {reason}"
         }
-        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
-            "S'applique aux nouveaux processus et shells dans les modes d'autorisation limités ; l'Accès complet s'exécute sans bac à sable."
-        }
-        "Off: commands use your OS permissions, not file-tool limits." => {
-            "Désactivé : les commandes utilisent les permissions de votre OS, pas les limites des outils de fichiers."
-        }
         "Off" => "Désactivé",
-        "Sandboxed · No network" => "Bac à sable · Sans réseau",
-        "Sandboxed · Network allowed" => "Bac à sable · Réseau autorisé",
         "selected" => "sélectionné",
         "Save" => "Enregistrer",
         "Reset to defaults" => "Réinitialiser aux valeurs par défaut",
@@ -1251,13 +1235,57 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Discard edits and read the current settings" => {
             "Abandonner les modifications et lire les paramètres actuels"
         }
-        "Reset the execution switches to defaults?" => {
-            "Réinitialiser les commutateurs d'exécution aux valeurs par défaut ?"
-        }
-        "Discard unsaved changes?" => "Abandonner les modifications non enregistrées ?",
         "Yes (y)" => "Oui (y)",
         "Cancel (n)" => "Annuler (n)",
         "y confirm · Enter/Esc cancel" => "y confirmer · Enter/Esc annuler",
+        "On" => "Activé",
+        "Sandbox" => "Bac à sable",
+        "Network access" => "Accès réseau",
+        "switch" => "basculer",
+        "Sandbox off" => "Bac à sable désactivé",
+        "No network" => "Sans réseau",
+        "Not used in Full access" => "Sans effet en Accès complet",
+        "Not used while the sandbox is off" => "Sans effet quand le bac à sable est désactivé",
+        "Command sandbox" => "Bac à sable des commandes",
+        "Command sandbox · all sessions on this computer" => {
+            "Bac à sable des commandes · toutes les sessions de cet ordinateur"
+        }
+        "Command sandbox · all sessions on {computer}" => {
+            "Bac à sable des commandes · toutes les sessions de {computer}"
+        }
+        "Confines commands in Workspace write and Auto review. Applies to new commands." => {
+            "Limite les commandes dans les modes écriture dans l'espace de travail et vérification automatique. S'applique aux nouvelles commandes."
+        }
+        "Network access for sandboxed commands. Applies to new commands." => {
+            "Accès réseau des commandes dans le bac à sable. S'applique aux nouvelles commandes."
+        }
+        "The connected server is too old for Auto review. Update Dim there to use it." => {
+            "Le serveur connecté est trop ancien pour la vérification automatique. Mettez Dim à jour sur cet ordinateur."
+        }
+        "Now: this server keeps commands inside its workspace in every mode." => {
+            "Actuellement : ce serveur limite les commandes à son espace de travail dans tous les modes."
+        }
+        "Confines commands in every mode on this server. Applies to new commands." => {
+            "Limite les commandes dans tous les modes sur ce serveur. S'applique aux nouvelles commandes."
+        }
+        "Now: commands run without a sandbox, unless this server confines them to a workspace." => {
+            "Actuellement : les commandes s'exécutent sans bac à sable, sauf si ce serveur les limite à un espace de travail."
+        }
+        "Now: commands run without a sandbox." => {
+            "Actuellement : les commandes s'exécutent sans bac à sable."
+        }
+        "Now: commands run without a sandbox; only file tools stay in the workspace." => {
+            "Actuellement : les commandes s'exécutent sans bac à sable ; seuls les outils de fichiers restent dans l'espace de travail."
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and can use the network." => {
+            "Actuellement : les commandes n'écrivent que dans l'espace de travail et les chemins autorisés, ne peuvent pas lire les identifiants et peuvent utiliser le réseau."
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and have no network." => {
+            "Actuellement : les commandes n'écrivent que dans l'espace de travail et les chemins autorisés, ne peuvent pas lire les identifiants et n'ont pas de réseau."
+        }
+        "Workspace and granted paths writable; other risks usually ask." => {
+            "Écriture dans l'espace de travail et les chemins autorisés ; les autres risques demandent généralement confirmation."
+        }
         "No sandbox" => "Sans bac à sable",
         "Read only" => "Lecture seule",
         "Workspace write" => "Écriture espace de travail",

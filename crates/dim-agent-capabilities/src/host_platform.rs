@@ -52,7 +52,7 @@ const SHELL_COMMAND_STOP_WAIT_MS: u64 = 2_000;
 
 #[cfg(windows)]
 const WINDOWS_SANDBOX_UNAVAILABLE: &str =
-    "The sandbox has no backend on Windows; select Off in /settings > Process isolation";
+    "The sandbox has no backend on Windows; turn it off in /settings > Command sandbox";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Os {
@@ -971,7 +971,7 @@ impl HostPlatform {
             strict_boundary: false,
         })
     }
-    pub(crate) fn has_strict_boundary(&self) -> bool {
+    pub fn has_strict_boundary(&self) -> bool {
         self.strict_boundary
     }
     pub(crate) fn process_home(&self) -> Option<&Path> {

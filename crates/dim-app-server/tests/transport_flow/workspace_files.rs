@@ -764,6 +764,8 @@ async fn boundary_home_distinct_from_platform_home_unifies_admission_read_search
     hold_temp_dir(socket_dir);
 
     let mut client = Client::new_version(&server, false, 3).await;
+    let backend = client.rpc("host.execution.backend", json!({})).await;
+    assert_eq!(backend["result"]["strictWorkspace"], true, "{backend}");
     let created = client
         .rpc("session.create", json!({"cwd": boundary_home}))
         .await;

@@ -814,6 +814,7 @@ export type OutputTail = {
 }
 
 export interface HostPlatform {
+  hasStrictBoundary(): Promise<boolean>
   /** @throws {HostPlatformErrorThrown} */
   spawnConfined(request: ConfinedRequest, cancelled: () => void | Promise<void>): Promise<ConfinedReply>
   childPath(request: ChildPathRequest): Promise<string | null>

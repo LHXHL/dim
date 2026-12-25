@@ -25,13 +25,15 @@ pub enum PresetSelection {
 }
 
 impl PresetSelection {
-    pub fn resolve(self, current: PermissionPreset) -> PermissionPreset {
+    pub fn resolve(self, current: PermissionPreset, auto_review: bool) -> PermissionPreset {
         match self {
             Self::Preset(preset) => preset,
             Self::Next => match current {
                 PermissionPreset::ReadOnly => PermissionPreset::WorkspaceWrite,
-                PermissionPreset::WorkspaceWrite => PermissionPreset::AutoReview,
-                PermissionPreset::AutoReview => PermissionPreset::FullAccess,
+                PermissionPreset::WorkspaceWrite if auto_review => PermissionPreset::AutoReview,
+                PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview => {
+                    PermissionPreset::FullAccess
+                }
                 PermissionPreset::FullAccess => PermissionPreset::ReadOnly,
             },
         }
@@ -47,6 +49,7 @@ pub async fn select_preset(
     session_id: &str,
     branch_id: &str,
     selection: PresetSelection,
+    auto_review: bool,
 ) -> Result<PermissionPolicy> {
     #[derive(Deserialize)]
     struct Updated {
@@ -55,7 +58,7 @@ pub async fn select_preset(
     }
     let mut state = read(client, session_id, branch_id).await?;
     for _ in 0..ATTEMPTS {
-        let preset = selection.resolve(state.policy.preset);
+        let preset = selection.resolve(state.policy.preset, auto_review);
         if state.policy.preset == preset {
             return Ok(state.policy);
         }
