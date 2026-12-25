@@ -65,7 +65,7 @@ pub(crate) struct Projection {
     compaction_updates: bool,
     pub(crate) turn: Option<String>,
     pub(crate) silent_inputs: HashSet<String>,
-    inputs: HashMap<String, UserInput>,
+    pub(crate) inputs: HashMap<String, UserInput>,
     texts: HashMap<String, TextCursor>,
     thoughts: HashMap<String, TextCursor>,
     calls: HashMap<String, Call>,

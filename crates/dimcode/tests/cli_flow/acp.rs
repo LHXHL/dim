@@ -5963,6 +5963,188 @@ fn real_acp_load_replays_the_turns_before_an_edited_default_branch() {
 }
 
 #[test]
+fn real_acp_scrollback_crosses_a_child_page_into_the_root() {
+    use dim_agent_capabilities::defaults;
+    use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionLines};
+    use dim_agent_types::{InputMode, ROOT_BRANCH_ID};
+    use dim_app_server::{ServerConfig, serve};
+
+    let home = Home::new();
+    let project = home.0.join("work");
+    fs::create_dir(&project).unwrap();
+    let project = fs::canonicalize(&project).unwrap();
+    let socket = home.0.join("rust/daemon.sock");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (server, session_id) = runtime.block_on(async {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::mock_hosts(&mut builder);
+        defaults::install(&mut builder);
+        let server = serve(
+            builder,
+            ServerConfig {
+                unix_path: Some(socket.clone()),
+                database_path: Some(home.0.join("rust/dimcode.sqlite")),
+                daemon_profile: dim_app_server::protocol::DaemonProfile::Product,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut client = dim_client::Client::connect(&dim_client::ConnectionConfig {
+            endpoint: socket.clone(),
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-acp-scrollback-test",
+            protocol_version: 3,
+        })
+        .await
+        .unwrap();
+        let created: Value = client
+            .typed("session.create", json!({"cwd": project}))
+            .await
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+        let session = server.agent().unwrap().get_session(&session_id).unwrap();
+        session
+            .submit("first question".into(), InputMode::Queue, ROOT_BRANCH_ID)
+            .await
+            .unwrap();
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        session
+            .submit("second question".into(), InputMode::Queue, ROOT_BRANCH_ID)
+            .await
+            .unwrap();
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        let history: Value = client
+            .typed(
+                "session.history",
+                json!({"sessionId":session_id,"branchId":ROOT_BRANCH_ID}),
+            )
+            .await
+            .unwrap();
+        let second = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["type"] == "input"
+                    && event["name"] == "message"
+                    && event["data"]["user"]["content"][0]["text"] == json!("second question")
+            })
+            .map(|event| event["sequence"].as_u64().unwrap())
+            .expect("the second message is on the root branch");
+        let replaced: Value = client
+            .typed(
+                "session.branch_replace",
+                json!({
+                    "sessionId": session_id,
+                    "parentBranchId": ROOT_BRANCH_ID,
+                    "at": second,
+                    "submissionId": uuid::Uuid::new_v4().to_string(),
+                    "text": "edited question",
+                }),
+            )
+            .await
+            .unwrap();
+        let edited = replaced["branch"]["branchId"].as_str().unwrap().to_owned();
+        assert_eq!(replaced["defaultBranchId"], json!(edited));
+        session.idle(&edited).await.unwrap();
+        for index in 1..=10 {
+            session
+                .submit(format!("follow up {index}"), InputMode::Queue, &edited)
+                .await
+                .unwrap();
+            session.idle(&edited).await.unwrap();
+        }
+        (server, session_id)
+    });
+
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(
+        2,
+        "session/load",
+        json!({"sessionId":session_id,"cwd":project,"mcpServers":[]}),
+    );
+    let loaded = peer.response(2);
+    assert!(loaded["error"].is_null(), "{loaded}");
+    let meta = &loaded["result"]["_meta"]["dim/history"];
+    assert_eq!(
+        meta["complete"],
+        json!(false),
+        "the child spans more than its first page: {loaded}"
+    );
+    let through = meta["through"].as_u64().unwrap();
+    let mut before = meta["before"]
+        .as_u64()
+        .expect("a multi-page child leaves a cursor");
+    let mut transcript = replayed_text(&peer.updates);
+    let mut id = 3;
+    loop {
+        peer.updates.clear();
+        peer.send(
+            id,
+            "_lody/session/history/read",
+            json!({"sessionId":session_id,"version":2,"before":before,"through":through}),
+        );
+        let page = peer.response(id);
+        assert!(page["error"].is_null(), "{page}");
+        assert_eq!(page["result"]["through"], json!(through), "{page}");
+        let page_text = replayed_text(&peer.updates);
+        match page["result"]["before"].as_u64() {
+            Some(next) => {
+                assert!(
+                    !page_text.is_empty(),
+                    "no empty page while more remains: {page}"
+                );
+                assert!(next < before, "the cursor strictly decreases: {page}");
+                assert_eq!(page["result"]["complete"], json!(false), "{page}");
+                before = next;
+                let mut older = page_text;
+                older.extend(transcript);
+                transcript = older;
+            }
+            None => {
+                assert_eq!(
+                    page["result"]["complete"],
+                    json!(true),
+                    "the chain head is complete: {page}"
+                );
+                let mut older = page_text;
+                older.extend(transcript);
+                transcript = older;
+                break;
+            }
+        }
+        id += 1;
+    }
+    let mut expected = vec![
+        ("user".to_owned(), "first question".to_owned()),
+        ("agent".to_owned(), "Echo: first question".to_owned()),
+        ("user".to_owned(), "edited question".to_owned()),
+        ("agent".to_owned(), "Echo: edited question".to_owned()),
+    ];
+    for index in 1..=10 {
+        expected.push(("user".to_owned(), format!("follow up {index}")));
+        expected.push(("agent".to_owned(), format!("Echo: follow up {index}")));
+    }
+    assert_eq!(
+        transcript, expected,
+        "scrolling back reaches the root turn the edit kept: {loaded}"
+    );
+    peer.close();
+    drop(server);
+}
+
+#[test]
 fn acp_load_gives_a_message_the_same_id_on_replay_and_live_streaming() {
     let home = Home::new();
     let cwd = home.0.clone();
@@ -7368,4 +7550,307 @@ fn acp_stdio_titles_keep_the_real_mcp_server_and_tool_names() {
         peer.updates
     );
     peer.close();
+}
+
+#[test]
+fn real_acp_long_parent_pages_a_late_append_once() {
+    use dim_agent_capabilities::defaults;
+    use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionLines};
+    use dim_agent_types::{InputMode, ROOT_BRANCH_ID};
+    use dim_app_server::{ServerConfig, serve};
+
+    let home = Home::new();
+    let project = home.0.join("work");
+    fs::create_dir(&project).unwrap();
+    let project = fs::canonicalize(&project).unwrap();
+    let socket = home.0.join("rust/daemon.sock");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (server, session_id) = runtime.block_on(async {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::mock_hosts(&mut builder);
+        defaults::install(&mut builder);
+        let server = serve(
+            builder,
+            ServerConfig {
+                unix_path: Some(socket.clone()),
+                database_path: Some(home.0.join("rust/dimcode.sqlite")),
+                daemon_profile: dim_app_server::protocol::DaemonProfile::Product,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut client = dim_client::Client::connect(&dim_client::ConnectionConfig {
+            endpoint: socket.clone(),
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-acp-long-parent-test",
+            protocol_version: 3,
+        })
+        .await
+        .unwrap();
+        let created: Value = client
+            .typed("session.create", json!({"cwd": project}))
+            .await
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+        let session = server.agent().unwrap().get_session(&session_id).unwrap();
+        let large = "x".repeat(2 * 1024 * 1024);
+        for index in 1..=3 {
+            session
+                .submit(format!("{index} {large}"), InputMode::Queue, ROOT_BRANCH_ID)
+                .await
+                .unwrap();
+            session.idle(ROOT_BRANCH_ID).await.unwrap();
+        }
+        let appended: Value = client
+            .typed(
+                "session.submit",
+                json!({"sessionId":session_id,"branchId":ROOT_BRANCH_ID,"mode":"append","text":"late append"}),
+            )
+            .await
+            .unwrap();
+        assert!(
+            appended["event"]["sequence"].as_u64().is_some(),
+            "{appended}"
+        );
+        let dummy: Value = client
+            .typed(
+                "session.submit",
+                json!({"sessionId":session_id,"branchId":ROOT_BRANCH_ID,"mode":"queue","text":"dummy question"}),
+            )
+            .await
+            .unwrap();
+        let dummy = dummy["event"]["sequence"].as_u64().unwrap();
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        let replaced: Value = client
+            .typed(
+                "session.branch_replace",
+                json!({
+                    "sessionId": session_id,
+                    "parentBranchId": ROOT_BRANCH_ID,
+                    "at": dummy,
+                    "submissionId": uuid::Uuid::new_v4().to_string(),
+                    "text": "edited question",
+                }),
+            )
+            .await
+            .unwrap();
+        let child = replaced["branch"]["branchId"].as_str().unwrap().to_owned();
+        assert_eq!(replaced["defaultBranchId"], json!(child), "{replaced}");
+        let attached: Value = client
+            .typed("session.attach", json!({"sessionId":session_id}))
+            .await
+            .unwrap();
+        assert_eq!(
+            attached["defaultBranch"]["branchId"],
+            json!(child),
+            "{attached}"
+        );
+        session.idle(&child).await.unwrap();
+        for index in 1..=10 {
+            session
+                .submit(format!("follow up {index}"), InputMode::Queue, &child)
+                .await
+                .unwrap();
+            session.idle(&child).await.unwrap();
+        }
+        (server, session_id)
+    });
+
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(
+        2,
+        "session/load",
+        json!({"sessionId":session_id,"cwd":project,"mcpServers":[]}),
+    );
+    let loaded = peer.response(2);
+    assert!(loaded["error"].is_null(), "{loaded}");
+    assert!(
+        loaded["result"]["_meta"]["dim/history"].is_object(),
+        "the load carries a history cursor: {loaded}"
+    );
+    let meta = &loaded["result"]["_meta"]["dim/history"];
+    let through = meta["through"].as_u64().unwrap();
+    let mut before = meta["before"].as_u64();
+    let mut appended = replayed_text(&peer.updates)
+        .iter()
+        .filter(|(kind, text)| kind == "user" && text == "late append")
+        .count();
+    let mut id = 3;
+    while let Some(cursor) = before {
+        peer.updates.clear();
+        peer.send(
+            id,
+            "_lody/session/history/read",
+            json!({"sessionId":session_id,"version":2,"before":cursor,"through":through}),
+        );
+        let page = peer.response(id);
+        assert!(page["error"].is_null(), "{page}");
+        appended += replayed_text(&peer.updates)
+            .iter()
+            .filter(|(kind, text)| kind == "user" && text == "late append")
+            .count();
+        before = page["result"]["before"].as_u64();
+        if before.is_none() {
+            assert_eq!(page["result"]["complete"], json!(true), "{page}");
+        }
+        id += 1;
+    }
+    assert_eq!(appended, 1, "the inherited append is delivered once");
+    peer.close();
+    drop(server);
+}
+
+#[test]
+fn real_acp_pages_two_large_opening_appends_to_a_reading_peer() {
+    use dim_agent_capabilities::defaults;
+    use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionLines};
+    use dim_agent_types::{InputMode, ROOT_BRANCH_ID};
+    use dim_app_server::{ServerConfig, serve};
+
+    let home = Home::new();
+    let project = home.0.join("work");
+    fs::create_dir(&project).unwrap();
+    let project = fs::canonicalize(&project).unwrap();
+    let socket = home.0.join("rust/daemon.sock");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (server, session_id) = runtime.block_on(async {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::mock_hosts(&mut builder);
+        defaults::install(&mut builder);
+        let server = serve(
+            builder,
+            ServerConfig {
+                unix_path: Some(socket.clone()),
+                database_path: Some(home.0.join("rust/dimcode.sqlite")),
+                daemon_profile: dim_app_server::protocol::DaemonProfile::Product,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut client = dim_client::Client::connect(&dim_client::ConnectionConfig {
+            endpoint: socket.clone(),
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-acp-large-append-test",
+            protocol_version: 3,
+        })
+        .await
+        .unwrap();
+        let created: Value = client
+            .typed("session.create", json!({"cwd": project}))
+            .await
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+        let session = server.agent().unwrap().get_session(&session_id).unwrap();
+        for letter in ["a", "b"] {
+            session
+                .submit(letter.repeat(8 * 1024 * 1024), InputMode::Append, ROOT_BRANCH_ID)
+                .await
+                .unwrap();
+        }
+        let dummy: Value = client
+            .typed(
+                "session.submit",
+                json!({"sessionId":session_id,"branchId":ROOT_BRANCH_ID,"mode":"queue","text":"dummy question"}),
+            )
+            .await
+            .unwrap();
+        let dummy = dummy["event"]["sequence"].as_u64().unwrap();
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        let replaced: Value = client
+            .typed(
+                "session.branch_replace",
+                json!({
+                    "sessionId": session_id,
+                    "parentBranchId": ROOT_BRANCH_ID,
+                    "at": dummy,
+                    "submissionId": uuid::Uuid::new_v4().to_string(),
+                    "text": "edited question",
+                }),
+            )
+            .await
+            .unwrap();
+        let child = replaced["branch"]["branchId"].as_str().unwrap().to_owned();
+        assert_eq!(replaced["defaultBranchId"], json!(child), "{replaced}");
+        session.idle(&child).await.unwrap();
+        for index in 1..=10 {
+            session
+                .submit(format!("follow up {index}"), InputMode::Queue, &child)
+                .await
+                .unwrap();
+            session.idle(&child).await.unwrap();
+        }
+        (server, session_id)
+    });
+
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(
+        2,
+        "session/load",
+        json!({"sessionId":session_id,"cwd":project,"mcpServers":[]}),
+    );
+    let loaded = peer.response(2);
+    assert!(loaded["error"].is_null(), "{loaded}");
+    let mut meta = loaded["result"]["_meta"]["dim/history"].clone();
+    let mut seen = Vec::new();
+    let mut id = 3;
+    loop {
+        let mut older: Vec<_> = peer
+            .updates
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .filter(|update| update["sessionUpdate"] == "user_message_chunk")
+            .filter_map(|update| update["content"]["text"].as_str())
+            .filter(|text| text.len() == 8 * 1024 * 1024)
+            .map(|text| text.as_bytes()[0])
+            .collect();
+        if id == 3 {
+            assert!(
+                older.is_empty(),
+                "the child window starts after the appends: {meta}"
+            );
+            assert!(meta["before"].is_u64(), "{meta}");
+        }
+        older.extend(seen);
+        seen = older;
+        let Some(cursor) = meta["before"].as_u64() else {
+            assert!(meta.is_null() || meta["complete"] == true);
+            break;
+        };
+        peer.updates.clear();
+        peer.send(
+            id,
+            "_lody/session/history/read",
+            json!({"sessionId":session_id,"version":2,"before":cursor,"through":meta["through"]}),
+        );
+        let page = peer.response(id);
+        assert!(page["error"].is_null(), "{page}");
+        meta = page["result"].clone();
+        assert!(meta["before"].as_u64().is_none_or(|next| next < cursor));
+        id += 1;
+    }
+    assert_eq!(seen, [b'a', b'b']);
+    peer.close();
+    drop(server);
 }
