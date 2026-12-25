@@ -24,8 +24,10 @@ registerHooks({
 const { useChatStore } = await import("../src/stores/chat.ts")
 const { RpcError, RpcClient, ConnectionLost } = await import("../src/rpc/client.ts")
 const { readBranches, readDisplayHistory, readNotification, readPendingInputs } = await import("../src/rpc/read.ts")
-const event = (sequence, content) => ({ id: `e${sequence}`, sequence, createAt: sequence, content })
+const event = (sequence, content, id = `e${sequence}`) => ({ id, sequence, createAt: sequence, content })
 const input = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [] })
+const appendInput = (sequence, text, id) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [], mode: "append" }, id)
+const consumed = (sequence, inputId) => event(sequence, { kind: "input-consumed", inputId })
 const goalInput = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [{ type: "raw", text, key: "goal:1", retire: false }] })
 const page = (events, through, nextAfter = through, done = true) => ({ events, through, nextAfter, done })
 const pendingInput = (inputId, sequence, text, mode = "queue", applied = false, hasRawBlocks = false) => ({ inputId, sequence, user: { content: [{ type: "text", text }] }, mode, applied, hasRawBlocks })
@@ -39,6 +41,13 @@ const until = async (condition, timeout = 2000) => {
   }
 }
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no }); return { promise, resolve, reject } }
+const eventually = async (condition, what, timeout = 2000) => {
+  const deadline = Date.now() + timeout
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`)
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+}
 
 function session(t, history, reads = {}, display = true, transcript = false, entries = false) {
   setActivePinia(createPinia())
@@ -2951,3 +2960,709 @@ test("a directory reload without title retains a previously learned title", asyn
   assert.equal(view.lines[1].title, "CI watch")
   assert.equal(lineDisplayName(view.lines[1]), "CI watch")
 })
+
+const inheritedUserTexts = view => view.rows.filter(row => row.kind === "user").map(row => row.text)
+const inheritedDirectory = (cut, head, child = "worker") => ({
+  "session.branches": () => ({ branches: [{ branchId: child, parentBranchId: "main", branchPoint: cut, head, state: "open" }], defaultBranchId: child }),
+  "session.branch.get": params => ({ ...params, parentBranchId: "main", branchPoint: cut, head, state: "open" }),
+})
+
+const ancestorOpening = () => [
+  consumed(1, "parent-append"),
+  input(2, "edited"), event(3, { kind: "input-applied", inputId: "e2" }), consumed(4, "e2"),
+  event(5, { kind: "turn-start", turnId: "child-turn" }),
+  event(6, { kind: "text", requestId: "child-request", delta: "child answer" }),
+  event(7, { kind: "model-end", requestId: "child-request" }),
+  event(8, { kind: "turn-end", turnId: "child-turn", outcome: "completed" }),
+]
+
+const ancestorEvents = () => [
+  input(1, "Q0"), event(2, { kind: "input-applied", inputId: "e1" }), consumed(3, "e1"),
+  event(4, { kind: "turn-start", turnId: "t0" }),
+  event(5, { kind: "thinking", requestId: "r0", delta: "Plan " }),
+  event(6, { kind: "text", requestId: "r0", delta: "Answer 0 " }),
+  event(7, { kind: "tool-use", requestId: "r0", callId: "tool-a", name: "read", input: {} }),
+  event(8, { kind: "thinking", requestId: "r0", delta: "More " }),
+  event(9, { kind: "text", requestId: "r0", delta: "final" }),
+  event(10, { kind: "model-end", requestId: "r0" }),
+  event(11, { kind: "turn-end", turnId: "t0", outcome: "completed" }),
+  input(12, "Q1"), event(13, { kind: "input-applied", inputId: "e12" }), consumed(14, "e12"),
+  event(15, { kind: "turn-start", turnId: "t1" }),
+  event(16, { kind: "text", requestId: "r1", delta: "Answer 1" }),
+  event(17, { kind: "model-end", requestId: "r1" }),
+  event(18, { kind: "turn-end", turnId: "t1", outcome: "completed" }),
+  input(19, "Q2"), appendInput(20, "Q3", "q3"),
+  input(21, "Q4 withdrawn"), event(22, { kind: "input-deleted", inputId: "e21" }),
+  event(23, { kind: "input-applied", inputId: "e19" }), consumed(24, "e19"), consumed(25, "q3"),
+  event(26, { kind: "turn-start", turnId: "t2" }),
+  event(27, { kind: "text", requestId: "r2", delta: "Answer 2 " }),
+  event(28, { kind: "tool-result", requestId: "r0", results: [{ callId: "tool-a", result: { text: "tool done" } }] }),
+  event(29, { kind: "text", requestId: "r2", delta: "done" }),
+  event(30, { kind: "model-end", requestId: "r2", error: "model failed" }),
+  event(31, { kind: "turn-end", turnId: "t2", outcome: "failed", error: "model failed" }),
+  appendInput(32, "parent append", "parent-append"),
+  event(33, { kind: "input-applied", inputId: "parent-append" }),
+  input(34, "Q5"), event(35, { kind: "input-applied", inputId: "e34" }), consumed(36, "e34"),
+  event(37, { kind: "turn-start", turnId: "t3" }),
+  event(38, { kind: "text", requestId: "r3", delta: "Answer 3" }),
+  event(39, { kind: "model-end", requestId: "r3" }),
+  event(40, { kind: "turn-end", turnId: "t3", outcome: "completed" }),
+]
+
+const ancestorSlices = (events, points, calls = []) => params => {
+  const end = params.before ?? 41
+  const start = points.find(point => point < end) ?? 1
+  calls.push([start, end])
+  const padding = Array.from({ length: 100 }, (_, index) => ({
+    id: `pad-${start}-${index}`, sequence: start, createAt: start,
+    content: { kind: "input", text: "pad", content: [], blocks: [] },
+  }))
+  return {
+    ...page([...events.filter(event => event.sequence >= start && event.sequence < end), ...padding], 40),
+    done: start === 1,
+    ...(start === 1 ? {} : { nextBefore: start }),
+  }
+}
+
+const ancestorTool = {
+  "session.tool.get": params => {
+    assert.deepEqual([params.branchId, params.through], ["main", 28], "a tool is read on the ancestor it belongs to")
+    return { callId: "tool-a", name: "read", input: {} }
+  },
+}
+
+async function openInherited(t, history, child = ancestorOpening(), head = 8) {
+  const chat = session(t, params => params.branchId === "main" ? history(params) : page(child, head), {
+    ...inheritedDirectory(40, head),
+    ...ancestorTool,
+  }, true, true, true)
+  const view = chat.views.session
+  await eventually(() => view.status === "ready", "the centre")
+  return { chat, view }
+}
+
+async function drainInherited(chat, view) {
+  for (let index = 0; view.earlier && index < 40; index++) assert.equal(await chat.loadEarlier("session", "worker"), true, `earlier page ${index}`)
+  assert.equal(view.earlier, false)
+  assert.equal(view.loadingEarlier, false)
+}
+
+test("an ancestor transcript matches one whole window at every page split", async t => {
+  const events = ancestorEvents()
+  const whole = await openInherited(t, () => page(events, 40))
+  await drainInherited(whole.chat, whole.view)
+  assert.deepEqual(inheritedUserTexts(whole.view), ["Q0", "Q1", "Q3", "Q2", "parent append", "Q5", "edited"])
+  assert.equal(whole.view.rows.filter(row => row.kind === "tool").length, 1)
+  assert.equal(whole.view.rows.filter(row => row.kind === "error").length, 1)
+  assert.equal(whole.view.rows.filter(row => row.kind === "assistant").length, 6)
+  const expected = structuredClone(whole.view.rows)
+  whole.chat.$dispose()
+
+  for (let split = 2; split <= 40; split++) {
+    const calls = []
+    const pages = await openInherited(t, ancestorSlices(events, [split], calls))
+    await drainInherited(pages.chat, pages.view)
+    assert.equal(calls.length, 2, `two-way split ${split} reads two pages`)
+    assert.deepEqual(pages.view.rows, expected, `two-way split at ${split}`)
+    pages.chat.$dispose()
+  }
+
+  const child = Array.from({ length: 10 }, (_, index) => input(index + 1, "child " + index))
+  for (let first = 3; first < 40; first += 6) for (let second = first + 1; second < 40; second += 11) {
+    const points = [second, first]
+    const calls = []
+    const pages = await openInherited(t, ancestorSlices(events, points, calls), child, 10)
+    const stores = globalThis.historyStores
+    const view = pages.view
+    assert.equal(calls.length, 0, "a full first screen does not read the parent")
+    let step = 0
+    while (view.earlier) {
+      assert.equal(await pages.chat.loadEarlier("session", "worker"), true)
+      const start = Math.min(...calls.map(([from]) => from))
+      const control = await openInherited(t, () => page(events.filter(event => event.sequence >= start), 40), child, 10)
+      assert.equal(await control.chat.loadEarlier("session", "worker"), true)
+      await eventually(() => control.view.status === "ready" && !control.view.loadingEarlier, "the control")
+      assert.deepEqual(view.rows, control.view.rows, `three-way ${points.join("/")} step ${++step}`)
+      control.chat.$dispose()
+      globalThis.historyStores = stores
+    }
+    assert.equal(step, 3, `three-way ${points.join("/")} reads three pages`)
+    assert.equal(calls.length, 3)
+    pages.chat.$dispose()
+  }
+})
+
+test("a tool result read before its call keeps the tool at the result", async t => {
+  const list = []
+  const add = content => list.push(event(list.length + 1, content))
+  const ask = turn => {
+    const id = "e" + (list.length + 1)
+    list.push(input(list.length + 1, "Q" + turn))
+    add({ kind: "input-applied", inputId: id })
+    add({ kind: "turn-start", turnId: "t" + turn })
+    add({ kind: "input-consumed", inputId: id })
+  }
+  const answer = turn => {
+    add({ kind: "text", requestId: "r" + turn, delta: "R" + turn })
+    add({ kind: "model-end", requestId: "r" + turn })
+    add({ kind: "turn-end", turnId: "t" + turn, outcome: "completed" })
+  }
+  ask(0)
+  const call = { callId: "old-call", name: "exec", input: { command: "pwd" } }
+  add({ kind: "tool-use", requestId: "run", ...call })
+  add({ kind: "model-end", requestId: "run" })
+  const result = { text: "first result" }
+  add({ kind: "tool-call", requestId: "run", asks: [] })
+  add({ kind: "tool-completed", requestId: "run", callId: call.callId, result })
+  add({ kind: "tool-result", requestId: "run", results: [{ callId: call.callId, result }] })
+  answer(0)
+  for (let turn = 1; turn <= 4; turn++) { ask(turn); answer(turn) }
+  list.push(appendInput(list.length + 1, "note", "note"))
+  const anchors = new Set(["input", "model-end", "tool-result", "turn-end"])
+  const calls = [], tools = []
+  const chat = session(t, params => {
+    if (params.branchId !== "main") return page([consumed(1, "note"), appendInput(2, "edited", "child")], 2)
+    const top = (params.before ?? list.length + 1) - 1
+    const prior = list.slice(0, top).filter(entry => anchors.has(entry.content.kind)).at(-params.entries - 1)?.sequence
+    const start = Math.max(prior ?? 0, top - params.limit)
+    calls.push([start + 1, top])
+    return { ...page(list.slice(start, top), list.length), done: start === 0, ...(start === 0 ? {} : { nextBefore: start + 1 }) }
+  }, {
+    ...inheritedDirectory(list.length, 2),
+    "session.tool.get": params => { tools.push([params.branchId, params.through]); return call },
+  }, true, true, true)
+  const view = chat.views.session
+  await eventually(() => view.status === "ready" && !view.loadingEarlier, "the centre")
+  const visible = () => view.rows.map(row => row.text ?? row.callId).filter(Boolean)
+  const first = visible()
+  const tool = view.rows.find(row => row.kind === "tool")
+  assert.deepEqual(calls, [[7, list.length]])
+  assert.deepEqual(tools, [["main", 8]])
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  assert.deepEqual(view.rows.find(row => row.kind === "tool"), tool)
+  assert.deepEqual(first, visible().slice(1))
+})
+
+const splitPages = (events, points, calls = []) => params => {
+  const end = params.before ?? events.length + 1
+  const start = points.find(point => point < end) ?? 1
+  calls.push([start, end])
+  return { ...page(events.slice(start - 1, end - 1), events.length), done: start === 1, ...(start === 1 ? {} : { nextBefore: start }) }
+}
+
+test("two hydrated tools keep their result order until their calls are read", async t => {
+  const a = { callId: "a", name: "exec", input: { command: "pwd" } }
+  const b = { callId: "b", name: "read", input: { path: "readme" } }
+  const result = (call, text) => ({ callId: call.callId, result: { text } })
+  const list = [
+    event(1, { kind: "tool-use", requestId: "req", ...a }),
+    event(2, { kind: "tool-use", requestId: "req", ...b }),
+    event(3, { kind: "model-end", requestId: "req" }),
+    event(4, { kind: "tool-call", requestId: "req", asks: [] }),
+    event(5, { kind: "other" }),
+    event(6, { kind: "other" }),
+    event(7, { kind: "tool-completed", requestId: "req", ...result(a, "alpha") }),
+    event(8, { kind: "tool-completed", requestId: "req", ...result(b, "beta") }),
+    event(9, { kind: "tool-result", requestId: "req", results: [result(a, "alpha"), result(b, "beta")] }),
+    event(10, { kind: "text", requestId: "after", delta: "answer" }),
+    event(11, { kind: "model-end", requestId: "after" }),
+  ]
+  const calls = []
+  const child = Array.from({ length: 10 }, (_, index) => input(3 + index, "child " + index))
+  const chat = session(t, params => params.branchId === "main" ? splitPages(list, [8, 7, 6, 5, 4], calls)(params) : page(child, 22), {
+    ...inheritedDirectory(list.length, 22),
+    "session.tool.get": params => params.callId === "a" ? a : b,
+  }, true, true, true)
+  const view = chat.views.session
+  await eventually(() => view.status === "ready" && !view.loadingEarlier, "the centre")
+  const order = [], controls = []
+  let expected
+  while (view.earlier) {
+    assert.equal(await chat.loadEarlier("session", "worker"), true)
+    const tools = view.rows.filter(row => row.kind === "tool").sort((left, right) => left.key.localeCompare(right.key))
+    assert.equal(tools.length, 2)
+    expected ??= structuredClone(tools)
+    assert.deepEqual(tools, expected)
+    order.push(view.rows.filter(row => row.kind !== "user").map(row => row.result?.text ?? row.text))
+    const stores = globalThis.historyStores
+    const suffix = list.slice(calls.at(-1)[0] - 1)
+    const root = session(t, () => page(suffix, list.length), { "session.tool.get": params => params.callId === "a" ? a : b }, true, true, true)
+    await eventually(() => root.views.session.status === "ready" && !root.views.session.loadingEarlier, "the control")
+    controls.push(root.views.session.rows.map(row => row.result?.text ?? row.text))
+    root.$dispose()
+    globalThis.historyStores = stores
+  }
+  assert.equal(order.length, 3)
+  assert.deepEqual(order, controls)
+})
+
+
+const longSlices = (events, points, cut, calls = []) => params => {
+  const end = params.before ?? cut + 1
+  const start = points.find(point => point < end) ?? 1
+  calls.push([start, end])
+  const padding = Array.from({ length: 100 }, (_, index) => ({
+    id: `pad-${start}-${index}`, sequence: start, createAt: start,
+    content: { kind: "input", text: "pad", content: [], blocks: [] },
+  }))
+  return {
+    ...page([...events.filter(event => event.sequence >= start && event.sequence < end), ...padding], cut),
+    done: start === 1,
+    ...(start === 1 ? {} : { nextBefore: start }),
+  }
+}
+
+async function openLong(t, events, points, cut) {
+  const calls = []
+  const child = Array.from({ length: 10 }, (_, index) => input(index + 1, "child " + index))
+  const chat = session(t, params => params.branchId === "main"
+    ? longSlices(events, points, cut, calls)(params)
+    : page(child, 10), inheritedDirectory(cut, 10), true, true, true)
+  const view = chat.views.session
+  await eventually(() => view.status === "ready", "the centre")
+  return { chat, view, calls }
+}
+
+const longTurn = () => [
+  event(1, { kind: "turn-start", turnId: "long" }),
+  ...["T1 ", "T2 ", "T3 ", "T4 ", "T5 ", "T6 ", "T7 ", "T8 "].map((delta, index) => event(index + 2, { kind: "thinking", requestId: "long", delta })),
+  ...["A1 ", "A2 ", "A3 ", "A4 ", "A5 ", "A6 "].map((delta, index) => event(index + 10, { kind: "text", requestId: "long", delta })),
+  event(16, { kind: "turn-end", turnId: "long", outcome: "completed" }),
+]
+
+async function openToolSplit(t, events, points, cut, toolCalls) {
+  const child = Array.from({ length: 10 }, (_, index) => input(index + 1, "child " + index))
+  const chat = session(t, params => params.branchId === "main"
+    ? longSlices(events, points, cut)(params)
+    : page(child, 10), {
+    ...inheritedDirectory(cut, 10),
+    "session.tool.get": params => {
+      toolCalls.push([params.branchId, params.through])
+      return { callId: "tool-c", name: "exec", input: {} }
+    },
+  }, true, true, true)
+  const view = chat.views.session
+  await eventually(() => view.status === "ready", "the centre")
+  return { chat, view }
+}
+
+test("an ancestor tool result follows the first result event", async t => {
+  const results = [
+    [{ parent: "driver", result: { text: "ok", isError: false } }, { result: { text: "driver failed", isError: true } }],
+    [{ parent: "driver", result: { text: "driver failed", isError: true } }, { result: { text: "ok", isError: false } }],
+  ]
+  for (const outcome of results) {
+    const events = [
+      event(1, { kind: "turn-start", turnId: "tool" }),
+      event(2, { kind: "tool-use", requestId: "req", callId: "tool-c", name: "exec", input: {} }),
+      ...outcome.map((entry, index) => ({ id: "e" + (3 + index), sequence: 3 + index, createAt: 3 + index,
+        ...(entry.parent === undefined ? {} : { parentCallId: entry.parent }),
+        content: { kind: "tool-completed", requestId: "req", callId: "tool-c", result: entry.result } })),
+      event(5, { kind: "turn-end", turnId: "tool", outcome: "completed" }),
+    ]
+    const calls = []
+    const split = await openToolSplit(t, events, [3], 5, calls)
+    assert.equal(await split.chat.loadEarlier("session", "worker"), true)
+    const hydrated = split.view.rows.find(row => row.kind === "tool")
+    const whole = await openToolSplit(t, events, [], 5, [])
+    assert.equal(await whole.chat.loadEarlier("session", "worker"), true)
+    const complete = whole.view.rows.find(row => row.kind === "tool")
+    assert.deepEqual(hydrated, complete, JSON.stringify(outcome))
+    assert.deepEqual(hydrated.result, outcome[0].result)
+    assert.equal(await split.chat.loadEarlier("session", "worker"), true)
+    assert.deepEqual(split.view.rows.find(row => row.kind === "tool"), complete)
+    assert.deepEqual(calls, [["main", 4]])
+    split.chat.$dispose()
+    whole.chat.$dispose()
+  }
+})
+
+test("an ancestor thought keeps its key when an earlier page adds its beginning", async t => {
+  const { chat, view, calls } = await openLong(t, longTurn(), [7], 16)
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  const before = view.rows.find(row => row.kind === "thinking")
+  assert.equal(before.text, "T6 T7 T8 ")
+  const key = before.key
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  assert.deepEqual(calls.map(([start]) => start), [7, 1])
+  const after = view.rows.find(row => row.kind === "thinking")
+  assert.equal(after.key, key)
+  assert.equal(after.text, "T1 T2 T3 T4 T5 T6 T7 T8 ")
+})
+
+test("an ancestor answer keeps its key when an earlier page adds its beginning", async t => {
+  const { chat, view, calls } = await openLong(t, longTurn(), [12], 16)
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  const before = view.rows.find(row => row.kind === "assistant")
+  assert.equal(before.text, "A3 A4 A5 A6 ")
+  const key = before.key
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  assert.deepEqual(calls.map(([start]) => start), [12, 1])
+  const after = view.rows.find(row => row.kind === "assistant")
+  assert.equal(after.key, key)
+  assert.equal(after.text, "A1 A2 A3 A4 A5 A6 ")
+})
+
+test("an ancestor answer keeps its key across three pages", async t => {
+  const { chat, view, calls } = await openLong(t, longTurn(), [13, 10], 16)
+  const keys = []
+  for (let page = 0; page < 3; page++) {
+    assert.equal(await chat.loadEarlier("session", "worker"), true)
+    keys.push(view.rows.find(row => row.kind === "assistant").key)
+  }
+  assert.deepEqual(calls.map(([start]) => start), [13, 10, 1])
+  assert.equal(new Set(keys).size, 1)
+  assert.equal(view.rows.find(row => row.kind === "assistant").text, "A1 A2 A3 A4 A5 A6 ")
+})
+
+test("an ancestor answer keeps each block's key when a tool sits between them", async t => {
+  const events = [
+    event(1, { kind: "turn-start", turnId: "blocks" }),
+    ...["T1 ", "T2 ", "T3 ", "T4 "].map((delta, index) => event(index + 2, { kind: "thinking", requestId: "blocks", delta })),
+    ...["A1 ", "A2 ", "A3 ", "A4 "].map((delta, index) => event(index + 6, { kind: "text", requestId: "blocks", delta })),
+    event(10, { kind: "tool-use", requestId: "blocks", callId: "tool", name: "read", input: {} }),
+    ...["B1 ", "B2 ", "B3 ", "B4 "].map((delta, index) => event(index + 11, { kind: "text", requestId: "blocks", delta })),
+    event(15, { kind: "turn-end", turnId: "blocks", outcome: "completed" }),
+  ]
+  const { chat, view, calls } = await openLong(t, events, [12, 9], 15)
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  const last = () => view.rows.filter(row => row.key.startsWith("main:assistant"))
+  const block = last()
+  assert.equal(block.length, 1)
+  const later = block[0].key
+  assert.equal(block[0].text, "B2 B3 B4 ")
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  assert.equal(last().length, 2)
+  const first = last()[0].key
+  assert.notEqual(first, later)
+  assert.equal(last()[1].key, later)
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  assert.deepEqual(calls.map(([start]) => start), [12, 9, 1])
+  assert.deepEqual(last().map(row => row.key), [first, later])
+  assert.deepEqual(last().map(row => row.text), ["A1 A2 A3 A4 ", "B1 B2 B3 B4 "])
+  assert.equal(view.rows.find(row => row.kind === "tool").key, "main:tool-tool")
+})
+
+const inheritedKinds = () => [
+  input(3, "queued text"),
+  event(4, { kind: "input-applied", inputId: "e3" }),
+  event(5, { kind: "input", text: "steered text", content: [{ type: "text", text: "steered text" }], blocks: [], mode: "steer" }),
+  event(6, { kind: "input-applied", inputId: "e5" }),
+  appendInput(7, "appended text", "appended"),
+  event(8, { kind: "input-applied", inputId: "appended" }),
+  event(9, { kind: "source-input", text: '<dim-branch-message from="b">\nbranch message\n</dim-branch-message>', blocks: [], mode: "steer" }),
+  event(10, { kind: "input-applied", inputId: "e9" }),
+  event(11, { kind: "source-input", text: '<dim-branch-idle branch="b" status="completed">\nLine b is waiting.\n</dim-branch-idle>', blocks: [], mode: "steer" }),
+  event(12, { kind: "input-applied", inputId: "e11" }),
+  event(13, { kind: "source-input", text: '<dim-branch-ended branch="b">\nLine b was ended.\n</dim-branch-ended>', blocks: [], mode: "steer" }),
+  event(14, { kind: "input-applied", inputId: "e13" }),
+  event(15, { kind: "source-input", text: '<dim-hooks kind="follow-up">\nfollow up\n</dim-hooks>', blocks: [], mode: "queue" }),
+  event(16, { kind: "input-applied", inputId: "e15" }),
+]
+
+const inheritedIds = ["e3", "e5", "appended", "e9", "e11", "e13", "e15"]
+
+async function openInputs(t, position) {
+  const events = inheritedKinds()
+  const cut = position === "parent" ? 23 : 16
+  if (position === "parent") for (const [index, id] of inheritedIds.entries()) events.push(consumed(17 + index, id))
+  const child = position === "child"
+    ? [...inheritedIds.map((id, index) => consumed(index + 1, id)), input(8, "edited")]
+    : [input(1, "edited")]
+  const chat = session(t, params => params.branchId === "main" ? page(events, cut) : page(child, 8), inheritedDirectory(cut, 8))
+  const view = chat.views.session
+  await eventually(() => view.status === "ready" && !view.loadingEarlier, "the ancestor")
+  return view
+}
+
+for (const position of ["written", "parent", "child"]) {
+  test("an inherited input appears only where the chain consumed it, " + position, async t => {
+    const view = await openInputs(t, position)
+    const inherited = view.rows.filter(row => row.key.startsWith("main:"))
+    if (position === "written") {
+      assert.deepEqual(inherited, [], "an input the chain never adopted stays on the parent")
+      return
+    }
+    assert.deepEqual(inherited.map(row => row.kind), ["user", "user", "user", "source-message", "source-idle", "source-ended", "hook-follow-up"])
+    assert.deepEqual(inherited.filter(row => row.kind === "user").map(row => [row.text, row.settled, row.pending]),
+      [["queued text", true, undefined], ["steered text", true, undefined], ["appended text", true, undefined]])
+  })
+}
+
+const centreState = view => ({
+  status: view.status, error: view.error, rows: inheritedUserTexts(view),
+  model: view.model?.modelId, goal: view.goal?.objective, usage: view.contextUsage?.contextWindow,
+  earlier: view.earlier, loading: view.loadingEarlier,
+})
+
+const policyFor = branch => ({ version: 1, policy: { preset: branch === "worker" ? "workspace-write" : "read-only", allowedTools: [], disallowedTools: [] } })
+
+const moveDirectory = (cut, head, extra = []) => ({
+  "session.branches": () => ({ branches: [{ branchId: "worker", parentBranchId: "main", branchPoint: cut, head, state: "open" }, ...extra], defaultBranchId: "main" }),
+  "session.branch.get": params => ({ ...params, parentBranchId: "main", branchPoint: params.branchId === "worker" ? cut : 0, head: params.branchId === "worker" ? head : 2, state: "open" }),
+  "session.branch_set_default": params => params.branchId,
+})
+
+for (const outcome of ["ok", "failure"]) {
+  test("a side read that overtakes a centre move still finishes it, " + outcome, async t => {
+    const block = deferred(), own = deferred(), started = deferred(), second = deferred()
+    let reads = 0
+    let recover = false
+    const chat = session(t, params => {
+      if (params.branchId === "main") {
+        return params.through === undefined
+          ? page([input(3, "root")], 40)
+          : page([appendInput(3, "inherited", "parent-3"), consumed(4, "parent-3")], 20)
+      }
+      if (params.branchId === "other") return block.promise
+      if (++reads === 1) { started.resolve(); return own.promise }
+      second.resolve()
+      if (outcome === "failure" && !recover) throw new Error("side task failed")
+      return page([input(22, "latest"), event(23, { kind: "turn-end", turnId: "t", outcome: "completed" })], 23)
+    }, {
+      ...moveDirectory(20, 23, [{ branchId: "other", parentBranchId: "main", branchPoint: 0, head: 2, state: "open" }]),
+      "session.goal.get": params => ({ objective: "goal for " + params.branchId }),
+      "session.model.get": params => ({ branchId: params.branchId, configuration: { model: { providerId: "p", modelId: params.branchId } } }),
+      "session.context.usage": () => ({ contextWindow: 1000 }),
+      "session.permission.get": params => policyFor(params.branchId),
+    }, true, true, true)
+    const supports = globalThis.historyStores.connection.supports
+    globalThis.historyStores.connection.supports = name => name === "session.permission.get" || supports(name)
+    const view = chat.views.session
+    await eventually(() => view.status === "ready", "the root")
+    chat.ensureLine("session", "other")
+    chat.ensureLine("session", "worker")
+    chat.watchUsage("session", "worker")
+    receive(chat, "main", event(41, { kind: "branch-default", branchId: "worker" }))
+    await started.promise
+    block.resolve(page([input(2, "other")], 2))
+    await second.promise
+    await eventually(() => view.branches.worker?.status === (outcome === "failure" ? "failed" : "ready"), "the side read")
+    own.resolve(page([input(22, "latest"), event(23, { kind: "turn-end", turnId: "t", outcome: "completed" })], 23))
+    await eventually(() => view.defaultBranchId === "worker", "the move")
+    receive(chat, "worker", input(24, "live"))
+    if (outcome === "ok") {
+      await eventually(() => inheritedUserTexts(view).includes("live"), "the live input")
+      await eventually(() => view.contextUsage?.contextWindow === 1000, "the centre's usage")
+      assert.deepEqual(centreState(view), {
+        status: "ready", error: "", rows: ["inherited", "latest", "live"],
+        model: "worker", goal: "goal for worker", usage: 1000, earlier: false, loading: false,
+      })
+      assert.equal(view.permission?.preset, "workspace-write", "the centre shows its own line's policy")
+      return
+    }
+    assert.deepEqual(centreState(view), {
+      status: "failed", error: "side task failed", rows: [],
+      model: undefined, goal: undefined, usage: undefined, earlier: false, loading: false,
+    })
+    recover = true
+    chat.retryCentre("session")
+    await eventually(() => view.status === "ready" && inheritedUserTexts(view).includes("live"), "the retried centre")
+    await eventually(() => view.contextUsage?.contextWindow === 1000, "the retried usage")
+    assert.deepEqual(centreState(view), {
+      status: "ready", error: "", rows: ["inherited", "latest", "live"],
+      model: "worker", goal: "goal for worker", usage: 1000, earlier: false, loading: false,
+    })
+  })
+}
+
+for (const result of ["ok", "failure"]) {
+  test("a reconnect with an open side line finishes its queued move, " + result, async t => {
+    let reconnecting = false
+    let reads = 0
+    const root = deferred(), reset = deferred(), own = deferred(), side = deferred(), started = deferred()
+    const chat = session(t, params => {
+      if (params.branchId === "main") {
+        if (params.through !== undefined) return page([appendInput(3, "inherited", "parent-3"), consumed(4, "parent-3")], 20)
+        if (reconnecting) { reset.resolve(); return root.promise }
+        return page([input(3, "root")], 40)
+      }
+      if (!reconnecting) return page([input(11, "before")], 11)
+      if (++reads === 1) return own.promise
+      started.resolve()
+      return side.promise
+    }, {
+      ...moveDirectory(20, 23),
+      "session.goal.get": params => ({ objective: params.branchId }),
+      "session.model.get": params => ({ branchId: params.branchId, through: params.through, configuration: { model: { providerId: "p", modelId: params.branchId } } }),
+      "session.context.usage": () => ({ contextWindow: 1000 }),
+    }, true, true, true)
+    const view = chat.views.session
+    await eventually(() => view.status === "ready", "the first centre")
+    chat.ensureLine("session", "worker")
+    await eventually(() => view.branches.worker?.status === "ready", "the side line")
+    reconnecting = true
+    const attached = chat.resync()
+    await reset.promise
+    receive(chat, "main", event(41, { kind: "branch-default", branchId: "worker" }))
+    root.resolve(page([input(3, "root")], 40))
+    await attached
+    await started.promise
+    chat.watchUsage("session", "worker")
+    receive(chat, "worker", input(24, "queued"))
+    const updated = page([input(11, "before"), input(22, "latest"), event(23, { kind: "turn-end", turnId: "t", outcome: "completed" })], 23)
+    if (result === "ok") side.resolve(updated)
+    else side.reject(new Error("side refresh failed"))
+    await eventually(() => view.branches.worker?.status === (result === "ok" ? "ready" : "failed"), "the side refresh")
+    own.resolve(updated)
+    await eventually(() => view.defaultBranchId === "worker", "the accepted move")
+    receive(chat, "worker", input(25, "live"))
+    if (result === "ok") {
+      await eventually(() => inheritedUserTexts(view).includes("live"), "the live input")
+      await eventually(() => view.contextUsage?.contextWindow === 1000, "the centre's usage")
+      assert.deepEqual(centreState(view), {
+        status: "ready", error: "", rows: ["inherited", "before", "latest", "queued", "live"],
+        model: "worker", goal: "worker", usage: 1000, earlier: false, loading: false,
+      })
+      return
+    }
+    assert.deepEqual(centreState(view), {
+      status: "failed", error: "side refresh failed", rows: ["before"],
+      model: "worker", goal: undefined, usage: undefined, earlier: false, loading: false,
+    })
+  })
+}
+
+for (const result of ["ok", "failure"]) {
+  test("a move chain back to the first line keeps the newest read, " + result, async t => {
+    const held = deferred(), started = deferred()
+    let reads = 0
+    const chat = session(t, params => {
+      if (params.branchId === "other") return page([input(3, "other")], 3)
+      if (params.branchId === "main" && params.through === undefined) return page([input(3, "root")], 40)
+      if (params.branchId === "main") return page([appendInput(3, "inherited", "parent-3"), consumed(4, "parent-3")], 20)
+      if (++reads === 1) { started.resolve(); return held.promise }
+      return page([...Array.from({ length: 10 }, (_, index) => input(22 + index, "child " + index)),
+        event(32, { kind: "turn-end", turnId: "t", outcome: "completed" })], 32)
+    }, {
+      ...moveDirectory(20, 32, [{ branchId: "other", parentBranchId: "main", branchPoint: 0, head: 3, state: "open" }]),
+      "session.goal.get": params => ({ objective: "goal for " + params.branchId }),
+      "session.model.get": params => ({ branchId: params.branchId, configuration: { model: { providerId: "p", modelId: params.branchId } } }),
+      "session.context.usage": () => ({ contextWindow: 1000 }),
+    }, true, true, true)
+    const view = chat.views.session
+    await eventually(() => view.status === "ready", "the root")
+    chat.watchUsage("session", "worker")
+    const move = (sequence, branchId) => receive(chat, "main", event(sequence, { kind: "branch-default", branchId }))
+    move(41, "worker")
+    await started.promise
+    move(42, "other")
+    await eventually(() => view.defaultBranchId === "other", "the other line")
+    move(43, "worker")
+    await eventually(() => view.defaultBranchId === "worker" && view.rows.length === 11, "the returned line")
+    assert.equal(await chat.loadEarlier("session", "worker"), true)
+    assert.equal(inheritedUserTexts(view)[0], "inherited")
+    if (result === "ok") held.resolve(page([input(22, "obsolete")], 23))
+    else held.reject(new Error("old read failed"))
+    await new Promise(resolve => setImmediate(resolve))
+    receive(chat, "worker", input(33, "live"))
+    await eventually(() => inheritedUserTexts(view).includes("live"), "the live input")
+    await eventually(() => view.contextUsage?.contextWindow === 1000, "the usage")
+    assert.deepEqual([view.status, inheritedUserTexts(view), view.model?.modelId, view.goal?.objective, view.contextUsage?.contextWindow, view.earlier, view.loadingEarlier, view.historyError],
+      ["ready", ["inherited", ...Array.from({ length: 10 }, (_, index) => "child " + index), "live"], "worker", "goal for worker", 1000, false, false, undefined])
+  })
+}
+
+test("a failed centre offers no earlier page", async t => {
+  let ok = false
+  const calls = []
+  const chat = session(t, params => {
+    calls.push([params.branchId, params.through])
+    if (params.branchId === "main") return params.through === undefined
+      ? page([input(2, "root")], 40)
+      : page([appendInput(3, "inherited", "parent-3"), consumed(4, "parent-3")], 20)
+    if (!ok) throw new Error("history failed")
+    return page([input(1, "edited")], 1)
+  }, moveDirectory(20, 1), true, true, true)
+  const view = chat.views.session
+  await eventually(() => view.status === "ready", "the root")
+  receive(chat, "main", event(41, { kind: "branch-default", branchId: "worker" }))
+  await eventually(() => view.status === "failed", "the failed centre")
+  assert.deepEqual([view.earlier, view.loadingEarlier, view.historyError], [false, false, undefined])
+  const before = calls.length
+  assert.equal(await chat.loadEarlier("session", "worker"), false)
+  assert.equal(calls.length, before, "a failed centre sends no earlier request")
+  ok = true
+  chat.retryCentre("session")
+  await eventually(() => view.status === "ready" && inheritedUserTexts(view).includes("inherited"), "the retried centre")
+})
+
+test("a long child keeps its parent behind its own remaining pages", async t => {
+  const calls = []
+  const chat = session(t, params => {
+    calls.push([params.branchId, params.before])
+    if (params.branchId === "main") return page([appendInput(3, "inherited", "parent-3"), consumed(4, "parent-3")], 20)
+    if (params.before !== undefined) return page([input(3, "earlier child")], 22)
+    return { ...page(Array.from({ length: 10 }, (_, index) => input(7 + index, "child " + index)), 22), nextBefore: 7, done: false }
+  }, inheritedDirectory(20, 22), true, true, true)
+  const view = chat.views.session
+  await eventually(() => view.status === "ready", "the centre")
+  assert.equal(view.earlier, true)
+  assert.equal(calls.some(([branch]) => branch === "main"), false, "an unfinished child window does not read its parent")
+  for (let index = 0; view.earlier && index < 3; index++) assert.equal(await chat.loadEarlier("session", "worker"), true)
+  assert.deepEqual(inheritedUserTexts(view), ["inherited", "earlier child", ...Array.from({ length: 10 }, (_, index) => "child " + index)])
+  assert.equal(view.earlier, false)
+})
+
+test("a zero-length middle segment keeps the root prefix", async t => {
+  const branches = [
+    { branchId: "worker", parentBranchId: "main", branchPoint: 20, head: 22, state: "open" },
+    { branchId: "other", parentBranchId: "worker", branchPoint: 0, head: 1, state: "open" },
+  ]
+  const calls = []
+  const chat = session(t, params => {
+    calls.push([params.branchId, params.through])
+    if (params.branchId === "main") return page([appendInput(3, "inherited", "parent-3"), consumed(4, "parent-3")], 20)
+    return page([input(1, "edited")], 1)
+  }, {
+    "session.branches": () => ({ branches, defaultBranchId: "other" }),
+    "session.branch.get": params => branches.find(branch => branch.branchId === params.branchId),
+  }, true, true, true)
+  const view = chat.views.session
+  await eventually(() => view.status === "ready" && inheritedUserTexts(view).length === 2 && !view.earlier, "the root prefix")
+  assert.deepEqual(calls, [["other", undefined], ["main", 20]], "the empty middle segment is skipped, the root is not")
+  assert.deepEqual(inheritedUserTexts(view), ["inherited", "edited"])
+})
+
+test("a failed ancestor page is retried from the history bar", async t => {
+  const held = deferred(), started = deferred()
+  let attempts = 0
+  const chat = session(t, params => {
+    if (params.branchId !== "main") return page(ancestorOpening(), 8)
+    if (++attempts === 1) { started.resolve(); return held.promise }
+    return page([appendInput(3, "inherited", "parent-3"), consumed(4, "parent-3")], 20)
+  }, inheritedDirectory(20, 8))
+  const view = chat.views.session
+  await eventually(() => view.status === "ready", "the centre")
+  await started.promise
+  held.reject(new Error("parent failed"))
+  await eventually(() => view.historyError?.message === "parent failed", "the ancestor failure")
+  assert.deepEqual([view.loadingEarlier, view.earlier, inheritedUserTexts(view)], [false, true, ["edited"]])
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  await eventually(() => inheritedUserTexts(view).includes("inherited"), "the retried ancestor")
+  assert.equal(view.historyError, undefined)
+  assert.deepEqual(inheritedUserTexts(view), ["inherited", "edited"])
+})
+
+for (const entries of [true, false]) {
+  test("the child's opening recovery is kept on a transcript path, entries=" + entries, async t => {
+    const child = [
+      input(3, "edited"), event(4, { kind: "input-applied", inputId: "e3" }), consumed(5, "e3"),
+      event(6, { kind: "turn-start", turnId: "t" }),
+      ...Array.from({ length: 26 }, (_, index) => event(7 + index, { kind: "text", requestId: "r", delta: "a" })),
+      event(33, { kind: "model-end", requestId: "r" }),
+      event(34, { kind: "turn-end", turnId: "t", outcome: "completed" }),
+    ]
+    const chat = session(t, params => {
+      if (params.branchId === "main") return page([appendInput(3, "recovered", "parent-3"), event(4, { kind: "input-applied", inputId: "parent-3" })], 4)
+      return params.before !== undefined
+        ? page([consumed(2, "parent-3")], 34)
+        : { ...page(child, 34), nextBefore: 3, done: false }
+    }, inheritedDirectory(4, 34), true, true, entries)
+    const view = chat.views.session
+    await eventually(() => view.status === "ready", "the centre")
+    for (let index = 0; view.earlier && index < 4; index++) assert.equal(await chat.loadEarlier("session", "worker"), true)
+    await eventually(() => inheritedUserTexts(view).length === 2, "the recovered append")
+    assert.deepEqual(inheritedUserTexts(view), ["recovered", "edited"])
+  })
+}

@@ -176,6 +176,39 @@ test("a tool start settles a thought before its arguments arrive", () => {
   assert.equal(projection.rows[0].elapsedMs, 1, "the completed call does not move the settled span")
 })
 
+test("a live answer keeps its row when its text commits", () => {
+  const projection = new Projection()
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", text: "Hel", textOffset: 0, thinking: "", thinkingOffset: 0 })
+  const live = projection.rows.filter((row) => row.kind === "assistant")
+  assert.equal(live.length, 1)
+  const key = live[0].key
+  assert.equal(live[0].streaming, true)
+
+  projection.apply(event(2, { kind: "text", requestId: "r1", delta: "Hello" }))
+  const committed = projection.rows.filter((row) => row.kind === "assistant")
+  assert.deepEqual(committed.map((row) => [row.key, row.text, row.streaming]), [[key, "Hello", true]])
+
+  projection.apply(event(3, { kind: "model-end", requestId: "r1" }))
+  const settled = projection.rows.filter((row) => row.kind === "assistant")
+  assert.deepEqual(settled.map((row) => [row.key, row.text, row.streaming]), [[key, "Hello", false]])
+})
+
+test("a live thought keeps its row when its text commits", () => {
+  const projection = new Projection()
+  projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", text: "", textOffset: 0, thinking: "weigh", thinkingOffset: 0, thinkingStartedAt: 1_000 })
+  const live = projection.rows.filter((row) => row.kind === "thinking")
+  assert.equal(live.length, 1)
+  const key = live[0].key
+
+  projection.apply(event(2, { kind: "thinking", requestId: "r1", delta: "weigh" }))
+  const committed = projection.rows.filter((row) => row.kind === "thinking")
+  assert.deepEqual(committed.map((row) => [row.key, row.text, row.streaming]), [[key, "weigh", true]])
+
+  projection.apply(event(3, { kind: "text", requestId: "r1", delta: "answer" }))
+  const settled = projection.rows.filter((row) => row.kind === "thinking")
+  assert.deepEqual(settled.map((row) => [row.key, row.streaming]), [[key, false]])
+})
+
 test("an answer that continues after a tool call shows its new segment instead of an empty row", () => {
   const projection = new Projection()
   projection.apply(event(2, { kind: "text", requestId: "r1", delta: "Write the file" }))

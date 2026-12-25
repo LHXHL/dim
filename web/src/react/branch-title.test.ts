@@ -127,6 +127,16 @@ async function waitForDom(rootNode: Node, check: () => boolean): Promise<void> {
   await act(async () => {})
 }
 
+async function waitForElement<T extends Element = HTMLElement>(selector: string): Promise<T> {
+  await waitForDom(document.body, () => document.querySelector(selector) !== null)
+  return document.querySelector(selector) as T
+}
+
+async function waitForElementByText(text: string): Promise<HTMLButtonElement> {
+  await waitForDom(document.body, () => [...document.querySelectorAll("button")].some(button => button.textContent?.includes(text) === true))
+  return [...document.querySelectorAll<HTMLButtonElement>("button")].find(button => button.textContent?.includes(text) === true)!
+}
+
 describe("workspace UI", () => {
   let container: HTMLDivElement
   let root: Root
@@ -1747,5 +1757,404 @@ describe("workspace UI", () => {
     const detailText = document.body.querySelector(".rw-delegation-list .rw-muted")?.textContent ?? ""
     expect(detailText).toContain("b-late-blank")
     expect(detailText).not.toContain("TAIL")
+  })
+
+
+  it("starts a line from an inherited message on that message's own branch and cut", async () => {
+    const branchCalls: Array<Record<string, unknown>> = []
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      if (method === "session.branch_create") {
+        branchCalls.push(params)
+        const reply = { branch: { branchId: `b-${branchCalls.length}`, parentBranchId: params.parentBranchId, branchPoint: params.at } }
+        return read ? read(reply) : reply
+      }
+      if (method === "schedule.list") return read ? read({ jobs: [] }) : { jobs: [] }
+      if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
+      throw new Error(`Unexpected RPC: ${method}`)
+    })
+
+    const view: SessionView = {
+      sessionId: "s-1",
+      status: "ready",
+      error: "",
+      defaultBranchId: "child",
+      running: false,
+      stopping: false,
+      sessionRunning: false,
+      model: undefined,
+      permission: undefined,
+      permissionVersion: undefined,
+      toolMode: undefined,
+      environments: undefined,
+      goal: undefined,
+      retry: undefined,
+      lastTurnEnd: 2,
+      historyError: undefined,
+      rows: [
+        { kind: "user", key: "main:user-4", text: "inherited message", at: 1000, sequence: 4, cut: 3, inputId: "in-main", settled: true, line: ROOT_BRANCH_ID },
+        { kind: "user", key: "main:user-32", text: "inherited file", at: 1500, sequence: 32, cut: 31, inputId: "in-file", settled: true, line: ROOT_BRANCH_ID,
+          images: [{ type: "image", source: { type: "file", mediaType: "image/png", fileId: "file-1" } }] },
+        { kind: "user", key: "user-2", text: "child message", at: 2000, sequence: 2, cut: 1, inputId: "in-child", settled: true },
+      ],
+      queued: [],
+      earlier: false,
+      loadingEarlier: false,
+      lines: [
+        { id: ROOT_BRANCH_ID, parentId: null, purpose: "", rawPurpose: false, state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
+        { id: "child", parentId: ROOT_BRANCH_ID, purpose: "", rawPurpose: false, state: { kind: "waiting" }, cut: { sequence: 2, messages: undefined }, depth: 1 },
+      ],
+      branches: {},
+      approvals: [],
+      questions: [],
+      methods: [],
+      delegationRevision: 0,
+    }
+    chat.views["s-1"] = view
+    vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+
+    await render(createElement(SessionPane, {
+      id: "s-1", active: true, readOnly: false, sessionDirectoryError: "", connected: true,
+      openSession() {}, openMember() {}, openBranch() {}, newSession() {}, scheduled() {}, openSettings() {},
+    }))
+
+    const start = async (index: number) => {
+      const buttons = container.querySelectorAll<HTMLButtonElement>('button[aria-label="Start a line from this message"]')
+      await act(async () => { buttons[index]!.click() })
+      const submit = document.body.querySelector<HTMLButtonElement>('.rw-conversation-action button[type="submit"]')!
+      await act(async () => { submit.click() })
+    }
+
+    await start(0)
+    expect(branchCalls[0]!.parentBranchId).toBe(ROOT_BRANCH_ID)
+    expect(branchCalls[0]!.at).toBe(3)
+    await start(1)
+    expect(branchCalls[1]!.parentBranchId).toBe(ROOT_BRANCH_ID)
+    expect(branchCalls[1]!.at).toBe(31)
+    await start(2)
+    expect(branchCalls[2]!.parentBranchId).toBe("child")
+    expect(branchCalls[2]!.at).toBe(1)
+  })
+
+  it.each(["model_generation", "branch_create", "queue", "assistant"] as const)("an inherited %s keeps its own line on the display path", async operation => {
+    connection.hello = makeHello([...connection.hello!.features, "session.history.display", "session.history.detail",
+      "session.history.display.tail", "session.history.display.transcript", "session.history.display.entries"])
+    const calls: unknown[] = []
+    const entry = { branchId: "child", parentBranchId: ROOT_BRANCH_ID, branchPoint: 20, state: "open", head: 4 }
+    const fact = (sequence: number, type: string, name: string, data: unknown) =>
+      ({ id: "event-" + sequence, sequence, create_at: sequence, type, name, data })
+    const message = (n: number, text: string, mode = "append") =>
+      fact(n, "input", "message", { user: { content: [{ type: "text", text }] }, mode })
+    const inherited = {
+      model_generation: [fact(7, "step", "model-output-end", { request_id: "r", status: "failed", error: "parent failed" })],
+      branch_create: [
+        fact(6, "branch", "create", { branch: "failed-line", prompt: "test", source: { kind: "user", operation_id: "op" }, at: { kind: "sequence", sequence: 3 } }),
+        fact(7, "branch", "create-failed", { branch: "failed-line", status: "failed", error: "parent failed" }),
+      ],
+      queue: [
+        message(7, "observation"),
+        message(8, "consumed steer", "steer"),
+        fact(9, "input", "consumed", { input_id: "event-8" }),
+        fact(10, "input", "consumed", { input_id: "event-7" }),
+        message(19, "steer on parent", "steer"),
+        message(20, "only on parent", "queue"),
+      ],
+      assistant: [
+        fact(6, "turn", "start", { turn_id: "t" }),
+        fact(7, "step", "text", { request_id: "r", delta: "inherited answer" }),
+        fact(8, "step", "model-output-end", { request_id: "r", status: "completed" }),
+        fact(9, "turn", "end", { turn_id: "t", status: "completed" }),
+      ],
+    }
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      if (method === "session.report.prepare") {
+        calls.push(params.error)
+        throw new Error("End of probe")
+      }
+      if (method === "session.branch_create") calls.push(params)
+      const parent = params.branchId === ROOT_BRANCH_ID
+      const through = parent ? 20 : 4
+      const replies: Record<string, unknown> = {
+        "session.attach": { model: { providerId: "p", modelId: "m" } },
+        "session.methods": { methods: ["session.input.pending", "session.question.pending", "session.turn.get",
+          "session.report.prepare", "session.report.plan", "session.report.generate", "session.report.cancel"].map(name => ({ name })) },
+        "session.branches": { branches: [{ branchId: ROOT_BRANCH_ID, state: "open", head: 30 }, entry], defaultBranchId: "child" },
+        "session.branch.get": entry,
+        "session.history.display": { items: parent ? inherited[operation] : [message(4, "edited")], through, nextAfter: through, done: true },
+        "session.input.pending": { ...params, inputs: [], next: null },
+        "session.question.pending": { ...params, batches: [], next: null },
+        "session.turn.get": { ...params, turn: null, output: null },
+        "session.branch_create": { branch: { branchId: "created", parentBranchId: params.parentBranchId, branchPoint: params.at } },
+        "ui.extensions.list": { revision: 1, extensions: [], errors: [] },
+        "schedule.list": { jobs: [] },
+      }
+      if (!(method in replies)) throw new Error(`Unexpected RPC: ${method}`)
+      return read ? read(replies[method]) : replies[method]
+    })
+    chat.open("s-1")
+    const inheritedRow = operation === "assistant" ? (row: (typeof chat.views)[string]["rows"][number]) => row.kind === "assistant" && row.text === "inherited answer"
+      : operation === "queue" ? (row: (typeof chat.views)[string]["rows"][number]) => "text" in row && row.text === "observation"
+        : operation === "model_generation" ? (row: (typeof chat.views)[string]["rows"][number]) => row.kind === "error" && row.failure?.operation === "model_generation"
+          : (row: (typeof chat.views)[string]["rows"][number]) => row.kind === "line" && row.failed === true
+    await waitForState(() => chat.views["s-1"]?.status === "ready" && chat.views["s-1"]?.rows.some(inheritedRow) === true)
+    expect(chat.views["s-1"]?.status).toBe("ready")
+    await render(createElement(SessionPane, {
+      id: "s-1", active: true, readOnly: false, sessionDirectoryError: "", connected: true,
+      openSession() {}, openMember() {}, openBranch() {}, newSession() {}, scheduled() {}, openSettings() {},
+    }))
+    if (operation === "queue") {
+      await waitForDom(container, () => container.textContent?.includes("observation") === true)
+      expect(chat.views["s-1"]?.queued).toEqual([])
+      const text = container.querySelector(".rw-conversation-slot > div:not([hidden]) .rw-timeline")?.textContent
+      expect(text).toContain("observation")
+      expect(text).toContain("consumed steer")
+      expect(text).toContain("edited")
+      expect(text).not.toContain("steer on parent")
+      expect(text).not.toContain("only on parent")
+      return
+    }
+    if (operation === "assistant") {
+      const start = await waitForElement('button[aria-label="Branch at the end of this turn"]')
+      await act(async () => { start.click() })
+      await act(async () => { setInputValue(document.body.querySelector<HTMLTextAreaElement>(".rw-conversation-action textarea")!, "continue") })
+      await act(async () => { document.body.querySelector<HTMLButtonElement>('.rw-conversation-action button[type="submit"]')!.click() })
+      await waitForState(() => calls.length > 0)
+      expect(calls).toEqual([expect.objectContaining({ parentBranchId: ROOT_BRANCH_ID, at: 9 })])
+      return
+    }
+    const create = await waitForElementByText("Create an error report")
+    await act(async () => { create.click() })
+    await waitForState(() => calls.length > 0)
+    expect(calls).toEqual([expect.objectContaining({ kind: "timeline", branchId: ROOT_BRANCH_ID, sequence: 7 })])
+  })
+
+  it.each(["queue", "steer", "append", "source", "middle"] as const)("r2: an inherited %s follows the child's consumption", async operation => {
+    connection.hello = makeHello([...connection.hello!.features, "session.history.display", "session.history.detail",
+      "session.history.display.tail", "session.history.display.transcript", "session.history.display.entries"])
+    const calls: unknown[] = []
+    const middle = { branchId: "middle", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 25 }
+    const entry = { branchId: "child", parentBranchId: operation === "middle" ? "middle" : ROOT_BRANCH_ID, branchPoint: 20, state: "open", head: 6 }
+    const fact = (sequence: number, type: string, name: string, data: unknown) =>
+      ({ id: "event-" + sequence, sequence, create_at: sequence, type, name, data })
+    const message = (n: number, text: string, mode = "append") =>
+      fact(n, "input", "message", { user: { content: [{ type: "text", text }] }, mode })
+    const inherited = operation === "middle"
+      ? [message(17, "middle input", "queue"), fact(18, "turn", "start", { turn_id: "m" }),
+          fact(19, "input", "consumed", { input_id: "event-17" }), fact(20, "turn", "end", { turn_id: "m", status: "completed" })]
+      : operation === "source"
+        ? [fact(19, "input", "message", { mode: "steer", blocks: [{ type: "raw", text: '<dim-branch-message from="b" to="main">\nonly on parent\n</dim-branch-message>' }] }),
+            fact(20, "input", "applied", { mode: "steer", input_id: "event-19" })]
+        : [message(19, operation === "append" ? "one copy" : "only on parent", operation),
+            fact(20, "input", "applied", { mode: operation, input_id: "event-19" })]
+    const child = [
+      ...(operation === "append" ? [fact(2, "input", "consumed", { input_id: "event-19" })] : []),
+      message(3, "edited", "queue"), fact(4, "turn", "start", { turn_id: "t" }),
+      fact(5, "input", "consumed", { input_id: "event-3" }),
+      fact(6, "turn", "end", { turn_id: "t", status: "completed" }),
+    ]
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      if (method === "session.report.prepare") { calls.push(params.error); throw new Error("End of probe") }
+      if (method === "session.branch_create") calls.push(params)
+      const parent = params.branchId === entry.parentBranchId
+      const through = parent ? 20 : 6
+      const replies: Record<string, unknown> = {
+        "session.attach": { model: { providerId: "p", modelId: "m" } },
+        "session.methods": { methods: ["session.input.pending", "session.question.pending", "session.turn.get",
+          "session.report.prepare", "session.report.plan", "session.report.generate", "session.report.cancel"].map(name => ({ name })) },
+        "session.branches": { branches: [{ branchId: ROOT_BRANCH_ID, state: "open", head: 30 }, middle, entry], defaultBranchId: "child" },
+        "session.branch.get": entry,
+        "session.history.display": { items: parent ? inherited : child, through, nextAfter: through, done: true },
+        "session.input.pending": { ...params, inputs: [], next: null },
+        "session.question.pending": { ...params, batches: [], next: null },
+        "session.turn.get": { ...params, turn: null, output: null },
+        "session.branch_create": { branch: { branchId: "created", parentBranchId: params.parentBranchId, branchPoint: params.at } },
+        "ui.extensions.list": { revision: 1, extensions: [], errors: [] },
+        "schedule.list": { jobs: [] },
+      }
+      if (!(method in replies)) throw new Error(`Unexpected RPC: ${method}`)
+      return read ? read(replies[method]) : replies[method]
+    })
+    chat.open("s-1")
+    await waitForState(() => chat.views["s-1"]?.status === "ready" && !chat.views["s-1"]?.loadingEarlier)
+    expect(chat.views["s-1"]?.status).toBe("ready")
+    await render(createElement(SessionPane, {
+      id: "s-1", active: true, readOnly: false, sessionDirectoryError: "", connected: true,
+      openSession() {}, openMember() {}, openBranch() {}, newSession() {}, scheduled() {}, openSettings() {},
+    }))
+    await waitForDom(container, () => container.textContent?.includes("edited") === true)
+    const text = container.querySelector(".rw-conversation-slot > div:not([hidden]) .rw-timeline")?.textContent
+    expect(text).toContain("edited")
+    if (operation === "middle") {
+      const start = await waitForElement('button[aria-label="Start a line from this message"]')
+      expect(start.closest("article")?.textContent).toContain("middle input")
+      expect(container.querySelector('button[aria-label="Fork before this message"]')).toBeNull()
+      await act(async () => { start.click() })
+      const submit = await waitForElement<HTMLButtonElement>('.rw-conversation-action button[type="submit"]')
+      await act(async () => { submit.click() })
+      await waitForState(() => calls.length > 0)
+      expect(calls).toEqual([expect.objectContaining({ parentBranchId: "middle", at: 16 })])
+      return
+    }
+    if (operation === "append") expect(text?.split("one copy")).toHaveLength(2)
+    expect(text).not.toContain("only on parent")
+    expect(text).not.toContain("Waiting for the model")
+  })
+
+  it.each(["thinking", "text"] as const)("a reconnect keeps a progress-first %s row and its disclosure", async kind => {
+    const msg = "checking results"
+    let replay = false
+    const fact = { id: "piece", sequence: 2, create_at: 2, type: "step", name: kind, data: { request_id: "answer", delta: msg } }
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      const through = replay ? 2 : 0
+      const line = { branchId: ROOT_BRANCH_ID, through }
+      const replies: Record<string, unknown> = {
+        "session.attach": { model: { providerId: "p", modelId: "m" } },
+        "session.methods": { methods: ["session.input.pending", "session.question.pending", "session.turn.get"].map(name => ({ name })) },
+        "session.branches": { branches: [{ branchId: ROOT_BRANCH_ID, state: "open", head: through }], defaultBranchId: ROOT_BRANCH_ID },
+        "session.history": {
+          events: replay ? [
+            { id: "start", sequence: 1, create_at: 1, type: "turn", name: "start", data: { turn_id: "tid" } },
+            fact,
+          ] : [],
+          through, nextAfter: through, done: true,
+        },
+        "session.input.pending": { ...line, inputs: [], next: null },
+        "session.question.pending": { ...line, batches: [], next: null },
+        "session.turn.get": {
+          ...line,
+          turn: replay ? { sequence: 1, ended: false } : null,
+          output: replay ? { requestId: "answer", textCharacters: kind === "text" ? msg.length : 0, thinkingCharacters: kind === "thinking" ? msg.length : 0 } : null,
+        },
+        "ui.extensions.list": { revision: 1, extensions: [], errors: [] },
+        "schedule.list": { jobs: [] },
+      }
+      if (!(method in replies)) throw new Error("Unexpected RPC " + method)
+      return read ? read(replies[method]) : replies[method]
+    })
+    chat.open("s-1")
+    const view = chat.views["s-1"]!
+    await waitForState(() => view.status === "ready")
+    await render(createElement(SessionPane, {
+      id: "s-1", active: true, readOnly: false, sessionDirectoryError: "", connected: true,
+      openSession() {}, openMember() {}, openBranch() {}, newSession() {}, scheduled() {}, openSettings() {},
+    }))
+    const address = { sessionId: "s-1", branchId: ROOT_BRANCH_ID }
+    await act(async () => {
+      chat.receive({ method: "session.event", ...address, event: { id: "start", sequence: 1, createAt: 1, content: { kind: "turn-start", turnId: "tid" } } })
+      chat.receive({ method: "session.model.progress", progress: {
+        ...address, requestId: "answer", thinkingPartId: "piece",
+        text: kind === "text" ? "checking" : "", textOffset: 0,
+        thinking: kind === "thinking" ? "checking" : "", thinkingOffset: 0,
+      } })
+      await waitForState(() => view.rows.length === 2)
+    })
+    const selector = kind === "text" ? ".rw-assistant" : ".rw-reasoning"
+    const before = await waitForElement(selector)
+    const key = view.rows[1]!.key
+    if (kind === "thinking") {
+      await act(async () => { before.querySelector("button")!.click() })
+      expect(before.querySelector("button")!.getAttribute("aria-expanded")).toBe("true")
+    }
+    await act(async () => {
+      chat.receive({ method: "session.event", ...address, event: { id: "piece", sequence: 2, createAt: 2, content: { kind, requestId: "answer", delta: msg } } })
+      await waitForState(() => view.rows[1]?.kind === "assistant"
+        ? view.rows[1]?.sourceId === "piece"
+        : view.rows[1]?.kind === "thinking" && view.rows[1].text === msg)
+    })
+    expect(view.rows[1]!.key).toBe(key)
+    expect(container.querySelector(selector)).toBe(before)
+    replay = true
+    await act(async () => { await chat.resync() })
+    expect(view.status).toBe("ready")
+    const after = await waitForElement(selector)
+    expect({
+      key: view.rows[1]!.key,
+      retained: before === after,
+      expanded: after.querySelector("button")?.getAttribute("aria-expanded") ?? null,
+    }).toEqual({ key, retained: true, expanded: kind === "thinking" ? "true" : null })
+  })
+
+  it("an inherited thought keeps its node and disclosure when an earlier page adds its beginning", async () => {
+    connection.hello = makeHello([
+      "session.branch_create", BRANCH_CREATE_TITLE_FEATURE, BRANCH_CREATE_KEY_FEATURE, "session.fork",
+      "session.branches", "session.branch.get", "session.history", "session.history.latestTurn", "session.history.display", "session.history.display.tail",
+      "session.history.display.transcript", "session.history.display.entries", "session.history.detail",
+      "session.methods", "schedule.list",
+    ])
+    const thought = (sequence: number, delta: string) => ({
+      id: `t${sequence}`, sequence, create_at: sequence, type: "step", name: "thinking", data: { request_id: "long", delta },
+    })
+    const answer = (sequence: number, delta: string) => ({
+      id: `a${sequence}`, sequence, create_at: sequence, type: "step", name: "text", data: { request_id: "long", delta },
+    })
+    const shown = (sequence: number, delta: string) => sequence < 10 ? thought(sequence, delta) : answer(sequence, delta)
+    const prefix = [1, 2, 3, 4, 5, 6].map(sequence => sequence === 1
+      ? { id: "start", sequence, create_at: sequence, type: "turn", name: "start", data: { turn_id: "long" } }
+      : shown(sequence, "T" + (sequence - 1) + " "))
+    const suffix = [
+      ...[7, 8, 9].map(sequence => thought(sequence, "T" + (sequence - 1) + " ")),
+      answer(10, "A1 "),
+    ]
+    const pad = (start: number) => Array.from({ length: 100 }, (_, index) => ({
+      id: `pad-${start}-${index}`, sequence: start, create_at: start, type: "input", name: "message", data: { blocks: [] },
+    }))
+    const child = Array.from({ length: 8 }, (_, index) => ({
+      id: `c${index}`, sequence: index + 1, create_at: index + 1, type: "input", name: "message",
+      data: { user: { content: [{ type: "text", text: "child " + index }] }, blocks: [], mode: "queue" },
+    }))
+    const page = (items: unknown[], start: number, end: number, done: boolean) => ({
+      items: [...items, ...pad(start)],
+      through: end, nextAfter: end, done, ...(done ? {} : { nextBefore: start }),
+    })
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      const branchId = String(params.branchId ?? ROOT_BRANCH_ID)
+      const through = Number(params.through ?? 0)
+      const line = { branchId, through }
+      let reply: unknown
+      switch (method) {
+        case "session.attach": reply = { model: { providerId: "p", modelId: "m" } }; break
+        case "session.methods": reply = { methods: ["session.input.pending", "session.question.pending", "session.turn.get"].map(name => ({ name })) }; break
+        case "session.branches":
+          reply = {
+            branches: [
+              { branchId: "worker", parentBranchId: ROOT_BRANCH_ID, branchPoint: 10, state: "open", head: 8 },
+              { branchId: ROOT_BRANCH_ID, state: "open", head: 9 },
+            ],
+            defaultBranchId: "worker",
+          }
+          break
+        case "session.branch.get": reply = { ...params, parentBranchId: ROOT_BRANCH_ID, branchPoint: 10, state: "open", head: 8 }; break
+        case "session.history.display": {
+          if (branchId === "worker") reply = { items: child, through: 8, nextAfter: 8, done: true }
+          else if (params.before === undefined) reply = page(suffix, 7, 10, false)
+          else reply = page(prefix, 1, 10, true)
+          break
+        }
+        case "session.input.pending": reply = { ...line, inputs: [], next: null }; break
+        case "session.question.pending": reply = { ...line, batches: [], next: null }; break
+        case "session.turn.get": reply = { ...line, turn: null, output: null }; break
+        case "ui.extensions.list": reply = { revision: 1, extensions: [], errors: [] }; break
+        case "schedule.list": reply = { jobs: [] }; break
+        default: throw new Error("Unexpected RPC " + method)
+      }
+      return read ? read(reply) : reply
+    })
+    chat.open("s-1")
+    const view = chat.views["s-1"]!
+    await waitForState(() => view.status === "ready" && view.earlier)
+    await render(createElement(SessionPane, {
+      id: "s-1", active: true, readOnly: false, sessionDirectoryError: "", connected: true,
+      openSession() {}, openMember() {}, openBranch() {}, newSession() {}, scheduled() {}, openSettings() {},
+    }))
+    await act(async () => { expect(await chat.loadEarlier("s-1", "worker")).toBe(true) })
+    const before = await waitForElement(".rw-reasoning")
+    expect(before.textContent).toContain("T6 ")
+    await act(async () => { before.querySelector("button")!.click() })
+    expect(before.querySelector("button")!.getAttribute("aria-expanded")).toBe("true")
+    const key = view.rows.find(row => row.kind === "thinking")!.key
+    await act(async () => { expect(await chat.loadEarlier("s-1", "worker")).toBe(true) })
+    await waitForState(() => view.rows.find(row => row.kind === "thinking")?.text.startsWith("T1 ") === true)
+    expect(view.rows.find(row => row.kind === "thinking")!.key).toBe(key)
+    expect(container.querySelector(".rw-reasoning")).toBe(before)
+    expect(before.querySelector("button")!.getAttribute("aria-expanded")).toBe("true")
   })
 })

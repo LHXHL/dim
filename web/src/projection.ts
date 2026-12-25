@@ -16,7 +16,7 @@ import type { Goal } from "./goal"
 import { branchPurposeSummary } from "./lines"
 import type { AskQuestion, McpToolIdentity, ModelFailure, ModelId, ModelProgress, ProviderPresentation, QueuedInput, SessionEvent, ToolResult } from "./rpc/protocol"
 
-export type TimelineFailure = { operation: "branch_create" | "model_generation"; sequence: number; at: number }
+export type TimelineFailure = { operation: "branch_create" | "model_generation"; sequence: number; at: number; line?: string }
 
 export type TimelineRow =
   /**
@@ -27,8 +27,8 @@ export type TimelineRow =
    * withdrawn input leaves no row: `input/deleted` removes it, as a steer
    * withdrawal sends the message again as a new input.
    */
-  | { kind: "user"; key: string; text: string; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean; pending?: "submitted" | "applied" }
-  | { kind: "assistant"; key: string; text: string; streaming: boolean; at?: number; turnEnd?: number; sourceId?: string }
+  | { kind: "user"; key: string; text: string; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean; pending?: "submitted" | "applied"; line?: string }
+  | { kind: "assistant"; key: string; text: string; streaming: boolean; at?: number; turnEnd?: number; sourceId?: string; line?: string }
   | { kind: "thinking"; key: string; text: string; streaming: boolean; elapsedMs?: number }
   | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; mcp?: McpToolIdentity; reviewOutcome?: "allow" | "deny" }
   | { kind: "line"; key: string; branchId: string; title?: string; purpose: string; before?: string; failed?: boolean; failure?: TimelineFailure & { message: string } }
@@ -144,6 +144,12 @@ export class ThinkingDeltaDecoder {
 }
 
 export class Projection {
+  private replayKeys: boolean
+
+  constructor(replayKeys = false) {
+    this.replayKeys = replayKeys
+  }
+
   rows: TimelineRow[] = []
   /** Highest event sequence applied. */
   cursor = 0
@@ -280,7 +286,7 @@ export class Projection {
         break
       case "input-applied": {
         if (this.inputs.get(content.inputId)?.kind !== "settled") this.inputs.set(content.inputId, { kind: "applied" })
-        const index = this.rows.findIndex(row => row.kind === "user" && row.inputId === content.inputId)
+        const index = this.lastRow(row => row.kind === "user" && row.inputId === content.inputId)
         if (index >= 0 && index < this.rows.length - 1) {
           const row = this.rows[index]!
           this.removeRow(index)
@@ -291,7 +297,7 @@ export class Projection {
       }
       case "input-deleted": {
         this.inputs.delete(content.inputId)
-        const index = this.rows.findIndex((row) => row.kind === "user" && row.inputId === content.inputId)
+        const index = this.lastRow(row => row.kind === "user" && row.inputId === content.inputId)
         if (index >= 0) this.removeRow(index)
         break
       }
@@ -346,14 +352,15 @@ export class Projection {
         this.showedOutput.add(content.requestId)
         this.showedThinking.delete(content.requestId)
         if (!this.thoughts.has(content.requestId)) this.thoughtStarts.set(content.requestId, event.createAt)
-        const thought = this.openThinking(content.requestId)
+        const thought = this.openThinking(content.requestId, event.sequence)
         const first = thought.written === "" && event.id !== ""
         if (first) thought.partId = event.id
         const committed = this.requestChars(content.requestId)
         committed.thinking += [...content.delta].length
         if (first) committed.partId = event.id
         commit(thought, content.delta)
-        this.update(thought.index, { text: shown(thought, committed.thinking) })
+        const key = this.replayKeys ? `thinking-${content.requestId}-${event.sequence}` : this.rows[thought.index]!.key
+        this.update(thought.index, { key, text: shown(thought, committed.thinking) })
         break
       }
       case "text": {
@@ -363,10 +370,11 @@ export class Projection {
         committed.text += [...content.delta].length
         if (this.emptyThought(content.requestId)) this.discardThinking(content.requestId)
         else this.closeThinking(content.requestId, event.createAt)
-        const answer = this.openAnswer(content.requestId)
+        const answer = this.openAnswer(content.requestId, event.sequence)
         commit(answer, content.delta)
-        this.update(answer.index, { text: shown(answer, committed.text), at: event.createAt, sourceId: event.id })
-        this.lastAnswerKey = this.rows[answer.index]!.key
+        const key = this.replayKeys ? `assistant-${content.requestId}-${event.sequence}` : this.rows[answer.index]!.key
+        this.update(answer.index, { key, text: shown(answer, committed.text), at: event.createAt, sourceId: event.id })
+        this.lastAnswerKey = key
         break
       }
       case "tool-use":
@@ -443,11 +451,15 @@ export class Projection {
         break
       case "turn-end": {
         this.lastTurnEnd = event.sequence
-        for (const [id, progress] of this.inputs) if (progress.kind === "consumed" && progress.at < event.sequence) this.inputs.set(id, { kind: "settled" })
-        this.updateUserRows()
+        const settled: string[] = []
+        for (const [id, progress] of this.inputs) if (progress.kind === "consumed" && progress.at < event.sequence) {
+          this.inputs.set(id, { kind: "settled" })
+          settled.push(id)
+        }
+        for (const id of settled) this.updateUserRows(id)
         for (const requestId of [...this.thoughts.keys()]) this.closeThinking(requestId, event.createAt)
         for (const requestId of [...this.answers.keys()]) this.closeAnswer(requestId)
-        const lastAnswer = this.lastAnswerKey === undefined ? -1 : this.rows.findIndex(row => row.key === this.lastAnswerKey)
+        const lastAnswer = this.lastAnswerKey === undefined ? -1 : this.lastRow(row => row.key === this.lastAnswerKey)
         if (lastAnswer >= 0) this.update(lastAnswer, { turnEnd: event.sequence })
         this.lastAnswerKey = undefined
         if (content.turnId !== undefined) this.push({ kind: "turn-end", key: `turn-end-${event.sequence}`, turnId: content.turnId,
@@ -610,7 +622,8 @@ export class Projection {
   }
 
   private updateUserRows(inputId?: string): void {
-    for (const [index, row] of this.rows.entries()) {
+    for (let index = this.rows.length - 1; index >= 0; index--) {
+      const row = this.rows[index]!
       if (row.kind !== "user" || (inputId !== undefined && row.inputId !== inputId)) continue
       const progress = this.inputs.get(row.inputId)?.kind
       const settled = progress === "settled"
@@ -618,6 +631,11 @@ export class Projection {
       if (row.settled !== settled || row.pending !== pending) this.update(index, { settled, pending })
       if (inputId !== undefined) break
     }
+  }
+
+  private lastRow(match: (row: TimelineRow) => boolean): number {
+    for (let index = this.rows.length - 1; index >= 0; index--) if (match(this.rows[index]!)) return index
+    return -1
   }
 
   private push(row: TimelineRow): number {
@@ -629,19 +647,21 @@ export class Projection {
     this.rows[index] = { ...this.rows[index]!, ...patch } as TimelineRow
   }
 
-  private openThinking(requestId: string): Stream {
+  private openThinking(requestId: string, sequence?: number): Stream {
     let thought = this.thoughts.get(requestId)
     if (thought === undefined) {
-      thought = { index: this.push({ kind: "thinking", key: `thinking-${requestId}-${this.rowSeq++}`, text: "", streaming: true }), written: "" }
+      const key = this.replayKeys && sequence !== undefined ? `thinking-${requestId}-${sequence}` : `thinking-${requestId}-${this.rowSeq++}`
+      thought = { index: this.push({ kind: "thinking", key, text: "", streaming: true }), written: "" }
       this.thoughts.set(requestId, thought)
     }
     return thought
   }
 
-  private openAnswer(requestId: string): Stream {
+  private openAnswer(requestId: string, sequence?: number): Stream {
     let answer = this.answers.get(requestId)
     if (answer === undefined) {
-      answer = { index: this.push({ kind: "assistant", key: `assistant-${requestId}-${this.rows.length}`, text: "", streaming: true }), written: "" }
+      const key = this.replayKeys && sequence !== undefined ? `assistant-${requestId}-${sequence}` : `assistant-${requestId}-${this.rows.length}`
+      answer = { index: this.push({ kind: "assistant", key, text: "", streaming: true }), written: "" }
       this.answers.set(requestId, answer)
     }
     return answer

@@ -73,7 +73,7 @@ export class HistoryWindow {
       const mayHydrateTool = page.events.some(({ content, parentCallId }) => parentCallId === undefined
         && (content.kind === "tool-completed" || (content.kind === "tool-result" && content.results.length > 0)))
       if (mayHydrateTool || projectedRows(page.events).length > 0) return this.abandonProbe()
-      if (page.events.some(({ content }) => content.kind === "turn-start" || content.kind === "turn-end")) this.pages.unshift(page)
+      if (page.events.some(({ content }) => content.kind === "turn-start" || content.kind === "turn-end" || content.kind === "input-consumed")) this.pages.unshift(page)
       if (this.before === undefined) return page.done || page.nextBefore === 1 || this.abandonProbe()
       return --this.probeRemaining === 0 && this.abandonProbe()
     }
