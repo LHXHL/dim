@@ -54,14 +54,6 @@ const SHELL_COMMAND_STOP_WAIT_MS: u64 = 2_000;
 const WINDOWS_SANDBOX_UNAVAILABLE: &str =
     "The sandbox has no backend on Windows; select Off in /settings > Process isolation";
 
-pub(crate) const ISOLATION_SUMMARY: Option<&str> = if cfg!(unix) {
-    Some(
-        "Isolation: the user selects Process isolation in /settings. When sandboxed, commands can write only inside the session workspace and $TMPDIR, read only there and in system directories, and have no network access unless Network allowed is selected. You cannot change the boundary; retrying or an approval does not lift it.",
-    )
-} else {
-    None
-};
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Os {
     #[serde(rename = "darwin")]
@@ -454,31 +446,6 @@ pub struct ProcessSpecError {
 pub enum SandboxBackend {
     Available,
     Unavailable { reason: &'static str },
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Isolation;
-
-impl Isolation {
-    pub(crate) fn failure_hint(&self, output: &str) -> Option<String> {
-        const DENIALS: [&str; 11] = [
-            "operation not permitted",
-            "permission denied",
-            "blocked by sandbox",
-            "read-only file system",
-            "bwrap:",
-            "could not resolve host",
-            "nodename nor servname",
-            "temporary failure in name resolution",
-            "name or service not known",
-            "getaddrinfo",
-            "network is unreachable",
-        ];
-        let lower = output.to_lowercase();
-        DENIALS.iter().any(|denial| lower.contains(denial)).then(|| {
-            "This command ran in the local workspace-write sandbox, which blocks writes outside the workspace, $TMPDIR, and granted paths, blocks reading protected credential stores, and blocks network when disabled. Sandboxed commands never auto-rerun. Use request_resource_access to ask the user for explicit path access, or ask the user to change Process isolation in /settings.".into()
-        })
-    }
 }
 
 pub(crate) struct TemporaryDirectory {
@@ -2271,11 +2238,10 @@ impl HostPlatform {
         _workspaces: &[PathBuf],
         _output_dir: Option<&Path>,
         _grants: &[SandboxGrant],
-    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
-    {
+    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>), ProcessSpecError> {
         let settings = self.execution_settings().await?;
         if !settings.sandbox {
-            return Ok((spec, None, None));
+            return Ok((spec, None));
         }
         if settings.strict {
             return Err(ProcessSpecError {
@@ -2285,7 +2251,7 @@ impl HostPlatform {
         }
         spec.env
             .retain(|(name, value)| is_agent_allowed_env(name, value, &settings.env));
-        Ok((spec, None, None))
+        Ok((spec, None))
     }
 }
 
@@ -5133,12 +5099,12 @@ pub(crate) mod shell {
                 cwd: cwd.into(),
                 env,
             };
-            let (spec, temporary, _) = match confine {
+            let (spec, temporary) = match confine {
                 super::SpawnConfine::Settings => {
                     self.prepare_isolated_process(spec, roots, Some(directory), grants)
                         .await?
                 }
-                super::SpawnConfine::Unsandboxed | super::SpawnConfine::None => (spec, None, None),
+                super::SpawnConfine::Unsandboxed | super::SpawnConfine::None => (spec, None),
             };
             let (shell, record, mut file) = {
                 let mut commands = self.commands.lock().unwrap();
@@ -6065,7 +6031,7 @@ mod tests {
             .build_process_spec("fixturetool", &workspace)
             .await
             .unwrap();
-        let (spec, temporary, _) = platform
+        let (spec, temporary) = platform
             .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None, &[])
             .await
             .unwrap();

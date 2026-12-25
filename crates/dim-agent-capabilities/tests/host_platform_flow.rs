@@ -5392,14 +5392,7 @@ async fn model_a_sandbox_blocks_sensitive_reads_allows_grants_and_worktrees_insi
     .await;
     assert_ne!(blocked_write.exit_code, Some(0), "{blocked_write:?}");
     assert!(!outside.join("blocked.txt").exists());
-    assert!(
-        blocked_write
-            .failure_note
-            .as_deref()
-            .is_some_and(|note| note.contains("request_resource_access")),
-        "{:?}",
-        blocked_write.failure_note
-    );
+    assert_eq!(blocked_write.failure_note, None);
 
     for (label, secret_path) in [
         ("ssh", &ssh_key),

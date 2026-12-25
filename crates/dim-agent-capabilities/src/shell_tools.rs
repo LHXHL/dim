@@ -1,6 +1,6 @@
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
-    host_platform::{HostInfo, HostPlatform, ISOLATION_SUMMARY},
+    host_platform::{HostInfo, HostPlatform},
     shell_session::{CallContext, INVALID_TITLE_REASON, ShellCommandRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
@@ -12,14 +12,11 @@ use serde_json::json;
 use std::sync::Arc;
 
 fn execute_definition(platform: &HostInfo) -> dim_agent_types::ToolDefinition {
-    let mut env_line = format!(
+    let env_line = format!(
         "Environment: {}/{}",
         platform.os.node_platform(),
         platform.arch
     );
-    if let Some(isolation) = ISOLATION_SUMMARY {
-        env_line = format!("{env_line}\n{isolation}");
-    }
     crate::tool_registry::definition(
         "execute",
         &format!(

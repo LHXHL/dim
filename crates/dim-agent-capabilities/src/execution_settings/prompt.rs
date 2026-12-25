@@ -2,6 +2,7 @@ use super::{ExecutionSettings, SOURCE, Switches};
 use crate::{
     branch_input::{append_own, append_own_dispatched},
     host::{ToolExecutionContext, cancelled_on},
+    permission::Permission,
     settings::{SettingsChanged, settings_changes},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
@@ -34,23 +35,45 @@ pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error>
     })
 }
 
-fn body(settings: &Switches, available: bool) -> String {
-    if !settings.sandbox {
-        "Execution sandbox: off. New processes run with the host's normal access.".into()
-    } else if !available {
-        "Execution sandbox: unavailable on this host (running with permission and filtered environment).".into()
-    } else {
-        format!(
-            "Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: {}. New processes only; an idle local shell refreshes on grant or mode changes.",
-            if settings.network { "on" } else { "off" }
-        )
-    }
+#[derive(Clone, Copy)]
+struct Host {
+    available: bool,
+    strict_boundary: bool,
 }
 
-fn snapshot(settings: &Switches, available: bool) -> String {
+fn body(settings: &Switches, host: Host, preset: PermissionPreset) -> String {
+    let confined =
+        settings.sandbox && (host.strict_boundary || preset != PermissionPreset::FullAccess);
+    if !confined {
+        return "Local commands run without a sandbox, with the host user's access.".into();
+    }
+    if !host.available {
+        return if settings.strict {
+            "Local commands are refused: strict isolation is on and this host has no sandbox."
+        } else {
+            "Local commands run without a sandbox, with the host user's access: this host has none."
+        }
+        .into();
+    }
+    let read = if host.strict_boundary {
+        "Readable: only those paths and system directories."
+    } else {
+        "Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted."
+    };
+    let network = if settings.network {
+        "Network: on; the sandbox does not restrict it."
+    } else {
+        "Network: off by user setting; retrying does not help."
+    };
+    format!(
+        "Local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. {read} {network}"
+    )
+}
+
+fn snapshot(settings: &Switches, host: Host, preset: PermissionPreset) -> String {
     format!(
         "<dim-state source=\"{SNAPSHOT_SOURCE}\">{}</dim-state>",
-        body(settings, available)
+        body(settings, host, preset)
     )
 }
 
@@ -213,6 +236,7 @@ impl DynPlugin for SettingsTool {
 struct SettingsSnapshotBranch {
     host: Key<ExecutionSettings>,
     platform: Key<crate::host_platform::HostPlatform>,
+    permission: Key<Permission>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,
     opening: Key<BranchOpening>,
@@ -223,6 +247,7 @@ impl SettingsSnapshotBranch {
         Ok(Self {
             host: names.key()?,
             platform: names.key()?,
+            permission: names.key()?,
             timeline: names.key()?,
             phase: names.key()?,
             opening: Key::of().instance(names.instance(BRANCH_GROUP)?),
@@ -237,6 +262,7 @@ impl DynPlugin for SettingsSnapshotBranch {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.host.erase(),
+            self.permission.erase(),
             self.timeline.erase(),
             self.phase.erase(),
             self.opening.erase(),
@@ -246,12 +272,18 @@ impl DynPlugin for SettingsSnapshotBranch {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let host = ctx.require_at(&self.host)?;
-            let available = ctx.get_at(&self.platform).is_none_or(|platform| {
-                matches!(
-                    platform.sandbox_backend(),
-                    crate::host_platform::SandboxBackend::Available
-                )
-            });
+            let platform = ctx.get_at(&self.platform);
+            let sandbox_host = Host {
+                available: platform.as_ref().is_none_or(|platform| {
+                    matches!(
+                        platform.sandbox_backend(),
+                        crate::host_platform::SandboxBackend::Available
+                    )
+                }),
+                strict_boundary: platform.is_some_and(|platform| platform.has_strict_boundary()),
+            };
+            let permission = ctx.require_at(&self.permission)?;
+            let mut permission_changes = permission.changes();
             let timeline = ctx.require_at(&self.timeline)?;
             let phase = ctx.require_at(&self.phase)?;
             let opening = ctx.require_at(&self.opening)?;
@@ -271,6 +303,7 @@ impl DynPlugin for SettingsSnapshotBranch {
             let opening_budget = opening.budget();
             if phase.phase() == BranchPhase::Loading {
                 let host = host.clone();
+                let permission = permission.clone();
                 let timeline = timeline.clone();
                 let dispatcher = dispatcher.clone();
                 let lifecycle = lifecycle.clone();
@@ -288,7 +321,11 @@ impl DynPlugin for SettingsSnapshotBranch {
                             tokio::time::timeout(bound, host.read(cancelled_on(&lifecycle))).await;
                         match read {
                             Ok(Ok(settings)) => {
-                                let current = snapshot(&settings, available);
+                                let current = snapshot(
+                                    &settings,
+                                    sandbox_host,
+                                    permission.state().policy.preset,
+                                );
                                 if lifecycle.is_cancelled() {
                                     return Ok(());
                                 }
@@ -339,7 +376,11 @@ impl DynPlugin for SettingsSnapshotBranch {
                         };
                         match read {
                             Ok(settings) => {
-                                let current = snapshot(&settings, available);
+                                let current = snapshot(
+                                    &settings,
+                                    sandbox_host,
+                                    permission.state().policy.preset,
+                                );
                                 if last.as_deref() == Some(current.as_str()) {
                                     pending = false;
                                 } else if lifecycle.is_cancelled()
@@ -373,6 +414,7 @@ impl DynPlugin for SettingsSnapshotBranch {
                         _ = lifecycle.cancelled() => return,
                         _ = phase.closing() => return,
                         _ = wake.notified() => pending = true,
+                        Ok(()) = permission_changes.changed() => pending = true,
                         _ = tokio::time::sleep(RETRY), if pending => {}
                     }
                 }

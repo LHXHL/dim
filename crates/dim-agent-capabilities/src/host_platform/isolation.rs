@@ -1,6 +1,5 @@
 use super::{
-    HostPlatform, Isolation, ProcessSpec, ProcessSpecError, SandboxGrant, SystemServices,
-    TemporaryDirectory,
+    HostPlatform, ProcessSpec, ProcessSpecError, SandboxGrant, SystemServices, TemporaryDirectory,
 };
 use dim_agent_types::grant::{GrantKind, GrantMode};
 use std::path::Path;
@@ -339,15 +338,14 @@ impl HostPlatform {
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
         grants: &[SandboxGrant],
-    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
-    {
+    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>), ProcessSpecError> {
         let invalid = |reason| ProcessSpecError {
             code: "isolation_config_invalid",
             reason,
         };
         let settings = self.execution_settings().await?;
         if !settings.sandbox {
-            return Ok((spec, None, None));
+            return Ok((spec, None));
         }
         if self.strict_boundary {
             return self
@@ -364,7 +362,7 @@ impl HostPlatform {
             }
             spec.env
                 .retain(|(name, value)| super::is_agent_allowed_env(name, value, &settings.env));
-            return Ok((spec, None, None));
+            return Ok((spec, None));
         }
 
         let (workspace_dirs, _) = roots(workspaces.to_vec(), false).await.map_err(invalid)?;
@@ -484,7 +482,7 @@ impl HostPlatform {
             settings.network,
             temporary.stubs.as_deref(),
         )?;
-        Ok((spec, Some(temporary), Some(Isolation)))
+        Ok((spec, Some(temporary)))
     }
 
     async fn prepare_strict_isolated_process(
@@ -493,8 +491,7 @@ impl HostPlatform {
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
         settings: &crate::execution_settings::Switches,
-    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>, Option<Isolation>), ProcessSpecError>
-    {
+    ) -> Result<(ProcessSpec, Option<TemporaryDirectory>), ProcessSpecError> {
         let invalid = |reason| ProcessSpecError {
             code: "isolation_config_invalid",
             reason,
@@ -548,7 +545,7 @@ impl HostPlatform {
             settings.network,
             SystemServices::None,
         )?;
-        Ok((spec, Some(temporary), Some(Isolation)))
+        Ok((spec, Some(temporary)))
     }
 }
 
