@@ -46,15 +46,34 @@ pub(crate) async fn session_file_grants(
         .owned_paths(session_id.to_owned())
         .await
         .map_err(|error| HostError::failed(error.to_string()))?;
+    let own_directory = |path: &Path| {
+        path.ancestors()
+            .find(|ancestor| ancestor.file_name().is_some_and(|name| name == session_id))
+            .map(Path::to_path_buf)
+    };
+    let mut paths: Vec<PathBuf> = owned
+        .into_iter()
+        .map(|path| own_directory(&path).unwrap_or(path))
+        .chain([output_dir.to_path_buf()])
+        .collect();
+    paths.sort();
+    paths.dedup();
     let mut entries = Vec::new();
-    for path in std::iter::once(output_dir).chain(owned.iter().map(PathBuf::as_path)) {
-        let is_real_directory = tokio::fs::symlink_metadata(path)
-            .await
-            .is_ok_and(|metadata| metadata.is_dir());
-        if let Some(path) = path.to_str().filter(|_| is_real_directory) {
+    for path in paths {
+        let Ok(metadata) = tokio::fs::symlink_metadata(&path).await else {
+            continue;
+        };
+        let kind = if metadata.is_dir() {
+            GrantKind::Dir
+        } else if metadata.is_file() {
+            GrantKind::File
+        } else {
+            continue;
+        };
+        if let Some(path) = path.to_str() {
             entries.push(SandboxGrant {
                 path: path.to_owned(),
-                kind: GrantKind::Dir,
+                kind,
                 mode: GrantMode::Read,
             });
         }

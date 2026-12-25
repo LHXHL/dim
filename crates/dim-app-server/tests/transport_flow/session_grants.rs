@@ -1635,6 +1635,34 @@ async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_
         "{after_notice_text}"
     );
 
+    let attached = std::path::Path::new(early["result"]["path"].as_str().unwrap());
+    let enter = run_shell(
+        &shell_b,
+        "b-enter-attachment",
+        format!("cd '{}'", attached.parent().unwrap().display()),
+    )
+    .await;
+    assert_ne!(enter.is_error, Some(true), "{enter:?}");
+    assert_ok(
+        &client_b
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_b, "path": shared_dir, "kind": "dir", "mode": "read"}),
+            )
+            .await,
+    );
+    let relative = run_shell(
+        &shell_b,
+        "b-relative-attachment",
+        format!("cat '{}'", attached.file_name().unwrap().to_str().unwrap()),
+    )
+    .await;
+    assert_ne!(
+        relative.is_error,
+        Some(true),
+        "a restarted shell keeps its place in an attachment directory: {relative:?}"
+    );
+
     let created_overlap = client_a
         .rpc("session.create", json!({"cwd": fake_home}))
         .await;
