@@ -325,7 +325,11 @@ fn inherited_segments_skip_zero_cuts_and_stop_at_a_broken_chain() {
         (vec![("main".to_owned(), 8)], true),
         "a zero cut skips only its own parent segment"
     );
-    assert_eq!(segments("orphan"), (vec![("missing".to_owned(), 3)], false));
+    assert_eq!(
+        segments("orphan"),
+        (Vec::new(), false),
+        "a parent missing from the directory leaves the prefix unlocatable"
+    );
     assert_eq!(segments("loop-a").0, [("loop-b".to_owned(), 1)]);
     assert!(!segments("loop-a").1);
     assert_eq!(segments("nowhere"), (Vec::new(), false));
@@ -347,36 +351,9 @@ fn inherited_segments_skip_zero_cuts_and_stop_at_a_broken_chain() {
 }
 
 #[test]
-fn inherited_events_keep_only_inputs_the_inheritance_chain_consumed() {
-    use dim_client::window::{collect_consumed_ids, filter_inherited_events};
-    use dim_client::wire::{Event, EventContent};
-    use std::collections::HashSet;
-
-    let events: Vec<Event> = serde_json::from_value(json!([
-        {"id":"kept","sequence":1,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"kept"}]},"mode":"append"}},
-        {"id":"unconsumed","sequence":2,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"queue"}]},"mode":"queue"}},
-        {"id":"applied","sequence":3,"create_at":1,"type":"input","name":"applied","data":{"input_id":"unconsumed","mode":"queue"}},
-        {"id":"kept-consumed","sequence":4,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"kept"}},
-        {"id":"raw","sequence":5,"create_at":1,"type":"input","name":"message","data":{"blocks":[{"type":"raw","text":"runtime"}]}},
-        {"id":"raw-consumed","sequence":6,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"raw"}},
-        {"id":"withdrawn","sequence":7,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"withdrawn"}]},"mode":"steer"}},
-        {"id":"withdraw","sequence":8,"create_at":1,"type":"input","name":"withdraw","data":{"input_id":"withdrawn"}},
-        {"id":"answer","sequence":9,"create_at":1,"type":"step","name":"text","data":{"turn_id":"t","request_id":"r","delta":"answer"}}
-    ]))
-    .unwrap();
-    let mut consumed = HashSet::new();
-    collect_consumed_ids(&events, &mut consumed);
-    let kept = filter_inherited_events(events, &consumed);
-    let ids: Vec<_> = kept.iter().map(|event| event.id.as_str()).collect();
-    assert_eq!(ids, ["kept", "kept-consumed", "raw-consumed", "answer"]);
-    assert!(matches!(&kept[0].content, EventContent::Input(data) if data.user.is_some()));
-}
-
-#[test]
 fn inherited_events_drop_starts_whose_end_is_outside_the_segment() {
-    use dim_client::window::filter_inherited_events;
+    use dim_client::window::settle_inherited_events;
     use dim_client::wire::Event;
-    use std::collections::HashSet;
 
     let events: Vec<Event> = serde_json::from_value(json!([
         {"id":"orphan-exec","sequence":1,"create_at":1,"type":"exec","name":"started","data":{"turn_id":"t","request_id":"r","call_id":"c1","task_id":"orphan","description":"orphan","output_path":"/tmp/orphan"}},
@@ -387,7 +364,7 @@ fn inherited_events_drop_starts_whose_end_is_outside_the_segment() {
         {"id":"paired-compaction-end","sequence":6,"create_at":1,"type":"context","name":"compaction","data":{"through":5,"start":5,"status":"cancelled","reason":"stopped"}}
     ]))
     .unwrap();
-    let kept = filter_inherited_events(events, &HashSet::new());
+    let kept = settle_inherited_events(events);
     let ids: Vec<_> = kept.iter().map(|event| event.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -1191,9 +1168,8 @@ async fn from_io_propagates_clean_eof_and_transport_errors() {
 
 #[test]
 fn inherited_events_treat_a_failed_delivery_as_a_delegation_terminal() {
-    use dim_client::window::filter_inherited_events;
+    use dim_client::window::settle_inherited_events;
     use dim_client::wire::Event;
-    use std::collections::HashSet;
 
     let events: Vec<Event> = serde_json::from_value(json!([
         {"id":"busy","sequence":1,"create_at":1,"type":"collaboration","name":"request","data":{"turn_id":"t","request_id":"r","call_id":"c1","target":{"kind":"member","agent_id":"member","session_id":"member-session"},"prompt":"busy"}},
@@ -1205,7 +1181,7 @@ fn inherited_events_treat_a_failed_delivery_as_a_delegation_terminal() {
         {"id":"done-result","sequence":7,"create_at":1,"type":"collaboration","name":"result","data":{"request_event_id":"done","agent_id":"member","session_id":"member-session","text":"done","status":"completed"}}
     ]))
     .unwrap();
-    let kept = filter_inherited_events(events, &HashSet::new());
+    let kept = settle_inherited_events(events);
     let ids: Vec<_> = kept.iter().map(|event| event.id.as_str()).collect();
     assert_eq!(
         ids,

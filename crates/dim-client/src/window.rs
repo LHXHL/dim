@@ -35,6 +35,13 @@ pub fn ancestor_segments(
         if !visited.insert(parent.clone()) {
             break;
         }
+        if !directory
+            .branches
+            .iter()
+            .any(|entry| entry.branch_id == parent)
+        {
+            break;
+        }
         if cut > 0 {
             segments.push(AncestorSegmentSpec {
                 branch_id: parent.clone(),
@@ -46,44 +53,39 @@ pub fn ancestor_segments(
     (segments, reaches_root)
 }
 
-pub fn collect_consumed_ids(events: &[Event], consumed: &mut HashSet<String>) {
-    for event in events {
-        if let EventContent::InputConsumed(data) = &event.content {
-            consumed.insert(data.input_id.clone());
-        }
-    }
-}
-
-pub fn filter_inherited_events(events: Vec<Event>, consumed: &HashSet<String>) -> Vec<Event> {
+fn terminal_events(events: &[Event]) -> (HashSet<String>, HashSet<u64>) {
     let mut completed = HashSet::new();
     let mut compacted = HashSet::new();
-    for event in &events {
+    for event in events {
         match &event.content {
-            EventContent::ExecEnded(data) => completed.insert(data.task_id.clone()),
+            EventContent::ExecEnded(data) => {
+                completed.insert(data.task_id.clone());
+            }
             EventContent::CollaborationResult(data) => {
-                completed.insert(data.request_event_id.clone())
+                completed.insert(data.request_event_id.clone());
             }
             EventContent::CollaborationDelivered(data)
                 if matches!(data.delivery, CollaborationDelivery::Error { .. }) =>
             {
-                completed.insert(data.op_event_id.clone())
+                completed.insert(data.op_event_id.clone());
             }
             EventContent::Compaction(data) => {
-                compacted.insert(data.start.unwrap_or(event.sequence))
+                compacted.insert(data.start.unwrap_or(event.sequence));
             }
             EventContent::CompactionSummary(data) => {
-                compacted.insert(data.start.unwrap_or(event.sequence))
+                compacted.insert(data.start.unwrap_or(event.sequence));
             }
-            _ => continue,
-        };
+            _ => {}
+        }
     }
+    (completed, compacted)
+}
+
+pub fn settle_inherited_events(events: Vec<Event>) -> Vec<Event> {
+    let (completed, compacted) = terminal_events(&events);
     events
         .into_iter()
         .filter(|event| match &event.content {
-            EventContent::Input(data) => data.user.is_some() && consumed.contains(&event.id),
-            EventContent::InputApplied(data) => consumed.contains(&data.input_id),
-            EventContent::InputDeleted(data) => consumed.contains(&data.input_id),
-            EventContent::InputWithdraw(data) => consumed.contains(&data.input_id),
             EventContent::ExecStarted(data) => completed.contains(&data.task_id),
             EventContent::CollaborationRequest(_) => completed.contains(&event.id),
             EventContent::CollaborationDelivered(data) => completed.contains(&data.op_event_id),
@@ -344,6 +346,15 @@ impl Window {
         Self {
             before: Some(before),
             through: Some(through),
+            initial: false,
+            ..Self::default()
+        }
+    }
+
+    pub fn page(before: Option<u64>, through: Option<u64>) -> Self {
+        Self {
+            before,
+            through,
             initial: false,
             ..Self::default()
         }
