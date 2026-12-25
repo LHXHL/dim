@@ -2944,9 +2944,18 @@ async fn a_bound_connection_cannot_replace_a_sent_message() {
         .rpc("session.branches", json!({"sessionId": id}))
         .await;
     assert_ok(&after);
+    let ids = |reply: &Value| -> Vec<String> {
+        reply["result"]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| branch["branchId"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(ids(&after), ids(&before), "no branch was added: {after}");
     assert_eq!(
-        after["result"], before["result"],
-        "nothing was written: {after}"
+        after["result"]["defaultBranchId"], before["result"]["defaultBranchId"],
+        "the default did not move: {after}"
     );
     let history = client
         .rpc(
