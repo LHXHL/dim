@@ -5445,7 +5445,7 @@ pub(crate) mod shell {
             };
             let args: &[&str] = match runtime.edition {
                 ShellEdition::Pwsh | ShellEdition::WindowsPowershell => {
-                    &["-NoLogo", "-NoProfile", "-Command"]
+                    &["-NoLogo", "-NoProfile", "-NoExit"]
                 }
                 _ => &["-i"],
             };

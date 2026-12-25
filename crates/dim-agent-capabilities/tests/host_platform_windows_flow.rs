@@ -638,12 +638,25 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
             roots: roots.clone(),
             grants: Vec::new(),
             output_dir: output_dir.to_string_lossy().into_owned(),
-            cols: 240,
-            rows: 40,
+            cols: 500,
+            rows: 50,
             confine: SpawnConfine::Settings,
         })
         .await
         .unwrap();
+
+    for _ in 0..100 {
+        let tail = platform
+            .tail(TaskRequest {
+                task_id: "wr-conpty-shell".into(),
+            })
+            .await
+            .unwrap();
+        if tail.text.contains('>') {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     let start_marker = "__DIM_START_11112222_33334444__";
     let end_marker = "__DIM_END_55556666_77778888__";
@@ -680,7 +693,19 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
         )
         .await
         .unwrap();
-    assert_eq!(cmd_wait.status, WaitStatus::Exited, "{cmd_wait:?}");
+    let shell_tail = platform
+        .tail(TaskRequest {
+            task_id: "wr-conpty-shell".into(),
+        })
+        .await
+        .ok()
+        .map(|tail| tail.text)
+        .unwrap_or_default();
+    assert_eq!(
+        cmd_wait.status,
+        WaitStatus::Exited,
+        "{cmd_wait:?}\nshell tail:\n{shell_tail}"
+    );
     assert!(
         cmd_wait.preview.contains("CONPTY_BLOCKED=True"),
         "{cmd_wait:?}"
@@ -718,6 +743,14 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
 #[tokio::test]
 async fn write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_junctions() {
     let base = std::env::temp_dir().join(format!("dim-win-wr-acl-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&base).unwrap();
+    let base_canonical = std::fs::canonicalize(&base).unwrap();
+    let base = PathBuf::from(
+        base_canonical
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_owned(),
+    );
     let home = base.join("dimcode-home");
     let workspace = base.join("workspace");
     let sibling = base.join("sibling");
@@ -740,17 +773,9 @@ async fn write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_
 
     let junction = workspace.join("escape-junction");
     let mklink = std::process::Command::new(comspec_exe())
-        .args([
-            "/d",
-            "/s",
-            "/v:off",
-            "/c",
-            &format!(
-                r#"mklink /J "{}" "{}""#,
-                junction.display(),
-                sibling.display()
-            ),
-        ])
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&sibling)
         .output()
         .unwrap();
     assert!(
@@ -1028,7 +1053,7 @@ async fn write_restricted_refuses_network_off_and_reports_truthful_prompt_bounda
     let platform_net_off = write_restricted_platform(&home, net_off_switches.clone());
     let sentinel = workspace.join("must-not-exist.txt");
 
-    let spawn_err = platform_net_off
+    let spawn_err = match platform_net_off
         .spawn(
             SpawnRequest {
                 task_id: "wr-net-off-pipe".into(),
@@ -1057,8 +1082,10 @@ async fn write_restricted_refuses_network_off_and_reports_truthful_prompt_bounda
             cancelled(&CancellationToken::new()),
         )
         .await
-        .err()
-        .expect("network=false pipe launch must fail closed");
+    {
+        Ok(_) => panic!("network=false pipe launch must fail closed"),
+        Err(error) => error,
+    };
     match spawn_err {
         HostPlatformError::IsolationUnavailable(reason) => {
             assert!(
@@ -1073,7 +1100,7 @@ async fn write_restricted_refuses_network_off_and_reports_truthful_prompt_bounda
         "failed sandboxed launch must never retry unsandboxed"
     );
 
-    let shell_err = platform_net_off
+    let shell_err = match platform_net_off
         .shell(ShellRequest {
             task_id: "wr-net-off-pty".into(),
             cwd: workspace.to_string_lossy().into_owned(),
@@ -1086,8 +1113,10 @@ async fn write_restricted_refuses_network_off_and_reports_truthful_prompt_bounda
             confine: SpawnConfine::Settings,
         })
         .await
-        .err()
-        .expect("network=false pipe launch must fail closed");
+    {
+        Ok(_) => panic!("network=false ConPTY launch must fail closed"),
+        Err(error) => error,
+    };
     assert!(
         matches!(shell_err, HostPlatformError::IsolationUnavailable(_)),
         "{shell_err:?}"
