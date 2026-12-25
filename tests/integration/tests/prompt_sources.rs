@@ -86,6 +86,7 @@ async fn system_is_static_and_instructions_and_environment_arrive_as_inputs() {
             "Tone and communication:",
             "Think and respond in the same language as the user unless asked otherwise.",
             "When a tool has a title field, always write it in the same language as the user's input.",
+            "Tool call details are not always visible to the user; state what they need to know in your reply text.",
             "skip unnecessary preamble and wrap-up",
             "Objectivity:",
             "<skills_instructions>",
