@@ -235,7 +235,10 @@ async fn workspace_grants_dimcode_home_protection_request_resource_access_and_no
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let root = std::path::PathBuf::from("/tmp").join(format!("wg-{}", uuid::Uuid::new_v4()));
+    let root = std::path::PathBuf::from("/var/tmp").join(format!(
+        "wg-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -977,7 +980,10 @@ async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_
     use dim_agent_types::{ApprovalCallData, PermissionPolicy, PermissionPreset, ToolContent};
     use std::os::unix::fs::DirBuilderExt;
 
-    let root = std::path::PathBuf::from("/tmp").join(format!("rv-{}", uuid::Uuid::new_v4()));
+    let root = std::path::PathBuf::from("/var/tmp").join(format!(
+        "rv-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

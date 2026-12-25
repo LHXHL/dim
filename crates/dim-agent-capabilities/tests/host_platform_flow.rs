@@ -5924,3 +5924,372 @@ async fn protected_files_are_denied_in_sandbox_and_grant_checks() {
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_a_sandbox_allows_tmp_and_posix_devices_while_enforcing_boundaries() {
+    use dim_agent_capabilities::host_platform::{
+        ExecShellRuntime, HostFacts, OutputEncoding, SandboxBackend, ShellEdition, ShellSource,
+        ShellStatus, SpawnConfine, SpawnRequest, SpawnStdin, StderrSink, StdoutSink, WaitRequest,
+    };
+
+    let visible_temp = {
+        let var_tmp = std::path::Path::new("/var/tmp");
+        if var_tmp.is_dir()
+            && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize("/tmp").ok()
+        {
+            var_tmp.to_path_buf()
+        } else {
+            std::env::temp_dir()
+        }
+    };
+    let root = visible_temp.join(unique("dim-tmp-defaults"));
+    let fake_home = root.join("home");
+    let work = root.join("work");
+    let outside = root.join("outside");
+    let tmp_secret_root = PathBuf::from("/tmp").join(unique("dim-tmp-home"));
+    let dimcode_home = tmp_secret_root.join(".dimcode");
+    for dir in [&fake_home, &work, &outside, &dimcode_home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    let fake_home = fake_home.canonicalize().unwrap();
+    let work = work.canonicalize().unwrap();
+    let outside = outside.canonicalize().unwrap();
+    let tmp_secret_root = tmp_secret_root.canonicalize().unwrap();
+    let dimcode_home = dimcode_home.canonicalize().unwrap();
+    let outside_protected = outside.join("protected.txt");
+    let dim_db = dimcode_home.join("session.db");
+    std::fs::write(&outside_protected, "outside-original").unwrap();
+    std::fs::write(&dim_db, "dim-tmp-secret-sentinel").unwrap();
+
+    let build_platform = || {
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+            executable_path: "/bin/sh".into(),
+            edition: ShellEdition::Sh,
+            source: ShellSource::Login,
+            output_encoding: OutputEncoding::Utf8,
+        }))
+        .unwrap();
+        facts.home = fake_home.clone();
+        facts
+            .env
+            .retain(|(name, _)| name != "HOME" && name != "DIMCODE_HOME");
+        facts
+            .env
+            .push(("HOME".into(), fake_home.as_os_str().to_os_string()));
+        facts.env.push((
+            "DIMCODE_HOME".into(),
+            dimcode_home.as_os_str().to_os_string(),
+        ));
+        facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches::default())));
+        facts
+    };
+
+    let platform = testing::platform_with(build_platform());
+    if !matches!(platform.sandbox_backend(), SandboxBackend::Available) {
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&tmp_secret_root).unwrap();
+        return;
+    }
+
+    let run_on = |target: &HostPlatform, task_id: &str, command: String| {
+        let task_id = task_id.to_owned();
+        let target = target.clone();
+        let work = work.clone();
+        async move {
+            target
+                .spawn(
+                    SpawnRequest {
+                        task_id: task_id.clone(),
+                        command,
+                        cwd: path_string(&work),
+                        workspace: path_string(&work),
+                        roots: vec![path_string(&work)],
+                        grants: Vec::new(),
+                        output_dir: path_string(&work),
+                        timeout_ms: Some(15_000),
+                        confine: SpawnConfine::Settings,
+                        program: None,
+                        args: Vec::new(),
+                        stdin: SpawnStdin::Null,
+                        stdout: StdoutSink::Capture,
+                        stderr: StderrSink::Merge,
+                        env: Default::default(),
+                        remove_env_prefixes: Vec::new(),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let reply = target
+                .wait(
+                    WaitRequest {
+                        task_id: task_id.clone(),
+                        timeout_ms: Some(15_000),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let _ = target.settle(TaskRequest { task_id }).await;
+            reply
+        }
+    };
+
+    let tmp_marker_name = unique("dim-tmp-write");
+    let tmp_marker = PathBuf::from("/tmp").join(&tmp_marker_name);
+    let tmp_dir_name = unique("dim-tmp-dir");
+    let tmp_ops = run_on(
+        &platform,
+        "tmp-and-devices",
+        format!(
+            "set -e; \
+             printf 'tmp-ok' > '/tmp/{tmp_marker_name}'; \
+             test \"$(cat '/tmp/{tmp_marker_name}')\" = 'tmp-ok'; \
+             mkdir -p '/tmp/{tmp_dir_name}/sub'; \
+             printf 'moved' > '/tmp/{tmp_dir_name}/a'; \
+             mv '/tmp/{tmp_dir_name}/a' '/tmp/{tmp_dir_name}/sub/b'; \
+             test \"$(cat '/tmp/{tmp_dir_name}/sub/b')\" = 'moved'; \
+             rm -rf '/tmp/{tmp_dir_name}'; \
+             mk=$(mktemp /tmp/dim-mk.XXXXXX); test -f \"$mk\"; rm -f \"$mk\"; \
+             mk_def=$(mktemp); test \"${{mk_def%/*}}\" = \"$TMPDIR\"; rm -f \"$mk_def\"; \
+             printf 'to-stdout\\n' > /dev/stdout; \
+             printf 'to-stderr\\n' > /dev/stderr; \
+             printf 'to-fd2\\n' > /dev/fd/2; \
+             : > /dev/zero; \
+             printf 'to-tmpdir' > \"$TMPDIR/t.txt\"; \
+             test \"$(cat \"$TMPDIR/t.txt\")\" = 'to-tmpdir'"
+        ),
+    )
+    .await;
+    assert_eq!(tmp_ops.exit_code, Some(0), "{tmp_ops:?}");
+    let tmp_ops_text = tmp_ops.text.as_deref().unwrap_or_default();
+    assert!(tmp_ops_text.contains("to-stdout"), "{tmp_ops:?}");
+    assert!(tmp_ops_text.contains("to-stderr"), "{tmp_ops:?}");
+    assert!(tmp_ops_text.contains("to-fd2"), "{tmp_ops:?}");
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(std::fs::read_to_string(&tmp_marker).unwrap(), "tmp-ok");
+        std::fs::remove_file(&tmp_marker).unwrap();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(
+            !tmp_marker.exists(),
+            "Linux sandbox /tmp writes must stay inside the private tmpfs"
+        );
+    }
+
+    let outside_write = run_on(
+        &platform,
+        "outside-still-blocked",
+        format!("printf bad > '{}'", outside.join("blocked.txt").display()),
+    )
+    .await;
+    assert_ne!(outside_write.exit_code, Some(0), "{outside_write:?}");
+    assert!(!outside.join("blocked.txt").exists());
+
+    let symlink_path = PathBuf::from("/tmp").join(unique("dim-sym-esc"));
+    let symlink_escape = run_on(
+        &platform,
+        "tmp-symlink-escape",
+        format!(
+            "ln -s '{}' '{}' && printf pwn > '{}'",
+            outside_protected.display(),
+            symlink_path.display(),
+            symlink_path.display()
+        ),
+    )
+    .await;
+    assert_ne!(symlink_escape.exit_code, Some(0), "{symlink_escape:?}");
+    assert_eq!(
+        std::fs::read_to_string(&outside_protected).unwrap(),
+        "outside-original"
+    );
+    let _ = std::fs::remove_file(&symlink_path);
+
+    let hardlink_path = PathBuf::from("/tmp").join(unique("dim-hl-esc"));
+    let hardlink_escape = run_on(
+        &platform,
+        "tmp-hardlink-escape",
+        format!(
+            "ln '{}' '{}'",
+            outside_protected.display(),
+            hardlink_path.display()
+        ),
+    )
+    .await;
+    assert_ne!(hardlink_escape.exit_code, Some(0), "{hardlink_escape:?}");
+    assert!(!hardlink_path.exists());
+
+    let secret_read = run_on(
+        &platform,
+        "tmp-dim-db-read",
+        format!("cat '{}'", dim_db.display()),
+    )
+    .await;
+    assert_ne!(secret_read.exit_code, Some(0), "{secret_read:?}");
+    assert!(
+        !secret_read
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("sentinel"),
+        "{secret_read:?}"
+    );
+    let secret_write = run_on(
+        &platform,
+        "tmp-dim-db-write",
+        format!("printf pwn > '{}'", dim_db.display()),
+    )
+    .await;
+    assert_ne!(secret_write.exit_code, Some(0), "{secret_write:?}");
+    assert_eq!(
+        std::fs::read_to_string(&dim_db).unwrap(),
+        "dim-tmp-secret-sentinel"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let secret_mv = run_on(
+            &platform,
+            "tmp-dim-home-mv",
+            format!(
+                "mv '{}' '{}'",
+                dimcode_home.display(),
+                tmp_secret_root.join(".dimcode-moved").display()
+            ),
+        )
+        .await;
+        assert_ne!(secret_mv.exit_code, Some(0), "{secret_mv:?}");
+        assert!(dim_db.is_file());
+
+        let host_sock = PathBuf::from("/private/tmp").join(format!(
+            "dim-s-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        let bind_sock = PathBuf::from("/private/tmp").join(format!(
+            "dim-b-{}.sock",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        let listener = std::os::unix::net::UnixListener::bind(&host_sock).unwrap();
+        let sock_script = format!(
+            "import os, socket, sys\n\
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+try:\n    s.connect('{}')\n    sys.exit(10)\nexcept OSError:\n    pass\nfinally:\n    s.close()\n\
+b = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+try:\n    b.bind('{}')\n    sys.exit(11)\nexcept OSError:\n    pass\nfinally:\n    b.close()\n\
+os.chdir(os.environ['TMPDIR'])\n\
+ts = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+ts.bind('ok.sock')\n\
+ts.listen(1)\n\
+tc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+tc.connect('ok.sock')\n\
+tc.close()\n\
+ts.close()\n\
+os.unlink('ok.sock')\n\
+print('sock-boundary-ok')\n",
+            host_sock.display(),
+            bind_sock.display()
+        );
+        let sock_probe = run_on(
+            &platform,
+            "tmp-unix-socket-boundary",
+            format!("python3 -c \"{}\"", sock_script),
+        )
+        .await;
+        drop(listener);
+        let _ = std::fs::remove_file(&host_sock);
+        let _ = std::fs::remove_file(&bind_sock);
+        assert_eq!(sock_probe.exit_code, Some(0), "{sock_probe:?}");
+        assert!(
+            sock_probe
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("sock-boundary-ok"),
+            "{sock_probe:?}"
+        );
+
+        let tty_task = unique("dim-tty-shell");
+        let tty_cmd = unique("dim-tty-cmd");
+        platform
+            .shell(ShellRequest {
+                task_id: tty_task.clone(),
+                cwd: path_string(&work),
+                workspace: path_string(&work),
+                roots: vec![path_string(&work)],
+                grants: Vec::new(),
+                output_dir: path_string(&work),
+                cols: 120,
+                rows: 40,
+                confine: SpawnConfine::Settings,
+            })
+            .await
+            .unwrap();
+        let command = "printf '%s%s\\n' '__DIM_START_a1b2c3d4_' '11223344__'; printf 'tty-write-ok\\n' > /dev/tty; printf '%s%s%d\\n' '__DIM_END_a1b2c3d4_' '11223344__' $?\n";
+        platform
+            .write(ShellWrite {
+                task_id: tty_task.clone(),
+                data: base64::engine::general_purpose::STANDARD.encode(command.as_bytes()),
+                command: Some(ShellCommandStart {
+                    task_id: tty_cmd.clone(),
+                    start_marker: "__DIM_START_a1b2c3d4_11223344__".into(),
+                    end_marker: "__DIM_END_a1b2c3d4_11223344__".into(),
+                }),
+                job: None,
+            })
+            .await
+            .unwrap();
+        let tty_terminal = platform
+            .wait(
+                WaitRequest {
+                    task_id: tty_cmd.clone(),
+                    timeout_ms: Some(15_000),
+                },
+                never_cancelled(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tty_terminal.status, WaitStatus::Exited, "{tty_terminal:?}");
+        assert_eq!(tty_terminal.exit_code, Some(0), "{tty_terminal:?}");
+        let tty_page = platform
+            .output(OutputRequest {
+                task_id: tty_cmd.clone(),
+                cursor: None,
+                limit: Some(64 * 1024),
+            })
+            .await
+            .unwrap();
+        assert!(tty_page.text.contains("tty-write-ok"), "{tty_page:?}");
+        platform
+            .kill(TaskRequest {
+                task_id: tty_task.clone(),
+            })
+            .await
+            .unwrap();
+        platform
+            .settle(TaskRequest { task_id: tty_task })
+            .await
+            .unwrap();
+        platform
+            .settle(TaskRequest { task_id: tty_cmd })
+            .await
+            .unwrap();
+    }
+
+    let strict_platform = testing::with_strict_boundary(testing::platform_with(build_platform()));
+    let strict_marker = PathBuf::from("/tmp").join(unique("dim-strict-tmp"));
+    let strict_denied = run_on(
+        &strict_platform,
+        "strict-tmp-denied",
+        format!("printf nope > '{}'", strict_marker.display()),
+    )
+    .await;
+    assert_ne!(strict_denied.exit_code, Some(0), "{strict_denied:?}");
+    assert!(!strict_marker.exists());
+
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&tmp_secret_root).unwrap();
+}

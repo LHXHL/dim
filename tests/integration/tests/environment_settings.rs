@@ -112,7 +112,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off by user setting; retrying does not help."
+            "New local commands run in a sandbox. Writable: the workspace, its active worktrees, /tmp, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off by user setting; retrying does not help. /tmp and $TMPDIR are private to each command or persistent shell"
         ),
         "{text}"
     );
@@ -134,7 +134,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     run(&session, "after-network").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
-        text.contains("New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: on"),
+        text.contains("New local commands run in a sandbox. Writable: the workspace, its active worktrees, /tmp, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: on"),
         "{text}"
     );
 
@@ -267,7 +267,7 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     held.release();
     until_block(
         &session,
-        "New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off",
+        "New local commands run in a sandbox. Writable: the workspace, its active worktrees, /tmp, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off",
     )
     .await;
     assert_eq!(
@@ -310,7 +310,7 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     held.release();
     until_block(
         &session,
-        "New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off",
+        "New local commands run in a sandbox. Writable: the workspace, its active worktrees, /tmp, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off",
     )
     .await;
     assert_eq!(

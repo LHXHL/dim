@@ -11,21 +11,14 @@ async fn execution_settings_decide_the_next_process_boundary() {
     use std::os::unix::fs::DirBuilderExt;
 
     let temp_root = {
-        #[cfg(target_os = "linux")]
+        let var_tmp = std::path::Path::new("/var/tmp");
+        let sys_tmp = std::env::temp_dir();
+        if var_tmp.is_dir()
+            && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize("/tmp").ok()
         {
-            let var_tmp = std::path::Path::new("/var/tmp");
-            let sys_tmp = std::env::temp_dir();
-            if var_tmp.is_dir()
-                && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize(&sys_tmp).ok()
-            {
-                var_tmp.to_path_buf()
-            } else {
-                sys_tmp
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            std::path::PathBuf::from("/tmp")
+            var_tmp.to_path_buf()
+        } else {
+            sys_tmp
         }
     };
     let root = temp_root.join(format!(

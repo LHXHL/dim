@@ -750,7 +750,16 @@ fn prepare_model_a(
         profile: String::from(
             "(version 1)(deny default)(allow process*)(allow sysctl-read)\
              (allow file-read*)\
-             (allow file-write* (literal \"/dev/null\"))",
+             (allow file-write* (literal \"/dev/null\"))\
+             (allow file-write-data \
+             (literal \"/dev/zero\") \
+             (literal \"/dev/tty\") \
+             (literal \"/dev/stdout\") \
+             (literal \"/dev/stderr\") \
+             (literal \"/dev/dtracehelper\") \
+             (subpath \"/dev/fd\"))\
+             (allow file-ioctl (literal \"/dev/dtracehelper\"))\
+             (allow file-write* file-link (subpath \"/private/tmp\"))",
         ),
         args: Vec::new(),
         network,
@@ -835,7 +844,9 @@ fn prepare_model_a(
              (global-name \"com.apple.SecurityServer\") \
              (global-name-regex #\"^com\\.apple\\.securityd\") \
              (global-name-regex #\"^com\\.apple\\.(pasteboard|pboard)\") \
-             (global-name-regex #\"^com\\.apple\\.(siri|shortcuts)\"))",
+             (global-name-regex #\"^com\\.apple\\.(siri|shortcuts)\") \
+             (global-name \"com.apple.bsd.dirhelper\") \
+             (global-name \"com.apple.system.opendirectoryd.membership\"))",
         );
     }
     builder.args.extend([
