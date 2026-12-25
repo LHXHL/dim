@@ -35,7 +35,7 @@ type MessageActions = {
   taskReference?: TaskReference
   openLine?: (branchId: string) => void
   quote?: (text: string, origin?: CitationOrigin) => void
-  branch?: (cut: number, text: string) => void
+  branch?: (cut: number, text: string, line?: string) => void
   fork?: (cut: number) => void
   forkTurn?: (cut: number) => void
   report?: (target: ErrorReportTarget) => void
@@ -881,8 +881,8 @@ function UserMessageBody({ row, sessionId, expanded, toggle }: {
   </div>
 }
 
-function MessageControls({ text, at, turnEnd, actions, user, origin }: {
-  text: string; at?: number; turnEnd?: number; actions?: MessageActions; user?: UserMessage; origin?: CitationOrigin
+function MessageControls({ text, at, turnEnd, actions, user, origin, line }: {
+  text: string; at?: number; turnEnd?: number; actions?: MessageActions; user?: UserMessage; origin?: CitationOrigin; line?: string
 }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle")
   const hasText = text.trim() !== ""
@@ -898,7 +898,7 @@ function MessageControls({ text, at, turnEnd, actions, user, origin }: {
       {copyState === "copied" ? <Check size={15} /> : <Copy size={15} />}
     </Button>}
     {turnEnd !== undefined && actions?.branch && <Button size="sm" variant="tertiary" isIconOnly
-      aria-label={translate("chat.branchTurn")} onPress={() => actions.branch?.(turnEnd, "")}><GitBranch size={15} /></Button>}
+      aria-label={translate("chat.branchTurn")} onPress={() => actions.branch?.(turnEnd, "", line)}><GitBranch size={15} /></Button>}
     {turnEnd !== undefined && actions?.forkTurn && <Button size="sm" variant="tertiary" isIconOnly
       aria-label={translate("chat.forkTurn")} onPress={() => actions.forkTurn?.(turnEnd)}><GitFork size={15} /></Button>}
     {hasText && actions?.quote && <Button size="sm" variant="tertiary" isIconOnly aria-label={translate("chat.quoteMessage")}
@@ -919,7 +919,7 @@ function MessageControls({ text, at, turnEnd, actions, user, origin }: {
         actions.quote?.(selected?.trim() ? selected : text, origin)
       }}><Quote size={15} /></Button>}
     {user && actions?.branch && <Button size="sm" variant="tertiary" isIconOnly aria-label="Start a line from this message"
-      isDisabled={!user.settled} onPress={() => actions.branch?.(user.cut, user.text)}><GitBranch size={15} /></Button>}
+      isDisabled={!user.settled} onPress={() => actions.branch?.(user.cut, user.text, user.line)}><GitBranch size={15} /></Button>}
     {user && actions?.fork && <Button size="sm" variant="tertiary" isIconOnly aria-label="Fork before this message"
       isDisabled={!user.settled} onPress={() => actions.fork?.(user.cut)}><GitFork size={15} /></Button>}
     {copyState === "failed" && <small className="rw-error" role="alert">Clipboard access failed.</small>}
@@ -962,7 +962,7 @@ function TranscriptRow({ row, sessionId, linesById, actions, expanded, toggle, p
     case "assistant": return <article className="rw-assistant" aria-label="Assistant" data-quote-origin={row.streaming ? undefined : row.sourceId}>
       <Markdown text={row.text} sessionId={sessionId} streaming={row.streaming} taskReference={row.streaming ? undefined : actions?.taskReference}
         replyImages={assistantImages} />
-      {row.turnEnd !== undefined && <MessageControls text={row.text} at={row.at} turnEnd={row.turnEnd} actions={actions}
+      {row.turnEnd !== undefined && <MessageControls text={row.text} at={row.at} turnEnd={row.turnEnd} actions={actions} line={row.line}
         origin={row.sourceId ? { id: row.sourceId } : undefined} />}
     </article>
     case "error": return <>{row.presentation ? <PlanFailure row={row} presentation={row.presentation} usage={planUsage} readOnly={readOnly} /> : <div className="rw-error" role="alert">

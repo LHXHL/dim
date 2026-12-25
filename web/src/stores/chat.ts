@@ -114,15 +114,42 @@ type BranchStream = {
   through: number
   loadingEarlier: boolean
   historyError: HistoryReadFailure | undefined
+  reads: number
+  readTask: Promise<LoadResult> | undefined
+  consumed: Set<string>
   /** Live events and progress notices held while the projection cannot apply them yet, in arrival order. */
   queued: QueuedLive[]
 }
+
+type EarlierSegment = {
+  branchId: string
+  cut: number
+  events: SessionEvent[]
+  tools: ToolRow[]
+  consumed: Set<string>
+  before: number | undefined
+  started: boolean
+  rows: readonly TimelineRow[]
+}
+
+type Inherited = {
+  centre: BranchStream
+  segments: EarlierSegment[]
+  task: Promise<boolean> | undefined
+  loading: boolean
+  error: HistoryReadFailure | undefined
+}
+
+type ToolRow = Extract<TimelineRow, { kind: "tool" }>
+
+type LoadResult = "ok" | "lost" | "failed" | "stale"
 
 type Channel = {
   view: SessionView
   defaultBranchThrough: number
   moving: { branchId: string; task: Promise<void> } | undefined
   main: BranchStream
+  inherited: Inherited | undefined
   branches: Map<string, BranchStream>
   lines: Lines
   states: Map<string, { running: boolean; stopping: boolean }>
@@ -149,11 +176,13 @@ type Channel = {
 
 const HISTORY_TIMEOUT_MS = 60_000
 const COMPACT_TIMEOUT_MS = 300_000
+const FIRST_SCREEN_ROWS = 8
+const EARLIER_CONTINUATION_LIMIT = 4
 /** Snapshots go out one frame after the first change, however fast events arrive. */
 const PUBLISH_INTERVAL_MS = 16
 
 function stream(): BranchStream {
-  return { projection: new Projection(), context: { watched: false, stale: false, pending: false }, opened: false, before: undefined, through: 0, loadingEarlier: false, historyError: undefined, liveTask: undefined, progress: undefined, syncing: false, done: false, error: "", queued: [] }
+  return { projection: new Projection(), context: { watched: false, stale: false, pending: false }, opened: false, before: undefined, through: 0, loadingEarlier: false, historyError: undefined, reads: 0, readTask: undefined, consumed: new Set(), liveTask: undefined, progress: undefined, syncing: false, done: false, error: "", queued: [] }
 }
 
 function idleState(): { running: boolean; stopping: boolean } {
@@ -220,6 +249,7 @@ export const useChatStore = defineStore("chat", () => {
       defaultBranchThrough: 0,
       moving: undefined,
       main: stream(),
+      inherited: undefined,
       branches: new Map(),
       lines: new Lines(),
       states: new Map(),
@@ -272,7 +302,7 @@ export const useChatStore = defineStore("chat", () => {
     // `session.closed` that ends the Session is not reset away here.
     if (channel.retrying !== undefined) await channel.retrying
     if (channel.syncing || closed(view)) return
-    const move = channel.moves
+    const move = ++channel.moves
     channel.syncing = true
     setStatus(channel, "loading")
     if (channel.historyTask !== undefined) await channel.historyTask
@@ -328,11 +358,8 @@ export const useChatStore = defineStore("chat", () => {
       channel.directoryRead = true
       const centreId = view.defaultBranchId
       const target = channel.main
-      const main = await loadHistory(channel, centreId)
-      // The page this result would describe is the transcript the read installed
-      // when it started: a move accepted meanwhile replaced it with the line it
-      // names, and that line's own reads report it.
-      if (channel.main !== target) return
+      const main = await ownHistory(channel, centreId, () => channel.moves === move && !closed(view))
+      if (channel.main !== target || main === "stale") return
       if (main !== "ok") {
         if (main === "failed" && view.status !== "closed") {
           setStatus(channel, "failed")
@@ -404,9 +431,9 @@ export const useChatStore = defineStore("chat", () => {
     const centre = view.defaultBranchId
     const statusAt = channel.statusSeq
     try {
-      const loaded = await loadHistory(channel, centre)
+      const loaded = await ownHistory(channel, centre, () => channel.moves === move && !closed(view))
       // A later move owns the centre, and its own reads decide what it shows.
-      if (channel.moves !== move || channel.statusSeq !== statusAt || closed(view)) return
+      if (channel.moves !== move || channel.statusSeq !== statusAt || closed(view) || loaded === "stale") return
       if (loaded !== "ok") {
         if (loaded === "failed" && view.status !== "closed") {
           setStatus(channel, "failed")
@@ -601,6 +628,7 @@ export const useChatStore = defineStore("chat", () => {
     }
     if (!stream.projection.apply(event)) return
     const applied = event.content
+    if (applied.kind === "input-consumed") stream.consumed.add(applied.inputId)
     if (applied.kind === "turn-end" || applied.kind === "model-end") stream.context.stale = true
     if (applied.kind === "context-configured" || applied.kind === "context-compacted") {
       stream.context.stale = true
@@ -615,7 +643,7 @@ export const useChatStore = defineStore("chat", () => {
     changed(channel)
   }
 
-  async function hydrateTools(channel: Channel, branchId: string, projection: Projection, event: SessionEvent, stream?: BranchStream): Promise<void> {
+  async function hydrateTools(channel: Channel, branchId: string, projection: Projection, event: SessionEvent, stream?: BranchStream, hydrated: ToolRow[] = []): Promise<void> {
     if (event.parentCallId !== undefined) return
     const content = event.content
     if (content.kind !== "tool-completed" && content.kind !== "tool-result") return
@@ -624,7 +652,10 @@ export const useChatStore = defineStore("chat", () => {
       if (projection.rows.some(row => row.kind === "tool" && row.callId === result.callId)) continue
       const call = await client().call("session.tool.get", { sessionId: channel.view.sessionId, branchId, requestId: content.requestId, callId: result.callId, through: event.sequence }, readTool)
       if (stream !== undefined && (stream.syncing || stream.projection !== projection)) return
-      if (call !== undefined) projection.rows.push({ kind: "tool", key: `tool-${call.callId}`, callId: call.callId, name: call.name, input: call.input, pending: false, result: result.result, ...(call.mcp === undefined ? {} : { mcp: call.mcp }) })
+      if (call === undefined) continue
+      const row: ToolRow = { kind: "tool", key: `tool-${call.callId}`, callId: call.callId, name: call.name, input: call.input, pending: false, result: result.result, ...(call.mcp === undefined ? {} : { mcp: call.mcp }) }
+      projection.rows.push(row)
+      hydrated.push(row)
     }
   }
 
@@ -711,6 +742,7 @@ export const useChatStore = defineStore("chat", () => {
     channel.branches.delete(branchId)
     branch.opened = true
     channel.main = branch
+    channel.inherited = { centre: branch, segments: [], task: undefined, loading: false, error: undefined }
     if (outgoingId !== branchId && outgoing.opened) {
       const suspended = outgoing.liveTask !== undefined
       if (suspended) outgoing.syncing = true
@@ -746,14 +778,17 @@ export const useChatStore = defineStore("chat", () => {
     return asks
   }
 
-  async function restoreControls(channel: Channel, branchId: string, projection: Projection, through: number): Promise<void> {
+  async function restoreControls(channel: Channel, branchId: string, projection: Projection, through: number, live: () => boolean): Promise<boolean | undefined> {
+    if (!live()) return undefined
     const asks = await pendingQuestions(channel, branchId, through)
+    if (!live()) return undefined
     const inputs: QueuedInput[] = []
     const applied: string[] = []
     const includeBlockPresence = useConnectionStore().supports("session.input.pending.blockPresence")
     let after: unknown
     do {
       const page = await client().call("session.input.pending", { sessionId: channel.view.sessionId, branchId, through, ...(includeBlockPresence ? { includeBlockPresence } : {}), ...(after == null ? {} : { after }) }, readPendingInputs)
+      if (!live()) return undefined
       if (page.branchId !== branchId || page.through !== through) throw new ProtocolError("Input snapshot changed")
       inputs.push(...page.inputs)
       applied.push(...page.applied)
@@ -761,11 +796,11 @@ export const useChatStore = defineStore("chat", () => {
     } while (after != null)
     projection.restoreControls(inputs, asks, through, applied)
     const turn = await client().call("session.turn.get", { sessionId: channel.view.sessionId, branchId, through }, readTurn)
+    if (!live()) return undefined
     if (turn.branchId !== branchId || turn.through !== through) throw new ProtocolError("Turn snapshot changed")
     if (turn.output !== undefined) projection.activeOutput(turn.output)
     if (turn.turn?.ended) projection.lastTurnEnd = Math.max(projection.lastTurnEnd ?? 0, turn.turn.sequence)
-    if (!channel.states.has(branchId)) channel.states.set(branchId, { running: turn.turn !== undefined && !turn.turn.ended, stopping: false })
-    channel.lines.setRunning(branchId, channel.states.get(branchId)!.running)
+    return turn.turn !== undefined && !turn.turn.ended
   }
 
   /**
@@ -832,11 +867,12 @@ export const useChatStore = defineStore("chat", () => {
     }
     const events = window.take()
     const projection = new Projection()
+    const tools: ToolRow[] = []
     for (const event of events) {
-      await hydrateTools(channel, branchId, projection, event)
+      await hydrateTools(channel, branchId, projection, event, undefined, tools)
       projection.apply(event)
     }
-    return { window, events, projection }
+    return { window, events, projection, tools }
   }
 
   /**
@@ -921,62 +957,241 @@ export const useChatStore = defineStore("chat", () => {
     return started
   }
 
-  async function loadHistory(channel: Channel, branchId: string): Promise<"ok" | "lost" | "failed"> {
+  function consumedIds(events: readonly SessionEvent[]): Set<string> {
+    const consumed = new Set<string>()
+    for (const event of events) if (event.content.kind === "input-consumed") consumed.add(event.content.inputId)
+    return consumed
+  }
+
+  function ancestorOf(channel: Channel, branchId: string): { branchId: string; cut: number } | undefined {
+    if (branchId === ROOT_BRANCH_ID) return undefined
+    const line = channel.lines.views().find(entry => entry.id === branchId)
+    if (line?.parentId == null || line.cut === null) return undefined
+    return { branchId: line.parentId, cut: line.cut.sequence }
+  }
+
+  function inheritedOf(channel: Channel): Inherited | undefined {
+    const inherited = channel.inherited
+    return inherited !== undefined && inherited.centre === channel.main ? inherited : undefined
+  }
+
+  function earlierSource(channel: Channel, inherited: Inherited): { segment?: EarlierSegment; branchId: string; cut: number } | undefined {
+    const last = inherited.segments[inherited.segments.length - 1]
+    if (last !== undefined && (!last.started || last.before !== undefined)) return { segment: last, branchId: last.branchId, cut: last.cut }
+    const seen = new Set<string>()
+    let parent = ancestorOf(channel, last?.branchId ?? channel.view.defaultBranchId)
+    while (parent !== undefined && parent.cut === 0 && !seen.has(parent.branchId)) {
+      seen.add(parent.branchId)
+      parent = ancestorOf(channel, parent.branchId)
+    }
+    return parent
+  }
+
+  function inheritedRow(segment: EarlierSegment, row: TimelineRow): TimelineRow {
+    const key = `${segment.branchId}:${row.key}`
+    if (row.kind === "user") return { ...row, key, line: segment.branchId, settled: true, pending: undefined }
+    if (row.kind === "assistant") return { ...row, key, line: segment.branchId, streaming: false }
+    if (row.kind === "thinking") return { ...row, key, streaming: false }
+    if (row.kind === "error" && row.failure !== undefined) return { ...row, key, failure: { ...row.failure, line: segment.branchId } }
+    if (row.kind === "line") return row.failure === undefined ? { ...row, key } : { ...row, key, failure: { ...row.failure, line: segment.branchId } }
+    return { ...row, key }
+  }
+
+  function consumedInChain(inherited: Inherited): Set<string> {
+    const consumed = new Set(inherited.centre.consumed)
+    for (const segment of inherited.segments) for (const id of segment.consumed) consumed.add(id)
+    return consumed
+  }
+
+  function segmentEvent(event: SessionEvent, consumed: ReadonlySet<string>): boolean {
+    const content = event.content
+    if ((content.kind === "input" || content.kind === "source-input") && !consumed.has(event.id)) return false
+    if (content.kind === "input-applied" && !consumed.has(content.inputId)) return false
+    return true
+  }
+
+  function hydratedAt(segment: EarlierSegment, projection: Projection, event: SessionEvent): ToolRow[] {
+    if (event.parentCallId !== undefined) return []
+    const content = event.content
+    if (content.kind !== "tool-completed" && content.kind !== "tool-result") return []
+    const callIds = content.kind === "tool-result" ? content.results.map(result => result.callId) : [content.callId]
+    return callIds.flatMap(callId => {
+      if (projection.rows.some(row => row.kind === "tool" && row.callId === callId)) return []
+      const tool = segment.tools.find(row => row.callId === callId)
+      return tool === undefined ? [] : [tool]
+    })
+  }
+
+  function projectSegment(inherited: Inherited, segment: EarlierSegment): readonly TimelineRow[] {
+    const consumed = consumedInChain(inherited)
+    const projection = new Projection(true)
+    for (const event of segment.events) {
+      if (!segmentEvent(event, consumed)) continue
+      for (const tool of hydratedAt(segment, projection, event)) projection.rows.push(tool)
+      projection.apply(event)
+    }
+    return projection.rows.map(row => inheritedRow(segment, row))
+  }
+
+  async function readInherited(channel: Channel, inherited: Inherited): Promise<boolean> {
+    const source = earlierSource(channel, inherited)
+    if (source === undefined) return false
+    let segment = source.segment
+    const continued = segment !== undefined
+    if (segment === undefined) {
+      segment = { branchId: source.branchId, cut: source.cut, events: [], tools: [], consumed: new Set(), before: undefined, started: false, rows: [] }
+      inherited.segments = [...inherited.segments, segment]
+    }
+    const current = segment
+    const before = current.started ? current.before : undefined
+    const loaded = await window(channel, current.branchId, before, current.cut)
+    if (channel.inherited !== inherited || inherited.centre !== channel.main || channels.get(channel.view.sessionId) !== channel || !inherited.segments.includes(current) || closed(channel.view)) return false
+    if (current.started ? current.before !== before : current.started) return false
+    if (loaded.events.length > 0) current.events = [...loaded.events, ...current.events]
+    for (const tool of loaded.tools) if (!current.tools.some(entry => entry.callId === tool.callId)) current.tools = [...current.tools, tool]
+    for (const id of consumedIds(loaded.events)) current.consumed.add(id)
+    current.started = true
+    current.before = loaded.window.before
+    current.rows = projectSegment(inherited, current)
+    return !continued || before !== current.before || loaded.events.length > 0
+  }
+
+  function advanceInherited(channel: Channel, inherited: Inherited): Promise<boolean> {
+    if (channel.inherited !== inherited || inherited.centre !== channel.main || closed(channel.view)) return Promise.resolve(false)
+    if (inherited.task !== undefined) return inherited.task
+    inherited.task = (async () => {
+      inherited.loading = true
+      inherited.error = undefined
+      publish(channel)
+      try {
+        return await readInherited(channel, inherited)
+      } catch (error) {
+        if (channel.inherited === inherited && inherited.centre === channel.main && !closed(channel.view)) {
+          inherited.error = {
+            message: error instanceof Error ? error.message : String(error), at: Date.now(),
+            code: error instanceof RpcError ? error.appError : undefined,
+          }
+        }
+        return false
+      } finally {
+        inherited.task = undefined
+        if (channel.inherited === inherited && inherited.centre === channel.main && !closed(channel.view)) {
+          inherited.loading = false
+          publish(channel)
+        }
+      }
+    })()
+    return inherited.task
+  }
+
+  function visibleRows(inherited: Inherited): number {
+    let count = 0
+    const visible = (row: TimelineRow) => row.kind !== "turn-start" && row.kind !== "turn-end"
+    for (const segment of inherited.segments) count += segment.rows.filter(visible).length
+    for (const row of inherited.centre.projection.rows) if (visible(row)) count++
+    return count
+  }
+
+  async function fillInherited(channel: Channel, inherited: Inherited): Promise<void> {
+    for (let attempt = 0; attempt < EARLIER_CONTINUATION_LIMIT; attempt++) {
+      if (channel.inherited !== inherited || inherited.centre !== channel.main || channel.main.before !== undefined || closed(channel.view)) return
+      if (visibleRows(inherited) >= FIRST_SCREEN_ROWS) return
+      if (!(await advanceInherited(channel, inherited))) return
+    }
+  }
+
+  function ownHistory(channel: Channel, branchId: string, active: () => boolean): Promise<LoadResult> {
     const branch = ensureBranch(channel, branchId)
+    return (async (): Promise<LoadResult> => {
+      let loaded = await loadHistory(channel, branchId)
+      while (loaded === "stale" && branch.readTask !== undefined) {
+        loaded = await branch.readTask
+        if (!active()) return "stale"
+      }
+      return loaded
+    })()
+  }
+
+  function loadHistory(channel: Channel, branchId: string): Promise<LoadResult> {
+    const branch = ensureBranch(channel, branchId)
+    const read = ++branch.reads
     branch.opened = true
     branch.syncing = true
     branch.error = ""
     branch.done = false
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const loaded = await window(channel, branchId)
-        // A progress notice from that interval has no sequence of its own: the
-        // window's facts, and the queue's own order, decide whether it still
-        // describes anything.
-        const through = loaded.window.through!
-        await restoreControls(channel, branchId, loaded.projection, through)
-        if (branchId !== ROOT_BRANCH_ID) channel.lines.detail(await client().call("session.branch.get", { sessionId: channel.view.sessionId, branchId }, readBranchDetail))
-        await branch.liveTask?.catch(() => {})
-        applyLineEvents(channel, branchId, loaded.events)
-        loaded.projection.cursor = through
-        branch.projection = loaded.projection
-        branch.context.stale = true
-        branch.context.reading = undefined
-        branch.before = loaded.window.before
-        branch.through = through
-        branch.loadingEarlier = false
-        branch.historyError = undefined
-        const facts: WindowFacts = { turnEnded: loaded.projection.lastTurnEnd !== undefined, active: loaded.projection.activeRequestId(), seen: seenRequests(loaded.events) }
-        const started = startedRequests(branch, channel, branchId, through)
-        if (branch.progress !== undefined && staleProgress(branch.progress, facts, started)) branch.progress = undefined
-        const queuedSettled = settledSnapshots(branch.queued, item => item.kind === "event" ? { event: item.event } : { progress: item.progress })
-        branch.queued = branch.queued.filter((item, index) => !queuedSettled.has(index)
-          && (item.kind === "event" ? item.event.sequence > through : !staleProgress(item.progress, facts, started)))
-        const notifiedSettled = settledSnapshots(channel.queued, notification =>
-          notification.method === "session.model.progress" && notification.progress.branchId === branchId ? { progress: notification.progress }
-            : (notification.method === "session.event" || notification.method === "session.display") && notification.branchId === branchId ? { event: notification.event }
-              : undefined)
-        channel.queued = channel.queued.filter((notification, index) => !notifiedSettled.has(index)
-          && (notification.method !== "session.model.progress" || notification.progress.branchId !== branchId || !staleProgress(notification.progress, facts, started)))
-        branch.syncing = false
-        await consumeLive(channel, branchId)
-        branch.done = true
-        changed(channel)
-        return "ok"
-      } catch (error) {
-        if (branchId !== ROOT_BRANCH_ID && attempt < 10 && transientBranch(error)) {
-          await new Promise(resolve => setTimeout(resolve, 100))
-          continue
+    if (branch === channel.main) channel.inherited = undefined
+    const task = (async (): Promise<LoadResult> => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          const loaded = await window(channel, branchId)
+          if (branch.reads !== read) return "stale"
+          // A progress notice from that interval has no sequence of its own: the
+          // window's facts, and the queue's own order, decide whether it still
+          // describes anything.
+          const through = loaded.window.through!
+          const running = await restoreControls(channel, branchId, loaded.projection, through, () => branch.reads === read)
+          if (running === undefined || branch.reads !== read) return "stale"
+          if (branchId !== ROOT_BRANCH_ID) {
+            const detail = await client().call("session.branch.get", { sessionId: channel.view.sessionId, branchId }, readBranchDetail)
+            if (branch.reads !== read) return "stale"
+            channel.lines.detail(detail)
+          }
+          await branch.liveTask?.catch(() => {})
+          if (branch.reads !== read) return "stale"
+          applyLineEvents(channel, branchId, loaded.events)
+          loaded.projection.cursor = through
+          branch.projection = loaded.projection
+          branch.consumed = consumedIds(loaded.events)
+          branch.context.stale = true
+          branch.context.reading = undefined
+          branch.before = loaded.window.before
+          branch.through = through
+          branch.loadingEarlier = false
+          branch.historyError = undefined
+          if (!channel.states.has(branchId)) channel.states.set(branchId, { running, stopping: false })
+          channel.lines.setRunning(branchId, channel.states.get(branchId)!.running)
+          const facts: WindowFacts = { turnEnded: loaded.projection.lastTurnEnd !== undefined, active: loaded.projection.activeRequestId(), seen: seenRequests(loaded.events) }
+          const started = startedRequests(branch, channel, branchId, through)
+          if (branch.progress !== undefined && staleProgress(branch.progress, facts, started)) branch.progress = undefined
+          const queuedSettled = settledSnapshots(branch.queued, item => item.kind === "event" ? { event: item.event } : { progress: item.progress })
+          branch.queued = branch.queued.filter((item, index) => !queuedSettled.has(index)
+            && (item.kind === "event" ? item.event.sequence > through : !staleProgress(item.progress, facts, started)))
+          const notifiedSettled = settledSnapshots(channel.queued, notification =>
+            notification.method === "session.model.progress" && notification.progress.branchId === branchId ? { progress: notification.progress }
+              : (notification.method === "session.event" || notification.method === "session.display") && notification.branchId === branchId ? { event: notification.event }
+                : undefined)
+          channel.queued = channel.queued.filter((notification, index) => !notifiedSettled.has(index)
+            && (notification.method !== "session.model.progress" || notification.progress.branchId !== branchId || !staleProgress(notification.progress, facts, started)))
+          branch.syncing = false
+          await consumeLive(channel, branchId)
+          if (branch.reads !== read) return "stale"
+          branch.done = true
+          if (branch === channel.main) {
+            const inherited: Inherited = { centre: branch, segments: [], task: undefined, loading: false, error: undefined }
+            channel.inherited = inherited
+            void fillInherited(channel, inherited)
+          }
+          changed(channel)
+          return "ok"
+        } catch (error) {
+          if (branch.reads !== read) return "stale"
+          if (branchId !== ROOT_BRANCH_ID && attempt < 10 && transientBranch(error)) {
+            await new Promise(resolve => setTimeout(resolve, 100))
+            if (branch.reads !== read) return "stale"
+            continue
+          }
+          if (error instanceof ConnectionLost) return "lost"
+          branch.done = true
+          branch.syncing = true
+          branch.error = error instanceof Error ? error.message : String(error)
+          if (error instanceof RpcError && error.appError === "session_closed") setStatus(channel, "closed")
+          changed(channel)
+          return "failed"
         }
-        if (error instanceof ConnectionLost) return "lost"
-        branch.done = true
-        branch.syncing = true
-        branch.error = error instanceof Error ? error.message : String(error)
-        if (error instanceof RpcError && error.appError === "session_closed") setStatus(channel, "closed")
-        changed(channel)
-        return "failed"
       }
-    }
+    })()
+    branch.readTask = task
+    return task
   }
 
   /** True when the history boundary advanced (even if the page had no visible rows). */
@@ -984,7 +1199,13 @@ export const useChatStore = defineStore("chat", () => {
     const channel = channels.get(sessionId)
     if (channel === undefined) return false
     const branch = ensureBranch(channel, branchId)
-    if (branch.before === undefined || branch.loadingEarlier || branch.syncing) return false
+    if (branch.loadingEarlier || branch.syncing) return false
+    if (branch.before === undefined) {
+      const inherited = branch === channel.main ? inheritedOf(channel) : undefined
+      if (inherited === undefined || earlierSource(channel, inherited) === undefined) return false
+      const advanced = await advanceInherited(channel, inherited)
+      return advanced && channel.inherited === inherited && channel.main === branch
+    }
     branch.loadingEarlier = true
     branch.historyError = undefined
     const before = branch.before
@@ -994,6 +1215,7 @@ export const useChatStore = defineStore("chat", () => {
       const loaded = await window(channel, branchId, before, branch.through)
       if (branch.projection !== projection) return false
       applyLineEvents(channel, branchId, loaded.events)
+      for (const id of consumedIds(loaded.events)) branch.consumed.add(id)
       projection.prepend(loaded.projection, `before-${before}`)
       branch.before = loaded.window.before
       return branch.before !== before
@@ -1071,12 +1293,15 @@ export const useChatStore = defineStore("chat", () => {
     channel.publishTimer = undefined
     const view = channel.view
     const centre = stateOf(channel, view.defaultBranchId)
-    view.rows = channel.main.projection.rows.slice()
+    const inherited = inheritedOf(channel)
+    view.rows = inherited === undefined || inherited.segments.length === 0
+      ? channel.main.projection.rows.slice()
+      : [...inherited.segments].reverse().flatMap(segment => segment.rows).concat(channel.main.projection.rows)
     view.lastTurnEnd = channel.main.projection.lastTurnEnd
     view.contextUsage = contextReading(channel, view.defaultBranchId, channel.main)
-    view.earlier = channel.main.before !== undefined
-    view.loadingEarlier = channel.main.loadingEarlier
-    view.historyError = channel.main.historyError
+    view.earlier = channel.main.error === "" && (channel.main.before !== undefined || (inherited !== undefined && earlierSource(channel, inherited) !== undefined))
+    view.loadingEarlier = channel.main.before !== undefined ? channel.main.loadingEarlier : inherited?.loading ?? false
+    view.historyError = channel.main.historyError ?? inherited?.error
     view.running = centre.running
     view.stopping = centre.stopping
     view.retry = channel.main.progress?.retry
@@ -1529,13 +1754,12 @@ function uploadReason(body: string): string {
     // ready, then both change together.
     const branch = ensureBranch(channel, moved)
     branch.opened = true
-    const loaded = await loadHistory(channel, moved)
-    // A later move owns the centre: its completion, not this earlier load,
-    // decides what the page shows.
+    const loaded = await ownHistory(channel, moved, () => channel.moves === move && !closed(view))
     if (channel.moves !== move) return
     // The server's default has already moved: install the accepted centre even
     // when a read that describes it fails.
     centre(channel, moved, branch)
+    if (loaded === "stale") return
     if (loaded !== "ok") {
       // The move stands, but the centre has no transcript to show: report a
       // failure as `sync` does, and leave a lost connection in the pending
@@ -1549,6 +1773,8 @@ function uploadReason(body: string): string {
       return
     }
     await adoptModel(channel, moved, branch).catch(() => undefined)
+    if (channel.moves !== move) return
+    if (channel.inherited !== undefined) void fillInherited(channel, channel.inherited)
     if (channel.moves !== move) return
     publish(channel)
     const refreshed = await refreshGoal(channel, moved)
