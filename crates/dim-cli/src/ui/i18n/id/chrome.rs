@@ -1232,6 +1232,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The connected server is too old for Auto review. Update Dim there to use it." => {
             "Server yang terhubung terlalu lama untuk tinjauan otomatis. Perbarui Dim di komputer itu."
         }
+        "Now: this server keeps commands inside its workspace in every mode." => {
+            "Saat ini: server ini membatasi perintah di dalam ruang kerjanya pada semua mode."
+        }
         "Now: commands run without a sandbox." => "Saat ini: perintah berjalan tanpa sandbox.",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {
             "Saat ini: perintah berjalan tanpa sandbox; hanya alat berkas yang dibatasi ke ruang kerja."

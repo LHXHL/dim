@@ -2712,9 +2712,18 @@ impl App {
         });
     }
 
+    fn permission_panels(&mut self) -> impl Iterator<Item = &mut ApprovalsPanel> {
+        let shown = match &mut self.prompt {
+            Some(Prompt::Approvals(panel)) => Some(panel),
+            _ => None,
+        };
+        shown.into_iter().chain(&mut self.permissions_return)
+    }
+
     fn show_command_boundary(&mut self) {
-        if let Some(Prompt::Approvals(panel)) = &mut self.prompt {
-            panel.set_boundary(self.command_boundary.clone());
+        let boundary = self.command_boundary.clone();
+        for panel in self.permission_panels() {
+            panel.set_boundary(boundary.clone());
         }
     }
 
@@ -3976,8 +3985,8 @@ impl App {
                     Err(error) => Some(error),
                 };
                 self.show_command_boundary();
-                if let Some(Prompt::Approvals(panel)) = &mut self.prompt {
-                    panel.settle_save(error);
+                for panel in self.permission_panels() {
+                    panel.settle_save(error.clone());
                 }
             }
             Update::IsolationBackend(result) => {
@@ -6448,7 +6457,6 @@ impl App {
             && let Some(mut panel) = self.permissions_return.take()
         {
             panel.set_policy(self.permission_policy.as_ref());
-            panel.set_boundary(self.command_boundary.clone());
             self.open_prompt(Prompt::Approvals(panel));
         }
         if self.prompt.is_none() && std::mem::take(&mut self.remote_login_return) {
@@ -17569,12 +17577,56 @@ mod tests {
             assert_eq!(saves().len(), 4, "Full access leaves the switches alone");
 
             drawn.app.apply(mode(PermissionPreset::WorkspaceWrite));
+            drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
+                unavailable: Some("bubblewrap not found".into()),
+                strict_workspace: false,
+            })));
+            assert!(render(&mut drawn).contains("bubblewrap not found"));
+            drawn.key(KeyCode::Up);
+            drawn.key(KeyCode::Enter);
+            assert_eq!(
+                saves().last(),
+                Some(&("r4".into(), false, false)),
+                "the sandbox can be turned off without a backend"
+            );
+
+            drawn.key(KeyCode::Down);
+            drawn.key(KeyCode::Down);
+            drawn.key(KeyCode::Enter);
+            assert!(matches!(drawn.app.prompt, Some(Prompt::Management(_))));
             drawn
                 .app
-                .apply(Update::IsolationBackend(Ok(SandboxBackend::Unavailable {
-                    reason: "bubblewrap not found".into(),
-                })));
-            assert!(render(&mut drawn).contains("bubblewrap not found"));
+                .apply(Update::Isolation(Err("disk is full".into())));
+            drawn.key(KeyCode::Esc);
+            let returned = render(&mut drawn);
+            assert!(returned.contains("disk is full"), "{returned}");
+            drawn.key(KeyCode::Up);
+            drawn.key(KeyCode::Up);
+            let before = saves().len();
+            drawn.key(KeyCode::Enter);
+            assert_eq!(
+                saves().len(),
+                before + 1,
+                "a settled save unlocks the switch"
+            );
+            drawn.app.apply(execution("r5", true, false));
+
+            drawn.app.apply(mode(PermissionPreset::FullAccess));
+            drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
+                unavailable: None,
+                strict_workspace: true,
+            })));
+            let strict = render(&mut drawn);
+            assert!(strict.contains("in every mode."), "{strict}");
+            assert!(strict.contains("Network access Off"), "{strict}");
+            assert!(!strict.contains("Not used"), "{strict}");
+            assert_eq!(
+                drawn
+                    .app
+                    .command_boundary
+                    .warning(PermissionPreset::FullAccess),
+                Some("No network")
+            );
             drawn.key(KeyCode::Esc);
             if from_settings {
                 assert!(matches!(drawn.app.prompt, Some(Prompt::Settings(_))));
@@ -17864,15 +17916,19 @@ mod tests {
         assert_eq!(footer.trim(), "⏵⏵ Workspace write");
 
         app.apply(Update::IsolationBackend(Ok(
-            crate::model::session::SandboxBackend::Unavailable {
-                reason: "bubblewrap not found".into(),
+            crate::model::session::SandboxBackend {
+                unavailable: Some("bubblewrap not found".into()),
+                strict_workspace: false,
             },
         )));
         let (_, _, footer) = composer_chrome(&mut app, 100);
         assert_eq!(footer.trim(), "⏵⏵ Workspace write · No sandbox");
 
         app.apply(Update::IsolationBackend(Ok(
-            crate::model::session::SandboxBackend::Available,
+            crate::model::session::SandboxBackend {
+                unavailable: None,
+                strict_workspace: false,
+            },
         )));
         for (sandbox, network, expected) in [
             (false, true, "⏵⏵ Workspace write · Sandbox off"),
@@ -17900,7 +17956,10 @@ mod tests {
         assert_eq!(footer.trim(), "⏵⏵ Full access");
 
         app.apply(Update::IsolationBackend(Ok(
-            crate::model::session::SandboxBackend::Available,
+            crate::model::session::SandboxBackend {
+                unavailable: None,
+                strict_workspace: false,
+            },
         )));
 
         let writable = std::fs::metadata(home.path()).unwrap().permissions();

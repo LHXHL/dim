@@ -30,23 +30,33 @@ impl CommandBoundary {
     }
 
     fn unavailable_reason(&self) -> Option<&str> {
-        match &self.backend {
-            Some(SandboxBackend::Unavailable { reason }) => Some(reason),
-            _ => None,
+        self.backend.as_ref()?.unavailable.as_deref()
+    }
+
+    fn strict_workspace(&self) -> bool {
+        self.backend
+            .as_ref()
+            .is_some_and(|backend| backend.strict_workspace)
+    }
+
+    fn confines(&self, preset: PermissionPreset) -> bool {
+        match preset {
+            PermissionPreset::ReadOnly => false,
+            PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview => true,
+            PermissionPreset::FullAccess => self.strict_workspace(),
         }
     }
 
     pub fn warning(&self, preset: PermissionPreset) -> Option<&'static str> {
-        if !confined(preset) {
+        if !self.confines(preset) {
             return None;
         }
-        if self.unavailable_reason().is_some() {
-            return Some(t("No sandbox"));
-        }
-        let execution = self.execution.as_ref()?;
-        if !execution.sandbox {
+        let execution = self.execution.as_ref();
+        if execution.is_some_and(|execution| !execution.sandbox) {
             Some(t("Sandbox off"))
-        } else if !execution.network {
+        } else if self.unavailable_reason().is_some() {
+            Some(t("No sandbox"))
+        } else if execution.is_some_and(|execution| !execution.network) {
             Some(t("No network"))
         } else {
             None
@@ -54,12 +64,18 @@ impl CommandBoundary {
     }
 
     fn effect(&self, preset: PermissionPreset) -> Option<String> {
-        match preset {
-            PermissionPreset::ReadOnly => return None,
-            PermissionPreset::FullAccess => {
-                return Some(t("Now: commands run without a sandbox.").into());
-            }
-            PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview => {}
+        if preset == PermissionPreset::ReadOnly {
+            return None;
+        }
+        if !self.confines(preset) {
+            return Some(t("Now: commands run without a sandbox.").into());
+        }
+        let execution = self.execution.as_ref();
+        if execution.is_some_and(|execution| !execution.sandbox) {
+            return Some(
+                t("Now: commands run without a sandbox; only file tools stay in the workspace.")
+                    .into(),
+            );
         }
         if let Some(reason) = self.unavailable_reason() {
             return Some(tf(
@@ -67,29 +83,18 @@ impl CommandBoundary {
                 &[("reason", reason)],
             ));
         }
-        let execution = self.execution.as_ref()?;
+        let execution = execution?;
         Some(
-            t(match (execution.sandbox, execution.network) {
-                (false, _) => {
-                    "Now: commands run without a sandbox; only file tools stay in the workspace."
-                }
-                (true, true) => {
-                    "Now: commands write only the workspace and granted paths, cannot read credentials, and can use the network."
-                }
-                (true, false) => {
-                    "Now: commands write only the workspace and granted paths, cannot read credentials, and have no network."
-                }
+            t(if self.strict_workspace() {
+                "Now: this server keeps commands inside its workspace in every mode."
+            } else if execution.network {
+                "Now: commands write only the workspace and granted paths, cannot read credentials, and can use the network."
+            } else {
+                "Now: commands write only the workspace and granted paths, cannot read credentials, and have no network."
             })
             .into(),
         )
     }
-}
-
-fn confined(preset: PermissionPreset) -> bool {
-    matches!(
-        preset,
-        PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview
-    )
 }
 
 fn switch_label(on: bool) -> &'static str {
@@ -151,14 +156,16 @@ impl ApprovalsPanel {
         preset != PermissionPreset::AutoReview || self.boundary.auto_review_supported
     }
 
+    fn unused(&self) -> bool {
+        self.preset == Some(PermissionPreset::FullAccess) && !self.boundary.strict_workspace()
+    }
+
     fn switches(&self) -> Option<&ExecutionSnapshot> {
-        let usable = self.preset != Some(PermissionPreset::FullAccess)
-            && self.boundary.unavailable_reason().is_none();
-        self.boundary.execution.as_ref().filter(|_| usable)
+        self.boundary.execution.as_ref().filter(|_| !self.unused())
     }
 
     fn switch_detail(&self, id: &str) -> &'static str {
-        if self.preset == Some(PermissionPreset::FullAccess) {
+        if self.unused() {
             return t("Not used in Full access");
         }
         match self.switches() {

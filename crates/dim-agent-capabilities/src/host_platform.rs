@@ -996,7 +996,7 @@ impl HostPlatform {
             strict_boundary: false,
         })
     }
-    pub(crate) fn has_strict_boundary(&self) -> bool {
+    pub fn has_strict_boundary(&self) -> bool {
         self.strict_boundary
     }
     pub(crate) fn process_home(&self) -> Option<&Path> {

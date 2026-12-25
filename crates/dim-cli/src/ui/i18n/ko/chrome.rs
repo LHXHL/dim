@@ -1172,6 +1172,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The connected server is too old for Auto review. Update Dim there to use it." => {
             "연결된 서버가 오래되어 자동 검토를 지원하지 않습니다. 해당 컴퓨터의 Dim을 업데이트하세요."
         }
+        "Now: this server keeps commands inside its workspace in every mode." => {
+            "현재: 이 서버는 모든 모드에서 명령을 작업 공간 안으로 제한합니다."
+        }
         "Now: commands run without a sandbox." => "현재: 명령이 샌드박스 없이 실행됩니다.",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {
             "현재: 명령이 샌드박스 없이 실행되며 파일 도구만 작업 공간으로 제한됩니다."

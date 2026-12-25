@@ -155,6 +155,7 @@ async fn execution_settings_decide_the_next_process_boundary() {
     let backend = client.rpc("host.execution.backend", json!({})).await;
     assert_ok(&backend);
     let available = backend["result"]["available"].as_bool().unwrap();
+    assert_eq!(backend["result"]["strictWorkspace"], false, "{backend}");
     #[cfg(target_os = "macos")]
     assert!(available, "macOS has the seatbelt backend: {backend}");
     #[cfg(all(unix, not(target_os = "macos")))]

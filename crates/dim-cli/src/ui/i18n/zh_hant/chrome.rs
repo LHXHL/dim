@@ -1106,6 +1106,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The connected server is too old for Auto review. Update Dim there to use it." => {
             "所連線的伺服器版本過舊，不支援自動審查。請在那台電腦上更新 Dim。"
         }
+        "Now: this server keeps commands inside its workspace in every mode." => {
+            "目前：此伺服器在所有模式下都將指令限制在其工作區內。"
+        }
         "Now: commands run without a sandbox." => "目前：指令在無沙箱環境中執行。",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {
             "目前：指令在無沙箱環境中執行；僅檔案工具受工作區限制。"

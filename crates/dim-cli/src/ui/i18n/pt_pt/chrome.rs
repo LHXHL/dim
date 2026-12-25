@@ -1262,6 +1262,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The connected server is too old for Auto review. Update Dim there to use it." => {
             "O servidor ligado é demasiado antigo para a revisão automática. Atualize o Dim nesse computador."
         }
+        "Now: this server keeps commands inside its workspace in every mode." => {
+            "Agora: este servidor mantém os comandos no seu espaço de trabalho em todos os modos."
+        }
         "Now: commands run without a sandbox." => "Agora: os comandos correm sem sandbox.",
         "Now: commands run without a sandbox; only file tools stay in the workspace." => {
             "Agora: os comandos correm sem sandbox; só as ferramentas de ficheiros ficam no espaço de trabalho."

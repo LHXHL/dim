@@ -106,8 +106,10 @@ impl ExecutionSettingsRead for ExecutionSettingsOwner {
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct BackendView {
     available: bool,
+    strict_workspace: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
 }
@@ -161,7 +163,11 @@ impl DynPlugin for ExecutionBackendPlugin {
                                     SandboxBackend::Available => (true, None),
                                     SandboxBackend::Unavailable { reason } => (false, Some(reason)),
                                 };
-                                reply(BackendView { available, reason })
+                                reply(BackendView {
+                                    available,
+                                    strict_workspace: platform.has_strict_boundary(),
+                                    reason,
+                                })
                             }
                             _ => unreachable!("registered execution backend management method"),
                         }

@@ -112,29 +112,36 @@ impl PromptSetting {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SandboxBackend {
-    Available,
-    Unavailable { reason: String },
+pub struct SandboxBackend {
+    pub unavailable: Option<String>,
+    pub strict_workspace: bool,
 }
 
 impl<'de> serde::Deserialize<'de> for SandboxBackend {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Reply {
             available: bool,
+            #[serde(default)]
+            strict_workspace: bool,
             #[serde(default)]
             reason: Option<String>,
         }
         let reply = Reply::deserialize(deserializer)?;
-        if reply.available {
-            Ok(Self::Available)
+        let unavailable = if reply.available {
+            None
         } else {
-            Ok(Self::Unavailable {
-                reason: reply
+            Some(
+                reply
                     .reason
                     .ok_or_else(|| serde::de::Error::missing_field("reason"))?,
-            })
-        }
+            )
+        };
+        Ok(Self {
+            unavailable,
+            strict_workspace: reply.strict_workspace,
+        })
     }
 }
 

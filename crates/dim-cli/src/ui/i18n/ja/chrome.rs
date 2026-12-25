@@ -1208,6 +1208,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "The connected server is too old for Auto review. Update Dim there to use it." => {
             "接続先のサーバーは古く、自動レビューに対応していません。そのコンピューターの Dim を更新してください。"
         }
+        "Now: this server keeps commands inside its workspace in every mode." => {
+            "現在：このサーバーはすべてのモードでコマンドをワークスペース内に制限します。"
+        }
         "Now: commands run without a sandbox." => {
             "現在：コマンドはサンドボックスなしで実行されます。"
         }
