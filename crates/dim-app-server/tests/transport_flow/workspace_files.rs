@@ -1102,6 +1102,22 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         "workspace.files.complete ~/ must resolve platform_home, not host HOME: {tilde_complete}"
     );
 
+    std::fs::create_dir_all(host_home.join("notes")).unwrap();
+    std::fs::write(host_home.join("notes/report.txt"), "report").unwrap();
+    let recursive_process_home = client
+        .rpc(
+            "workspace.files.complete",
+            json!({"cwd": host_home, "query": "report.txt"}),
+        )
+        .await;
+    assert_ok(&recursive_process_home);
+    assert!(
+        recursive_process_home
+            .to_string()
+            .contains("notes/report.txt"),
+        "without --root, completion from process HOME when --platform-home differs must keep recursive search: {recursive_process_home}"
+    );
+
     let grant_workspace = temp.path().join("grant-workspace");
     std::fs::create_dir_all(&grant_workspace).unwrap();
     let canonical_grant_ws = grant_workspace.canonicalize().unwrap();
@@ -2754,5 +2770,83 @@ async fn cli_root_flag_enforces_workspace_boundary() {
         .rpc("daemon.shutdown", json!({"force": false}))
         .await;
     let _ = tokio::time::timeout(Duration::from_secs(10), product_child.wait()).await;
+
+    let rel_root = temp.path().join("rel-root");
+    let rel_product = temp.path().join("rel-product");
+    let rel_state = temp.path().join("rel-state");
+    std::fs::create_dir_all(&rel_root).unwrap();
+    std::fs::create_dir_all(&rel_product).unwrap();
+    std::fs::create_dir_all(&rel_state).unwrap();
+    std::fs::write(rel_root.join("workspace-only.txt"), "workspace").unwrap();
+    let rel_isolated = rel_root.join("isolated");
+    assert!(!rel_isolated.exists());
+
+    for round in ["first-launch", "restart"] {
+        let rel_sock = temp.path().join(format!("rel-{round}.sock"));
+        let mut rel_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+            .args([
+                "--unix",
+                rel_sock.to_str().unwrap(),
+                "--no-ws",
+                "--product-home",
+                rel_product.to_str().unwrap(),
+                "--home",
+                rel_state.to_str().unwrap(),
+                "--root",
+                ".",
+                "--platform-home",
+                "isolated",
+            ])
+            .current_dir(&rel_root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut rel_stdout = BufReader::new(rel_child.stdout.take().unwrap());
+        let mut rel_ready = String::new();
+        rel_stdout.read_line(&mut rel_ready).await.unwrap();
+        assert!(!rel_ready.is_empty(), "{round} server failed to start");
+        assert!(
+            rel_isolated.is_dir(),
+            "{round} must create relative isolated dir"
+        );
+        std::fs::write(rel_isolated.join("iso-marker.txt"), "iso").unwrap();
+
+        let mut rel_client = Client {
+            transport: Transport::Unix(BufReader::new(
+                UnixStream::connect(&rel_sock).await.unwrap(),
+            )),
+            id: 0,
+            notices: vec![],
+            instance: Value::Null,
+            features: Value::Null,
+        };
+        assert_ok(
+            &rel_client
+                .rpc(
+                    "hello",
+                    json!({"protocolVersion": 3, "clientKind": "other"}),
+                )
+                .await,
+        );
+        let rel_complete = rel_client
+            .rpc(
+                "workspace.files.complete",
+                json!({"cwd": rel_root, "query": "~/"}),
+            )
+            .await;
+        assert_ok(&rel_complete);
+        let rel_text = rel_complete.to_string();
+        assert!(
+            rel_text.contains("iso-marker.txt") && !rel_text.contains("workspace-only.txt"),
+            "{round} --root . --platform-home isolated must resolve ~/ to isolated: {rel_complete}"
+        );
+        let _ = rel_client
+            .rpc("daemon.shutdown", json!({"force": false}))
+            .await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), rel_child.wait()).await;
+    }
+
     server_task.abort();
 }

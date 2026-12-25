@@ -37,12 +37,15 @@ pub(super) fn complete(
     let explicit = prefix.starts_with("~/")
         || Path::new(prefix).is_absolute()
         || prefix.split('/').any(|c| c == "..");
-    let os_home = std::env::home_dir().and_then(|path| path.canonicalize().ok());
-    let is_home_root = os_home.as_deref() == Some(&root)
-        || (home.as_deref() == Some(&root)
-            && boundary.is_none_or(|b| {
-                std::fs::canonicalize(&b.workspace).ok().as_deref() != Some(&root)
-            }));
+    let is_home_root = match boundary {
+        Some(boundary) => {
+            let os_home = std::env::home_dir().and_then(|path| path.canonicalize().ok());
+            os_home.as_deref() == Some(&root)
+                || (home.as_deref() == Some(&root)
+                    && std::fs::canonicalize(&boundary.workspace).ok().as_deref() != Some(&root))
+        }
+        None => home.as_deref() == Some(&root),
+    };
     let candidates = if explicit || root.parent().is_none() || is_home_root {
         let dir = if let Some(rest) = prefix.strip_prefix("~/") {
             home.ok_or_else(|| RpcError::invalid("Home directory unavailable"))?
