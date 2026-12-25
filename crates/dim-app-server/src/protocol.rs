@@ -201,6 +201,7 @@ pub enum Call {
     Import(Box<SessionImport>),
     ApprovalRespond(ApprovalRespond),
     BranchCreate(BranchCreate),
+    BranchReplace(BranchReplace),
     BranchEnd(BranchEnd),
     BranchSetDefault(BranchSetDefault),
     Branches(Branches),
@@ -477,6 +478,7 @@ pub const LOCAL_EXECUTION_METHODS: [&str; 14] = [
 
 pub const BRANCH_CREATE_TITLE_FEATURE: &str = "session.branch_create.title";
 pub const BRANCH_CREATE_KEY_FEATURE: &str = "session.branch_create.creation";
+pub const BRANCH_REPLACE_FEATURE: &str = "session.branch_replace";
 pub const SESSION_ENV_PROVISION_E2B_FEATURE: &str = "session.env.provision.e2b";
 pub const SESSION_ENV_ON_DEMAND_FEATURE: &str = "session.env.on_demand";
 
@@ -1385,7 +1387,26 @@ pub struct BranchCreate {
     pub creation_key: Option<String>,
 }
 
-const BUILTIN_METHODS: [&str; 59] = [
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BranchReplace {
+    pub session_id: String,
+    pub parent_branch_id: String,
+    #[serde(deserialize_with = "cursor")]
+    pub at: u64,
+    #[serde(deserialize_with = "uuid_string")]
+    pub submission_id: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub text: Option<String>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub user: Option<UserInput>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub web_search: Option<bool>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub references: Option<Vec<dim_agent_types::InputReference>>,
+}
+
+const BUILTIN_METHODS: [&str; 60] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -1430,6 +1451,7 @@ const BUILTIN_METHODS: [&str; 59] = [
     "session.import",
     "approval.respond",
     "session.branch_create",
+    "session.branch_replace",
     "session.branch_end",
     "session.branch_set_default",
     "session.branches",
@@ -1570,6 +1592,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.import" => Call::Import(Box::new(params(raw_params)?)),
             "approval.respond" => Call::ApprovalRespond(params(raw_params)?),
             "session.branch_create" => Call::BranchCreate(params(raw_params)?),
+            "session.branch_replace" => Call::BranchReplace(params(raw_params)?),
             "session.branch_end" => Call::BranchEnd(params(raw_params)?),
             "session.branch_set_default" => Call::BranchSetDefault(params(raw_params)?),
             "session.branches" => Call::Branches(params(raw_params)?),
@@ -2143,6 +2166,7 @@ pub enum Reply {
     BranchRename(crate::tree_protocol::BranchInfo),
     Keys(crate::tree_protocol::KeysResult),
     BranchCreate(crate::tree_protocol::CreateResult),
+    BranchReplace(crate::tree_protocol::ReplaceResult),
     BranchSetDefault(crate::tree_protocol::SetDefaultResult),
     Barrier(crate::tree_protocol::BarrierResult),
     AgentCreated(AgentCreated),

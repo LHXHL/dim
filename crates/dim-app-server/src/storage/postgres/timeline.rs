@@ -1040,6 +1040,7 @@ mod tests {
                 },
             }),
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Tool {

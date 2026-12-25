@@ -784,6 +784,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
     let failed = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("failed").source,
@@ -815,6 +816,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
     failed_child
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("unpublished child").source,
@@ -831,6 +833,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
     let pending = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("pending").source,
@@ -878,6 +881,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
     let loading = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("loading").source,
@@ -915,6 +919,7 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
     let orphan = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("orphan").source,
@@ -997,6 +1002,7 @@ async fn a_restart_completes_an_end_without_its_result() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("ended line").source,
@@ -1037,6 +1043,7 @@ async fn a_restart_completes_an_end_without_its_result() {
     let grand = child
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("grandchild").source,
@@ -1196,6 +1203,7 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("host line").source,
@@ -1232,6 +1240,7 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
     let child_create = line
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("child").source,
@@ -1689,6 +1698,7 @@ async fn a_restore_settles_a_stored_ends_inputs_before_its_result() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("end with input").source,
@@ -1790,6 +1800,7 @@ async fn a_restore_keeps_pending_facts_on_a_line_its_parent_already_ended() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: source.clone(),
@@ -2468,6 +2479,7 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
     let create_a = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: source.clone(),
@@ -2511,6 +2523,7 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
     let create_b = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: source.clone(),
@@ -2744,6 +2757,7 @@ async fn an_end_at_load_finds_the_restored_line_published() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("evaluate").source,
@@ -8051,6 +8065,7 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("watch the tests").source,
@@ -8134,6 +8149,7 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("watch the tests").source,
@@ -8246,6 +8262,7 @@ async fn an_ending_line_and_main_get_no_parent_block() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("watch the tests").source,
@@ -11730,6 +11747,7 @@ async fn a_restore_of_a_fork_that_opened_a_line_keeps_the_root_default() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: source.clone(),
@@ -13071,6 +13089,7 @@ async fn a_restore_falls_back_to_the_root_for_a_target_that_has_ended() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("a line").source,
@@ -13638,6 +13657,7 @@ async fn a_restart_delivers_a_tool_ends_final_message_exactly_once() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source: options("watch the tests").source,
@@ -16060,6 +16080,7 @@ async fn seed_interrupted_create(store: Arc<dyn TimelineStore>, source: BranchSo
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Create {},
                 source,
@@ -17775,6 +17796,7 @@ async fn recovery_final_delivery_attaches_recorded_child_activity() {
     let create = main
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 at: BranchCreateAt::Create {},
                 source: BranchSource::Tool {
                     turn_id: "turn".into(),

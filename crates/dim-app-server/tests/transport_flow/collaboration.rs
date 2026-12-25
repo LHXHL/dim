@@ -476,7 +476,10 @@ async fn launch_held_team(
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     defaults::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
-    dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(GateTools(gate.clone())));
+    dim_agent_capabilities::defaults::tool_host(
+        &mut builder,
+        Arc::new(GateTools::new(gate.clone())),
+    );
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(builder, config).await.unwrap();
     tokio::spawn(async move {
@@ -4081,7 +4084,25 @@ async fn leader_stop_and_close_settle_requests() {
     server.join().await.unwrap();
 }
 
-pub(super) struct GateTools(pub(super) Arc<tokio::sync::Semaphore>);
+#[derive(Clone)]
+pub(super) struct GateTools {
+    permits: Arc<tokio::sync::Semaphore>,
+    entered: Arc<std::sync::atomic::AtomicBool>,
+}
+impl GateTools {
+    pub(super) fn new(permits: Arc<tokio::sync::Semaphore>) -> Self {
+        Self {
+            permits,
+            entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+    pub(super) fn entered(&self) -> bool {
+        self.entered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub(super) fn add_permits(&self, permits: usize) {
+        self.permits.add_permits(permits);
+    }
+}
 impl ToolDriver for GateTools {
     fn definitions(&self) -> Vec<ToolDefinition> {
         let mut tools = MockTools.definitions();
@@ -4102,9 +4123,11 @@ impl ToolDriver for GateTools {
             let mock: &'static MockTools = &MockTools;
             return mock.execute(call, context, cancel);
         }
+        self.entered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async move {
             tokio::select! {
-                permit = self.0.acquire() => {
+                permit = self.permits.acquire() => {
                     permit.unwrap().forget();
                     Ok(ToolResult::text("released"))
                 }
@@ -4178,7 +4201,7 @@ async fn member_work(mut config: ServerConfig) {
         .tools
         .get_or_insert_default()
         .push("hold".into());
-    let (server, agent) = launch_with_agent(Arc::new(GateTools(gate.clone())), config).await;
+    let (server, agent) = launch_with_agent(Arc::new(GateTools::new(gate.clone())), config).await;
     let mut client = Client::new_version(&server, false, 4).await;
     let lead = leader(
         &mut client,
@@ -4744,7 +4767,7 @@ async fn a_client_cancel_stops_a_running_member_and_writes_nothing_when_idle() {
         .tools
         .get_or_insert_default()
         .push("hold".into());
-    let (server, agent) = launch_with_agent(Arc::new(GateTools(gate.clone())), config).await;
+    let (server, agent) = launch_with_agent(Arc::new(GateTools::new(gate.clone())), config).await;
     let mut client = Client::new_version(&server, false, 4).await;
     let lead = leader(
         &mut client,
@@ -4891,7 +4914,7 @@ async fn a_client_cancel_from_another_branch_leaves_the_owning_branch_turn_runni
         .push("hold".into());
     let (server, agent) = launch_gated_tools(
         dispatch.clone(),
-        Arc::new(GateTools(gate.clone())),
+        Arc::new(GateTools::new(gate.clone())),
         config,
         |_| {},
     )
@@ -6594,7 +6617,7 @@ async fn a_client_cancel_refuses_another_teams_member_an_unknown_id_and_a_member
         .tools
         .get_or_insert_default()
         .push("hold".into());
-    let (server, agent) = launch_with_agent(Arc::new(GateTools(gate.clone())), config).await;
+    let (server, agent) = launch_with_agent(Arc::new(GateTools::new(gate.clone())), config).await;
     let mut client = Client::new_version(&server, false, 4).await;
     let lead = leader(
         &mut client,
@@ -7852,7 +7875,7 @@ async fn launch_holding_team_unloading(
         .tools
         .get_or_insert_default()
         .push("hold".into());
-    let (server, agent) = launch_with(Arc::new(GateTools(gate.clone())), config, extra).await;
+    let (server, agent) = launch_with(Arc::new(GateTools::new(gate.clone())), config, extra).await;
     hold_temp_dir(directory_dir);
     (server, agent, gate, directory)
 }
@@ -10249,7 +10272,10 @@ async fn launch_branch_team() -> (
     )));
     defaults::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
-    dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(GateTools(gate.clone())));
+    dim_agent_capabilities::defaults::tool_host(
+        &mut builder,
+        Arc::new(GateTools::new(gate.clone())),
+    );
     dim_app_server::collaboration::install(&mut builder);
     let server = serve(builder, config).await.unwrap();
     tokio::spawn(async move {
@@ -11643,4 +11669,135 @@ async fn member_approval_for_non_env_tool_omits_leader_env() {
     })
     .await
     .unwrap_or_else(|_| panic!("the flow did not finish within {FLOW_GUARD:?}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_delegation_refuses_the_replacement_until_it_is_cancelled() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut config = ServerConfig::default();
+    config
+        .session_defaults
+        .tools
+        .get_or_insert_default()
+        .push("hold".into());
+    let (server, agent) = launch_with_agent(Arc::new(GateTools::new(gate.clone())), config).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let lead = leader(
+        &mut client,
+        json!({"allowedTools": ["echo", "wait", "agent", "hold"]}),
+    )
+    .await;
+    let lead_session = agent.get_session(&lead).unwrap();
+    let holder = client.rpc("agent.list", json!({})).await["result"][0]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    say(&mut client, &lead, "first question".into(), "queue").await;
+    idle(&mut client, &lead).await;
+    let at = fact(&lead_session, "the message to replace", |events| {
+        events.iter().find_map(|event| match &event.kind {
+            EventKind::InputMessage(data) if data.user.is_some() => Some(event.sequence),
+            _ => None,
+        })
+    })
+    .await;
+    let branches = |events: &[Arc<AgentEvent>]| {
+        events
+            .iter()
+            .filter(|event| matches!(&event.kind, EventKind::BranchCreate(_)))
+            .count()
+    };
+    let before_branches = branches(&events(&lead_session).await);
+
+    say(
+        &mut client,
+        &lead,
+        tool(json!({"action": "request", "agentId": holder, "prompt": "tool:hold {}"})),
+        "queue",
+    )
+    .await;
+    let member = next_member(&lead_session, 0).await;
+    let member_session = agent.get_session(&member).unwrap();
+    poll("the member's hold started", async || {
+        (events(&member_session)
+            .await
+            .iter()
+            .filter(|event| {
+                matches!(&event.kind,
+                EventKind::ToolCall(data) if data.calls[0].name == "hold")
+            })
+            .count()
+            == 1)
+            .then_some(())
+    })
+    .await;
+    idle(&mut client, &lead).await;
+
+    let refused = client
+        .rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": lead, "parentBranchId": "main", "at": at,
+                "submissionId": uuid::Uuid::new_v4().to_string(),
+                "text": "edited question"
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "branch_replace_delegation",
+        "{refused}"
+    );
+    let reason = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        reason.contains(&member),
+        "the refusal names the member: {refused}"
+    );
+    assert!(
+        reason.contains(&format!("memberSessionId {member}")),
+        "the refusal hands over the cancel handle: {refused}"
+    );
+    assert_eq!(
+        branches(&events(&lead_session).await),
+        before_branches,
+        "a refused replacement writes nothing"
+    );
+
+    let cancelled = client
+        .rpc(
+            "session.collaboration.cancel",
+            json!({"sessionId": lead, "branchId": "main", "memberSessionId": member}),
+        )
+        .await;
+    assert_ok(&cancelled);
+    fact(&lead_session, "the cancelled delegation", |events| {
+        (!result_of(events, &member).is_empty()).then_some(())
+    })
+    .await;
+    idle(&mut client, &lead).await;
+
+    let settled = client
+        .rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": lead, "parentBranchId": "main", "at": at,
+                "submissionId": uuid::Uuid::new_v4().to_string(),
+                "text": "edited question"
+            }),
+        )
+        .await;
+    assert_ok(&settled);
+    let replaced = settled["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(settled["result"]["defaultBranchId"], replaced);
+    assert_eq!(
+        branches(&events(&lead_session).await),
+        before_branches + 1,
+        "the accepted replacement opens exactly one line"
+    );
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
 }

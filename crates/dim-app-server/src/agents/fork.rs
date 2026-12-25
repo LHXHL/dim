@@ -200,16 +200,59 @@ pub(super) async fn validate_rest_point(line: &dim_agent_runtime::Line, at: u64)
     {
         return reject("a turn is open");
     }
-    let interrupted_at = read_one(
+    if read_one(
         line,
         TimelineQueryScope::Branch,
         at,
+        unconsumed_input_filter(interrupted_at(line, at).await?),
+        QueryPick::First,
+    )
+    .await?
+    .is_some()
+    {
+        return reject("an input is waiting to be consumed");
+    }
+    if read_one(
+        line,
+        TimelineQueryScope::Branch,
+        at,
+        running_background_filter(None),
+        QueryPick::First,
+    )
+    .await?
+    .is_some()
+    {
+        return reject("a background task is running");
+    }
+    if read_one(
+        line,
+        TimelineQueryScope::Branch,
+        at,
+        unposted_filter(),
+        QueryPick::First,
+    )
+    .await?
+    .is_some()
+    {
+        return reject("a background task has not woken the branch");
+    }
+    Ok(())
+}
+
+pub(crate) async fn interrupted_at(line: &dim_agent_runtime::Line, through: u64) -> Result<u64> {
+    Ok(read_one(
+        line,
+        TimelineQueryScope::Branch,
+        through,
         in_field("kind", &["stop/interrupt"]),
         QueryPick::Last,
     )
     .await?
-    .map_or(0, |event| event.sequence);
-    let pending = QueryFilter::Or {
+    .map_or(0, |event| event.sequence))
+}
+
+pub(crate) fn unconsumed_input_filter(interrupted_at: u64) -> QueryFilter {
+    QueryFilter::Or {
         conditions: [false, true]
             .into_iter()
             .map(|handover| {
@@ -294,67 +337,41 @@ pub(super) async fn validate_rest_point(line: &dim_agent_runtime::Line, at: u64)
                 }
             })
             .collect(),
-    };
-    if read_one(
-        line,
-        TimelineQueryScope::Branch,
-        at,
-        pending,
-        QueryPick::First,
-    )
-    .await?
-    .is_some()
-    {
-        return reject("an input is waiting to be consumed");
     }
-    let running = QueryFilter::And {
-        conditions: vec![
-            in_field("kind", &["exec/started"]),
-            QueryFilter::Not {
-                condition: Box::new(QueryFilter::Exists {
-                    condition: Box::new(QueryFilter::And {
-                        conditions: vec![
-                            in_field("kind", &["exec/ended"]),
-                            QueryFilter::Compare {
-                                left: QueryOperand::Field {
-                                    path: "data.task_id".into(),
-                                },
-                                comparison: QueryComparison::Eq,
-                                right: QueryOperand::Outer {
-                                    path: "data.task_id".into(),
-                                },
-                            },
-                        ],
-                    }),
-                }),
+}
+
+pub(crate) fn running_background_filter(after: Option<u64>) -> QueryFilter {
+    let mut conditions = vec![in_field("kind", &["exec/started"])];
+    if let Some(after) = after {
+        conditions.push(QueryFilter::Compare {
+            left: QueryOperand::Field {
+                path: "position.sequence".into(),
             },
-        ],
-    };
-    if read_one(
-        line,
-        TimelineQueryScope::Branch,
-        at,
-        running,
-        QueryPick::First,
-    )
-    .await?
-    .is_some()
-    {
-        return reject("a background task is running");
+            comparison: QueryComparison::Gt,
+            right: QueryOperand::Value {
+                value: after.into(),
+            },
+        });
     }
-    if read_one(
-        line,
-        TimelineQueryScope::Branch,
-        at,
-        unposted_filter(),
-        QueryPick::First,
-    )
-    .await?
-    .is_some()
-    {
-        return reject("a background task has not woken the branch");
-    }
-    Ok(())
+    conditions.push(QueryFilter::Not {
+        condition: Box::new(QueryFilter::Exists {
+            condition: Box::new(QueryFilter::And {
+                conditions: vec![
+                    in_field("kind", &["exec/ended"]),
+                    QueryFilter::Compare {
+                        left: QueryOperand::Field {
+                            path: "data.task_id".into(),
+                        },
+                        comparison: QueryComparison::Eq,
+                        right: QueryOperand::Outer {
+                            path: "data.task_id".into(),
+                        },
+                    },
+                ],
+            }),
+        }),
+    });
+    QueryFilter::And { conditions }
 }
 
 fn reject(cause: &str) -> Result<()> {
@@ -388,7 +405,7 @@ pub(super) fn one_event(
     }
 }
 
-pub(super) fn in_field(path: &str, values: &[&str]) -> QueryFilter {
+pub(crate) fn in_field(path: &str, values: &[&str]) -> QueryFilter {
     QueryFilter::In {
         value: QueryOperand::Field { path: path.into() },
         values: values.iter().map(|value| (*value).into()).collect(),
@@ -410,7 +427,7 @@ fn input_relation(kinds: &[&str]) -> QueryFilter {
     }
 }
 
-pub(super) async fn read_one(
+pub(crate) async fn read_one(
     line: &dim_agent_runtime::Line,
     scope: TimelineQueryScope,
     at: u64,

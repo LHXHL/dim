@@ -299,3 +299,69 @@ async fn a_live_line_reads_its_own_goal() {
     );
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_pauses_a_goal_that_is_choosing_its_next_turn() {
+    let mut fixture = Fixture::start().await;
+    let id = fixture.id.clone();
+    let first = fixture
+        .client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": id, "branchId": "main", "text": "original question"}),
+        )
+        .await
+        .unwrap();
+    let at = first["event"]["sequence"].as_u64().unwrap();
+    fixture.idle_on(&id, "main").await;
+    let next = fixture.events("main", 0).await.last().unwrap().sequence + 1;
+    let mut hold =
+        dim_goal::testing::hold_stage(&id, "main", dim_goal::testing::Stage::Decision, next, None);
+    fixture
+        .goal("set", json!({"objective": OBJECTIVE}))
+        .await
+        .unwrap();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(300), hold.arrived())
+        .await
+        .expect("the goal reached its continuation decision");
+    assert!(ended >= next);
+    let parent = json!({"sessionId": id, "branchId": "main"});
+    let active = fixture
+        .client
+        .rpc("session.goal.get", parent.clone())
+        .await
+        .unwrap();
+    assert_eq!(active["goal"]["status"]["kind"], "active", "{active}");
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        fixture.client.rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": id, "parentBranchId": "main", "at": at,
+                "submissionId": uuid::Uuid::new_v4().to_string(), "text": "edited question"
+            }),
+        ),
+    )
+    .await
+    .expect("the replacement pauses the pending decision")
+    .unwrap();
+    hold.release();
+    let child = reply["branch"]["branchId"].as_str().unwrap();
+    assert_eq!(reply["defaultBranchId"], child);
+    let old = fixture
+        .client
+        .rpc("session.goal.get", parent)
+        .await
+        .unwrap();
+    assert_eq!(old["goal"]["status"]["kind"], "paused", "{old}");
+    let new = fixture
+        .client
+        .rpc(
+            "session.goal.get",
+            json!({"sessionId": id, "branchId": child}),
+        )
+        .await
+        .unwrap();
+    assert!(new["goal"].is_null(), "{new}");
+    fixture.close().await;
+}

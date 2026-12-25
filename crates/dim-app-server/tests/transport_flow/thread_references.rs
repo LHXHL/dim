@@ -4936,3 +4936,216 @@ async fn catalog_and_summaries_keep_single_sample_closed_flag_under_concurrent_c
     drop((reader, closer));
     stop_server(server, agent).await;
 }
+
+async fn read_thread_from(
+    client: &mut Client,
+    model: &ScriptedModel,
+    caller: &str,
+    input: Value,
+) -> String {
+    let call_id = format!("read-{}", uuid::Uuid::new_v4().simple());
+    model.push(ModelAction::CallTool {
+        id: call_id.clone(),
+        name: "read_thread".into(),
+        input,
+    });
+    model.push(ModelAction::EndTurn("read complete".into()));
+    submit_idle(client, caller, &format!("read {call_id}")).await;
+    let (text, is_error) = model.last_tool_result(&call_id).expect("tool result");
+    assert!(!is_error, "{text}");
+    text
+}
+
+fn id_of(text: &str, needle: &str) -> String {
+    let line = text
+        .lines()
+        .find(|line| line.contains(needle))
+        .unwrap_or_else(|| panic!("a line mentions {needle}: {text}"));
+    line.split_whitespace()
+        .find(|token| {
+            token.len() == 36 && token.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-')
+        })
+        .unwrap_or_else(|| panic!("an id on the line mentioning {needle}: {line}"))
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_reads_the_same_live_and_unloaded() {
+    let dir = temp_dir("dim-thread-refs-replacement-");
+    let db = dir.path().join("dimcode.sqlite");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let model = Arc::new(ScriptedModel::default());
+    let (server, agent) = serve_ws(
+        Some(db),
+        model.clone(),
+        |cfg| cfg.idle_unload_after = Duration::from_millis(80),
+        |_| {},
+    )
+    .await;
+    let mut client = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
+
+    let edited = create_session(&server, &mut client, &work, json!({"title": "Edited"})).await;
+    submit_idle(&mut client, &edited, "FIRST_QUESTION").await;
+    let session = agent
+        .get_session(&edited)
+        .expect("the edited session is live");
+    let mut held =
+        dim_app_server::storage::timeline_testing::hold_publication(&edited, "main", "turn/start");
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": edited, "branchId": "main", "text": "SECOND_QUESTION"}),
+            )
+            .await,
+    );
+    held.arrived().await;
+    let queued = session
+        .line("main")
+        .unwrap()
+        .timeline()
+        .append(
+            EventKind::InputMessage(dim_agent_types::InputMessageData::text(
+                "THIRD_QUESTION",
+                Some(dim_agent_types::InputMode::Queue),
+            ))
+            .into(),
+        )
+        .unwrap();
+    let third = queued.sequence;
+    held.release();
+    session.idle("main").await.unwrap();
+    let replaced = client
+        .rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": edited, "parentBranchId": "main", "at": third,
+                "submissionId": uuid::Uuid::new_v4().to_string(), "text": "EDITED_QUESTION"
+            }),
+        )
+        .await;
+    assert_ok(&replaced);
+    let replacement = replaced["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(replaced["result"]["defaultBranchId"], replacement);
+    session.idle(&replacement).await.unwrap();
+
+    let control = create_session(&server, &mut client, &work, json!({"title": "Control"})).await;
+    submit_idle(&mut client, &control, "CONTROL_QUESTION").await;
+    let opened = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": control, "parentBranchId": "main", "at": 0, "prompt": "side line"}),
+        )
+        .await;
+    assert_ok(&opened);
+    let side = opened["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId": control, "branchId": side}),
+            )
+            .await,
+    );
+    agent
+        .get_session(&control)
+        .unwrap()
+        .idle(&side)
+        .await
+        .unwrap();
+
+    let caller = create_session(&server, &mut client, &work, json!({})).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": caller, "branchId": "main", "text": "reference both",
+                    "references": [
+                        {"kind": "session", "sessionId": edited},
+                        {"kind": "session", "sessionId": control}
+                    ]
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": caller, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    let mut holder = Client::new_version_offering(&server, true, 4, &[FEATURE]).await;
+    for id in [&edited, &control, &caller] {
+        assert_ok(&holder.rpc("session.attach", json!({"sessionId": id})).await);
+    }
+    assert!(
+        agent.get_session(&edited).is_some() && agent.get_session(&control).is_some(),
+        "the read targets stay resident while their slots are attached"
+    );
+
+    let live_index =
+        read_thread_from(&mut client, &model, &caller, json!({"sessionId": edited})).await;
+    let live_turn = id_of(&live_index, "cut off");
+    let live_details = read_thread_from(
+        &mut client,
+        &model,
+        &caller,
+        json!({"sessionId": edited, "open": live_turn}),
+    )
+    .await;
+    let live_control =
+        read_thread_from(&mut client, &model, &caller, json!({"sessionId": control})).await;
+    assert!(
+        !live_index.contains("this line was opened by"),
+        "the live replacement hides its parent: {live_index}"
+    );
+    assert!(
+        live_index.contains("cut off") && !live_index.contains("continued on the parent line"),
+        "the inherited turn is cut off: {live_index}"
+    );
+    assert!(
+        live_control.contains("this line was opened by"),
+        "an ordinary line still names its parent: {live_control}"
+    );
+
+    drop(holder);
+    unload_targets(&server, &agent, &[&edited, &control]).await;
+    assert!(
+        agent.get_session(&edited).is_none() && agent.get_session(&control).is_none(),
+        "both read targets unloaded"
+    );
+
+    let unloaded_index =
+        read_thread_from(&mut client, &model, &caller, json!({"sessionId": edited})).await;
+    let unloaded_details = read_thread_from(
+        &mut client,
+        &model,
+        &caller,
+        json!({"sessionId": edited, "open": live_turn}),
+    )
+    .await;
+    let unloaded_control =
+        read_thread_from(&mut client, &model, &caller, json!({"sessionId": control})).await;
+    assert!(
+        agent.get_session(&edited).is_none() && agent.get_session(&control).is_none(),
+        "the stored read must not load the Session"
+    );
+    assert_eq!(unloaded_index, live_index);
+    assert_eq!(unloaded_details, live_details);
+    assert_eq!(unloaded_control, live_control);
+
+    drop(client);
+    stop_server(server, agent).await;
+}

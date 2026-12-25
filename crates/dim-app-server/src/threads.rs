@@ -925,7 +925,7 @@ struct HeldNarrativeSource<'a> {
 
 #[cfg(feature = "testing")]
 impl NarrativeSource for HeldNarrativeSource<'_> {
-    fn branch(&self, branch_id: &str) -> Result<narrative::NarrativeBranch, HostError> {
+    fn branch<'a>(&'a self, branch_id: &'a str) -> HostFuture<'a, narrative::NarrativeBranch> {
         self.inner.branch(branch_id)
     }
 

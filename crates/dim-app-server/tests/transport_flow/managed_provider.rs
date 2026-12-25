@@ -2859,3 +2859,119 @@ async fn a_delayed_provider_overview_does_not_block_cold_session_open() {
     restarted.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bound_connection_cannot_replace_a_sent_message() {
+    let home = std::env::temp_dir().join(format!(
+        "dm-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let (_fixture, row) = fixture_row(false);
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            managed_provider: Some(row),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut restricted = open_local(&server).await;
+    let hello = restricted
+        .rpc(
+            "hello",
+            json!({
+                "protocolVersion": 4, "clientKind": "other",
+                "features": [
+                    "session.submit.authorization",
+                    "session.submit.authorization.binding"
+                ],
+                "submissionAuthorization": {"providerId":"managed-fixture","claims":{}}
+            }),
+        )
+        .await;
+    assert_ok(&hello);
+    let features = hello["result"]["features"].as_array().unwrap();
+    assert!(
+        !features.contains(&json!("session.branch_replace")),
+        "a bound connection is never offered the replacement: {features:?}"
+    );
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &client
+            .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
+            .await,
+    );
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": home, "model": {"provider": "managed-fixture", "modelId": "fixture-model"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": id, "branchId": "main", "text": "ORIGINAL_QUESTION"}),
+        )
+        .await;
+    assert_ok(&submitted);
+    let at = submitted["result"]["event"]["sequence"].as_u64().unwrap();
+    let before = client
+        .rpc("session.branches", json!({"sessionId": id}))
+        .await;
+    assert_ok(&before);
+
+    let refused = restricted
+        .rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": id, "parentBranchId": "main", "at": at,
+                "submissionId": uuid::Uuid::new_v4().to_string(), "text": "EDITED_QUESTION"
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "unknown_method",
+        "{refused}"
+    );
+    let after = client
+        .rpc("session.branches", json!({"sessionId": id}))
+        .await;
+    assert_ok(&after);
+    let ids = |reply: &Value| -> Vec<String> {
+        reply["result"]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| branch["branchId"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(ids(&after), ids(&before), "no branch was added: {after}");
+    assert_eq!(
+        after["result"]["defaultBranchId"], before["result"]["defaultBranchId"],
+        "the default did not move: {after}"
+    );
+    let history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId": id, "branchId": "main", "limit": 100}),
+        )
+        .await;
+    assert_ok(&history);
+    let events = history["result"]["events"].as_array().unwrap();
+    assert!(
+        !events.iter().any(|event| event["type"] == "input"
+            && event["data"]["user"]["content"][0]["text"] == "EDITED_QUESTION"),
+        "the refused call wrote nothing: {history}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}

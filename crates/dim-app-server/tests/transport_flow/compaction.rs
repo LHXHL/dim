@@ -939,3 +939,108 @@ async fn compaction_keeps_only_enabled_instructions() {
         .unwrap();
     http.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_under_compaction_keeps_the_replaced_turn_out() {
+    tokio::time::timeout(Duration::from_secs(180), async {
+        let provider = Arc::new(Provider::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/v1/chat/completions", post(completion))
+            .with_state(provider.clone());
+        let http = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let directory = std::path::PathBuf::from("/tmp")
+            .join(format!("dim-compaction-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(directory.join("home")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            directory.join("home"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let mut server = launch_binary(&directory).await;
+        let mut client = connect(&server).await;
+        let capabilities = dim_agent_types::CatalogCapabilities::with_limits(16_000, 200);
+        assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000004","displayName":"Window","connection":{"driverKind":"openai-compatible","baseUrl":format!("http://{endpoint}/v1"),"auth":{"type":"anonymous"}},"models":[{"modelId":"small","displayName":"small","status":"active","capabilities":capabilities}],"enabled":true})).await);
+        assert_ok(
+            &client
+                .rpc("provider.select", json!({"providerId":"018ec73f-0000-7000-8000-000000000004","modelId":"small"}))
+                .await,
+        );
+        let created = client
+            .rpc("session.create", json!({"cwd":directory,"tools":[]}))
+            .await;
+        assert_ok(&created);
+        let sid = created["result"]["sessionId"].clone();
+        assert_ok(&client.rpc("session.attach", json!({"sessionId":sid})).await);
+        let old = client.rpc("session.submit", json!({
+            "sessionId":sid, "branchId":"main", "text":"obsolete-message-81f2"
+        })).await;
+        assert_ok(&old);
+        assert_ok(&client.rpc("session.idle", json!({"sessionId":sid, "branchId":"main"})).await);
+        provider.requests.lock().unwrap().clear();
+        let reply = client.rpc("session.branch_replace", json!({
+            "sessionId":sid, "parentBranchId":"main", "at":old["result"]["event"]["sequence"],
+            "submissionId":uuid::Uuid::new_v4().to_string(), "text":"edited-message-15f2"
+        })).await;
+        if reply.get("error").is_some() {
+            let tail = history(&mut client, &sid).await;
+            let kinds: Vec<String> = tail
+                .iter()
+                .rev()
+                .take(12)
+                .rev()
+                .map(|event| {
+                    format!(
+                        "{} {}/{}",
+                        event["sequence"].as_u64().unwrap_or(0),
+                        event["type"].as_str().unwrap_or("?"),
+                        event["name"].as_str().unwrap_or("?")
+                    )
+                })
+                .collect();
+            eprintln!("REPLACE REFUSED reply={reply} tail={kinds:?}");
+        }
+        assert_ok(&reply);
+        let child = reply["result"]["branch"]["branchId"].as_str().unwrap();
+        let on_line = json!({"sessionId":sid, "branchId":child});
+        assert_ok(&client.rpc("session.idle", on_line.clone()).await);
+        let usage = client.rpc("session.context.usage", on_line.clone()).await;
+        assert_ok(&usage);
+        let threshold = usage["result"]["thresholdTokens"].as_f64().unwrap();
+        let overhead = usage["result"]["estimatedInputTokens"].as_f64().unwrap();
+        for index in 0..10 {
+            let text = big(index, (threshold - overhead) / 4.);
+            assert_ok(&client.rpc("session.submit", json!({
+                "sessionId":sid, "branchId":child, "text":text
+            })).await);
+            assert_ok(&client.rpc("session.idle", on_line.clone()).await);
+            if provider.summaries() > 0 {
+                break;
+            }
+        }
+        assert!(provider.summaries() > 0, "the child must reach compaction");
+        assert_ok(&client.rpc("session.submit", json!({
+            "sessionId":sid, "branchId":child, "text":"after the summary"
+        })).await);
+        assert_ok(&client.rpc("session.idle", on_line).await);
+        let requests = provider.requests.lock().unwrap().clone();
+        let final_body = requests.last().unwrap()["messages"].to_string();
+        assert!(final_body.contains("SUMMARY OF EARLIER TURNS"), "{final_body}");
+        for body in requests {
+            let messages = body["messages"].as_array().unwrap();
+            for message in messages.iter().filter(|message| message["role"] == "user") {
+                let text = message.to_string();
+                for marker in ["obsolete-message-81f2", "<dim-branch-line ", "<dim-branch-parent "] {
+                    assert!(!text.contains(marker), "{text}");
+                }
+            }
+        }
+        server.child.kill().await.unwrap();
+        http.abort();
+        std::fs::remove_dir_all(directory).unwrap();
+    })
+    .await
+    .unwrap();
+}
