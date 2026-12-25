@@ -32,10 +32,14 @@ jobs:
       channel: ${{ steps.release.outputs.channel }}
     steps:
       - name: Provision GitHub CLI
+        # The release tag may predate this script.
         shell: bash
         run: |
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
-          bash "$RUNNER_TEMP/ci-linux-gh.sh"
+          source=$(mktemp -d "$RUNNER_TEMP/ci-source.XXXXXXXX")
+          git init -q "$source"
+          git -C "$source" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_SHA"
+          git -C "$source" checkout -q FETCH_HEAD -- scripts/ci-linux-gh.sh
+          bash "$source/scripts/ci-linux-gh.sh"
       - name: Isolate Docker credentials and builder state
         shell: bash
         run: |
@@ -44,9 +48,14 @@ jobs:
       - name: Clear stale git config lock
         shell: bash
         run: |
-          script=$(mktemp "$RUNNER_TEMP/ci-clear-git-lock.XXXXXXXX")
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.sh" -o "$script"
-          bash "$script"
+          git_dir="$GITHUB_WORKSPACE/.git"
+          lock="$git_dir/config.lock"
+          if [ ! -e "$lock" ]; then exit 0; fi
+          if [ -L "$git_dir" ]; then
+            echo "::error::Refusing to remove a lock from a linked checkout: $git_dir" >&2
+            exit 1
+          fi
+          rm -f "$lock"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: refs/tags/${{ inputs.release_tag }}

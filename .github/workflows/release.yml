@@ -38,19 +38,29 @@ jobs:
       stamp: ${{ steps.release.outputs.stamp == 'true' || (github.event_name == 'workflow_dispatch' && inputs.tag == '' && inputs.channel == 'beta') }}
       reused: ${{ steps.main.outputs.reused }}
     steps:
-      - name: Provision GitHub CLI
+      - &provision-gh
+        name: Provision GitHub CLI
+        # A rebuilt tag may predate this script.
         shell: bash
         run: |
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
-          bash "$RUNNER_TEMP/ci-linux-gh.sh"
+          source=$(mktemp -d "$RUNNER_TEMP/ci-source.XXXXXXXX")
+          git init -q "$source"
+          git -C "$source" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_SHA"
+          git -C "$source" checkout -q FETCH_HEAD -- scripts/ci-linux-gh.sh
+          bash "$source/scripts/ci-linux-gh.sh"
       - &clear-git-lock
         name: Clear stale git config lock
         if: runner.environment == 'self-hosted' && runner.os != 'Windows'
         shell: bash
         run: |
-          script=$(mktemp "$RUNNER_TEMP/ci-clear-git-lock.XXXXXXXX")
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.sh" -o "$script"
-          bash "$script"
+          git_dir="$GITHUB_WORKSPACE/.git"
+          lock="$git_dir/config.lock"
+          if [ ! -e "$lock" ]; then exit 0; fi
+          if [ -L "$git_dir" ]; then
+            echo "::error::Refusing to remove a lock from a linked checkout: $git_dir" >&2
+            exit 1
+          fi
+          rm -f "$lock"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
@@ -235,9 +245,14 @@ jobs:
         if: runner.environment == 'self-hosted' && runner.os == 'Windows'
         shell: powershell
         run: |
-          $script = Join-Path $env:RUNNER_TEMP 'ci-clear-git-lock.ps1'
-          Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.ps1" -OutFile $script
-          & $script
+          $gitDir = Join-Path $env:GITHUB_WORKSPACE '.git'
+          $lock = Join-Path $gitDir 'config.lock'
+          if (!(Test-Path -LiteralPath $lock)) { exit 0 }
+          if ((Get-Item -LiteralPath $gitDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            Write-Host "::error::Refusing to remove a lock from a linked checkout: $gitDir"
+            exit 1
+          }
+          Remove-Item -LiteralPath $lock -Force -ErrorAction Stop
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.sha }}
@@ -304,9 +319,12 @@ jobs:
           NASM_VERSION: '2.16.03'
           NASM_SHA256: '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
         run: |
-          $script = Join-Path $env:RUNNER_TEMP 'ci-windows-native-tools.ps1'
-          Invoke-WebRequest -UseBasicParsing -OutFile $script -Uri "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/scripts/ci-windows-native-tools.ps1"
-          & $script
+          $source = Join-Path $env:RUNNER_TEMP "ci-source-$([guid]::NewGuid())"
+          git init -q $source
+          git -C $source fetch -q --depth 1 "https://github.com/$env:GITHUB_REPOSITORY" $env:GITHUB_WORKFLOW_SHA
+          git -C $source checkout -q FETCH_HEAD -- scripts/ci-windows-native-tools.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$source\scripts\ci-windows-native-tools.ps1"
       - name: Stamp the build checkout with the allocated release version
         if: needs.preflight.outputs.stamp == 'true'
         env:
@@ -490,11 +508,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Provision GitHub CLI
-        shell: bash
-        run: |
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
-          bash "$RUNNER_TEMP/ci-linux-gh.sh"
+      - *provision-gh
       - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

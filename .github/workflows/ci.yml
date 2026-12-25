@@ -22,10 +22,10 @@ env:
 # Self-hosted runners reuse their workspace. A cancelled checkout can leave
 # .git/config.lock from its temporary credential config and fail the next
 # checkout, so each self-hosted job clears that lock in its own checkout before
-# using it. The step verifies the checkout root and origin before removing the
-# lock and fails rather than touching another checkout. A runner instance runs
-# one job at a time in its own work directory; do not run Git maintenance in a
-# workspace that may accept a job.
+# using it and refuses a linked .git, which could belong to another checkout. The
+# step stays inline because the repository is not checked out yet. A runner
+# instance runs one job at a time in its own work directory; do not run Git
+# maintenance in a workspace that may accept a job.
 jobs:
   changes:
     # Pull requests run only the groups their paths need; scripts/ci-changes.mjs holds the rules.
@@ -55,9 +55,14 @@ jobs:
         name: Clear stale git config lock
         shell: bash
         run: |
-          script=$(mktemp "$RUNNER_TEMP/ci-clear-git-lock.XXXXXXXX")
-          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.sh" -o "$script"
-          bash "$script"
+          git_dir="$GITHUB_WORKSPACE/.git"
+          lock="$git_dir/config.lock"
+          if [ ! -e "$lock" ]; then exit 0; fi
+          if [ -L "$git_dir" ]; then
+            echo "::error::Refusing to remove a lock from a linked checkout: $git_dir" >&2
+            exit 1
+          fi
+          rm -f "$lock"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           # The merge commit and its base parent.
@@ -105,23 +110,13 @@ jobs:
             if ($process.ExitCode -eq 0) { return "git ls-remote ok in $($watch.ElapsedMilliseconds)ms" }
             return "git ls-remote exit $($process.ExitCode) in $($watch.ElapsedMilliseconds)ms: $detail"
           }
-          function RawProbe([int]$timeoutSec) {
-            $watch = [System.Diagnostics.Stopwatch]::StartNew()
-            try {
-              $response = Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec $timeoutSec -Uri "https://raw.githubusercontent.com/arcships/dim/main/README.md"
-              return "raw ok ($($response.StatusCode)) in $($watch.ElapsedMilliseconds)ms"
-            } catch {
-              return "raw failed in $($watch.ElapsedMilliseconds)ms: $($_.Exception.GetBaseException().Message)"
-            }
-          }
           $attempt = 0
           while ($true) {
             $attempt++
             if (($deadline - (Get-Date)).TotalMilliseconds -le 0) { Write-Error "GitHub stayed unreachable for ${budget}s across $attempt attempts; this runner cannot reach GitHub"; exit 1 }
             $git = GitProbe ([int][Math]::Min(20000, ($deadline - (Get-Date)).TotalMilliseconds))
-            $raw = RawProbe ([int][Math]::Max(1, [Math]::Min(15, ($deadline - (Get-Date)).TotalSeconds)))
-            Write-Host "attempt $attempt at $(Get-Date -Format o): $git; $raw; $shown"
-            if ($git -match "^git ls-remote ok" -and $raw -match "^raw ok") { exit 0 }
+            Write-Host "attempt $attempt at $(Get-Date -Format o): $git; $shown"
+            if ($git -match "^git ls-remote ok") { exit 0 }
             if (($deadline - (Get-Date)).TotalSeconds -le 15) { Write-Error "GitHub stayed unreachable for ${budget}s across $attempt attempts; this runner cannot reach GitHub"; exit 1 }
             Start-Sleep -Seconds 15
           }
@@ -129,9 +124,14 @@ jobs:
         name: Clear stale git config lock
         shell: powershell
         run: |
-          $script = Join-Path $env:RUNNER_TEMP 'ci-clear-git-lock.ps1'
-          Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.ps1" -OutFile $script
-          & $script
+          $gitDir = Join-Path $env:GITHUB_WORKSPACE '.git'
+          $lock = Join-Path $gitDir 'config.lock'
+          if (!(Test-Path -LiteralPath $lock)) { exit 0 }
+          if ((Get-Item -LiteralPath $gitDir -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            Write-Host "::error::Refusing to remove a lock from a linked checkout: $gitDir"
+            exit 1
+          }
+          Remove-Item -LiteralPath $lock -Force -ErrorAction Stop
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -554,116 +554,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       RUSTC_WRAPPER: ""
     steps:
-      - name: Clear stale git config lock
-        shell: bash
-        run: |
-          require_dir() {
-            if [ ! -d "$1" ] || [ ! -r "$1" ] || [ ! -x "$1" ]; then
-              echo "::error::Not a readable directory: $1" >&2
-              exit 1
-            fi
-          }
-          child_absent() {
-            local parent="$1" name="$2" names status
-            if ! names=$(ls -A "$parent" 2>/dev/null); then
-              return 2
-            fi
-            status=0
-            grep -Fx -- "$name" <<< "$names" >/dev/null || status=$?
-            case "$status" in
-              0) return 1 ;;
-              1) return 0 ;;
-              *) return 2 ;;
-            esac
-          }
-          if [ ! -e "$GITHUB_WORKSPACE" ] && [ ! -L "$GITHUB_WORKSPACE" ]; then
-            parent=$(dirname "$GITHUB_WORKSPACE")
-            name=$(basename "$GITHUB_WORKSPACE")
-            if [ -e "$parent" ] || [ -L "$parent" ]; then
-              require_dir "$parent"
-              if child_absent "$parent" "$name"; then
-                exit 0
-              fi
-              echo "::error::Cannot confirm whether the workspace exists: $GITHUB_WORKSPACE" >&2
-              exit 1
-            fi
-            if [ -n "${RUNNER_WORKSPACE:-}" ] && [ -d "$RUNNER_WORKSPACE" ] &&
-               [ -r "$RUNNER_WORKSPACE" ] && [ -x "$RUNNER_WORKSPACE" ]; then
-              if child_absent "$RUNNER_WORKSPACE" "$(basename "$parent")"; then
-                exit 0
-              fi
-            fi
-            echo "::error::Cannot confirm whether the workspace exists: $GITHUB_WORKSPACE" >&2
-            exit 1
-          fi
-          registry_remote="https://github.com/agentclientprotocol/registry"
-          for entry in \
-            "$GITHUB_WORKSPACE/.git|https://github.com/$GITHUB_REPOSITORY" \
-            "$GITHUB_WORKSPACE/.acp-registry/.git|$registry_remote"; do
-            git_dir="${entry%%|*}"
-            expected="${entry#*|}"
-            checkout_root="${git_dir%/.git}"
-            if [ ! -e "$checkout_root" ] && [ ! -L "$checkout_root" ]; then
-              if child_absent "$GITHUB_WORKSPACE" "$(basename "$checkout_root")"; then
-                continue
-              fi
-              echo "::error::Cannot confirm whether the checkout exists: $checkout_root" >&2
-              exit 1
-            fi
-            require_dir "$checkout_root"
-            if [ ! -e "$git_dir" ] && [ ! -L "$git_dir" ]; then
-              if child_absent "$checkout_root" ".git"; then
-                continue
-              fi
-              echo "::error::Cannot confirm whether .git exists: $git_dir" >&2
-              exit 1
-            fi
-            require_dir "$git_dir"
-            lock_file="$git_dir/config.lock"
-            if [ ! -e "$lock_file" ] && [ ! -L "$lock_file" ]; then
-              if child_absent "$git_dir" "config.lock"; then
-                continue
-              fi
-              echo "::error::Cannot confirm whether the lock exists: $lock_file" >&2
-              exit 1
-            fi
-            if [ -L "$git_dir" ]; then
-              echo "::error::Refusing to remove a lock from a linked checkout: $git_dir" >&2
-              exit 1
-            fi
-            actual_git=$(git -C "$checkout_root" rev-parse --git-dir 2>/dev/null) || {
-              echo "::error::Cannot resolve the git directory for $git_dir" >&2
-              exit 1
-            }
-            if [ "$actual_git" != ".git" ]; then
-              echo "::error::Refusing to remove a lock from a different checkout: $git_dir resolves to $actual_git" >&2
-              exit 1
-            fi
-            prefix=$(git -C "$checkout_root" rev-parse --show-prefix 2>/dev/null) || {
-              echo "::error::Cannot resolve the checkout root for $git_dir" >&2
-              exit 1
-            }
-            if [ -n "$prefix" ]; then
-              echo "::error::Refusing to remove a lock from a different checkout: $git_dir is not the checkout root" >&2
-              exit 1
-            fi
-            actual_remote=$(git -C "$checkout_root" config --local --get remote.origin.url 2>/dev/null) || {
-              echo "::error::Cannot read the checkout origin for $git_dir" >&2
-              exit 1
-            }
-            if [ "$actual_remote" != "$expected" ] && [ "$actual_remote" != "$expected.git" ]; then
-              echo "::error::Refusing to remove a lock from a different checkout: $git_dir has origin ${actual_remote:-<none>}, expected $expected" >&2
-              exit 1
-            fi
-            if ! rm -f "$lock_file"; then
-              echo "::error::Cannot remove stale git lock: $lock_file" >&2
-              exit 1
-            fi
-            if ! child_absent "$git_dir" "config.lock"; then
-              echo "::error::Stale git lock remains or cannot be confirmed removed: $lock_file" >&2
-              exit 1
-            fi
-          done
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
