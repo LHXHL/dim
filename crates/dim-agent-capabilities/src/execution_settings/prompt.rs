@@ -2,7 +2,7 @@ use super::{ExecutionSettings, SOURCE, Switches};
 use crate::{
     branch_input::{append_own, append_own_dispatched},
     host::{ToolExecutionContext, cancelled_on},
-    host_platform::{HostPlatform, LaunchBoundary},
+    host_platform::{HostPlatform, LaunchBoundary, Os},
     permission::Permission,
     settings::{SettingsChanged, settings_changes},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
@@ -56,8 +56,8 @@ fn boundary(
     }
 }
 
-fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset) -> String {
-    let (writable, readable) = match boundary {
+fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset, os: Os) -> String {
+    let (writable, readable, temp_lifetime) = match boundary {
         LaunchBoundary::Open => {
             return format!(
                 "{}New local commands run without a sandbox, with the host user's access. {EARLIER_PROCESSES}",
@@ -71,12 +71,18 @@ fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset)
             );
         }
         LaunchBoundary::Workspace => (
-            "the workspace, its active worktrees, $TMPDIR and granted paths",
+            "the workspace, its active worktrees, /tmp, $TMPDIR and granted paths",
             "everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted",
+            if os == Os::Linux {
+                "/tmp and $TMPDIR are private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+            } else {
+                "/tmp is shared with the host; $TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+            },
         ),
         LaunchBoundary::StrictWorkspace => (
             "the workspace, its active worktrees and $TMPDIR; path grants do not apply to commands",
             "only those paths and system directories",
+            "$TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace.",
         ),
     };
     let network = if settings.network {
@@ -85,7 +91,7 @@ fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset)
         "off by user setting; retrying does not help"
     };
     format!(
-        "{}New local commands run in a sandbox. Writable: {writable}. Readable: {readable}. Network: {network}. $TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace. {EARLIER_PROCESSES}",
+        "{}New local commands run in a sandbox. Writable: {writable}. Readable: {readable}. Network: {network}. {temp_lifetime} {EARLIER_PROCESSES}",
         admission(preset)
     )
 }
@@ -103,9 +109,10 @@ fn snapshot(
     platform: Option<&HostPlatform>,
     preset: PermissionPreset,
 ) -> String {
+    let os = platform.map_or(Os::CURRENT, HostPlatform::os);
     format!(
         "<dim-state source=\"{SNAPSHOT_SOURCE}\">{}</dim-state>",
-        body(settings, boundary(platform, settings, preset), preset)
+        body(settings, boundary(platform, settings, preset), preset, os)
     )
 }
 
@@ -514,7 +521,7 @@ mod tests {
                 false,
                 PermissionPreset::WorkspaceWrite,
                 if has_sandbox {
-                    "$TMPDIR and granted paths."
+                    "/tmp, $TMPDIR and granted paths."
                 } else {
                     "run without a sandbox"
                 },
@@ -524,7 +531,7 @@ mod tests {
                 true,
                 PermissionPreset::WorkspaceWrite,
                 if has_sandbox {
-                    "$TMPDIR and granted paths."
+                    "/tmp, $TMPDIR and granted paths."
                 } else {
                     "are refused"
                 },
@@ -556,6 +563,54 @@ mod tests {
             ),
             "an explicit allow lifts the command denial only"
         );
+
+        let linux_ws = body(
+            &switches(false),
+            LaunchBoundary::Workspace,
+            PermissionPreset::WorkspaceWrite,
+            Os::Linux,
+        );
+        assert!(
+            linux_ws.contains(
+                "Writable: the workspace, its active worktrees, /tmp, $TMPDIR and granted paths."
+            ),
+            "{linux_ws}"
+        );
+        assert!(
+            linux_ws.contains("/tmp and $TMPDIR are private to each command or persistent shell"),
+            "{linux_ws}"
+        );
+
+        let macos_ws = body(
+            &switches(false),
+            LaunchBoundary::Workspace,
+            PermissionPreset::WorkspaceWrite,
+            Os::Macos,
+        );
+        assert!(
+            macos_ws.contains(
+                "Writable: the workspace, its active worktrees, /tmp, $TMPDIR and granted paths."
+            ),
+            "{macos_ws}"
+        );
+        assert!(
+            macos_ws.contains(
+                "/tmp is shared with the host; $TMPDIR is private to each command or persistent shell"
+            ),
+            "{macos_ws}"
+        );
+        assert!(
+            !macos_ws.contains("/tmp and $TMPDIR are private"),
+            "{macos_ws}"
+        );
+
+        let strict_linux = body(
+            &switches(false),
+            LaunchBoundary::StrictWorkspace,
+            PermissionPreset::WorkspaceWrite,
+            Os::Linux,
+        );
+        assert!(!strict_linux.contains("/tmp"), "{strict_linux}");
     }
 
     #[tokio::test]
