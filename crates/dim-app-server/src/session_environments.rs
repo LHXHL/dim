@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use dim_agent_capabilities::environment::{
     EnvironmentManifest, MountTarget, SessionEnvError, SessionEnvState, SessionEnvironments,
-    SessionEnvironmentsState,
+    SessionEnvironmentsState, wait_for_version_change,
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params,
 };
+use dim_agent_capabilities::prompt::{self, Prompt};
 use dim_agent_capabilities::prompt_sources;
 use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 use dim_agent_capabilities::timeline_tree::TimelineTree;
@@ -36,7 +37,7 @@ const UNAVAILABLE: &str = "environments_unavailable";
 const FAILED: &str = "environments_failed";
 const REFRESH_UNHEALTHY_TIMEOUT: Duration = Duration::from_secs(5);
 const MEMBER_ADOPT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_MEMBER_ADOPT_ATTEMPTS: usize = 3;
+const MAX_ADOPT_ATTEMPTS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -207,35 +208,108 @@ impl EnvHandler {
         serialize_reply(&reply)
     }
 
+    fn branch_prompt(&self, branch: &str) -> Option<Arc<Prompt>> {
+        let index = self.ctx.root_ctx().get::<crate::agents::AgentIndex>()?;
+        let (_, session) = index.session(&self.scope.session_id())?;
+        session.line(branch).ok()?.service::<Prompt>().ok()
+    }
+
+    async fn adopt_parent_branch(
+        &self,
+        branch: &str,
+        cell: &SessionEnvironments,
+        version: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<&'static str>, RpcError> {
+        for attempt in 0..MAX_ADOPT_ATTEMPTS {
+            if cancel.is_cancelled() {
+                return Err(RpcError::interrupted());
+            }
+            if cell.get().version != version {
+                return Ok(None);
+            }
+            let result = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(RpcError::interrupted()),
+                result = adopt_environments(&self.scope, branch) => result,
+            };
+            match result {
+                Ok(ConfigureOutcome::Adopted) => return Ok(Some("adopted")),
+                Ok(ConfigureOutcome::Unchanged) => return Ok(Some("unchanged")),
+                Ok(ConfigureOutcome::Superseded) => {
+                    if cell.get().version != version {
+                        return Ok(None);
+                    }
+                    if attempt + 1 < MAX_ADOPT_ATTEMPTS {
+                        let prompt = self.branch_prompt(branch);
+                        if !wait_for_superseding_prompt(prompt.as_deref(), cell, version, cancel)
+                            .await?
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    tracing::debug!(
+                        session = %self.scope.session_id(),
+                        %branch,
+                        version,
+                        "parent environment adoption superseded"
+                    );
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
+    }
+
     async fn adopt_parent_branches(
         &self,
+        version: u64,
         cancel: &CancellationToken,
-    ) -> Result<&'static str, RpcError> {
-        let root = tokio::select! {
-            result = adopt_environments(&self.scope, ROOT_BRANCH_ID) => {
-                result.map_err(RpcError::from).and_then(crate::connection::configuration_outcome)
-            }
-            _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-        };
-        if root.is_ok() {
-            for info in self.tree.directory().lines {
-                if info.info.id == ROOT_BRANCH_ID {
-                    continue;
-                }
-                let result = tokio::select! {
-                    result = adopt_environments(&self.scope, &info.info.id) => result,
-                    _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                };
-                if let Err(error) = result {
-                    tracing::warn!(
-                        error = ?error,
-                        branch = %info.info.id,
-                        "session environments were not adopted on a loaded branch"
-                    );
+    ) -> Result<Option<&'static str>, RpcError> {
+        let cell = self.cell()?;
+        let root = self
+            .adopt_parent_branch(ROOT_BRANCH_ID, &cell, version, cancel)
+            .await?;
+        if cell.get().version == version {
+            let branches: Vec<String> = self
+                .tree
+                .directory()
+                .lines
+                .into_iter()
+                .filter(|info| {
+                    info.info.id != ROOT_BRANCH_ID && info.state == BranchDirectoryState::Open
+                })
+                .map(|info| info.info.id)
+                .collect();
+            if !branches.is_empty() {
+                let tasks = branches.into_iter().map(|branch| {
+                    let cell = &cell;
+                    async move {
+                        match self
+                            .adopt_parent_branch(&branch, cell, version, cancel)
+                            .await
+                        {
+                            Ok(_) => Ok(()),
+                            Err(error) if cancel.is_cancelled() => Err(error),
+                            Err(error) => {
+                                tracing::warn!(
+                                    error = ?error,
+                                    %branch,
+                                    "session environments were not adopted on a loaded branch"
+                                );
+                                Ok(())
+                            }
+                        }
+                    }
+                });
+                for result in futures_util::future::join_all(tasks).await {
+                    result?;
                 }
             }
         }
-        root
+        Ok(root)
     }
 
     async fn finish_mutation(
@@ -246,24 +320,28 @@ impl EnvHandler {
         cancel: &CancellationToken,
     ) -> Result<Value, RpcError> {
         let version = updated.version;
-        let result = match self.adopt_parent_branches(cancel).await {
-            Ok(outcome) => {
-                let reply = self.render_snapshot(updated, Some(outcome), None);
-                self.broadcast(session_id, &reply);
-                Ok((outcome, reply))
-            }
-            Err(error) => Err(error),
-        };
         drop(guard);
+        let result = self.adopt_parent_branches(version, cancel).await;
+        if self
+            .ctx
+            .get_at(&self.key)
+            .is_none_or(|cell| cell.get().version == version)
+        {
+            let notice_outcome = match &result {
+                Ok(outcome) => Some(outcome.unwrap_or("adopted")),
+                Err(_) => None,
+            };
+            let notice = self.render_snapshot(updated.clone(), notice_outcome, None);
+            self.broadcast(session_id, &notice);
+        }
         self.adopt_members(version, cancel).await?;
-        result.and_then(|(outcome, reply)| {
-            let reply = self
-                .ctx
-                .get_at(&self.key)
-                .map(|cell| self.render_snapshot(cell.get(), Some(outcome), None))
-                .unwrap_or(reply);
-            serialize_reply(&reply)
-        })
+        let outcome = result?;
+        let reply = self
+            .ctx
+            .get_at(&self.key)
+            .map(|cell| self.render_snapshot(cell.get(), outcome, None))
+            .unwrap_or_else(|| self.render_snapshot(updated, outcome, None));
+        serialize_reply(&reply)
     }
 
     async fn adopt_members(
@@ -959,7 +1037,7 @@ async fn adopt_member_branch(
     cancel: &CancellationToken,
 ) {
     let id = member.session().id();
-    for attempt in 0..MAX_MEMBER_ADOPT_ATTEMPTS {
+    for attempt in 0..MAX_ADOPT_ATTEMPTS {
         if cancel.is_cancelled()
             || member.session().is_closing()
             || member.session().is_unloading()
@@ -968,7 +1046,19 @@ async fn adopt_member_branch(
             return;
         }
         match adopt_environments(member.scope(), &branch).await {
-            Ok(ConfigureOutcome::Superseded) if attempt + 1 < MAX_MEMBER_ADOPT_ATTEMPTS => {}
+            Ok(ConfigureOutcome::Superseded) if attempt + 1 < MAX_ADOPT_ATTEMPTS => {
+                let prompt = member
+                    .session()
+                    .line(&branch)
+                    .ok()
+                    .and_then(|line| line.service::<Prompt>().ok());
+                if !matches!(
+                    wait_for_superseding_prompt(prompt.as_deref(), cell, version, cancel).await,
+                    Ok(true)
+                ) {
+                    return;
+                }
+            }
             Ok(ConfigureOutcome::Superseded) => {
                 tracing::debug!(session = %id, %branch, "member environment adoption superseded");
                 return;
@@ -984,6 +1074,24 @@ async fn adopt_member_branch(
                 return;
             }
         }
+    }
+}
+
+async fn wait_for_superseding_prompt(
+    prompt: Option<&Prompt>,
+    cell: &SessionEnvironments,
+    version: u64,
+    cancel: &CancellationToken,
+) -> Result<bool, RpcError> {
+    let Some(prompt) = prompt else {
+        return Ok(cell.get().version == version);
+    };
+    let targets = prompt_sources::environments_update().reload;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(RpcError::interrupted()),
+        _ = wait_for_version_change(cell, version) => Ok(false),
+        _ = prompt::wait_pending(prompt, &targets) => Ok(cell.get().version == version),
     }
 }
 

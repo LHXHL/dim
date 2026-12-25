@@ -312,7 +312,7 @@ async fn a_restored_session_receives_the_changed_environment_once() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unreadable_project_instructions_keep_the_adopted_version() {
+async fn unreadable_project_instructions_are_revoked_and_skipped() {
     use std::os::unix::fs::PermissionsExt;
     let dirs = Dirs::new();
     let cwd = dirs.dir("work");
@@ -322,35 +322,55 @@ async fn unreadable_project_instructions_keep_the_adopted_version() {
     let session = env.session(&cwd, "").await.unwrap();
     run(&session, "first").await;
 
+    let before = prompt_changes(&chain_events(&session, "main", ..).await.unwrap()).len();
     std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o000)).unwrap();
     if std::fs::read(&project).is_ok() {
         return;
     }
-    let before = prompt_changes(&chain_events(&session, "main", ..).await.unwrap()).len();
-    let error = session
-        .line("main")
-        .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
-        .unwrap()
-        .configure(refresh())
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("dim/instructions/project: AGENTS.md not readable"),
-        "{error}"
-    );
-    assert!(!error.contains("SECRET-P") && !error.contains(&*dirs.root.to_string_lossy()));
+    until_delivered(&session, PROJECT_RULE, 2).await;
+    let changes = prompt_changes(&chain_events(&session, "main", ..).await.unwrap());
+    assert_eq!(changes.len(), before + 1);
     assert_eq!(
-        prompt_changes(&chain_events(&session, "main", ..).await.unwrap()).len(),
-        before
+        changes.last().unwrap().changes,
+        vec![PromptChange::Revoke {
+            source: "dim/instructions/project".into(),
+            scope: PromptScope::Branch {
+                timeline: "main".into(),
+            },
+        }]
+    );
+    assert_eq!(
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(refresh())
+            .await
+            .unwrap(),
+        ConfigureOutcome::Unchanged
     );
     run(&session, "second").await;
-    assert_eq!(delivered(&session, PROJECT_RULE).await.len(), 1);
-    assert!(request_text(&requests(&session).await.pop().unwrap()).contains("SECRET-P"));
+    let rules = delivered(&session, PROJECT_RULE).await;
+    assert_eq!(rules.len(), 2, "{rules:?}");
+    assert!(
+        rules[1].contains("op=\"revoke\"") && !rules[1].contains("SECRET-P"),
+        "{rules:?}"
+    );
+    in_order(
+        &request_text(requests(&session).await.last().unwrap()),
+        &[
+            "first",
+            "op=\"revoke\">\nThis rule no longer applies to branch.",
+            "second",
+        ],
+    );
 
-    let error = env.session(&cwd, "").await.err().unwrap().to_string();
-    assert!(error.contains("not readable"), "{error}");
-    assert!(!error.contains("SECRET-P") && !error.contains(&*dirs.root.to_string_lossy()));
+    let created = env.session(&cwd, "").await.unwrap();
+    run(&created, "fresh").await;
+    assert!(delivered(&created, PROJECT_RULE).await.is_empty());
+    let fresh = request_text(&requests(&created).await.pop().unwrap());
+    assert!(!fresh.contains("SECRET-P"), "{fresh}");
+    let _ = std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o600));
     env.agent.close().await.unwrap();
 }
 

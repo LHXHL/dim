@@ -1,8 +1,8 @@
 use crate::{
     context_block,
     environment::{
-        MountTarget, RemoteFsClient, RemoteHostInfo, RemotePlatformClient, RemoteShellStatus,
-        SessionEnvSnapshot, SessionEnvironments, describe_env, env_online,
+        MountTarget, REMOTE_DESCRIBE_TIMEOUT, RemoteFsClient, RemoteHostInfo, RemotePlatformClient,
+        RemoteShellStatus, SessionEnvSnapshot, SessionEnvironments, describe_env, env_online,
         resolve_managed_session_environments, resolve_remote_path, resolve_session_environments,
     },
     host::{
@@ -438,14 +438,14 @@ async fn render_session_environments(
                 let online = env_online(ctx, target);
                 if online {
                     if let Ok(remote) = RemotePlatformClient::resolve(ctx, target)
-                        && let Ok(RemoteHostInfo {
+                        && let Ok(Ok(RemoteHostInfo {
                             os,
                             arch,
                             home,
                             timezone,
                             exec_shell,
                             ..
-                        }) = remote.info().await
+                        })) = tokio::time::timeout(REMOTE_DESCRIBE_TIMEOUT, remote.info()).await
                     {
                         fields.push(xml_tag("home", &home));
                         push_remote_shell_entries(&mut fields, os, &exec_shell, policy, shell_mode);
@@ -556,18 +556,33 @@ fn load_failed(message: impl Into<String>) -> PromptLoadError {
     }
 }
 
-fn read_project_instructions(path: &Path) -> Result<String, HostError> {
+fn read_local_instructions(source_name: &str, path: &Path) -> Option<String> {
     #[cfg(feature = "testing")]
     crate::prompt::testing::instruction_read(path);
-    let bytes = std::fs::read(path).map_err(|error| {
-        HostError::failed(format!(
-            "{PROJECT_INSTRUCTIONS}: AGENTS.md not readable: {}",
-            error.kind()
-        ))
-    })?;
-    String::from_utf8(bytes).map_err(|_| {
-        HostError::failed(format!("{PROJECT_INSTRUCTIONS}: AGENTS.md not valid UTF-8"))
-    })
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(
+                source = source_name,
+                path = %path.display(),
+                error = %error.kind(),
+                "AGENTS.md not readable"
+            );
+            return None;
+        }
+    };
+    match String::from_utf8(bytes) {
+        Ok(content) => Some(content),
+        Err(_) => {
+            tracing::warn!(
+                source = source_name,
+                path = %path.display(),
+                "AGENTS.md not valid UTF-8"
+            );
+            None
+        }
+    }
 }
 
 fn format_instruction_body(source: InstructionSource, path: &str, content: &str) -> Option<String> {
@@ -601,24 +616,22 @@ fn read_instructions_checked(
     source: InstructionSource,
     dedupe_with_project: bool,
     off_token: &CancellationToken,
-) -> Result<InstructionRead, HostError> {
+) -> InstructionRead {
     if off_token.is_cancelled() {
-        return Ok(InstructionRead::Stale);
+        return InstructionRead::Stale;
     }
     match source {
         InstructionSource::Project => {
             let Some(path) = local_project_path(cwd) else {
-                return Ok(InstructionRead::Loaded(None));
+                return InstructionRead::Loaded(None);
             };
             if off_token.is_cancelled() {
-                return Ok(InstructionRead::Stale);
+                return InstructionRead::Stale;
             }
-            let content = read_project_instructions(&path)?;
-            Ok(InstructionRead::Loaded(format_instruction_body(
-                source,
-                &path.display().to_string(),
-                &content,
-            )))
+            let body = read_local_instructions(PROJECT_INSTRUCTIONS, &path).and_then(|content| {
+                format_instruction_body(source, &path.display().to_string(), &content)
+            });
+            InstructionRead::Loaded(body)
         }
         InstructionSource::User => {
             let user_path = home.join("AGENTS.md");
@@ -630,17 +643,14 @@ fn read_instructions_checked(
                     )
                 })
             {
-                return Ok(InstructionRead::Loaded(None));
+                return InstructionRead::Loaded(None);
             }
             if off_token.is_cancelled() {
-                return Ok(InstructionRead::Stale);
+                return InstructionRead::Stale;
             }
-            #[cfg(feature = "testing")]
-            crate::prompt::testing::instruction_read(&user_path);
-            let body = std::fs::read_to_string(&user_path)
-                .ok()
+            let body = read_local_instructions(USER_INSTRUCTIONS, &user_path)
                 .and_then(|content| format_instruction_body(source, "", &content));
-            Ok(InstructionRead::Loaded(body))
+            InstructionRead::Loaded(body)
         }
     }
 }
@@ -1318,7 +1328,22 @@ impl Sources {
                 combined.cancel();
                 return Ok(InstructionRead::Stale);
             }
-            reply = &mut read_fut => reply,
+            reply = tokio::time::timeout(REMOTE_DESCRIBE_TIMEOUT, &mut read_fut) => match reply {
+                Ok(reply) => reply,
+                Err(_) => {
+                    combined.cancel();
+                    if off_token.is_cancelled() {
+                        return Ok(InstructionRead::Stale);
+                    }
+                    tracing::warn!(
+                        target = %target,
+                        path = %path,
+                        timeout_secs = REMOTE_DESCRIBE_TIMEOUT.as_secs(),
+                        "timed out reading remote AGENTS.md"
+                    );
+                    return Ok(InstructionRead::Loaded(None));
+                }
+            },
         };
         if off_token.is_cancelled() {
             return Ok(InstructionRead::Stale);
@@ -1396,11 +1421,8 @@ impl Sources {
                         return Ok(None);
                     }
                     match outcome {
-                        Ok(InstructionRead::Loaded(body)) => body,
-                        Ok(InstructionRead::Stale) => return Ok(None),
-                        Err(error) => {
-                            return Err(PromptLoadError::from_host(&target.source, error));
-                        }
+                        InstructionRead::Loaded(body) => body,
+                        InstructionRead::Stale => return Ok(None),
                     }
                 }
                 (remote, Some(entry)) => {
