@@ -130,6 +130,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "changed" => "修改了",
         "changing" => "正在修改",
         "Ran code" => "运行了代码",
+        "Code" => "代码",
         "Running code" => "正在运行代码",
         "checked on" => "查看了",
         "checking on" => "正在查看",

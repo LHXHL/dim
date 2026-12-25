@@ -405,7 +405,7 @@ impl Fixture {
 
     async fn session_with_policy(&self, permission_policy: PermissionPolicy) -> Session {
         self.session_with_tools(
-            vec!["codemode".into(), "echo".into()],
+            vec!["run_js".into(), "echo".into()],
             false,
             permission_policy,
         )
@@ -497,7 +497,7 @@ async fn the_program_calls_a_pinned_tool_and_the_outer_result_carries_its_value(
     let code = r#"const value = await tools.call("echo", {text: "hello"}); return value;"#;
     fixture
         .model
-        .push(&[("codemode", "c1", json!({ "code": code }))]);
+        .push(&[("run_js", "c1", json!({ "code": code }))]);
     session
         .submit("run".into(), InputMode::Queue, "main")
         .await
@@ -532,7 +532,7 @@ async fn the_program_calls_a_pinned_tool_and_the_outer_result_carries_its_value(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_unmodified_child_results_are_projected_at_output() {
     let fixture = Fixture::new().await;
-    let tools = vec!["codemode", "write_effect"];
+    let tools = vec!["run_js", "write_effect"];
     let direct = run_one(
         &fixture,
         tools.clone(),
@@ -621,7 +621,7 @@ async fn a_child_ask_user_waits_and_returns_the_answer() {
     let fixture = Fixture::new().await;
     let session = fixture
         .session_with_tools(
-            vec!["codemode".into(), "ask_user".into()],
+            vec!["run_js".into(), "ask_user".into()],
             true,
             PermissionPolicy::default(),
         )
@@ -629,7 +629,7 @@ async fn a_child_ask_user_waits_and_returns_the_answer() {
     let code = r#"const answer = await tools.call("ask_user", {questions: [{id: "q", question: "Pick", options: [{label: "A"}, {label: "B"}]}]}); return {selected: answer.structuredContent.answers[0].selected[0]};"#;
     fixture
         .model
-        .push(&[("codemode", "c1", json!({ "code": code }))]);
+        .push(&[("run_js", "c1", json!({ "code": code }))]);
     session
         .submit("ask".into(), InputMode::Queue, "main")
         .await
@@ -698,7 +698,7 @@ async fn a_child_branch_records_the_child_call_as_its_source() {
     let fixture = Fixture::new().await;
     let session = fixture
         .session_with_tools(
-            vec!["codemode".into(), "branch".into()],
+            vec!["run_js".into(), "branch".into()],
             false,
             PermissionPolicy::default(),
         )
@@ -706,7 +706,7 @@ async fn a_child_branch_records_the_child_call_as_its_source() {
     let code = r#"const line = await tools.call("branch", {action: "create", prompt: "child line"}); return {content: line.content};"#;
     fixture
         .model
-        .push(&[("codemode", "c1", json!({ "code": code }))]);
+        .push(&[("run_js", "c1", json!({ "code": code }))]);
     session
         .submit("branch".into(), InputMode::Queue, "main")
         .await
@@ -746,7 +746,7 @@ async fn a_completed_child_effect_survives_the_parent_reload() {
     let fixture = Fixture::new().await;
     let session = fixture
         .session_with_tools(
-            vec!["codemode".into(), "write_effect".into(), "wait".into()],
+            vec!["run_js".into(), "write_effect".into(), "wait".into()],
             false,
             PermissionPolicy::default(),
         )
@@ -754,7 +754,7 @@ async fn a_completed_child_effect_survives_the_parent_reload() {
     let code = r#"await tools.call("write_effect", {}); await tools.call("wait", {millis: 1000}); return "done";"#;
     fixture
         .model
-        .push(&[("codemode", "c1", json!({ "code": code }))]);
+        .push(&[("run_js", "c1", json!({ "code": code }))]);
     session
         .submit("effect".into(), InputMode::Queue, "main")
         .await
@@ -805,7 +805,7 @@ async fn a_child_approval_names_the_child_call() {
     let fixture = Fixture::new().await;
     let session = fixture
         .session_with_tools(
-            vec!["codemode".into(), "run".into()],
+            vec!["run_js".into(), "run".into()],
             false,
             PermissionPolicy {
                 preset: PermissionPreset::WorkspaceWrite,
@@ -816,7 +816,7 @@ async fn a_child_approval_names_the_child_call() {
     let code = r#"const value = await tools.call("run", {}); return {content: value.content};"#;
     fixture
         .model
-        .push(&[("codemode", "c1", json!({ "code": code }))]);
+        .push(&[("run_js", "c1", json!({ "code": code }))]);
     session
         .submit("approve".into(), InputMode::Queue, "main")
         .await
@@ -884,7 +884,7 @@ async fn an_open_child_fails_when_tool_executor_reloads() {
     let fixture = Fixture::new().await;
     let session = fixture
         .session_with_tools(
-            vec!["codemode".into(), "wait".into()],
+            vec!["run_js".into(), "wait".into()],
             false,
             PermissionPolicy::default(),
         )
@@ -892,7 +892,7 @@ async fn an_open_child_fails_when_tool_executor_reloads() {
     let code = r#"await tools.call("wait", {millis: 1000}); return "done";"#;
     fixture
         .model
-        .push(&[("codemode", "c1", json!({ "code": code }))]);
+        .push(&[("run_js", "c1", json!({ "code": code }))]);
     session
         .submit("wait".into(), InputMode::Queue, "main")
         .await
@@ -947,7 +947,7 @@ async fn a_denied_child_is_a_catchable_program_error() {
     let code = r#"try { await tools.call("echo", {text: "x"}); return "allowed"; } catch (error) { return error.message; }"#;
     fixture
         .model
-        .push(&[("codemode", "c1", json!({ "code": code }))]);
+        .push(&[("run_js", "c1", json!({ "code": code }))]);
     session
         .submit("run".into(), InputMode::Queue, "main")
         .await
@@ -968,7 +968,7 @@ async fn two_sessions_with_main_branches_keep_their_own_runners() {
     let second = fixture.session().await;
     fixture
         .model
-        .push(&[("codemode", "c1", json!({ "code": "return \"first\";" }))]);
+        .push(&[("run_js", "c1", json!({ "code": "return \"first\";" }))]);
     first
         .submit("run first".into(), InputMode::Queue, "main")
         .await
@@ -976,7 +976,7 @@ async fn two_sessions_with_main_branches_keep_their_own_runners() {
     let first_result = result(&first, "c1").await;
     fixture
         .model
-        .push(&[("codemode", "c2", json!({ "code": "return \"second\";" }))]);
+        .push(&[("run_js", "c2", json!({ "code": "return \"second\";" }))]);
     second
         .submit("run second".into(), InputMode::Queue, "main")
         .await
@@ -992,7 +992,7 @@ async fn the_declaration_requires_a_title_and_the_titled_program_runs() {
     let fixture = Fixture::new().await;
     let session = fixture.session().await;
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c1",
         json!({ "title": "Return done", "code": r#"return "done";"# }),
     )]);
@@ -1011,7 +1011,7 @@ async fn the_declaration_requires_a_title_and_the_titled_program_runs() {
             .expect("the request declares tools");
         let declaration = tools
             .iter()
-            .find(|tool| tool.name == "codemode")
+            .find(|tool| tool.name == "run_js")
             .expect("codemode is declared");
         let schema = serde_json::to_value(&declaration.input_schema).unwrap();
         assert_eq!(schema["required"], json!(["code", "title"]));
@@ -1030,14 +1030,14 @@ async fn the_outer_result_is_json_text_and_the_result_budgets_stay_in_force() {
     assert_eq!(CodeModeConfig::default().max_output_bytes, 16 * 1024 * 1024);
 
     let fixture = Fixture::new().await;
-    let undefined = run_one(&fixture, vec!["codemode"], "return undefined;").await;
+    let undefined = run_one(&fixture, vec!["run_js"], "return undefined;").await;
     assert_eq!(text(&undefined), "null");
     assert_eq!(undefined.is_error, None);
     assert_eq!(undefined.structured_content, None);
 
     let object = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         r#"const tools = ["a", "b"]; return {count: tools.length, sources: tools};"#,
     )
     .await;
@@ -1055,7 +1055,7 @@ async fn the_outer_result_is_json_text_and_the_result_budgets_stay_in_force() {
     .await;
     let oversized = run_one(
         &output_budget,
-        vec!["codemode"],
+        vec!["run_js"],
         r#"return "exceeds eight bytes";"#,
     )
     .await;
@@ -1087,7 +1087,7 @@ async fn outer_image_limits_count_the_projected_json_in_utf8() {
         .await;
         let result = run_one(
             &fixture,
-            vec!["codemode", "picture"],
+            vec!["run_js", "picture"],
             "return await tools.call('picture');",
         )
         .await;
@@ -1115,7 +1115,7 @@ async fn outer_image_limits_count_the_projected_json_in_utf8() {
         .await;
         let result = run_one(
             &fixture,
-            vec!["codemode", "picture"],
+            vec!["run_js", "picture"],
             "const img = await tools.call('picture'); return {'标签': img};",
         )
         .await;
@@ -1149,7 +1149,7 @@ async fn outer_image_limits_count_the_projected_json_in_utf8() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn composite_arrays_and_named_objects_restore_matching_images_with_context() {
     let fixture = Fixture::new().await;
-    let tools = vec!["codemode", "echo", "picture"];
+    let tools = vec!["run_js", "echo", "picture"];
 
     let array_result = run_one(
         &fixture,
@@ -1311,7 +1311,7 @@ async fn composite_arrays_and_named_objects_restore_matching_images_with_context
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_exact_images_delivered_to_this_program_can_be_returned() {
     let fixture = Fixture::new().await;
-    let tools = vec!["codemode", "picture"];
+    let tools = vec!["run_js", "picture"];
     let result = run_one(
         &fixture,
         tools.clone(),
@@ -1424,7 +1424,7 @@ async fn model_tool_content_with_code(
 ) -> ToolContent {
     let mut config = SessionConfig {
         cwd: work.to_str().unwrap().into(),
-        tools: Some(vec!["codemode".into(), name.into()]),
+        tools: Some(vec!["run_js".into(), name.into()]),
         tool_mode: mode,
         ..Default::default()
     };
@@ -1454,7 +1454,7 @@ async fn model_tool_content_with_code(
         );
         fixture
             .model
-            .push(&[("codemode", "outer", json!({"code":code}))]);
+            .push(&[("run_js", "outer", json!({"code":code}))]);
     } else {
         fixture.model.push(&[(name, "outer", args)]);
     }
@@ -1604,7 +1604,7 @@ async fn run_one(fixture: &Fixture, tools: Vec<&str>, code: &str) -> ToolResult 
         .await;
     fixture
         .model
-        .push(&[("codemode", "c1", json!({ "code": code }))]);
+        .push(&[("run_js", "c1", json!({ "code": code }))]);
     session
         .submit("run".into(), InputMode::Queue, "main")
         .await
@@ -1621,7 +1621,7 @@ async fn interpreter_lists_errors_limits_and_isolation() {
     let listed = run_one(
         &fixture,
         vec![
-            "codemode",
+            "run_js",
             "execute",
             "echo",
             "fail",
@@ -1640,12 +1640,12 @@ async fn interpreter_lists_errors_limits_and_isolation() {
     assert!(names.contains(&"write_effect".to_owned()));
     assert!(names.contains(&"slow".to_owned()));
     assert!(names.contains(&"blocks".to_owned()));
-    assert!(!names.contains(&"codemode".to_owned()));
+    assert!(!names.contains(&"run_js".to_owned()));
     assert!(!names.contains(&"execute".to_owned()));
 
     let shell_only = run_one(
         &fixture,
-        vec!["codemode", "execute", "echo"],
+        vec!["run_js", "execute", "echo"],
         r#"try { await tools.call("execute", {command: "pwd"}); } catch (error) { return error.code; }"#,
     )
     .await;
@@ -1654,7 +1654,7 @@ async fn interpreter_lists_errors_limits_and_isolation() {
 
     let blocks = run_one(
         &fixture,
-        vec!["codemode", "blocks"],
+        vec!["run_js", "blocks"],
         r#"try { await tools.call("blocks", {}); } catch (error) { return {message: error.message}; }"#,
     )
     .await;
@@ -1663,7 +1663,7 @@ async fn interpreter_lists_errors_limits_and_isolation() {
 
     let caught = run_one(
         &fixture,
-        vec!["codemode", "fail"],
+        vec!["run_js", "fail"],
         r#"try { await tools.call("fail", {}); } catch ({name, code, message, data}) { return {name, code, message, data}; }"#,
     )
     .await;
@@ -1675,7 +1675,7 @@ async fn interpreter_lists_errors_limits_and_isolation() {
 
     let unawaited = run_one(
         &fixture,
-        vec!["codemode", "write_effect", "slow"],
+        vec!["run_js", "write_effect", "slow"],
         r#"tools.call("write_effect", {}); await tools.call("slow", {millis: 50}); return "ok";"#,
     )
     .await;
@@ -1686,7 +1686,7 @@ async fn interpreter_lists_errors_limits_and_isolation() {
         }])
     );
 
-    let js_err = run_one(&fixture, vec!["codemode"], r#"throw new Error("line one")"#).await;
+    let js_err = run_one(&fixture, vec!["run_js"], r#"throw new Error("line one")"#).await;
     assert!(text(&js_err).contains("line one"), "{}", text(&js_err));
     assert!(
         !text(&js_err).contains("Some child calls may have completed"),
@@ -1694,7 +1694,7 @@ async fn interpreter_lists_errors_limits_and_isolation() {
         text(&js_err)
     );
 
-    let syntax = run_one(&fixture, vec!["codemode"], "return (").await;
+    let syntax = run_one(&fixture, vec!["run_js"], "return (").await;
     assert!(
         text(&syntax).contains("Code Mode program failed"),
         "{}",
@@ -1708,7 +1708,7 @@ async fn interpreter_lists_errors_limits_and_isolation() {
 
     let hidden = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "return typeof globalThis.__codemodeTools;",
     )
     .await;
@@ -1716,8 +1716,8 @@ async fn interpreter_lists_errors_limits_and_isolation() {
 
     let recursive = run_one(
         &fixture,
-        vec!["codemode"],
-        r#"try { await tools.call("codemode", {code: "return 1"}); } catch (error) { return {code: error.code, message: error.message}; }"#,
+        vec!["run_js"],
+        r#"try { await tools.call("run_js", {code: "return 1"}); } catch (error) { return {code: error.code, message: error.message}; }"#,
     )
     .await;
     let value: serde_json::Value = serde_json::from_str(text(&recursive)).unwrap();
@@ -1748,7 +1748,7 @@ async fn interpreter_enforces_call_timeout_and_result_budgets() {
     .await;
     let budgeted = run_one(
         &call_budget,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"const values = [];
             for (let i = 0; i < 2; i++) {
               try { values.push(await tools.call("echo", {text: String(i)})); }
@@ -1769,7 +1769,7 @@ async fn interpreter_enforces_call_timeout_and_result_budgets() {
     .await;
     let oversized = run_one(
         &result_budget,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"try { await tools.call("echo", {text: "0123456789"}); } catch (error) { return error.code; }"#,
     )
     .await;
@@ -1784,7 +1784,7 @@ async fn interpreter_enforces_call_timeout_and_result_budgets() {
     .await;
     let pending = run_one(
         &runtime_budget,
-        vec!["codemode"],
+        vec!["run_js"],
         "await new Promise(() => {}); return 1;",
     )
     .await;
@@ -1795,7 +1795,7 @@ async fn interpreter_enforces_call_timeout_and_result_budgets() {
     );
     assert!(!text(&pending).contains("Some child calls may have completed"));
 
-    let sync_loop = run_one(&runtime_budget, vec!["codemode"], "while (true) {}").await;
+    let sync_loop = run_one(&runtime_budget, vec!["run_js"], "while (true) {}").await;
     assert!(
         text(&sync_loop).starts_with("Code Mode program timed out"),
         "{}",
@@ -1810,7 +1810,7 @@ async fn interpreter_enforces_call_timeout_and_result_budgets() {
     .await;
     let too_long = run_one(
         &code_budget,
-        vec!["codemode"],
+        vec!["run_js"],
         "return 'exceeds eight bytes';",
     )
     .await;
@@ -1834,7 +1834,7 @@ async fn stopping_a_branch_cancels_sync_loops_parallel_waits_and_preserves_effec
     let sync_session = fixture.session().await;
     fixture
         .model
-        .push(&[("codemode", "c_sync", json!({ "code": "while (true) {}" }))]);
+        .push(&[("run_js", "c_sync", json!({ "code": "while (true) {}" }))]);
     sync_session
         .submit("loop".into(), InputMode::Queue, "main")
         .await
@@ -1861,13 +1861,13 @@ async fn stopping_a_branch_cancels_sync_loops_parallel_waits_and_preserves_effec
 
     let parallel_session = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_par",
         json!({
             "code": r#"await Promise.all([tools.call("slow", {millis: 5000}), tools.call("slow", {millis: 5000})]); return "done";"#
@@ -1898,13 +1898,13 @@ async fn stopping_a_branch_cancels_sync_loops_parallel_waits_and_preserves_effec
 
     let effect_session = fixture
         .session_with_tools(
-            vec!["codemode".into(), "write_effect".into(), "slow".into()],
+            vec!["run_js".into(), "write_effect".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_eff",
         json!({
             "code": r#"await tools.call("write_effect", {}); await tools.call("slow", {millis: 5000}); return "done";"#
@@ -2102,21 +2102,21 @@ async fn program_slots_bound_concurrency_and_cancel_waiting_callers() {
     .await;
     let first = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
     let second = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
 
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_hold",
         json!({ "code": r#"await tools.call("slow", {millis: 5000}); return "held";"# }),
     )]);
@@ -2135,11 +2135,9 @@ async fn program_slots_bound_concurrency_and_cancel_waiting_callers() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    fixture.model.push(&[(
-        "codemode",
-        "c_wait",
-        json!({ "code": r#"return "queued";"# }),
-    )]);
+    fixture
+        .model
+        .push(&[("run_js", "c_wait", json!({ "code": r#"return "queued";"# }))]);
     second
         .submit("wait for slot".into(), InputMode::Queue, "main")
         .await
@@ -2199,7 +2197,7 @@ async fn program_slots_bound_concurrency_and_cancel_waiting_callers() {
     assert_eq!(after_drop.is_error, Some(true));
 
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_close",
         json!({ "code": r#"await tools.call("slow", {millis: 5000}); return "closing";"# }),
     )]);
@@ -2950,7 +2948,7 @@ async fn discovery_lists_filters_paginates_searches_and_fetches_pure_schema() {
 
     fixture
         .model
-        .push(&[("codemode", "c_disc", json!({ "code": code }))]);
+        .push(&[("run_js", "c_disc", json!({ "code": code }))]);
     session
         .submit("discover".into(), InputMode::Queue, "main")
         .await
@@ -3434,28 +3432,28 @@ async fn more_than_two_sessions_run_concurrently_without_blocking_a_third_sessio
     let fixture = Fixture::new().await;
     let session_a = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
     let session_b = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
     let session_c = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
 
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_slow_a",
         json!({ "code": r#"await tools.call("slow", {millis: 5000}); return "a";"# }),
     )]);
@@ -3466,7 +3464,7 @@ async fn more_than_two_sessions_run_concurrently_without_blocking_a_third_sessio
     wait_for_nested_tool_call(&session_a, "c_slow_a").await;
 
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_slow_b",
         json!({ "code": r#"await tools.call("slow", {millis: 5000}); return "b";"# }),
     )]);
@@ -3477,7 +3475,7 @@ async fn more_than_two_sessions_run_concurrently_without_blocking_a_third_sessio
     wait_for_nested_tool_call(&session_b, "c_slow_b").await;
 
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_fast_c",
         json!({ "code": r#"return "fast-c";"# }),
     )]);
@@ -3513,21 +3511,21 @@ async fn one_session_hitting_its_per_session_limit_does_not_block_another_sessio
     .await;
     let session_a = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
     let session_b = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
 
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_a1",
         json!({ "code": r#"await tools.call("slow", {millis: 5000}); return "a1";"# }),
     )]);
@@ -3586,7 +3584,7 @@ async fn one_session_hitting_its_per_session_limit_does_not_block_another_sessio
     );
 
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_fast_b",
         json!({ "code": r#"return "fast-b";"# }),
     )]);
@@ -3626,28 +3624,28 @@ async fn shared_memory_budget_bounds_concurrent_programs_and_reclaims_on_complet
     .await;
     let session_a = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
     let session_b = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
     let session_c = fixture
         .session_with_tools(
-            vec!["codemode".into(), "slow".into()],
+            vec!["run_js".into(), "slow".into()],
             false,
             PermissionPolicy::default(),
         )
         .await;
 
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_mem_a",
         json!({
             "code": r#"const buf = new Uint8Array(6 * 1024 * 1024); buf[0] = 7; await tools.call("slow", {millis: 5000}); return buf[0];"#
@@ -3660,7 +3658,7 @@ async fn shared_memory_budget_bounds_concurrent_programs_and_reclaims_on_complet
     wait_for_nested_tool_call(&session_a, "c_mem_a").await;
 
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_mem_b",
         json!({
             "code": r#"const buf = new Uint8Array(6 * 1024 * 1024); buf[0] = 9; return buf[0];"#
@@ -3682,7 +3680,7 @@ async fn shared_memory_budget_bounds_concurrent_programs_and_reclaims_on_complet
     let _ = result(&session_a, "c_mem_a").await;
 
     fixture.model.push(&[(
-        "codemode",
+        "run_js",
         "c_mem_c",
         json!({
             "code": r#"const buf = new Uint8Array(6 * 1024 * 1024); buf[0] = 11; return buf[0];"#
@@ -4054,7 +4052,7 @@ async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
             SessionConfig {
                 cwd: work.to_string_lossy().into_owned(),
                 tools: Some(vec![
-                    "codemode".into(),
+                    "run_js".into(),
                     "read".into(),
                     "edit".into(),
                     "exec_stop".into(),
@@ -4084,7 +4082,7 @@ async fn core_builtin_context_renders_live_workspace_schemas_on_turn_one() {
         .create_session(
             SessionConfig {
                 cwd: work.to_string_lossy().into_owned(),
-                tools: Some(vec!["codemode".into(), "exec_stop".into()]),
+                tools: Some(vec!["run_js".into(), "exec_stop".into()]),
                 interactive: false,
                 permission_policy: PermissionPolicy::default(),
                 tool_mode: ToolMode::Codemode,
@@ -4380,7 +4378,7 @@ async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes(
         snapshot,
         0,
         dim_agent_capabilities::host_config::Patch {
-            tools: Some(vec!["codemode".into(), "read".into()]),
+            tools: Some(vec!["run_js".into(), "read".into()]),
             ..Default::default()
         },
     )
@@ -4405,7 +4403,7 @@ async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes(
         updated.clone(),
         updated.version,
         dim_agent_capabilities::host_config::Patch {
-            tools: Some(vec!["codemode".into()]),
+            tools: Some(vec!["run_js".into()]),
             ..Default::default()
         },
     )
@@ -4432,7 +4430,7 @@ async fn core_builtin_context_preserves_cache_and_updates_or_retires_on_changes(
         cleared.clone(),
         cleared.version,
         dim_agent_capabilities::host_config::Patch {
-            tools: Some(vec!["codemode".into(), "read".into(), "write".into()]),
+            tools: Some(vec!["run_js".into(), "read".into(), "write".into()]),
             ..Default::default()
         },
     )
@@ -4533,7 +4531,7 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
         .create_session(
             SessionConfig {
                 cwd: work.to_string_lossy().into_owned(),
-                tools: Some(vec!["codemode".into(), "read".into(), "write".into()]),
+                tools: Some(vec!["run_js".into(), "read".into(), "write".into()]),
                 interactive: false,
                 permission_policy: PermissionPolicy::default(),
                 tool_mode: ToolMode::Codemode,
@@ -4612,7 +4610,7 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
         .create_session(
             SessionConfig {
                 cwd: work.to_string_lossy().into_owned(),
-                tools: Some(vec!["codemode".into(), "read".into()]),
+                tools: Some(vec!["run_js".into(), "read".into()]),
                 interactive: false,
                 permission_policy: PermissionPolicy::default(),
                 tool_mode: ToolMode::Normal,
@@ -4734,7 +4732,7 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
         "fork-same",
         SessionConfig {
             cwd: work.to_string_lossy().into_owned(),
-            tools: Some(vec!["codemode".into(), "read".into(), "write".into()]),
+            tools: Some(vec!["run_js".into(), "read".into(), "write".into()]),
             interactive: false,
             permission_policy: PermissionPolicy::default(),
             tool_mode: ToolMode::Codemode,
@@ -4757,7 +4755,7 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
         "fork-normal",
         SessionConfig {
             cwd: work.to_string_lossy().into_owned(),
-            tools: Some(vec!["codemode".into(), "read".into(), "write".into()]),
+            tools: Some(vec!["run_js".into(), "read".into(), "write".into()]),
             interactive: false,
             permission_policy: PermissionPolicy::default(),
             tool_mode: ToolMode::Normal,
@@ -4783,7 +4781,7 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
         "fork-filtered",
         SessionConfig {
             cwd: work.to_string_lossy().into_owned(),
-            tools: Some(vec!["codemode".into(), "read".into()]),
+            tools: Some(vec!["run_js".into(), "read".into()]),
             interactive: false,
             permission_policy: PermissionPolicy::default(),
             tool_mode: ToolMode::Codemode,
@@ -4819,7 +4817,7 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
 async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frames() {
     let fixture = Fixture::new().await;
 
-    let line1_runtime = run_one(&fixture, vec!["codemode"], r#"throw new Error("line one")"#).await;
+    let line1_runtime = run_one(&fixture, vec!["run_js"], r#"throw new Error("line one")"#).await;
     let msg = text(&line1_runtime);
     assert_eq!(line1_runtime.is_error, Some(true));
     assert!(msg.contains("Error: line one (program.js:1:11)"), "{msg}");
@@ -4832,7 +4830,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
     assert!(!msg.contains("<codemode-host>"), "{msg}");
     assert!(!msg.contains("program.js:2"), "{msg}");
 
-    let line1_syntax = run_one(&fixture, vec!["codemode"], "const x = ;").await;
+    let line1_syntax = run_one(&fixture, vec!["run_js"], "const x = ;").await;
     let msg = text(&line1_syntax);
     assert_eq!(line1_syntax.is_error, Some(true));
     assert!(msg.contains("SyntaxError:"), "{msg}");
@@ -4841,7 +4839,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
     assert!(!msg.contains("eval_script"), "{msg}");
     assert!(!msg.contains("<codemode-host>"), "{msg}");
 
-    let eof_syntax = run_one(&fixture, vec!["codemode"], "const a = 1;\nreturn (").await;
+    let eof_syntax = run_one(&fixture, vec!["run_js"], "const a = 1;\nreturn (").await;
     let msg = text(&eof_syntax);
     assert_eq!(eof_syntax.is_error, Some(true));
     assert!(msg.contains("SyntaxError:"), "{msg}");
@@ -4852,7 +4850,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let mut syntax_1170_lines = vec!["void 0;".to_owned(); 1169];
     syntax_1170_lines.push("const broken = String.raw`a`[[`;".to_owned());
-    let syntax_1170 = run_one(&fixture, vec!["codemode"], &syntax_1170_lines.join("\n")).await;
+    let syntax_1170 = run_one(&fixture, vec!["run_js"], &syntax_1170_lines.join("\n")).await;
     let msg = text(&syntax_1170);
     assert_eq!(syntax_1170.is_error, Some(true));
     assert!(msg.contains("SyntaxError:"), "{msg}");
@@ -4867,7 +4865,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let mut backtick_lines = vec!["void 0;".to_owned(); 40];
     backtick_lines.push("const bad = `foo` `bar`;".to_owned());
-    let backtick_41 = run_one(&fixture, vec!["codemode"], &backtick_lines.join("\n")).await;
+    let backtick_41 = run_one(&fixture, vec!["run_js"], &backtick_lines.join("\n")).await;
     let msg = text(&backtick_41);
     assert_eq!(backtick_41.is_error, Some(true));
     assert!(msg.contains("TypeError: not a function"), "{msg}");
@@ -4879,7 +4877,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let leading_comment_ok = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "// leading comment\nreturn 42; // trailing comment",
     )
     .await;
@@ -4888,7 +4886,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let comment_error = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "// leading comment\nconst a = 1;\nthrow new ReferenceError(\"on three\") // trailing",
     )
     .await;
@@ -4907,7 +4905,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let nested = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "function inner() {\n  return missingName;\n}\nfunction outer() {\n  return inner();\n}\nreturn outer();",
     )
     .await;
@@ -4924,7 +4922,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let async_err = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         "const r = await tools.call(\"echo\", {text: \"ok\"});\nconst empty = null;\nreturn empty.missing;",
     )
     .await;
@@ -4937,7 +4935,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let tool_err = run_one(
         &fixture,
-        vec!["codemode", "fail"],
+        vec!["run_js", "fail"],
         "const step = 1;\nawait tools.call(\"fail\", {});",
     )
     .await;
@@ -4952,7 +4950,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let job_err = run_one(
         &fixture,
-        vec!["codemode", "slow"],
+        vec!["run_js", "slow"],
         "queueMicrotask(() => {\n  throw new Error(\"microtask boom\");\n});\nawait tools.call(\"slow\", {millis: 50});\nreturn \"ok\";",
     )
     .await;
@@ -4973,7 +4971,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
     let huge_line = format!(
         "const a = \"{huge_prefix}\"; const bad = missingHugeIdentifier; const b = \"{huge_suffix}\";"
     );
-    let huge_err = run_one(&fixture, vec!["codemode"], &huge_line).await;
+    let huge_err = run_one(&fixture, vec!["run_js"], &huge_line).await;
     let msg = text(&huge_err);
     assert_eq!(huge_err.is_error, Some(true));
     assert!(msg.contains("ReferenceError:"), "{msg}");
@@ -4999,7 +4997,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let circular = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = {}; a.self = a; return a;",
     )
     .await;
@@ -5010,19 +5008,19 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let lf_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\nthrow new Error(\"eol\")",
     )
     .await;
     let crlf_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\r\nthrow new Error(\"eol\")",
     )
     .await;
     let cr_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\rthrow new Error(\"eol\")",
     )
     .await;
@@ -5040,7 +5038,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let trailing_cr_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\nthrow new Error(\"eol\")\r",
     )
     .await;
@@ -5071,7 +5069,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let leading_newline = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "\nthrow new Error(\"after leading newline\")",
     )
     .await;
@@ -5090,7 +5088,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let u2028_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\nconst b = 2;\u{2028}throw new Error(\"u2028\")",
     )
     .await;
@@ -5104,7 +5102,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let u2028_col1_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\u{2028}missingAfterU2028()",
     )
     .await;
@@ -5119,7 +5117,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let u2029_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\nconst b = 2;\u{2029}throw new Error(\"u2029\")",
     )
     .await;
@@ -5133,7 +5131,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let u2029_col1_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\u{2029}missingAfterU2029()",
     )
     .await;
@@ -5155,7 +5153,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_known = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         "const step = 1;\nawait tools.echo({text: \"hi\"});",
     )
     .await;
@@ -5176,7 +5174,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_known_line1 = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"tools.echo({text: "hi"});"#,
     )
     .await;
@@ -5194,7 +5192,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_known_bracket = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"await tools["echo"]({text: "hi"});"#,
     )
     .await;
@@ -5211,7 +5209,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let caught_known = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"try { await tools.echo({text: "hi"}); } catch (error) { return { name: error.name, message: error.message }; }"#,
     )
     .await;
@@ -5222,7 +5220,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let nullish_fallback = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"const callEcho = tools.echo ?? ((args) => tools.call("echo", args)); return await callEcho({text: "fallback"});"#,
     )
     .await;
@@ -5236,7 +5234,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_unknown_exec = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         "const step = 1;\nawait tools.exec_stop({taskId: \"t1\"});",
     )
     .await;
@@ -5257,7 +5255,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_unknown_read = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         r#"const label = "中文中文中文中文中文中文中文中文中文中文"; await tools.read({path: "a.txt"});"#,
     )
     .await;
@@ -5279,7 +5277,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_bracket = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         r#"await tools["exec_stop"]({taskId: "t1"});"#,
     )
     .await;
@@ -5294,7 +5292,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let shadowed_tools = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         "const tools = { exec: 5 }; tools.exec();",
     )
     .await;
@@ -5316,7 +5314,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let unrelated_call = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         r#"const bad = null; bad(); tools.exec_stop({taskId: "t1"});"#,
     )
     .await;
@@ -5325,13 +5323,13 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     assert!(msg.contains("TypeError: not a function"), "{msg}");
     assert!(!msg.contains("tools.call("), "{msg}");
 
-    let return_tools = run_one(&fixture, vec!["codemode", "echo"], "return tools;").await;
+    let return_tools = run_one(&fixture, vec!["run_js", "echo"], "return tools;").await;
     assert_eq!(return_tools.is_error, None, "{}", text(&return_tools));
     assert_eq!(text(&return_tools), "{}");
 
     let semantics = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"
         return {
           echoType: typeof tools.echo,

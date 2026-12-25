@@ -1235,7 +1235,7 @@ mod tests {
     #[tokio::test]
     async fn unknown_tool_suggestions_follow_the_request_and_call_site() {
         let binding = test_binding();
-        for name in ["codemode", "echo", "skill"] {
+        for name in ["run_js", "echo", "skill"] {
             let mut tool = crate::tool_registry::definition(name, name, serde_json::json!({}));
             tool.risk = Some("session".into());
             binding
@@ -1255,7 +1255,7 @@ mod tests {
             )
             .unwrap();
         for (child, expected) in [
-            (false, "Unknown tool: wrong_echo. Available tools: codemode"),
+            (false, "Unknown tool: wrong_echo. Available tools: run_js"),
             (true, "Unknown tool: wrong_echo. Did you mean echo?"),
         ] {
             let error = binding.admit("request", "wrong_echo", child).unwrap_err();

@@ -382,7 +382,7 @@ describe('mcp / generic renderers', () => {
 
   it('leads a titled tool that has no renderer with its title', () => {
     const program = block({
-      toolName: 'codemode',
+      toolName: 'run_js',
       toolParams: { code: 'return 1', title: 'Read the manifest' },
     })
     expect(genericRenderer.getPrimaryParameter(program)).toEqual({
@@ -391,7 +391,7 @@ describe('mcp / generic renderers', () => {
       displayTitle: 'Read the manifest',
     })
     expect(genericRenderer.getPrimaryParameter(block({
-      toolName: 'codemode',
+      toolName: 'run_js',
       toolParams: { code: 'return 1', title: '  \n ' },
     }))).toBeNull()
   })

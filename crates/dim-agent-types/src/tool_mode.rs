@@ -25,7 +25,7 @@ impl ToolMode {
     pub fn entry_tool(self) -> Option<&'static str> {
         match self {
             Self::Normal => None,
-            Self::Codemode => Some("codemode"),
+            Self::Codemode => Some("run_js"),
             Self::Shell => Some("execute"),
         }
     }

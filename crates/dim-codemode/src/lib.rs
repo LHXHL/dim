@@ -14,7 +14,7 @@ pub use process::{CodeModeSlots, CodeModeSlotsError};
 use dim_agent_runtime::{AgentBuilder, BRANCH_GROUP, names::register};
 use std::sync::Arc;
 
-pub const CODEMODE_TOOL: &str = "codemode";
+pub const RUN_JS_TOOL: &str = "run_js";
 
 pub fn install(builder: &mut AgentBuilder) {
     install_with_config(builder, CodeModeConfig::default());

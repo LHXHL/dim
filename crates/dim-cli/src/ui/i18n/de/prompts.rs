@@ -144,6 +144,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "changed" => "geändert",
         "changing" => "ändert",
         "Ran code" => "Code ausgeführt",
+        "Code" => "Code",
         "Running code" => "Code wird ausgeführt",
         "checked on" => "geprüft",
         "checking on" => "prüft",

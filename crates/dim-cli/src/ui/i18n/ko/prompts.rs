@@ -132,6 +132,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "changed" => "변경함",
         "changing" => "변경 중",
         "Ran code" => "코드 실행함",
+        "Code" => "코드",
         "Running code" => "코드 실행 중",
         "checked on" => "확인함",
         "checking on" => "확인 중",

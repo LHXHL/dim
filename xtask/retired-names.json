@@ -156,6 +156,11 @@
     { "old": "session.mobile.approvals_ready", "new": "approval.request" },
     { "old": "mobileApprovalReplay", "new": "session.attach" },
     { "old": "session.mobile.question", "new": "session.event" },
-    { "old": "StoreExecutionIdentity", "new": "ExecutionAuthorization" }
+    { "old": "StoreExecutionIdentity", "new": "ExecutionAuthorization" },
+    {
+      "old": "CODEMODE_TOOL",
+      "new": "RUN_JS_TOOL",
+      "note": "the Code Mode entry tool is named run_js; the mode keeps the name codemode"
+    }
   ]
 }

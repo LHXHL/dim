@@ -116,7 +116,7 @@ pub(crate) fn tool_call(name: &str, arguments: &str) -> Value {
 }
 
 const PLUGIN_TOOL: &str = "plugin";
-const NORMAL_HIDDEN: [&str; 2] = ["codemode", "execute"];
+const NORMAL_HIDDEN: [&str; 2] = ["run_js", "execute"];
 const RUN_TOOLS: &[&str] = &[
     "read",
     "write",
@@ -130,7 +130,7 @@ const RUN_TOOLS: &[&str] = &[
     "agent",
     "ask_user",
     "branch",
-    "codemode",
+    "run_js",
     "events",
     "goal_update",
     "image_understand",

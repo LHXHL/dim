@@ -1,4 +1,4 @@
-use crate::{CODEMODE_TOOL, branch::RunProgram};
+use crate::{RUN_JS_TOOL, branch::RunProgram};
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
@@ -16,7 +16,9 @@ const DESCRIPTION: &str = "Run a raw JavaScript async function body in a fresh c
 
 Give every program a title: one short line, at most 20 characters, saying what it does. The transcript shows it instead of `Ran code`, so write it for the person watching.
 
-All tools are discovered and called through `codemode`.
+Write `code` as a JSON string value: JSON string rules encode quotes, line breaks, and backslashes. Text the program carries — file contents, shell commands, patterns — is read again by JavaScript string or template literal rules. Choose a literal form that fits the text and write it so it survives both readings; prefer plain quoted strings when in doubt.
+
+All tools are discovered and called through `run_js`.
 Delegated core builtin tool signatures are already provided in `<dim-state source=\"dim/codemode/core-tools\">` and can be called directly with `tools.call(name, args)` (use `tools.schema` if you need full details).
 For other tools, find what you need with `tools.list` or `tools.search` (search may miss tools whose wording differs, so check `tools.list` before assuming something is unavailable), inspect parameters with `tools.schema`, then call them with `tools.call`.
 
@@ -33,7 +35,7 @@ tools.call(name, args) -> tool result
   For structured data: pick fields from result.structuredContent explicitly.
   A failed tool throws ToolCallError with code, message, and optional data. Catch only expected probe failures.
   Use Promise.all for independent reads and await edits before tests.
-  codemode cannot call itself.
+  run_js cannot call itself.
 
 When a program spans several tools or feeds a count, sum, or comparison, compute the result in JavaScript and return a named object whose fields keep each value with its source; do not return a positional array of raw child results for a later step to tally.
 
@@ -73,7 +75,7 @@ impl DynPlugin for CodeModeSessionPlugin {
                 &tools,
                 ctx,
                 ToolContribution {
-                    definition: codemode_definition(),
+                    definition: run_js_definition(),
                     handler: Arc::new(CodeModeTool { identity }),
                 },
             )?;
@@ -82,9 +84,9 @@ impl DynPlugin for CodeModeSessionPlugin {
     }
 }
 
-fn codemode_definition() -> dim_agent_types::ToolDefinition {
+fn run_js_definition() -> dim_agent_types::ToolDefinition {
     let mut definition = definition(
-        CODEMODE_TOOL,
+        RUN_JS_TOOL,
         DESCRIPTION,
         json!({
             "type": "object",
@@ -137,7 +139,7 @@ impl ToolHandler for CodeModeTool {
             }
             let input: CodeModeInput =
                 serde_json::from_value(serde_json::Value::Object(call.input)).map_err(|error| {
-                    HostError::failed(format!("Invalid codemode arguments: {error}"))
+                    HostError::failed(format!("Invalid run_js arguments: {error}"))
                 })?;
             let line = context.branch_id.clone();
             let request = RunProgram {

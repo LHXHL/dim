@@ -260,7 +260,7 @@ async fn create_and_restore_options_apply_their_fields() {
         .unwrap();
     assert_eq!(
         session.config().excluded_tools,
-        vec!["codemode".to_owned()],
+        vec!["run_js".to_owned()],
         "a protocol version below 4 keeps the codemode tool out"
     );
     session.close().await.unwrap();

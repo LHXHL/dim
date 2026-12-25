@@ -207,7 +207,7 @@ async fn last_codemode_call_sequence(
         QueryValue::Value { value } => value.as_array().is_some_and(|tools| {
             tools
                 .iter()
-                .any(|tool| tool.get("name").and_then(|name| name.as_str()) == Some("codemode"))
+                .any(|tool| tool.get("name").and_then(|name| name.as_str()) == Some("run_js"))
         }),
         _ => false,
     };

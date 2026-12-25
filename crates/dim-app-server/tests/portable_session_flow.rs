@@ -3688,7 +3688,7 @@ async fn scope_aligned_admission_and_nested_tool_history_flow() {
                 turn_id: "t1".into(),
                 request_id: "r1".into(),
                 call_id: "outer-1".into(),
-                name: "codemode".into(),
+                name: "run_js".into(),
             }),
         ),
         scoped(
@@ -3700,7 +3700,7 @@ async fn scope_aligned_admission_and_nested_tool_history_flow() {
                 request_id: "r1".into(),
                 call: ToolCall {
                     id: "outer-1".into(),
-                    name: "codemode".into(),
+                    name: "run_js".into(),
                     input: Map::new(),
                 },
             }),
@@ -3726,7 +3726,7 @@ async fn scope_aligned_admission_and_nested_tool_history_flow() {
                 request_id: "r1".into(),
                 calls: vec![ToolCall {
                     id: "outer-1".into(),
-                    name: "codemode".into(),
+                    name: "run_js".into(),
                     input: Map::new(),
                 }],
             }),

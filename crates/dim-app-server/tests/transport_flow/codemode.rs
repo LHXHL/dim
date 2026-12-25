@@ -55,11 +55,11 @@ impl ModelDriver for CodeModeModel {
                 }),
                 Ok(ModelChunk::ToolStart {
                     id: "c1".into(),
-                    name: "codemode".into(),
+                    name: "run_js".into(),
                 }),
                 Ok(ModelChunk::ToolUse(dim_agent_types::ToolCall {
                     id: "c1".into(),
-                    name: "codemode".into(),
+                    name: "run_js".into(),
                     input: serde_json::from_value(json!({
                         "code": r#"const value = await tools.call("echo", {text: "live"}); return value;"#
                     }))
@@ -227,7 +227,7 @@ async fn a_product_style_app_server_runs_codemode_and_writes_child_facts() {
     let created = client
         .rpc(
             "session.create",
-            json!({"cwd":std::env::temp_dir(),"tools":["codemode","echo"],"toolMode":"codemode"}),
+            json!({"cwd":std::env::temp_dir(),"tools":["run_js","echo"],"toolMode":"codemode"}),
         )
         .await;
     assert_ok(&created);
@@ -401,7 +401,7 @@ async fn a_v3_default_all_tools_session_does_not_mount_codemode() {
             .config()
             .excluded_tools
             .iter()
-            .any(|name| name == "codemode"),
+            .any(|name| name == "run_js"),
         "a pre-v4 all-tools Session must exclude codemode"
     );
     server.shutdown();
@@ -440,11 +440,11 @@ impl ModelDriver for DelegatedModel {
                 }),
                 Ok(ModelChunk::ToolStart {
                     id: "c1".into(),
-                    name: "codemode".into(),
+                    name: "run_js".into(),
                 }),
                 Ok(ModelChunk::ToolUse(dim_agent_types::ToolCall {
                     id: "c1".into(),
-                    name: "codemode".into(),
+                    name: "run_js".into(),
                     input: serde_json::from_value(json!({"code": code})).expect("codemode input"),
                 })),
                 Ok(ModelChunk::MessageStop {
@@ -497,7 +497,7 @@ async fn a_codemode_delegated_call_asks_under_the_delegated_tool_identity() {
     let created = client
         .rpc(
             "session.create",
-            json!({"cwd":std::env::temp_dir(),"tools":["codemode","danger"],"toolMode":"codemode","permissionPolicy":{"preset":"workspace-write"}}),
+            json!({"cwd":std::env::temp_dir(),"tools":["run_js","danger"],"toolMode":"codemode","permissionPolicy":{"preset":"workspace-write"}}),
         )
         .await;
     assert_ok(&created);

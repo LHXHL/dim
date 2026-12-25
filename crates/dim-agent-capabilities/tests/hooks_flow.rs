@@ -674,7 +674,7 @@ impl DynPlugin for CodeModeChildTool {
             let executor = ctx.require_at(&self.executor)?;
             let registry = ctx.require_at(&self.registry)?;
             let mut definition = dim_agent_capabilities::tool_registry::definition(
-                "codemode",
+                "run_js",
                 "Run a program whose child calls go through the branch",
                 serde_json::json!({"type": "object"}),
             );
@@ -5087,7 +5087,7 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bound() {
-    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "codemode"]).await;
+    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "run_js"]).await;
     let pre = env.path("read-pre");
     let post = env.path("read-post");
     let permission = env.path("exec-permission");
@@ -5109,11 +5109,11 @@ async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bo
     std::fs::write(env.path("work/note.txt"), "note\n").unwrap();
     let session = env.codemode_session().await;
     session
-        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .submit("tool:run_js {}".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     env.codemode.started.notified().await;
-    env.declare_tools(&session, &["codemode"]).await;
+    env.declare_tools(&session, &["run_js"]).await;
     env.codemode.release.notify_one();
     wait_file(
         &pre,
@@ -5943,7 +5943,7 @@ async fn business_fields_named_like_settlement_marks_do_not_select_the_hooks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_mode_child_failure_still_runs_the_failure_hook() {
-    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "codemode"]).await;
+    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "run_js"]).await;
     let runs = env.path("child-failure-runs");
     let done = env.path("child-failure-runs.done");
     let permission = env.path("child-exec-permission");
@@ -5959,14 +5959,14 @@ async fn a_code_mode_child_failure_still_runs_the_failure_hook() {
     })));
     let session = env.codemode_session().await;
     session
-        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .submit("tool:run_js {}".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     let parent = wait_event(&session, |kind| match kind {
         EventKind::ToolCall(data) => data
             .calls
             .iter()
-            .find(|call| call.name == "codemode")
+            .find(|call| call.name == "run_js")
             .map(|call| call.id.clone()),
         _ => None,
     })
@@ -6008,7 +6008,7 @@ async fn a_code_mode_child_failure_still_runs_the_failure_hook() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_child_outside_its_delegated_scope_is_refused_without_the_failure_hook() {
-    let env = Env::with_tools(Extra::CodeModeOutside, &["read", "exec", "codemode"]).await;
+    let env = Env::with_tools(Extra::CodeModeOutside, &["read", "exec", "run_js"]).await;
     let runs = env.path("outside-failure-runs");
     env.sources.set(document(serde_json::json!({
         "PostToolUseFailure": [command(serde_json::json!({
@@ -6026,14 +6026,14 @@ async fn a_child_outside_its_delegated_scope_is_refused_without_the_failure_hook
     })));
     let session = env.codemode_session().await;
     session
-        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .submit("tool:run_js {}".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     let parent = wait_event(&session, |kind| match kind {
         EventKind::ToolCall(data) => data
             .calls
             .iter()
-            .find(|call| call.name == "codemode")
+            .find(|call| call.name == "run_js")
             .map(|call| call.id.clone()),
         _ => None,
     })
