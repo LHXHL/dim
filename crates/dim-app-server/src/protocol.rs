@@ -153,7 +153,9 @@ impl BoundAccess {
             | "session.history.latestTurn"
             | "session.submit.authorization.binding"
             | dim_agent_types::SESSION_LAGGED_FEATURE => Self::Read,
-            "session.create.launchId" | "session.submit.authorization" => Self::Write,
+            "session.create.launchId"
+            | "session.submit.authorization"
+            | "session.submit.requireDefault" => Self::Write,
             _ => Self::method(name),
         }
     }
@@ -1230,6 +1232,8 @@ pub struct Submit {
     pub submission_id: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub branch_id: Option<String>,
+    #[serde(default)]
+    pub require_default: bool,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub text: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -1546,6 +1550,9 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                     return Err(RpcError::invalid(
                         "Authorized submissions require a branch, submission ID and queued text or user input",
                     ));
+                }
+                if input.require_default && input.branch_id.as_deref().is_none_or(str::is_empty) {
+                    return Err(RpcError::invalid("requireDefault requires a branch"));
                 }
                 Call::Submit(input)
             }

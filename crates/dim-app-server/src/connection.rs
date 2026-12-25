@@ -898,6 +898,7 @@ impl Connection {
                                                 "session.input.pending.blockPresence",
                                                 "session.submit",
                                                 "session.submit.webSearch",
+                                                "session.submit.requireDefault",
                                                 "session.stop",
                                                 "session.keys",
                                                 "session.input_lookup",

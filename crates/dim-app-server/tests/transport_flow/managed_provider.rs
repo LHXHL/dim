@@ -14,9 +14,9 @@ use dim_agent_runtime::Feature;
 use dim_agent_runtime::SessionLines;
 use dim_app_server::{
     managed_provider::{
-        AccountSnapshot, AccountView, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError,
-        ManagedFuture, ManagedModel, ManagedProvider, ManagedProviderRow, ProviderDescriptor,
-        WebSearchRequest, WebSearchResponse,
+        AccountSnapshot, AccountView, CredentialLease, ExecutionAuthorization, LeaseOwner,
+        ManagedCatalog, ManagedError, ManagedFuture, ManagedModel, ManagedProvider,
+        ManagedProviderRow, ProviderDescriptor, WebSearchRequest, WebSearchResponse,
         management::{
             ApplyReset, BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
             ManagedBrowserLoginComplete, ManagedLoginAttempt, Referral, ResetApplied, ResetBatches,
@@ -50,6 +50,8 @@ struct Fixture {
     limited: StdMutex<Limited>,
     recovered: AtomicUsize,
     released: StdMutex<Vec<String>>,
+    execution: StdMutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
+    gate: StdMutex<Option<Arc<tokio::sync::Semaphore>>>,
     watch: watch::Sender<Option<bool>>,
 }
 impl LeaseOwner for Fixture {
@@ -301,6 +303,28 @@ impl ManagedProvider for Provider {
     fn credential(&self, _: &str, _: &str) -> ManagedFuture<CredentialLease> {
         ready(Ok(self.lease("initial-fixture-secret", "initial")))
     }
+    fn authorize_execution<'a>(
+        &'a self,
+        _: &'a CredentialLease,
+        _: &'a str,
+        _: &'a ExecutionAuthorization,
+        _: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ManagedError>> {
+        Box::pin(async move {
+            if !self.0.bound_writes {
+                return Err(ManagedError::ExecutionDenied);
+            }
+            let entered = self.0.execution.lock().unwrap().take();
+            if let Some(entered) = entered {
+                let _ = entered.send(());
+            }
+            let gate = self.0.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _ = gate.acquire().await;
+            }
+            Ok(())
+        })
+    }
     fn recover_rejected(&self, _: &CredentialLease) -> ManagedFuture<CredentialLease> {
         self.0.recovered.fetch_add(1, Ordering::SeqCst);
         ready(Ok(self.lease("recovered-fixture-secret", "recovered")))
@@ -371,6 +395,8 @@ fn fixture_row(bound_writes: bool) -> (Arc<Fixture>, ManagedProviderRow) {
         limited: StdMutex::new(Limited::Absent),
         recovered: AtomicUsize::new(0),
         released: StdMutex::new(vec![]),
+        execution: StdMutex::new(None),
+        gate: StdMutex::new(None),
         watch: watch::channel(Some(true)).0,
     });
     let provider = fixture.clone();
@@ -569,6 +595,8 @@ async fn an_injected_managed_provider_serves_accounts_and_recovers_credentials()
         limited: StdMutex::new(Limited::Absent),
         recovered: AtomicUsize::new(0),
         released: StdMutex::new(vec![]),
+        execution: StdMutex::new(None),
+        gate: StdMutex::new(None),
         watch: watch::channel(Some(true)).0,
     });
     let provider = fixture.clone();
@@ -1158,6 +1186,8 @@ async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_li
         limited: StdMutex::new(Limited::Unavailable),
         recovered: AtomicUsize::new(0),
         released: StdMutex::new(vec![]),
+        execution: StdMutex::new(None),
+        gate: StdMutex::new(None),
         watch: watch::channel(Some(true)).0,
     });
     let provider = fixture.clone();
@@ -1343,6 +1373,8 @@ async fn an_account_identifies_its_models_with_its_prefix_and_aliases() {
         limited: StdMutex::new(Limited::Unidentified),
         recovered: AtomicUsize::new(0),
         released: StdMutex::new(vec![]),
+        execution: StdMutex::new(None),
+        gate: StdMutex::new(None),
         watch: watch::channel(Some(true)).0,
     });
     let provider = fixture.clone();
@@ -1621,6 +1653,8 @@ async fn a_limits_only_override_does_not_freeze_refreshed_capabilities() {
         limited: StdMutex::new(Limited::Absent),
         recovered: AtomicUsize::new(0),
         released: StdMutex::new(vec![]),
+        execution: StdMutex::new(None),
+        gate: StdMutex::new(None),
         watch: watch::channel(Some(true)).0,
     });
     let provider = fixture.clone();
@@ -1757,6 +1791,8 @@ async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
         limited: StdMutex::new(Limited::EmptyModalities),
         recovered: AtomicUsize::new(0),
         released: StdMutex::new(vec![]),
+        execution: StdMutex::new(None),
+        gate: StdMutex::new(None),
         watch: watch::channel(Some(true)).0,
     });
     let provider = fixture.clone();
@@ -1847,6 +1883,8 @@ async fn an_explicit_capability_edit_survives_a_same_account_refresh() {
         limited: StdMutex::new(Limited::Absent),
         recovered: AtomicUsize::new(0),
         released: StdMutex::new(vec![]),
+        execution: StdMutex::new(None),
+        gate: StdMutex::new(None),
         watch: watch::channel(Some(true)).0,
     });
     let provider = fixture.clone();
@@ -1958,6 +1996,8 @@ async fn override_fixture() -> (RunningServer, Arc<Fixture>, std::path::PathBuf)
         limited: StdMutex::new(Limited::Absent),
         recovered: AtomicUsize::new(0),
         released: StdMutex::new(vec![]),
+        execution: StdMutex::new(None),
+        gate: StdMutex::new(None),
         watch: watch::channel(Some(true)).0,
     });
     let provider = fixture.clone();
@@ -3104,4 +3144,190 @@ async fn a_bound_connection_cannot_replace_a_sent_message() {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+async fn managed_child(client: &mut Client, session: &str, prompt: &str) -> String {
+    let head = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":session,"branchId":"main","after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&head);
+    let at = head["result"]["through"].as_u64().unwrap();
+    let created = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":session,"parentBranchId":"main","at":at,"prompt":prompt}),
+        )
+        .await;
+    assert_ok(&created);
+    created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn managed_default(client: &mut Client, session: &str, branch: &str) {
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":session,"branchId":branch}),
+            )
+            .await,
+    );
+}
+
+async fn managed_inputs(
+    session: &dim_agent_runtime::Session,
+    branch: &str,
+    submission: &str,
+) -> usize {
+    dim_agent_runtime::testing::branch_events(session, branch, ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, dim_agent_types::EventKind::InputMessage(data)
+                if data.submission_id.as_deref() == Some(submission))
+        })
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bound_submission_joined_before_a_default_move_is_refused() {
+    let home = std::env::temp_dir().join(format!(
+        "dm-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = home.canonicalize().unwrap();
+    let (fixture, row) = fixture_row(true);
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        ModelProviderPlugin::process,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: home.join("output"),
+        },
+        dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    builder
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(home.join("daemon.sock")),
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            managed_provider: Some(row),
+            session_defaults: dim_agent_runtime::SessionConfig {
+                tools: Some(vec!["branch".into()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &client
+            .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
+            .await,
+    );
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"tools":["branch"],
+                "model":{"provider":"managed-fixture","modelId":"fixture-model"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let child = managed_child(&mut client, &id, "one").await;
+
+    let mut bound = open_local(&server).await;
+    let bound_hello = bound
+        .rpc(
+            "hello",
+            json!({"protocolVersion":4,"clientKind":"other",
+                "features":["session.submit.authorization"],
+                "submissionAuthorization":{"providerId":"managed-fixture","claims":{}}}),
+        )
+        .await;
+    assert_ok(&bound_hello);
+    assert!(
+        bound_hello["result"]["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.submit.requireDefault")),
+        "a bound writable connection is offered the precondition: {bound_hello}"
+    );
+    let (entered, mut start) = tokio::sync::mpsc::unbounded_channel();
+    *fixture.execution.lock().unwrap() = Some(entered);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *fixture.gate.lock().unwrap() = Some(gate.clone());
+    let submission = uuid::Uuid::new_v4().to_string();
+    let sent = bound
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","submissionId":submission,"mode":"queue",
+                "text":"late","requireDefault":true,
+                "authorization":{"providerId":"managed-fixture","claims":{}}}),
+        )
+        .await;
+    settled("the bound submission reaches its authorization", async {
+        tokio::select! {
+            _ = start.recv() => {}
+            reply = bound.response(sent) => {
+                panic!("the bound submission finished before its authorization: {reply}")
+            }
+        }
+    })
+    .await;
+    managed_default(&mut client, &id, &child).await;
+    gate.add_permits(1);
+    let refused = bound.response(sent).await;
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["appError"], "branch_not_default",
+        "{refused}"
+    );
+    assert_eq!(managed_inputs(&session, "main", &submission).await, 0);
+    assert_eq!(managed_inputs(&session, &child, &submission).await, 0);
+    let mut reader = open_local(&server).await;
+    let hello = reader
+        .rpc(
+            "hello",
+            json!({"protocolVersion":4,"clientKind":"other",
+                "features":["session.submit.authorization.binding"],
+                "submissionAuthorization":{"providerId":"managed-fixture","readOnly":true,"claims":{}}}),
+        )
+        .await;
+    assert_ok(&hello);
+    assert!(
+        !hello["result"]["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.submit.requireDefault")),
+        "a read-only bound connection cannot require the default: {hello}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }

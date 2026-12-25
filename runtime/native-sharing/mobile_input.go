@@ -17,6 +17,7 @@ const (
 	mobileInputResumeCapability   = "input_resume_v1"
 	mobileIOSExecutionCapability  = "ios_execution_policy_v1"
 	mobileAuthorizedSubmitFeature = "session.submit.authorization"
+	mobileRequireDefaultFeature   = "session.submit.requireDefault"
 )
 
 type mobileInputTarget struct {
@@ -82,7 +83,8 @@ type v4MobileInputLookup struct {
 }
 
 type v4MobileSubmit struct {
-	Authorization *v4ExecutionAuthorization `json:"authorization,omitempty"`
+	Authorization  *v4ExecutionAuthorization `json:"authorization,omitempty"`
+	RequireDefault bool                      `json:"requireDefault,omitempty"`
 	v4MobileInputLookup
 	Mode string             `json:"mode"`
 	Text string             `json:"text,omitempty"`
@@ -424,6 +426,7 @@ func (b *mobileBusiness) submitInput(ctx context.Context, record mobileInputReco
 		mode = "steer"
 	}
 	input := v4MobileSubmit{v4MobileInputLookup: lookup, Mode: mode, Text: text, User: user, Authorization: b.eligibility.authorization()}
+	input.RequireDefault = b.requireDefault
 	if err := b.callTarget(ctx, record.Target, "session.submit", input, &receipt); err != nil {
 		if errors.Is(err, errMobileControlTarget) {
 			if recovering {
@@ -434,6 +437,14 @@ func (b *mobileBusiness) submitInput(ctx context.Context, record mobileInputReco
 		}
 		var failure *mobileBackendError
 		if errors.As(err, &failure) {
+			if failure.Data.Kind == "branch_not_default" {
+				if recovering {
+					if reply, absent := b.inputReceipt(ctx, record, record.ID); !absent {
+						return reply
+					}
+				}
+				return b.inputRejected(record, "target_changed")
+			}
 			switch failure.Data.Kind {
 			case "invalid_params", "session_invalid_input", "session_closed", "session_build_failed", "service_reloading", "unknown_method", "input_blocked", "execution_authorization_denied", "execution_authorization_unavailable":
 				if !recovering {
