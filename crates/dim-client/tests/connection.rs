@@ -288,6 +288,152 @@ fn conversation_windows_keep_atomic_pages_and_their_raw_cursors() {
 }
 
 #[test]
+fn inherited_segments_skip_zero_cuts_and_stop_at_a_broken_chain() {
+    use dim_client::window::ancestor_segments;
+    use dim_client::wire::BranchDirectory;
+
+    let directory: BranchDirectory = serde_json::from_value(json!({
+        "defaultBranchId":"second",
+        "branches":[
+            {"branchId":"main","state":"open","head":20},
+            {"branchId":"b1","parentBranchId":"main","branchPoint":8,"state":"open","head":9},
+            {"branchId":"b2","parentBranchId":"b1","branchPoint":4,"state":"open","head":5},
+            {"branchId":"first","parentBranchId":"main","branchPoint":8,"state":"open","head":2},
+            {"branchId":"second","parentBranchId":"first","branchPoint":0,"state":"open","head":3},
+            {"branchId":"loop-a","parentBranchId":"loop-b","branchPoint":1,"state":"open","head":2},
+            {"branchId":"loop-b","parentBranchId":"loop-a","branchPoint":1,"state":"open","head":2},
+            {"branchId":"orphan","parentBranchId":"missing","branchPoint":3,"state":"open","head":2},
+        ]
+    }))
+    .unwrap();
+    let segments = |branch| {
+        let (segments, reaches_root) = ancestor_segments(&directory, branch);
+        (
+            segments
+                .into_iter()
+                .map(|segment| (segment.branch_id, segment.cut))
+                .collect::<Vec<_>>(),
+            reaches_root,
+        )
+    };
+    assert_eq!(
+        segments("b2"),
+        (vec![("b1".to_owned(), 4), ("main".to_owned(), 8)], true)
+    );
+    assert_eq!(
+        segments("second"),
+        (vec![("main".to_owned(), 8)], true),
+        "a zero cut skips only its own parent segment"
+    );
+    assert_eq!(segments("orphan"), (vec![("missing".to_owned(), 3)], false));
+    assert_eq!(segments("loop-a").0, [("loop-b".to_owned(), 1)]);
+    assert!(!segments("loop-a").1);
+    assert_eq!(segments("nowhere"), (Vec::new(), false));
+    assert_eq!(segments("main"), (Vec::new(), true));
+
+    let empty_root: BranchDirectory = serde_json::from_value(json!({
+        "defaultBranchId":"empty",
+        "branches":[
+            {"branchId":"main","state":"open","head":0},
+            {"branchId":"empty","parentBranchId":"main","branchPoint":0,"state":"open","head":3},
+        ]
+    }))
+    .unwrap();
+    let (segments, reaches_root) = ancestor_segments(&empty_root, "empty");
+    assert!(
+        segments.is_empty() && reaches_root,
+        "a chain that reaches the root through zero cuts has no omitted prefix"
+    );
+}
+
+#[test]
+fn inherited_events_keep_only_inputs_the_inheritance_chain_consumed() {
+    use dim_client::window::{collect_consumed_ids, filter_inherited_events};
+    use dim_client::wire::{Event, EventContent};
+    use std::collections::HashSet;
+
+    let events: Vec<Event> = serde_json::from_value(json!([
+        {"id":"kept","sequence":1,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"kept"}]},"mode":"append"}},
+        {"id":"unconsumed","sequence":2,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"queue"}]},"mode":"queue"}},
+        {"id":"applied","sequence":3,"create_at":1,"type":"input","name":"applied","data":{"input_id":"unconsumed","mode":"queue"}},
+        {"id":"kept-consumed","sequence":4,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"kept"}},
+        {"id":"raw","sequence":5,"create_at":1,"type":"input","name":"message","data":{"blocks":[{"type":"raw","text":"runtime"}]}},
+        {"id":"raw-consumed","sequence":6,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"raw"}},
+        {"id":"withdrawn","sequence":7,"create_at":1,"type":"input","name":"message","data":{"user":{"content":[{"type":"text","text":"withdrawn"}]},"mode":"steer"}},
+        {"id":"withdraw","sequence":8,"create_at":1,"type":"input","name":"withdraw","data":{"input_id":"withdrawn"}},
+        {"id":"answer","sequence":9,"create_at":1,"type":"step","name":"text","data":{"turn_id":"t","request_id":"r","delta":"answer"}}
+    ]))
+    .unwrap();
+    let mut consumed = HashSet::new();
+    collect_consumed_ids(&events, &mut consumed);
+    let kept = filter_inherited_events(events, &consumed);
+    let ids: Vec<_> = kept.iter().map(|event| event.id.as_str()).collect();
+    assert_eq!(ids, ["kept", "kept-consumed", "raw-consumed", "answer"]);
+    assert!(matches!(&kept[0].content, EventContent::Input(data) if data.user.is_some()));
+}
+
+#[test]
+fn inherited_events_drop_starts_whose_end_is_outside_the_segment() {
+    use dim_client::window::filter_inherited_events;
+    use dim_client::wire::Event;
+    use std::collections::HashSet;
+
+    let events: Vec<Event> = serde_json::from_value(json!([
+        {"id":"orphan-exec","sequence":1,"create_at":1,"type":"exec","name":"started","data":{"turn_id":"t","request_id":"r","call_id":"c1","task_id":"orphan","description":"orphan","output_path":"/tmp/orphan"}},
+        {"id":"paired-exec","sequence":2,"create_at":1,"type":"exec","name":"started","data":{"turn_id":"t","request_id":"r","call_id":"c2","task_id":"paired","description":"paired","output_path":"/tmp/paired"}},
+        {"id":"paired-exec-end","sequence":3,"create_at":1,"type":"exec","name":"ended","data":{"task_id":"paired","status":"completed","result":{"content":"done"}}},
+        {"id":"orphan-compaction","sequence":4,"create_at":1,"type":"context","name":"compaction-start","data":{"through":3,"trigger":"manual","strategy":"summary"}},
+        {"id":"paired-compaction","sequence":5,"create_at":1,"type":"context","name":"compaction-start","data":{"through":3,"trigger":"manual","strategy":"summary"}},
+        {"id":"paired-compaction-end","sequence":6,"create_at":1,"type":"context","name":"compaction","data":{"through":5,"start":5,"status":"cancelled","reason":"stopped"}}
+    ]))
+    .unwrap();
+    let kept = filter_inherited_events(events, &HashSet::new());
+    let ids: Vec<_> = kept.iter().map(|event| event.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "paired-exec",
+            "paired-exec-end",
+            "paired-compaction",
+            "paired-compaction-end"
+        ],
+        "a start whose end is after the cut must not become a running card"
+    );
+}
+
+#[test]
+fn an_entry_page_that_is_done_clears_the_paging_cursor() {
+    use dim_client::window::{DisplayMode, Window};
+    use dim_client::wire::DisplayPage;
+
+    let page: DisplayPage = serde_json::from_value(json!(
+        {"items":[],"through":14,"nextAfter":14,"nextBefore":2,"done":true}
+    ))
+    .unwrap();
+    let mut window = Window::default();
+    assert!(window.push_display(page, DisplayMode::Entries).unwrap());
+    assert!(
+        window.before.is_none(),
+        "a branch's opening batch makes done pages report nextBefore 2"
+    );
+
+    let page: DisplayPage = serde_json::from_value(json!(
+        {"items":[],"through":14,"nextAfter":14,"nextBefore":2,"done":true}
+    ))
+    .unwrap();
+    let mut legacy = Window::default();
+    assert!(!legacy.push_display(page, DisplayMode::Legacy).unwrap());
+    assert_eq!(legacy.before, Some(2), "only transcript pages carry done");
+
+    let earlier = Window::through(11);
+    let params = earlier.params_with_display("session", "parent", DisplayMode::Entries);
+    assert_eq!(params["through"], json!(11));
+    assert_eq!(params["entries"], json!(16));
+    assert_eq!(params["limit"], json!(128));
+    assert!(params.get("before").is_none());
+}
+
+#[test]
 fn a_branch_entry_reads_an_optional_title_and_refuses_a_non_string() {
     let titled: dim_client::wire::BranchEntry = serde_json::from_value(json!({
         "branchId":"b-7c","parentBranchId":"main","branchPoint":3,"createEvent":8,
@@ -1041,4 +1187,35 @@ async fn from_io_propagates_clean_eof_and_transport_errors() {
         .expect("io::Error on write failure");
     assert_eq!(io_err.kind(), io::ErrorKind::BrokenPipe);
     assert!(write_err.to_string().contains("write pipe broken"));
+}
+
+#[test]
+fn inherited_events_treat_a_failed_delivery_as_a_delegation_terminal() {
+    use dim_client::window::filter_inherited_events;
+    use dim_client::wire::Event;
+    use std::collections::HashSet;
+
+    let events: Vec<Event> = serde_json::from_value(json!([
+        {"id":"busy","sequence":1,"create_at":1,"type":"collaboration","name":"request","data":{"turn_id":"t","request_id":"r","call_id":"c1","target":{"kind":"member","agent_id":"member","session_id":"member-session"},"prompt":"busy"}},
+        {"id":"busy-delivered","sequence":2,"create_at":1,"type":"collaboration","name":"delivered","data":{"op_event_id":"busy","status":"error","error":"busy"}},
+        {"id":"open","sequence":3,"create_at":1,"type":"collaboration","name":"request","data":{"turn_id":"t","request_id":"r","call_id":"c2","target":{"kind":"member","agent_id":"member","session_id":"member-session"},"prompt":"open"}},
+        {"id":"open-delivered","sequence":4,"create_at":1,"type":"collaboration","name":"delivered","data":{"op_event_id":"open","status":"ok","agent_id":"member","session_id":"member-session"}},
+        {"id":"done","sequence":5,"create_at":1,"type":"collaboration","name":"request","data":{"turn_id":"t","request_id":"r","call_id":"c3","target":{"kind":"member","agent_id":"member","session_id":"member-session"},"prompt":"done"}},
+        {"id":"done-delivered","sequence":6,"create_at":1,"type":"collaboration","name":"delivered","data":{"op_event_id":"done","status":"ok","agent_id":"member","session_id":"member-session"}},
+        {"id":"done-result","sequence":7,"create_at":1,"type":"collaboration","name":"result","data":{"request_event_id":"done","agent_id":"member","session_id":"member-session","text":"done","status":"completed"}}
+    ]))
+    .unwrap();
+    let kept = filter_inherited_events(events, &HashSet::new());
+    let ids: Vec<_> = kept.iter().map(|event| event.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "busy",
+            "busy-delivered",
+            "done",
+            "done-delivered",
+            "done-result"
+        ],
+        "a failed delivery is terminal, a successful one still waits for its result"
+    );
 }
