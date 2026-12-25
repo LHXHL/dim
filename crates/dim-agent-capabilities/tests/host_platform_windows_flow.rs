@@ -827,7 +827,7 @@ async fn write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_
         "$ErrorActionPreference = 'Stop'; \
          function Check([string]$name, [scriptblock]$op) {{ \
            try {{ & $op; Write-Output ($name + '=OK') }} \
-           catch {{ Write-Output ($name + '=DENIED:' + $_.Exception.GetType().Name + ':' + $_.Exception.Message) }} \
+           catch {{ $ex = $_.Exception.GetBaseException(); Write-Output ($name + '=DENIED:' + $ex.GetType().Name + ':' + $ex.Message) }} \
          }}; \
          Check 'WS' {{ [System.IO.File]::WriteAllText('{}', 'ws') }}; \
          Check 'TEMP' {{ [System.IO.File]::WriteAllText((Join-Path $env:TEMP 't.txt'), 'tmp') }}; \
