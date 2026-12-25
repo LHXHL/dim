@@ -1,5 +1,8 @@
 use super::deletion::Store;
 use super::*;
+use dim_agent_capabilities::host::{
+    ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream,
+};
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
@@ -9,7 +12,7 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, CollaborationDelivery, CollaborationOutcome, CollaborationTarget, ContentBlock,
-    EventKind, InputBlock, InputMessageData, MessageContent, ToolContent, ToolEffect,
+    EventKind, InputBlock, InputMessageData, MessageContent, ModelRequest, ToolContent, ToolEffect,
 };
 use futures_util::FutureExt;
 use rutis::Ctx;
@@ -4088,22 +4091,48 @@ async fn leader_stop_and_close_settle_requests() {
 pub(super) struct GateTools {
     permits: Arc<tokio::sync::Semaphore>,
     entered: Arc<std::sync::atomic::AtomicBool>,
+    started: Arc<tokio::sync::Semaphore>,
 }
 impl GateTools {
     pub(super) fn new(permits: Arc<tokio::sync::Semaphore>) -> Self {
         Self {
             permits,
             entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            started: Arc::new(tokio::sync::Semaphore::new(0)),
         }
     }
     pub(super) fn entered(&self) -> bool {
         self.entered.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub(super) async fn started(&self) {
+        self.started
+            .acquire()
+            .await
+            .expect("the hold entrance stays open")
+            .forget();
+    }
+    pub(super) async fn started_many(&self, permits: u32) {
+        self.started
+            .acquire_many(permits)
+            .await
+            .expect("the hold entrance stays open")
+            .forget();
     }
     pub(super) fn add_permits(&self, permits: usize) {
         self.permits.add_permits(permits);
     }
 }
 impl ToolDriver for GateTools {
+    fn concurrency(
+        &self,
+        call: &ToolCall,
+    ) -> dim_agent_capabilities::tool_registry::ToolConcurrency {
+        if call.name == "hold" {
+            dim_agent_capabilities::tool_registry::ToolConcurrency::Concurrent
+        } else {
+            dim_agent_capabilities::tool_registry::ToolConcurrency::Exclusive
+        }
+    }
     fn definitions(&self) -> Vec<ToolDefinition> {
         let mut tools = MockTools.definitions();
         tools.push(dim_agent_capabilities::tool_registry::definition(
@@ -4125,6 +4154,7 @@ impl ToolDriver for GateTools {
         }
         self.entered
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.started.add_permits(1);
         Box::pin(async move {
             tokio::select! {
                 permit = self.permits.acquire() => {
@@ -11795,6 +11825,209 @@ async fn a_running_delegation_refuses_the_replacement_until_it_is_cancelled() {
         branches(&events(&lead_session).await),
         before_branches + 1,
         "the accepted replacement opens exactly one line"
+    );
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+fn delegated_body(text: &str) -> &str {
+    if !text.starts_with("<dim-agent-message ") {
+        return text;
+    }
+    let Some((_, rest)) = text.split_once(":\n") else {
+        return text;
+    };
+    rest.strip_suffix("\n</dim-agent-message>").unwrap_or(rest)
+}
+
+struct DelegationToolsModel {
+    holder: Arc<std::sync::Mutex<Option<String>>>,
+}
+impl ModelDriver for DelegationToolsModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let holder = self.holder.lock().unwrap().clone();
+        Box::pin(async move {
+            let last = dim_agent_capabilities::adapters::EchoModel::last_message(&request)
+                .map(|message| match &message.content {
+                    MessageContent::Text(text) => text.clone(),
+                    MessageContent::Parts(parts) => parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            dim_agent_types::MessagePart::Text { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                })
+                .unwrap_or_default();
+            if delegated_body(&last) != "start the delegation" {
+                return dim_agent_capabilities::adapters::EchoModel
+                    .invoke(request, connection, cancel)
+                    .await;
+            }
+            let holder = holder.expect("the holder agent is known before the delegation");
+            let message_id = uuid::Uuid::new_v4().to_string();
+            let mut chunks = vec![Ok(ModelChunk::MessageStart {
+                message_id: message_id.clone(),
+            })];
+            for (name, input) in [
+                (
+                    "agent",
+                    json!({"action":"request","agentId":holder,"prompt":"tool:hold {}"}),
+                ),
+                ("hold", json!({})),
+            ] {
+                let call = ToolCall {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: name.into(),
+                    input: input.as_object().cloned().unwrap_or_default(),
+                };
+                chunks.push(Ok(ModelChunk::ToolStart {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                }));
+                chunks.push(Ok(ModelChunk::ToolUse(call)));
+            }
+            chunks.push(Ok(ModelChunk::MessageStop {
+                message_id,
+                reason: ModelStopReason::ToolUse,
+            }));
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegation_started_by_the_discarded_output_refuses_the_replacement() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let mut config = ServerConfig::default();
+    config
+        .session_defaults
+        .tools
+        .get_or_insert_default()
+        .push("hold".into());
+    let holder = Arc::new(std::sync::Mutex::new(None::<String>));
+    let (server, agent) = launch_with_model(
+        Arc::new(GateTools::new(gate.clone())),
+        Arc::new(DelegationToolsModel {
+            holder: holder.clone(),
+        }),
+        config,
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["echo", "wait", "agent", "hold"],
+                "permissionPolicy": {"allowedTools": ["echo", "wait", "agent", "hold"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let lead_session = agent.get_session(&lead).unwrap();
+    let holder_id = client.rpc("agent.list", json!({})).await["result"][0]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    *holder.lock().unwrap() = Some(holder_id);
+    say(&mut client, &lead, "start the delegation".into(), "queue").await;
+    let member = fact(&lead_session, "the delivered member", |events| {
+        events.iter().find_map(|event| match &event.kind {
+            EventKind::CollaborationDelivered(data) => match &data.delivery {
+                CollaborationDelivery::Ok { session_id, .. } => Some(session_id.clone()),
+                CollaborationDelivery::Error { .. } => None,
+            },
+            _ => None,
+        })
+    })
+    .await;
+    say(
+        &mut client,
+        &lead,
+        "second message to replace".into(),
+        "queue",
+    )
+    .await;
+    let at = fact(
+        &lead_session,
+        "the message sent during the output",
+        |events| {
+            events.iter().find_map(|event| match &event.kind {
+                EventKind::InputMessage(data)
+                    if data.user.as_ref().is_some_and(|user| {
+                        user.content
+                            .iter()
+                            .any(|block| block.text() == Some("second message to replace"))
+                    }) =>
+                {
+                    Some(event.sequence)
+                }
+                _ => None,
+            })
+        },
+    )
+    .await;
+    let lines = |events: &[Arc<AgentEvent>]| {
+        events
+            .iter()
+            .filter(|event| matches!(&event.kind, EventKind::BranchCreate(_)))
+            .count()
+    };
+    let before = lines(&events(&lead_session).await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.stop",
+                json!({"sessionId": lead, "branchId": "main"}),
+            )
+            .await,
+    );
+    idle(&mut client, &lead).await;
+
+    let refused = client
+        .rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": lead, "parentBranchId": "main", "at": at,
+                "submissionId": uuid::Uuid::new_v4().to_string(),
+                "text": "edited question"
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "branch_replace_delegation",
+        "{refused}"
+    );
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(&member)),
+        "the refusal names the member: {refused}"
+    );
+    assert_eq!(
+        lines(&events(&lead_session).await),
+        before,
+        "a refused replacement writes nothing"
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.collaboration.cancel",
+                json!({"sessionId": lead, "branchId": "main", "memberSessionId": member}),
+            )
+            .await,
     );
     drop(client);
     drop(agent);

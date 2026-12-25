@@ -9,7 +9,8 @@ mod launch_server;
 use dim_agent_capabilities::{
     adapters::MockTools,
     defaults,
-    host::{HostFuture, ToolDriver, ToolExecutionContext},
+    history::HistoryRenderer,
+    host::{HostFuture, ModelDriver, ToolDriver, ToolExecutionContext},
 };
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
@@ -589,6 +590,32 @@ async fn launch_with_collaboration(
 
 async fn launch_inner(
     tools: Arc<dyn ToolDriver>,
+    config: ServerConfig,
+    install_collaboration: impl FnOnce(&mut AgentBuilder),
+    extra: impl FnOnce(&mut AgentBuilder),
+) -> dim_app_server::Result<RunningServer> {
+    launch_inner_with_model(tools, None, config, install_collaboration, extra).await
+}
+async fn launch_with_model(
+    tools: Arc<dyn ToolDriver>,
+    model: Arc<dyn ModelDriver>,
+    config: ServerConfig,
+) -> (RunningServer, dim_agent_runtime::Agent) {
+    let server = launch_inner_with_model(
+        tools,
+        Some(model),
+        config,
+        dim_app_server::collaboration::install,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let agent = server.agent().unwrap();
+    (server, agent)
+}
+async fn launch_inner_with_model(
+    tools: Arc<dyn ToolDriver>,
+    model: Option<Arc<dyn ModelDriver>>,
     mut config: ServerConfig,
     install_collaboration: impl FnOnce(&mut AgentBuilder),
     extra: impl FnOnce(&mut AgentBuilder),
@@ -609,7 +636,12 @@ async fn launch_inner(
         dim_agent_runtime::MemoryTimelineStore::default(),
     )));
     defaults::install(&mut builder);
-    defaults::mock_model_hosts(&mut builder);
+    match model {
+        Some(model) => {
+            defaults::mock_model_hosts_with_model(&mut builder, HistoryRenderer::default(), model)
+        }
+        None => defaults::mock_model_hosts(&mut builder),
+    }
     dim_agent_capabilities::defaults::tool_host(&mut builder, tools);
     install_collaboration(&mut builder);
     if config.product_home.is_some() {

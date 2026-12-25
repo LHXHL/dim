@@ -3184,7 +3184,14 @@ async fn branch_creation_inside_another_batch_keeps_the_existing_refusal() {
     let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
     turn_on(&mut client, &sid, "main", "prefix before the held turn").await;
     let source = agent.get_session(&sid).unwrap();
-    let (message, companion) = rewritten_queue_batch(&mut client, &sid, "main").await;
+    let (message, companion) = rewritten_queue_batch(
+        &mut client,
+        &sid,
+        "main",
+        "tool:wait {\"millis\":60000}",
+        async {},
+    )
+    .await;
     let events = chain_events(&source, "main", ..).await.unwrap();
     let event = |sequence| {
         events

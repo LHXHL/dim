@@ -44,12 +44,20 @@ impl Connection {
         published(&parent, checked).await?;
         replaced_message(&parent, params.at, checked).await?;
         let cut = cut_before(&parent, params.at).await?;
-        dim_agent_capabilities::history::validate_context_boundary_at(parent.timeline(), cut)
-            .await
-            .map_err(RpcError::from)?
-            .map_err(RpcError::invalid)?;
+        let external = rpc
+            .index
+            .host_by_session(&params.session_id)
+            .is_some_and(|host| host.driver.is_some());
+        let cut = dim_agent_capabilities::history::resolve_context_boundary_at(
+            parent.timeline(),
+            cut,
+            !external,
+        )
+        .await
+        .map_err(RpcError::from)?
+        .map_err(RpcError::invalid)?;
         unsettled_message(&parent, checked, checked).await?;
-        unfinished_work(&parent, params.at, checked).await?;
+        unfinished_work(&parent, cut, checked).await?;
         let adopted = tree
             .adopted_configuration(params.parent_branch_id.clone(), Some(cut))
             .await?
@@ -134,7 +142,7 @@ impl Connection {
             published(&parent, checked_at).await?;
             replaced_message(&parent, params.at, checked_at).await?;
             unsettled_message(&parent, checked, checked_at).await?;
-            unfinished_work(&parent, params.at, checked_at).await?;
+            unfinished_work(&parent, cut, checked_at).await?;
         };
         let (branch, event, warnings) = match outcome {
             ReplaceOutcome::Created { branch, event } => {
@@ -371,7 +379,7 @@ async fn unfinished_work(line: &Line, at: u64, through: u64) -> Result<(), RpcEr
             -32000,
             "branch_replace_background",
             format!(
-                "Background command {} ({}) started after the message and has not finished. Stop it with session.exec.stop, then replace the message again.",
+                "Background command {} ({}) started after the point the replacement continues from and has not finished. Stop it with session.exec.stop, then replace the message again.",
                 data.task_id, data.description
             ),
         ));
@@ -440,11 +448,11 @@ async fn unfinished_work(line: &Line, at: u64, through: u64) -> Result<(), RpcEr
         let member = delivered_member(line, through, &event.id).await?;
         let reason = match member {
             Some(member) => format!(
-                "Delegation {title} ({}) started after the message and is running as member session {member}. Stop it with session.collaboration.cancel (memberSessionId {member}), then replace the message again.",
+                "Delegation {title} ({}) started after the point the replacement continues from and is running as member session {member}. Stop it with session.collaboration.cancel (memberSessionId {member}), then replace the message again.",
                 event.id
             ),
             None => format!(
-                "Delegation {title} ({}) started after the message and has not been delivered to a member yet. Stop the line with session.stop, then replace the message again.",
+                "Delegation {title} ({}) started after the point the replacement continues from and has not been delivered to a member yet. Stop the line with session.stop, then replace the message again.",
                 event.id
             ),
         };

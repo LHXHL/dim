@@ -3192,6 +3192,281 @@ async fn a_cut_after_a_compaction_reads_only_its_tail_and_keeps_the_verdict() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_compaction_retaining_a_queued_input_cannot_hide_the_open_model_output() {
+    use dim_agent_capabilities::history::{resolve_context_boundary_at, validate_history_boundary};
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let builder = builder_with_context(
+        Arc::new(HeldTextModel(release.clone())),
+        HistoryRenderer::default(),
+        Context {
+            threshold: Some(2_000.),
+            ..Context::default()
+        },
+    );
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let mut preparation = hold_first_preparation(session.id(), "main");
+    session
+        .submit("x".repeat(3_000), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, preparation.arrived())
+        .await
+        .expect("the first model request is preparing");
+    session
+        .submit("queued while preparing".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    preparation.release();
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            if events
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::Text(_)))
+            {
+                break;
+            }
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event.kind, EventKind::TurnEnd(_)))
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first response is streaming");
+    let target = session
+        .submit("queued while streaming".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    let through = target.sequence - 1;
+    let prefix = chain_events(&session, "main", ..=through).await.unwrap();
+    let start = prefix
+        .iter()
+        .find(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .unwrap()
+        .sequence;
+    let retained = prefix
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextCompaction(ContextCompactionData {
+                outcome: ContextCompactionResult::Completed { retain_from, .. },
+                ..
+            }) => Some(retain_from),
+            _ => None,
+        })
+        .expect("the long first input was compacted");
+    assert!(
+        prefix
+            .iter()
+            .any(|event| &event.id == retained && event.sequence > start)
+    );
+    assert_eq!(
+        validate_history_boundary(&prefix, "main").unwrap_err(),
+        "branch position is inside an unfinished model output"
+    );
+    let line = session.line_of("main").unwrap();
+    let cut = resolve_context_boundary_at(line.timeline(), through, true)
+        .await
+        .unwrap()
+        .unwrap();
+    release.notify_one();
+    tokio::time::timeout(FLOW_GUARD, agent.close())
+        .await
+        .expect("the held model can be cancelled")
+        .unwrap();
+    assert_eq!(cut, start - 1);
+}
+
+async fn reads_timeline() -> (Timeline, Arc<AgentEvent>) {
+    let store = Arc::new(CountContextReads::default());
+    store
+        .create_session("reads", &SessionConfig::default())
+        .await
+        .unwrap();
+    let timeline = Timeline::new(
+        Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: "reads".into(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        store,
+    );
+    let append = |kind: EventKind| timeline.append(kind.into()).unwrap();
+    let first = append(EventKind::InputMessage(InputMessageData::text(
+        "first", None,
+    )));
+    append(EventKind::InputConsumed(InputConsumedData {
+        input_id: first.id.clone(),
+    }));
+    (timeline, first)
+}
+
+fn tool_round(timeline: &Timeline) -> Arc<AgentEvent> {
+    let append = |kind: EventKind| timeline.append(kind.into()).unwrap();
+    append(EventKind::ToolUseStart(ToolUseStartData {
+        turn_id: "turn-1".into(),
+        request_id: "request-1".into(),
+        call_id: "call-1".into(),
+        name: "echo".into(),
+    }));
+    append(EventKind::ToolUse(ToolUseData {
+        turn_id: "turn-1".into(),
+        request_id: "request-1".into(),
+        call: ToolCall {
+            id: "call-1".into(),
+            name: "echo".into(),
+            input: JsonObject::new(),
+        },
+    }));
+    append(EventKind::ModelOutputEnd(ModelOutputEndData {
+        turn_id: "turn-1".into(),
+        request_id: "request-1".into(),
+        outcome: ModelOutputOutcome::Completed {
+            finish_reason: FinishReason::ToolUse,
+        },
+    }));
+    append(EventKind::ToolCall(ToolCallData {
+        turn_id: "turn-1".into(),
+        request_id: "request-1".into(),
+        calls: vec![ToolCall {
+            id: "call-1".into(),
+            name: "echo".into(),
+            input: JsonObject::new(),
+        }],
+    }))
+}
+
+#[tokio::test]
+async fn resolve_context_boundary_at_steps_before_an_output_and_keeps_compactions() {
+    use super::checkpoint_projection::completed;
+
+    let text_of = |messages: Vec<Arc<Message>>| {
+        messages
+            .iter()
+            .map(|message| match &message.content {
+                MessageContent::Text(text) => text.clone(),
+                MessageContent::Parts(parts) => parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        MessagePart::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let (timeline, first) = reads_timeline().await;
+    let append = |kind: EventKind| timeline.append(kind.into()).unwrap();
+    let turn = append(EventKind::TurnStart(TurnStartData {
+        turn_id: "turn-1".into(),
+    }));
+    let early = append(completed(&first.id, "early summary", turn.sequence, vec![]));
+    let start = append(EventKind::ModelStart(ModelStartData {
+        turn_id: "turn-1".into(),
+        request_id: "request-1".into(),
+    }));
+    let call = tool_round(&timeline);
+
+    let cut = dim_agent_capabilities::history::resolve_context_boundary_at(
+        &timeline,
+        call.sequence,
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(cut, start.sequence - 1, "the cut steps before the output");
+    assert_eq!(
+        cut, early.sequence,
+        "the cut keeps the compaction that finished before the output"
+    );
+    let nested = timeline
+        .append(
+            EventDraft::new(EventKind::ModelStart(ModelStartData {
+                turn_id: "turn-1".into(),
+                request_id: "nested-request".into(),
+            }))
+            .with_parent_call_id("call-1"),
+        )
+        .unwrap();
+    assert_eq!(
+        dim_agent_capabilities::history::resolve_context_boundary_at(
+            &timeline,
+            nested.sequence,
+            true
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        start.sequence - 1,
+        "a nested model start is not the output to step back before"
+    );
+    let (context, history) = dim_agent_capabilities::history::HistoryRenderer::default()
+        .rendered_context(&timeline, cut)
+        .await
+        .unwrap();
+    let kept = text_of(dim_agent_capabilities::history::context_messages(
+        &context, &history,
+    ));
+    assert!(kept.contains("early summary"), "{kept}");
+
+    let (timeline, first) = reads_timeline().await;
+    let append = |kind: EventKind| timeline.append(kind.into()).unwrap();
+    append(EventKind::TurnStart(TurnStartData {
+        turn_id: "turn-1".into(),
+    }));
+    let start = append(EventKind::ModelStart(ModelStartData {
+        turn_id: "turn-1".into(),
+        request_id: "request-1".into(),
+    }));
+    let visible = append(EventKind::Text(TextData {
+        turn_id: "turn-1".into(),
+        request_id: "request-1".into(),
+        delta: "visible before the compaction".into(),
+    }));
+    let late = append(completed(
+        &first.id,
+        "late summary",
+        visible.sequence,
+        vec![],
+    ));
+    let call = tool_round(&timeline);
+    let cut = dim_agent_capabilities::history::resolve_context_boundary_at(
+        &timeline,
+        call.sequence,
+        true,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(cut, start.sequence - 1, "the cut steps before the output");
+    assert!(
+        cut < late.sequence,
+        "the compaction written after the output began is left out"
+    );
+    let (context, history) = dim_agent_capabilities::history::HistoryRenderer::default()
+        .rendered_context(&timeline, cut)
+        .await
+        .unwrap();
+    let kept = text_of(dim_agent_capabilities::history::context_messages(
+        &context, &history,
+    ));
+    assert!(!kept.contains("late summary"), "{kept}");
+    assert!(!kept.contains("visible before the compaction"), "{kept}");
+}
+
 #[tokio::test]
 async fn a_malformed_compaction_cut_replays_the_segment_and_keeps_the_verdict() {
     use super::checkpoint_projection::completed;

@@ -3939,6 +3939,21 @@ async fn tool_event_validation_rejects_invalid_batches_atomically_without_partia
     .await
     .expect("valid final text");
 
+    let queued = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id, "branchId": ROOT_BRANCH_ID,
+                "text": "queued during the second output", "mode": "queue"
+            }),
+        )
+        .await;
+    assert_ok(&queued);
+    state.set_behavior(MockTurnBehavior::SimpleText {
+        text: "queued turn complete".into(),
+        resume_token: None,
+    });
+
     release_turn.notify_waiters();
     assert_ok(
         &client
@@ -3983,6 +3998,23 @@ async fn tool_event_validation_rejects_invalid_batches_atomically_without_partia
         .collect();
     assert_eq!(result_events.len(), 1);
     assert_eq!(result_events[0]["data"]["call_event_id"], call_ev_id);
+
+    assert!(history_text.contains("queued turn complete"));
+    let edit = client
+        .rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": session_id, "parentBranchId": ROOT_BRANCH_ID,
+                "at": queued["result"]["event"]["sequence"],
+                "submissionId": uuid::Uuid::new_v4().to_string(),
+                "text": "changed"
+            }),
+        )
+        .await;
+    assert!(
+        edit["error"].is_object(),
+        "external replacement succeeded: {edit}"
+    );
 
     server.shutdown();
     server.join().await.expect("server shutdown");
