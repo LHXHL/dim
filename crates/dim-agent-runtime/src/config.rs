@@ -194,20 +194,6 @@ pub enum CollaborationRole {
     Member,
 }
 impl SessionConfig {
-    pub fn canonical_tool_names(&mut self) {
-        let canonical = |names: &mut Vec<String>| {
-            for name in names.iter_mut() {
-                *name = dim_agent_types::canonical_tool_name(name).to_owned();
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            names.retain(|name| seen.insert(name.clone()));
-        };
-        if let Some(tools) = &mut self.tools {
-            canonical(tools);
-        }
-        canonical(&mut self.excluded_tools);
-    }
-
     pub fn exclude_codemode_below(&mut self, protocol_version: u32) {
         if protocol_version < 4 && !self.excluded_tools.iter().any(|name| name == "run_js") {
             self.excluded_tools.push("run_js".into());

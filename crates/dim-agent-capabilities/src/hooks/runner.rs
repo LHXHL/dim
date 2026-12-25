@@ -984,7 +984,6 @@ fn alias(
         ("edit", _) => vec!["Edit".into()],
         ("glob", _) => vec!["Glob".into()],
         ("grep", _) => vec!["Grep".into()],
-        ("run_js", _) => vec!["codemode".into()],
         _ => Vec::new(),
     }
 }
@@ -2890,10 +2889,6 @@ mod tests {
     fn a_pretooluse_matcher_selects_by_current_name_or_either_alias() {
         let legacy = crate::mcp_names::legacy("docs", "lookup/item");
         let aliases = alias("unused", None, Some("docs"), Some("lookup/item"));
-        assert_eq!(
-            alias("run_js", Some("session"), None, None),
-            vec!["codemode".to_owned()]
-        );
         let document = |matcher: &str| {
             serde_json::from_value::<HooksDocument>(serde_json::json!({
                 "hooks": {

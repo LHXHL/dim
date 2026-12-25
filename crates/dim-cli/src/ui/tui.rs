@@ -6590,7 +6590,7 @@ impl App {
                 if let Some(group) = &group {
                     let node = if single_root
                         && call.parent_call_id.is_none()
-                        && matches!(call.tool_name.as_deref(), Some("run_js" | "codemode"))
+                        && call.tool_name.as_deref() == Some("run_js")
                     {
                         group.id.clone()
                     } else {
@@ -20391,8 +20391,8 @@ mod tests {
 
         drawn.app.tool_detail = Detail::Summary;
         let tree = vec![
-            call("tree", "parent-a", None, "codemode", ""),
-            call("tree", "parent-b", None, "codemode", ""),
+            call("tree", "parent-a", None, "run_js", ""),
+            call("tree", "parent-b", None, "run_js", ""),
             call("tree", "one", Some("parent-a"), "exec", "first child"),
             call("tree", "nested", Some("parent-a"), "run_js", ""),
             call("tree", "deep", Some("nested"), "exec", "deep output"),

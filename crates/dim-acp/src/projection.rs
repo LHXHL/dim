@@ -431,7 +431,7 @@ pub(crate) fn presentation(
             acp::ToolKind::Other,
             Vec::new(),
         ),
-        "run_js" | "codemode" => (
+        "run_js" => (
             argument(input, "title")
                 .map(one_line)
                 .unwrap_or_else(|| "Run code".to_owned()),

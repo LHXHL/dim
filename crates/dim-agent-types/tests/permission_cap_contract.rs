@@ -53,21 +53,3 @@ fn cap_and_within_match_the_shared_fixtures() {
         }
     }
 }
-
-#[test]
-fn persisted_tool_lists_read_the_retired_entry_spelling_as_run_js() {
-    let policy = policy(&serde_json::json!({
-        "preset": "workspace-write",
-        "allowedTools": ["codemode", "read"],
-        "disallowedTools": ["codemode"],
-    }));
-    assert_eq!(
-        names(&policy.allowed_tools),
-        BTreeSet::from(["read", "run_js"])
-    );
-    assert_eq!(names(&policy.disallowed_tools), BTreeSet::from(["run_js"]));
-    assert_eq!(
-        serde_json::to_value(&policy).unwrap()["allowedTools"],
-        serde_json::json!(["run_js", "read"])
-    );
-}

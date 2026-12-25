@@ -936,7 +936,7 @@ fn classify(call: Call<'_>) -> Item<'_> {
         detail,
     };
     match call.name.as_str() {
-        "run_js" | "codemode" => Item::Program { call },
+        "run_js" => Item::Program { call },
         "read" => {
             let detail = base_name(call.path()).to_owned();
             explore(call, ExploreKind::File, "Read", detail)

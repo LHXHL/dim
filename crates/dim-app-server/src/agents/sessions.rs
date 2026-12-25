@@ -616,13 +616,10 @@ impl AgentIndex {
 
     pub async fn launch(
         self: &Arc<Self>,
-        mut request: LaunchRequest,
+        request: LaunchRequest,
     ) -> Result<LaunchReply, SessionsError> {
         if self.is_draining() {
             return Err(SessionsError::reloading("daemon draining"));
-        }
-        for name in request.tools.iter_mut().flatten() {
-            *name = dim_agent_types::canonical_tool_name(name).to_owned();
         }
         let mut launch = None;
         if let Some(launch_id) = &request.launch_id {

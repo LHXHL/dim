@@ -74,7 +74,6 @@ const TOOL_DISPLAY_NAMES: Record<string, ChatUiToolLabelKey> = {
   settings: 'toolDisplay.readSettings',
   plugin: 'toolDisplay.managePlugins',
   run_js: 'toolDisplay.runCode',
-  codemode: 'toolDisplay.runCode',
   branch: 'toolDisplay.manageBranches',
   schedule: 'toolDisplay.manageSchedules',
   events: 'toolDisplay.manageEvents',
