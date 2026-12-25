@@ -7859,6 +7859,7 @@ async fn restored_siblings(temp_branch: &str, configured_branch: &str) -> Restor
         &id,
         "main",
         vec![EventKind::BranchCreate(BranchCreateData {
+            replace: false,
             creation_key: None,
             at: BranchCreateAt::Create {},
             source: source(temp_branch),
@@ -7888,6 +7889,7 @@ async fn restored_siblings(temp_branch: &str, configured_branch: &str) -> Restor
         &id,
         "main",
         vec![EventKind::BranchCreate(BranchCreateData {
+            replace: false,
             creation_key: None,
             at: BranchCreateAt::Create {},
             source: source(configured_branch),

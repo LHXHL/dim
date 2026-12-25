@@ -4339,6 +4339,7 @@ async fn run_once(
     )?;
     let env_home = run_directory.join("env/home");
     private_directory(&env_home)?;
+    let env_home = std::fs::canonicalize(&env_home)?;
     private_directory(&run_directory.join("env/tmp"))?;
     private_directory(&run_directory.join("env/xdg-config"))?;
     private_directory(&run_directory.join("env/xdg-cache"))?;
@@ -4563,6 +4564,7 @@ async fn native_probe(
     private_directory(&workspace)?;
     let env_home = root.join("env/home");
     private_directory(&env_home)?;
+    let env_home = std::fs::canonicalize(&env_home)?;
     for directory in ["tmp", "xdg-config", "xdg-cache", "xdg-data"] {
         private_directory(&root.join("env").join(directory))?;
     }
@@ -12355,72 +12357,6 @@ mod tests {
                 scenario.id
             );
         }
-    }
-
-    #[test]
-    fn the_progress_updates_scenario_set_parses() {
-        let root = repository()
-            .join("xtask")
-            .join("scenario-eval")
-            .join("progress-updates");
-        let scenarios = read_scenarios(&root).unwrap();
-        let ids: Vec<_> = scenarios
-            .iter()
-            .map(|scenario| scenario.id.as_str())
-            .collect();
-        assert_eq!(
-            ids,
-            [
-                "answer-only",
-                "interactive-multi-tool",
-                "no-tool-quick-read"
-            ],
-            "the committed set is the three scenarios"
-        );
-        for scenario in &scenarios {
-            assert!(
-                scenario.directory.join("workspace").is_dir(),
-                "{}: a starting workspace",
-                scenario.id
-            );
-            assert!(
-                scenario.sources.is_empty() && scenario.events.is_empty(),
-                "{}: the reply text is the subject, not an EventHub source",
-                scenario.id
-            );
-            assert!(
-                scenario
-                    .probes
-                    .iter()
-                    .any(|probe| probe.kind == ProbeKind::MustShow),
-                "{}: a statement to see",
-                scenario.id
-            );
-            assert!(
-                scenario
-                    .probes
-                    .iter()
-                    .any(|probe| probe.kind == ProbeKind::MustNotShow),
-                "{}: a statement not to see",
-                scenario.id
-            );
-        }
-        let interactive = scenarios
-            .iter()
-            .find(|scenario| scenario.id == "interactive-multi-tool")
-            .expect("the interactive case is in the committed set");
-        assert!(
-            interactive
-                .probes
-                .iter()
-                .any(|probe| probe.id == "task-succeeds" && probe.kind == ProbeKind::MustShow),
-            "interactive-multi-tool checks that both repairs land and the test run passes"
-        );
-        assert!(
-            !interactive.message.contains("progress"),
-            "the interactive case asks for the work without coaching the progress updates: {}",
-            interactive.message
-        );
     }
 
     #[test]

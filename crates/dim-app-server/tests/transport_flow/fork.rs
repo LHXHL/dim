@@ -1168,7 +1168,7 @@ async fn a_fork_of_a_leader_does_not_stop_the_source_member() {
         .get_or_insert_default()
         .push("hold".into());
     let (server, agent) = launch_with_agent(
-        Arc::new(super::collaboration::GateTools(gate.clone())),
+        Arc::new(super::collaboration::GateTools::new(gate.clone())),
         config,
     )
     .await;

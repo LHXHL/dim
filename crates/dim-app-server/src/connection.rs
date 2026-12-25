@@ -35,6 +35,7 @@ use futures_util::{
 mod attention;
 mod host_config;
 mod mcp;
+mod replace;
 mod subscription;
 mod tree;
 mod ui_extensions;
@@ -914,6 +915,7 @@ impl Connection {
                                                 "session.branch_create",
                                                 BRANCH_CREATE_TITLE_FEATURE,
                                                 crate::protocol::BRANCH_CREATE_KEY_FEATURE,
+                                                crate::protocol::BRANCH_REPLACE_FEATURE,
                                                 "session.branch_end",
                                                 "session.branch_set_default",
                                                 "session.create.origin",
@@ -1595,6 +1597,49 @@ impl Connection {
     pub(crate) fn thread_ref_input(&self) -> bool {
         self.protocol_version() >= 3 && self.offers(dim_agent_types::THREAD_REF_FEATURE)
     }
+    pub(crate) fn replace_marker(&self) -> bool {
+        self.protocol_version() >= 3 && self.offers(crate::protocol::BRANCH_REPLACE_FEATURE)
+    }
+    pub(crate) fn warnings_for(
+        &self,
+        warnings: Vec<dim_agent_types::SubmitWarning>,
+    ) -> Vec<dim_agent_types::SubmitWarning> {
+        if self.protocol_version() < 3 {
+            return Vec::new();
+        }
+        let thread_ref = self.thread_ref_input();
+        warnings
+            .into_iter()
+            .map(|warning| {
+                if thread_ref {
+                    warning
+                } else {
+                    warning.without_code()
+                }
+            })
+            .collect()
+    }
+    pub(crate) fn reject_without_prior_history(
+        &self,
+        rpc: &RpcService,
+        session_id: &str,
+        action: &str,
+    ) -> Result<(), RpcError> {
+        if let Some(host) = rpc.index.host_by_session(session_id)
+            && let Some(driver) = &host.driver
+            && !driver.prior_history
+        {
+            return Err(RpcError::app(
+                -32000,
+                "unsupported",
+                format!(
+                    "External agent driver `{}` does not support {action} with prior history",
+                    driver.driver_id
+                ),
+            ));
+        }
+        Ok(())
+    }
     fn unnamed_branch(&self, session: &Session) -> Result<String, AgentError> {
         if self.projection_carries_the_root_alone() {
             Ok(ROOT_BRANCH_ID.to_owned())
@@ -1618,6 +1663,7 @@ impl Connection {
                     | Call::Attach(_)
                     | Call::Submit(..)
                     | Call::BranchCreate(_)
+                    | Call::BranchReplace(_)
                     | Call::WebOpen(_)
                     | Call::WebToggle(_)
                     | Call::UiOpen(_)
@@ -1844,6 +1890,16 @@ impl Connection {
                         -32601,
                         "unknown_method",
                         "Method requires protocol v2",
+                    ));
+                }
+                (Some(&p.session_id), None)
+            }
+            Call::BranchReplace(p) => {
+                if self.protocol_version() < 3 {
+                    return Err(RpcError::app(
+                        -32601,
+                        "unknown_method",
+                        "Method requires protocol v3",
                     ));
                 }
                 (Some(&p.session_id), None)
@@ -3403,6 +3459,12 @@ impl CreateEnvsPlan {
     }
 }
 
+async fn local_session_cwd(config: &ServerConfig, cwd: &str) -> Result<String, RpcError> {
+    let resolved = session_cwd(cwd).await?;
+    config.check_local_cwd(std::path::Path::new(&resolved))?;
+    Ok(resolved)
+}
+
 async fn plan_create_environments(
     rpc: &RpcService,
     params: &Create,
@@ -3411,11 +3473,12 @@ async fn plan_create_environments(
         if params.default_env.is_some() {
             return Err(RpcError::invalid("defaultEnv requires envs"));
         }
+        let cwd = local_session_cwd(&rpc.config, &params.cwd).await?;
         return Ok(CreateEnvsPlan {
             envs: BTreeMap::new(),
             on_demand_envs: BTreeSet::new(),
             default_target: None,
-            primary_cwd_fallback: Some(session_cwd(&params.cwd).await?),
+            primary_cwd_fallback: Some(cwd),
             worktree_requested: params.worktree.is_some(),
             owned: Vec::new(),
             provisions: Vec::new(),
@@ -3483,9 +3546,9 @@ async fn plan_create_environments(
             continue;
         }
         let cwd = match explicit_cwd {
-            Some(path) if target.is_local() => session_cwd(&path).await?,
+            Some(path) if target.is_local() => local_session_cwd(&rpc.config, &path).await?,
             Some(path) => path,
-            None if target.is_local() => session_cwd(&params.cwd).await?,
+            None if target.is_local() => local_session_cwd(&rpc.config, &params.cwd).await?,
             None => {
                 let registry = registry.as_ref().ok_or_else(|| {
                     RpcError::app(
@@ -4685,6 +4748,7 @@ impl RpcService {
             Call::McpAppCall(p) => Some(&p.session_id),
             Call::Attach(p) => Some(&p.session_id),
             Call::BranchCreate(p) => Some(&p.session_id),
+            Call::BranchReplace(p) => Some(&p.session_id),
             Call::BranchEnd(p) => Some(&p.session_id),
             Call::BranchSetDefault(p) => Some(&p.session_id),
             Call::SessionMethods(p) => Some(&p.session_id),
@@ -5469,6 +5533,7 @@ impl RpcService {
                 })
             }
             Call::BranchCreate(params) => connection.create_branch(self, params).await,
+            Call::BranchReplace(params) => connection.branch_replace(self, params).await,
             Call::BranchEnd(params) => connection.end_branch(self, params).await,
             Call::BranchSetDefault(params) => connection.set_default_branch(self, params).await,
             Call::SessionMethods(_) => crate::methods::session_listed(

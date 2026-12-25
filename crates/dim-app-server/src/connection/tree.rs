@@ -27,6 +27,17 @@ fn publication_unknown() -> RpcError {
     )
 }
 
+pub(super) struct ReadyInput {
+    pub data: InputMessageData,
+    pub warnings: Vec<dim_agent_types::SubmitWarning>,
+    pub target: dim_agent_types::ModelId,
+}
+
+pub(super) enum PreparedInput {
+    Ready(Box<ReadyInput>),
+    AlreadyQueued(Arc<AgentEvent>),
+}
+
 impl Connection {
     async fn submit_check(
         &self,
@@ -48,6 +59,168 @@ impl Connection {
                     RpcError::reloading()
                 }
             })
+    }
+
+    pub(super) async fn prepare_input(
+        &self,
+        rpc: &RpcService,
+        session: &Session,
+        branch: &str,
+        adopted: Option<&dim_agent_types::ModelConfiguration>,
+        mut data: InputMessageData,
+    ) -> Result<PreparedInput, RpcError> {
+        let selected = &session.config().model;
+        let (provider_id, model_id, metadata, snapshot) = match adopted {
+            Some(model) => (
+                &model.provider_id,
+                &model.model_id,
+                model.metadata.as_ref(),
+                model.capability_snapshot.as_ref(),
+            ),
+            None => (
+                &selected.provider_id,
+                &selected.model_id,
+                selected.metadata.as_ref(),
+                selected.capability_snapshot.as_ref(),
+            ),
+        };
+        if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
+            provider.scoped_connection_owner(&self.id, metadata, false)?;
+        }
+        if data
+            .user
+            .as_ref()
+            .is_some_and(UserInput::contains_runtime_thread_block)
+        {
+            return Err(RpcError::invalid(
+                "client input must not supply runtime <dim-thread> blocks",
+            ));
+        }
+        data.validate()
+            .map_err(|reason| RpcError::from(AgentError::InvalidInput(reason.into())))?;
+        if let Some(user) = &data.user {
+            let count = user
+                .content
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::Image { .. }))
+                .count();
+            if count > 20 {
+                return Err(RpcError::invalid("At most 20 images may be submitted"));
+            }
+            let mut destination = rpc
+                .config
+                .model_catalog
+                .as_ref()
+                .and_then(|models| models.image_destination(provider_id, model_id))
+                .unwrap_or_else(|| crate::provider::image_destination(provider_id, metadata));
+            let vision = snapshot.is_none_or(|snapshot| snapshot.capabilities.vision);
+            let limits = snapshot.and_then(|snapshot| snapshot.capabilities.input_limits);
+            let interrupted = || {
+                if data.submission_id.is_some() {
+                    publication_unknown()
+                } else {
+                    RpcError::reloading()
+                }
+            };
+            SessionFiles::validate_uploads(
+                rpc.ctx.get::<SessionFiles>().as_deref(),
+                session.id(),
+                &user.content,
+                &rpc.unloading,
+            )
+            .await
+            .map_err(|error| match error {
+                InputFileError::Cancelled(_) => interrupted(),
+                error => RpcError::from(error),
+            })?;
+            let image_sizes = SessionFiles::image_sizes(
+                rpc.ctx.get::<SessionFiles>().as_deref(),
+                session.id(),
+                &user.content,
+                &rpc.unloading,
+            )
+            .await
+            .map_err(|error| match error {
+                InputFileError::Cancelled(_) => interrupted(),
+                InputFileError::Invalid(message) => RpcError::invalid(message),
+                error => RpcError::from(error),
+            })?;
+            let images: Vec<(&str, u64)> = if vision {
+                image_sizes
+                    .iter()
+                    .map(|(media_type, bytes)| (media_type.as_str(), *bytes))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let check_budget = |destination| {
+                RequestImageBudget::new(limits).check_submission(&images, destination)
+            };
+            if let Err(overflow) = check_budget(destination) {
+                let admission = async {
+                    if let Some(id) = &data.submission_id
+                        && let Some(event) = self
+                            .line_ended_aware(session, branch)?
+                            .context()
+                            .lookup(id.clone())
+                            .await?
+                    {
+                        return Ok(Some(event));
+                    }
+                    if destination.protocol.is_none()
+                        && let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
+                    {
+                        destination.protocol = provider
+                            .stored_protocol(provider_id, model_id, &rpc.unloading)
+                            .await
+                            .map_err(provider_error)?;
+                        check_budget(destination)
+                            .map_err(|error| RpcError::invalid(error.to_string()))?;
+                        return Ok(None);
+                    }
+                    Err(RpcError::invalid(overflow.to_string()))
+                };
+                let event = tokio::select! {
+                    biased;
+                    _ = self.closed.cancelled() => return Err(interrupted()),
+                    _ = rpc.unloading.cancelled() => return Err(interrupted()),
+                    result = admission => result?,
+                };
+                if let Some(event) = event {
+                    return Ok(PreparedInput::AlreadyQueued(event));
+                }
+            }
+        }
+        let checked = self
+            .submit_check(
+                rpc,
+                session,
+                SubmitCheckRequest {
+                    entry: SubmitEntry::Submit,
+                    branch_id: branch.to_owned(),
+                    user: data.user.clone(),
+                    mode: data.effective_mode(),
+                    references: data.references.clone(),
+                },
+            )
+            .await?;
+        data.user = checked.user;
+        data.references = checked.references;
+        if rpc.index.is_draining() {
+            return Err(RpcError::app(
+                -32000,
+                "daemon_draining",
+                "Server is draining for shutdown",
+            ));
+        }
+        Ok(PreparedInput::Ready(Box::new(ReadyInput {
+            data,
+            warnings: checked.warnings,
+            target: dim_agent_types::ModelId {
+                provider_id: provider_id.clone(),
+                model_id: model_id.clone(),
+            },
+        })))
     }
 
     pub(super) async fn submit(&self, rpc: &RpcService, params: Submit) -> Result<Reply, RpcError> {
@@ -101,30 +274,12 @@ impl Connection {
                 None,
             )
         };
-        let selected = &session.config().model;
-        let (provider_id, model_id, metadata, snapshot) = match &adopted {
-            Some(model) => (
-                &model.provider_id,
-                &model.model_id,
-                model.metadata.as_ref(),
-                model.capability_snapshot.as_ref(),
-            ),
-            None => (
-                &selected.provider_id,
-                &selected.model_id,
-                selected.metadata.as_ref(),
-                selected.capability_snapshot.as_ref(),
-            ),
-        };
-        if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
-            provider.scoped_connection_owner(&self.id, metadata, false)?;
-        }
         let user = params.user.or_else(|| {
             params.text.map(|text| UserInput {
                 content: vec![ContentBlock::Text { text }],
             })
         });
-        let mut data = InputMessageData {
+        let data = InputMessageData {
             submission_id: params.submission_id,
             user,
             mode: params.mode,
@@ -132,147 +287,25 @@ impl Connection {
             references: params.references.unwrap_or_default(),
             ..InputMessageData::default()
         };
-        if data
-            .user
-            .as_ref()
-            .is_some_and(UserInput::contains_runtime_thread_block)
+        let (data, checked, target) = match self
+            .prepare_input(rpc, &session, &branch, adopted.as_ref(), data)
+            .await?
         {
-            return Err(RpcError::invalid(
-                "client input must not supply runtime <dim-thread> blocks",
-            ));
-        }
-        data.validate()
-            .map_err(|reason| RpcError::from(AgentError::InvalidInput(reason.into())))?;
-        if let Some(user) = &data.user {
-            let count = user
-                .content
-                .iter()
-                .filter(|block| matches!(block, ContentBlock::Image { .. }))
-                .count();
-            if count > 20 {
-                return Err(RpcError::invalid("At most 20 images may be submitted"));
+            PreparedInput::Ready(ready) => (ready.data, ready.warnings, ready.target),
+            PreparedInput::AlreadyQueued(event) => {
+                return Ok(Reply::Submit(SubmitResult {
+                    event: wire::ProductEvent::input_message(
+                        event,
+                        self.protocol_version(),
+                        self.web_search_input(),
+                        self.thread_ref_input(),
+                    ),
+                    warnings: Vec::new(),
+                }));
             }
-            let mut destination = rpc
-                .config
-                .model_catalog
-                .as_ref()
-                .and_then(|models| models.image_destination(provider_id, model_id))
-                .unwrap_or_else(|| crate::provider::image_destination(provider_id, metadata));
-            let vision = snapshot.is_none_or(|snapshot| snapshot.capabilities.vision);
-            let limits = snapshot.and_then(|snapshot| snapshot.capabilities.input_limits);
-            let interrupted = || {
-                if data.submission_id.is_some() {
-                    publication_unknown()
-                } else {
-                    RpcError::reloading()
-                }
-            };
-            SessionFiles::validate_uploads(
-                rpc.ctx.get::<SessionFiles>().as_deref(),
-                &params.session_id,
-                &user.content,
-                &rpc.unloading,
-            )
-            .await
-            .map_err(|error| match error {
-                InputFileError::Cancelled(_) => interrupted(),
-                error => RpcError::from(error),
-            })?;
-            let image_sizes = SessionFiles::image_sizes(
-                rpc.ctx.get::<SessionFiles>().as_deref(),
-                &params.session_id,
-                &user.content,
-                &rpc.unloading,
-            )
-            .await
-            .map_err(|error| match error {
-                InputFileError::Cancelled(_) => interrupted(),
-                InputFileError::Invalid(message) => RpcError::invalid(message),
-                error => RpcError::from(error),
-            })?;
-            let images: Vec<(&str, u64)> = if vision {
-                image_sizes
-                    .iter()
-                    .map(|(media_type, bytes)| (media_type.as_str(), *bytes))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let check_budget = |destination| {
-                RequestImageBudget::new(limits).check_submission(&images, destination)
-            };
-            if let Err(overflow) = check_budget(destination) {
-                let admission = async {
-                    if let Some(id) = &data.submission_id
-                        && let Some(event) = self
-                            .line_ended_aware(&session, &branch)?
-                            .context()
-                            .lookup(id.clone())
-                            .await?
-                    {
-                        return Ok(Some(event));
-                    }
-                    if destination.protocol.is_none()
-                        && let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
-                    {
-                        destination.protocol = provider
-                            .stored_protocol(provider_id, model_id, &rpc.unloading)
-                            .await
-                            .map_err(provider_error)?;
-                        check_budget(destination)
-                            .map_err(|error| RpcError::invalid(error.to_string()))?;
-                        return Ok(None);
-                    }
-                    Err(RpcError::invalid(overflow.to_string()))
-                };
-                let event = tokio::select! {
-                    biased;
-                    _ = self.closed.cancelled() => return Err(interrupted()),
-                    _ = rpc.unloading.cancelled() => return Err(interrupted()),
-                    result = admission => result?,
-                };
-                if let Some(event) = event {
-                    return Ok(Reply::Submit(SubmitResult {
-                        event: wire::ProductEvent::input_message(
-                            event,
-                            self.protocol_version(),
-                            self.web_search_input(),
-                            self.thread_ref_input(),
-                        ),
-                        warnings: Vec::new(),
-                    }));
-                }
-            }
-        }
-        let checked = self
-            .submit_check(
-                rpc,
-                &session,
-                SubmitCheckRequest {
-                    entry: SubmitEntry::Submit,
-                    branch_id: branch.clone(),
-                    user: data.user.clone(),
-                    mode: data.effective_mode(),
-                    references: data.references.clone(),
-                },
-            )
-            .await?;
-        data.user = checked.user;
-        data.references = checked.references;
-        let checked = checked.warnings;
-        if rpc.index.is_draining() {
-            return Err(RpcError::app(
-                -32000,
-                "daemon_draining",
-                "Server is draining for shutdown",
-            ));
-        }
+        };
         let written = if let Some((through, authorization)) = guard {
             use dim_agent_capabilities::host::{HostError, HostErrorKind};
-            let target = dim_agent_types::ModelId {
-                provider_id: provider_id.clone(),
-                model_id: model_id.clone(),
-            };
             let provider = rpc
                 .ctx
                 .get::<crate::provider::ProviderService>()
@@ -321,21 +354,10 @@ impl Connection {
                 InputCommit::Existing
             },
         );
-        let thread_ref = self.thread_ref_input();
-        let warnings = match commit {
+        let warnings = self.warnings_for(match commit {
             InputCommit::Written => checked,
             InputCommit::Existing => Vec::new(),
-        }
-        .into_iter()
-        .filter(|_| self.protocol_version() >= 3)
-        .map(|warning| {
-            if thread_ref {
-                warning
-            } else {
-                warning.without_code()
-            }
-        })
-        .collect();
+        });
         if self.protocol_version() >= 3 {
             let mut published = publication.watch();
             tokio::select! {
@@ -553,6 +575,7 @@ impl Connection {
                     self.mcp_identity(),
                     self.web_search_input(),
                     self.thread_ref_input(),
+                    self.replace_marker(),
                 ),
                 None => HistoryRead::Ended(
                     &tree,
@@ -560,6 +583,7 @@ impl Connection {
                     self.mcp_identity(),
                     self.web_search_input(),
                     self.thread_ref_input(),
+                    self.replace_marker(),
                 ),
             };
             let reply = if transcript {
@@ -582,6 +606,7 @@ impl Connection {
                         self.mcp_identity(),
                         self.web_search_input(),
                         self.thread_ref_input(),
+                        self.replace_marker(),
                     );
                     if transcript {
                         display_transcript(&ended, branch, before, limit, through, entries).await
@@ -617,6 +642,7 @@ impl Connection {
                 self.mcp_identity(),
                 self.web_search_input(),
                 self.thread_ref_input(),
+                self.replace_marker(),
             ),
             None => HistoryRead::Ended(
                 &tree,
@@ -624,6 +650,7 @@ impl Connection {
                 self.mcp_identity(),
                 self.web_search_input(),
                 self.thread_ref_input(),
+                self.replace_marker(),
             ),
         };
         let projection = if display {
@@ -646,6 +673,7 @@ impl Connection {
                         self.mcp_identity(),
                         self.web_search_input(),
                         self.thread_ref_input(),
+                        self.replace_marker(),
                     ),
                     branch,
                     after,
@@ -799,6 +827,7 @@ impl Connection {
                     self.mcp_identity(),
                     self.web_search_input(),
                     self.thread_ref_input(),
+                    self.replace_marker(),
                 ),
                 branch,
                 through,
@@ -821,6 +850,7 @@ impl Connection {
                             self.mcp_identity(),
                             self.web_search_input(),
                             self.thread_ref_input(),
+                            self.replace_marker(),
                         ),
                         branch,
                         through,
@@ -840,6 +870,7 @@ impl Connection {
                     self.mcp_identity(),
                     self.web_search_input(),
                     self.thread_ref_input(),
+                    self.replace_marker(),
                 ),
                 branch,
                 through,
@@ -1041,19 +1072,7 @@ impl Connection {
         if params.prompt.trim().is_empty() {
             return Err(RpcError::invalid("Branch prompt must not be empty"));
         }
-        if let Some(host) = rpc.index.host_by_session(&params.session_id)
-            && let Some(driver) = &host.driver
-            && !driver.prior_history
-        {
-            return Err(RpcError::app(
-                -32000,
-                "unsupported",
-                format!(
-                    "External agent driver `{}` does not support branching with prior history",
-                    driver.driver_id
-                ),
-            ));
-        }
+        self.reject_without_prior_history(rpc, &params.session_id, "branching")?;
         if let Some(title) = params.title.as_deref()
             && !dim_agent_types::is_valid_branch_title(title)
         {
@@ -1134,19 +1153,7 @@ impl Connection {
                 },
             )
             .await?;
-        let thread_ref = self.thread_ref_input();
-        let warnings = checked
-            .warnings
-            .into_iter()
-            .filter(|_| self.protocol_version() >= 3)
-            .map(|warning| {
-                if thread_ref {
-                    warning
-                } else {
-                    warning.without_code()
-                }
-            })
-            .collect();
+        let warnings = self.warnings_for(checked.warnings);
         let id = tree
             .create(
                 line,
@@ -1451,8 +1458,8 @@ async fn turn_window(
 }
 
 enum HistoryRead<'a> {
-    Open(&'a dim_agent_runtime::Line, u32, bool, bool, bool),
-    Ended(&'a TimelineTree, u32, bool, bool, bool),
+    Open(&'a dim_agent_runtime::Line, u32, bool, bool, bool, bool),
+    Ended(&'a TimelineTree, u32, bool, bool, bool, bool),
 }
 
 impl HistoryRead<'_> {
@@ -1462,33 +1469,43 @@ impl HistoryRead<'_> {
         query: TimelineQuery,
     ) -> Result<dim_agent_runtime::TimelineQueryReply, AgentError> {
         match self {
-            Self::Open(line, _, _, _, _) => line.query(query).await,
-            Self::Ended(tree, _, _, _, _) => tree.read(branch.to_owned(), query).await,
+            Self::Open(line, _, _, _, _, _) => line.query(query).await,
+            Self::Ended(tree, _, _, _, _, _) => tree.read(branch.to_owned(), query).await,
         }
     }
 
     async fn batch_end(&self, branch: &str, sequence: u64) -> Result<(), AgentError> {
         match self {
-            Self::Open(line, _, _, _, _) => line.batch_end(sequence).await,
-            Self::Ended(tree, _, _, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
+            Self::Open(line, _, _, _, _, _) => line.batch_end(sequence).await,
+            Self::Ended(tree, _, _, _, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
         }
     }
 
     fn mcp_identity(&self) -> bool {
         match self {
-            Self::Open(_, _, mcp, _, _) | Self::Ended(_, _, mcp, _, _) => *mcp,
+            Self::Open(_, _, mcp, _, _, _) | Self::Ended(_, _, mcp, _, _, _) => *mcp,
         }
     }
 
     fn web_search_input(&self) -> bool {
         match self {
-            Self::Open(_, _, _, web_search, _) | Self::Ended(_, _, _, web_search, _) => *web_search,
+            Self::Open(_, _, _, web_search, _, _) | Self::Ended(_, _, _, web_search, _, _) => {
+                *web_search
+            }
         }
     }
 
     fn thread_ref_input(&self) -> bool {
         match self {
-            Self::Open(_, _, _, _, thread_ref) | Self::Ended(_, _, _, _, thread_ref) => *thread_ref,
+            Self::Open(_, _, _, _, thread_ref, _) | Self::Ended(_, _, _, _, thread_ref, _) => {
+                *thread_ref
+            }
+        }
+    }
+
+    fn replace_marker(&self) -> bool {
+        match self {
+            Self::Open(_, _, _, _, _, replace) | Self::Ended(_, _, _, _, _, replace) => *replace,
         }
     }
 }
@@ -1843,7 +1860,7 @@ async fn display_transcript(
         });
     };
     let version = match read {
-        HistoryRead::Open(_, v, _, _, _) | HistoryRead::Ended(_, v, _, _, _) => *v,
+        HistoryRead::Open(_, v, _, _, _, _) | HistoryRead::Ended(_, v, _, _, _, _) => *v,
     };
     let byte_limit = HISTORY_TURN_BYTES;
     let frame_limit = REPLY_FRAME_BYTES;
@@ -1880,6 +1897,7 @@ async fn display_transcript(
                 read.mcp_identity(),
                 read.web_search_input(),
                 read.thread_ref_input(),
+                read.replace_marker(),
             )?);
         }
         let summaries: Vec<_> = batch
@@ -2130,7 +2148,7 @@ async fn window_items(
         unreachable!("event selection returns events")
     };
     let version = match read {
-        HistoryRead::Open(_, version, _, _, _) | HistoryRead::Ended(_, version, _, _, _) => {
+        HistoryRead::Open(_, version, _, _, _, _) | HistoryRead::Ended(_, version, _, _, _, _) => {
             *version
         }
     };
@@ -2144,6 +2162,7 @@ async fn window_items(
             read.mcp_identity(),
             read.web_search_input(),
             read.thread_ref_input(),
+            read.replace_marker(),
         )?
     };
     if projection == HistoryProjection::Display {
@@ -2202,7 +2221,7 @@ async fn compaction_items(
     filter: QueryFilter,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let version = match read {
-        HistoryRead::Open(_, v, _, _, _) | HistoryRead::Ended(_, v, _, _, _) => *v,
+        HistoryRead::Open(_, v, _, _, _, _) | HistoryRead::Ended(_, v, _, _, _, _) => *v,
     };
     let mut visible = Vec::new();
     let reply = read
@@ -2330,6 +2349,7 @@ async fn compaction_items(
             read.mcp_identity(),
             read.web_search_input(),
             read.thread_ref_input(),
+            read.replace_marker(),
         )?);
     }
     visible.sort_unstable_by_key(|item| item.sequence);
@@ -2350,6 +2370,7 @@ fn history_items(
     mcp_identity: bool,
     web_search: bool,
     thread_ref: bool,
+    replace: bool,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let mut items = Vec::with_capacity(events.len());
     for event in events {
@@ -2362,6 +2383,7 @@ fn history_items(
             web_search,
         )
         .map(|product| product.with_thread_ref(thread_ref))
+        .map(|product| product.with_replace_offered(replace))
         {
             Some(product) => Some(
                 serde_json::value::to_raw_value(&product)

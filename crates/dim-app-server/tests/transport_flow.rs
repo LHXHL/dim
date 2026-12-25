@@ -132,6 +132,9 @@ mod branch_events;
 #[path = "transport_flow/branches.rs"]
 mod branches;
 
+#[path = "transport_flow/branch_replace.rs"]
+mod branch_replace;
+
 #[path = "transport_flow/branch_end.rs"]
 mod branch_end;
 

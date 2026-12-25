@@ -164,6 +164,8 @@ pub struct WorkspaceBoundary {
     pub workspace: String,
     pub home: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write_roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read_only_roots: Vec<String>,
 }
 impl WorkspaceBoundary {
@@ -179,7 +181,11 @@ impl WorkspaceBoundary {
         Ok(crate::workspace_tools::files::FileToolBoundary {
             workspace: path(&self.workspace, "workspace")?,
             home: path(&self.home, "home")?,
-            write_roots: Vec::new(),
+            write_roots: self
+                .write_roots
+                .iter()
+                .map(|root| path(root, "write root"))
+                .collect::<Result<Vec<_>, _>>()?,
             read_only_roots: self
                 .read_only_roots
                 .iter()
@@ -193,6 +199,11 @@ impl From<&crate::workspace_tools::files::FileToolBoundary> for WorkspaceBoundar
         Self {
             workspace: boundary.workspace.to_string_lossy().into_owned(),
             home: boundary.home.to_string_lossy().into_owned(),
+            write_roots: boundary
+                .write_roots
+                .iter()
+                .map(|root| root.to_string_lossy().into_owned())
+                .collect(),
             read_only_roots: boundary
                 .read_only_roots
                 .iter()
@@ -254,6 +265,7 @@ pub(crate) async fn workspace_fs(
                     "the workspace boundary home is outside the authorized file roots",
                 ));
             }
+            boundary.write_roots.retain(covered);
             boundary.read_only_roots.retain(covered);
             Some((boundary, true))
         }

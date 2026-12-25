@@ -3264,6 +3264,7 @@ async fn set_branch_title_matches_sqlite_and_preserves_branch_create_event() {
             tags: None,
             parent_call_id: None,
             kind: EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+                replace: false,
                 at: dim_agent_types::BranchCreateAt::Create {},
                 source: BranchSource::User {
                     operation_id: "op-create".into(),
@@ -3339,4 +3340,89 @@ async fn set_branch_title_matches_sqlite_and_preserves_branch_create_event() {
     }
 
     pg.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_upgrades_format_11_to_12_and_refuses_future_format() {
+    let url_file = PathBuf::from(
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
+    );
+    let base_url = std::fs::read_to_string(&url_file)
+        .expect("read DIM_TEST_POSTGRES_URL_FILE")
+        .trim()
+        .to_owned();
+    let schema = format!("dim_v11_v12_{}", Uuid::new_v4().simple());
+    let (observer, conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    observer
+        .batch_execute(&format!("CREATE SCHEMA {schema}"))
+        .await
+        .unwrap();
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    let scoped = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+
+    let first = PostgresStorage::open(&scoped).await.unwrap();
+    let pg = PostgresTimelineStore::new(first.clone());
+    pg.create_session("v11-session", &SessionConfig::default())
+        .await
+        .unwrap();
+    drop(pg);
+    drop(first);
+
+    observer
+        .execute(
+            &format!("UPDATE {schema}.dim_store_format SET version = 11 WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let upgraded = PostgresStorage::open(&scoped).await.unwrap();
+    let marker: i32 = observer
+        .query_one(
+            &format!("SELECT version FROM {schema}.dim_store_format WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        marker >= 12,
+        "the v11 upgrade must write at least v12: {marker}"
+    );
+    assert_eq!(marker, dim_app_server::storage::postgres::FORMAT);
+    let count: i64 = observer
+        .query_one(
+            &format!("SELECT count(*) FROM {schema}.agent_sessions WHERE session_id='v11-session'"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 1);
+    drop(upgraded);
+
+    let future = dim_app_server::storage::postgres::FORMAT + 1;
+    observer
+        .execute(
+            &format!("UPDATE {schema}.dim_store_format SET version = {future} WHERE singleton"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let refused = PostgresStorage::open(&scoped)
+        .await
+        .err()
+        .expect("a newer PostgreSQL marker must be refused");
+    assert!(
+        refused.to_string().contains(&format!(
+            "unsupported PostgreSQL Session store format v{future}"
+        )),
+        "{refused}"
+    );
 }

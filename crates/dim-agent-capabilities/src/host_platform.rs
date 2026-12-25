@@ -2960,6 +2960,7 @@ pub struct HostPlatformPlugin {
     execution: Option<Key<ExecutionSettings>>,
     toolchain: Option<Key<ToolchainSourceHost>>,
     product_home: Option<PathBuf>,
+    child_home: Option<PathBuf>,
     protected_files: Vec<PathBuf>,
     strict_boundary: bool,
     target: crate::environment::MountTarget,
@@ -2978,6 +2979,7 @@ impl HostPlatformPlugin {
             execution,
             toolchain,
             product_home: None,
+            child_home: None,
             protected_files: Vec::new(),
             strict_boundary: false,
             target: crate::environment::MountTarget::Local,
@@ -2998,6 +3000,7 @@ impl HostPlatformPlugin {
             execution: None,
             toolchain: None,
             product_home: None,
+            child_home: None,
             protected_files: Vec::new(),
             strict_boundary: false,
             target,
@@ -3007,6 +3010,11 @@ impl HostPlatformPlugin {
 
     pub fn with_product_home(mut self, home: Option<PathBuf>) -> Self {
         self.product_home = home;
+        self
+    }
+
+    pub fn with_child_home(mut self, home: Option<PathBuf>) -> Self {
+        self.child_home = home;
         self
     }
 
@@ -3075,7 +3083,11 @@ impl DynPlugin for HostPlatformPlugin {
             {
                 platform.home = canonical;
             }
-            if self.config.home.is_some() {
+            let child_home = self
+                .child_home
+                .as_ref()
+                .or_else(|| self.config.home.as_ref().map(|_| &platform.home));
+            if let Some(child_home) = child_home {
                 let keys: &[&str] = if cfg!(windows) {
                     &["USERPROFILE", "HOME"]
                 } else {
@@ -3085,10 +3097,9 @@ impl DynPlugin for HostPlatformPlugin {
                     .env
                     .retain(|(name, _)| !keys.iter().any(|key| name.eq_ignore_ascii_case(key)));
                 for key in keys {
-                    platform.env.push((
-                        OsString::from(key),
-                        platform.home.as_os_str().to_os_string(),
-                    ));
+                    platform
+                        .env
+                        .push((OsString::from(key), child_home.as_os_str().to_os_string()));
                 }
             }
             platform.product_home = self.product_home.clone();

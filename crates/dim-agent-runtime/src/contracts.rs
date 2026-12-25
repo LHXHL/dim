@@ -88,6 +88,8 @@ pub struct TimelineInfo {
     pub creation_prompt: Option<String>,
     #[serde(skip)]
     pub creation_title: Option<String>,
+    #[serde(skip)]
+    pub replace: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +122,7 @@ impl From<BranchRecord> for TimelineInfo {
             creation_source: None,
             creation_prompt: None,
             creation_title: None,
+            replace: false,
         }
     }
 }

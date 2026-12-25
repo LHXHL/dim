@@ -697,6 +697,7 @@ pub(crate) async fn rpc_import(
     }
 
     let cwd = session_cwd(&params.cwd).await?;
+    rpc.config.check_local_cwd(std::path::Path::new(&cwd))?;
     let host = rpc.index.host(params.agent_id.as_deref()).ok_or_else(|| {
         let agent_id = params
             .agent_id

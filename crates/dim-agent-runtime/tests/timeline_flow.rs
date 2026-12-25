@@ -258,6 +258,7 @@ async fn before_pipeline_is_atomic_and_branch_snapshots_share_only_fixed_prefix(
     timeline
         .append(
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 1 },
                 source: BranchSource::Host {
@@ -905,6 +906,7 @@ async fn a_first_event_anchor_inside_an_atomic_batch_is_read_alone() {
 
 fn branch_create(branch: &str, at: u64) -> EventDraft {
     EventKind::BranchCreate(BranchCreateData {
+        replace: false,
         creation_key: None,
         at: BranchCreateAt::Sequence { sequence: at },
         source: BranchSource::Host {

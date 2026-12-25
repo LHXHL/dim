@@ -4912,6 +4912,64 @@ async fn delivered_input_line(
     None
 }
 
+pub(crate) fn pending_delegations(after: Option<u64>) -> QueryFilter {
+    let kind = |kind: &str| QueryFilter::In {
+        value: QueryOperand::Field {
+            path: "kind".into(),
+        },
+        values: vec![kind.into()],
+    };
+    let related = |path: &str| QueryFilter::Compare {
+        left: QueryOperand::Field { path: path.into() },
+        comparison: dim_agent_runtime::QueryComparison::Eq,
+        right: QueryOperand::Outer { path: "id".into() },
+    };
+    let mut conditions = vec![
+        kind("collaboration/request"),
+        QueryFilter::Not {
+            condition: Box::new(QueryFilter::Exists {
+                condition: Box::new(QueryFilter::Or {
+                    conditions: vec![
+                        QueryFilter::And {
+                            conditions: vec![
+                                kind("collaboration/result"),
+                                related("data.request_event_id"),
+                            ],
+                        },
+                        QueryFilter::And {
+                            conditions: vec![
+                                kind("collaboration/delivered"),
+                                related("data.op_event_id"),
+                                QueryFilter::Compare {
+                                    left: QueryOperand::Field {
+                                        path: "data.status".into(),
+                                    },
+                                    comparison: dim_agent_runtime::QueryComparison::Eq,
+                                    right: QueryOperand::Value {
+                                        value: "error".into(),
+                                    },
+                                },
+                            ],
+                        },
+                    ],
+                }),
+            }),
+        },
+    ];
+    if let Some(after) = after {
+        conditions.push(QueryFilter::Compare {
+            left: QueryOperand::Field {
+                path: "position.sequence".into(),
+            },
+            comparison: dim_agent_runtime::QueryComparison::Gt,
+            right: QueryOperand::Value {
+                value: after.into(),
+            },
+        });
+    }
+    QueryFilter::And { conditions }
+}
+
 async fn restore(
     service: Arc<CollaborationSession>,
     phase: Arc<BranchLifecycle>,
@@ -4949,32 +5007,7 @@ async fn restore(
         through: Some(through),
         include_publishing: true,
         query: QuerySpec {
-            filter: Some(QueryFilter::And {
-                conditions: vec![
-                    kind("collaboration/request"),
-                    QueryFilter::Not {
-                        condition: Box::new(QueryFilter::Exists {
-                            condition: Box::new(QueryFilter::Or {
-                                conditions: vec![
-                                    QueryFilter::And {
-                                        conditions: vec![
-                                            kind("collaboration/result"),
-                                            related("data.request_event_id"),
-                                        ],
-                                    },
-                                    QueryFilter::And {
-                                        conditions: vec![
-                                            kind("collaboration/delivered"),
-                                            related("data.op_event_id"),
-                                            equal("data.status", "error".into()),
-                                        ],
-                                    },
-                                ],
-                            }),
-                        }),
-                    },
-                ],
-            }),
+            filter: Some(pending_delegations(None)),
             select: QuerySelect::Fields {
                 fields: vec!["id".into()],
             },

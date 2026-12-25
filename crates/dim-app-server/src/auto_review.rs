@@ -1427,6 +1427,19 @@ fn is_operator_input(data: &InputMessageData, tags: Option<&[String]>) -> bool {
     let Some((first, rest)) = data.blocks.split_first() else {
         return true;
     };
+    let retires_branch_state = |block: &InputBlock| {
+        matches!(
+            block,
+            InputBlock::Raw {
+                key: Some(key),
+                retire: true,
+                ..
+            } if key == "branch:line" || key == "branch:roster" || key == "branch:parent"
+        )
+    };
+    if retires_branch_state(first) && rest.iter().all(retires_branch_state) {
+        return data.user.is_some();
+    }
     let is_user_line = matches!(
         first,
         InputBlock::Raw {

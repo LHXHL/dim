@@ -88,10 +88,11 @@ impl Person {
 pub struct NarrativeBranch {
     pub head: u64,
     pub chain: Vec<String>,
+    pub replace: bool,
 }
 
 pub trait NarrativeSource: Send + Sync {
-    fn branch(&self, branch_id: &str) -> Result<NarrativeBranch, HostError>;
+    fn branch<'a>(&'a self, branch_id: &'a str) -> HostFuture<'a, NarrativeBranch>;
     fn read<'a>(
         &'a self,
         branch_id: &'a str,
@@ -100,20 +101,26 @@ pub trait NarrativeSource: Send + Sync {
 }
 
 impl NarrativeSource for TimelineTree {
-    fn branch(&self, branch_id: &str) -> Result<NarrativeBranch, HostError> {
-        let first = self
-            .line(branch_id.to_owned())
-            .map_err(HostError::from_agent)?;
-        let head = first.head;
-        let mut chain = vec![branch_id.to_owned()];
-        let mut parent = first.info.parent;
-        while let Some(next) = parent {
-            let line = self.line(next.clone()).map_err(HostError::from_agent)?;
-            chain.push(next);
-            parent = line.info.parent;
-        }
-        chain.reverse();
-        Ok(NarrativeBranch { head, chain })
+    fn branch<'a>(&'a self, branch_id: &'a str) -> HostFuture<'a, NarrativeBranch> {
+        Box::pin(async move {
+            let first = self
+                .line(branch_id.to_owned())
+                .map_err(HostError::from_agent)?;
+            let head = first.head;
+            let mut chain = vec![branch_id.to_owned()];
+            let mut parent = first.info.parent;
+            while let Some(next) = parent {
+                let line = self.line(next.clone()).map_err(HostError::from_agent)?;
+                chain.push(next);
+                parent = line.info.parent;
+            }
+            chain.reverse();
+            Ok(NarrativeBranch {
+                head,
+                chain,
+                replace: first.info.replace,
+            })
+        })
     }
 
     fn read<'a>(
@@ -181,29 +188,46 @@ impl StoredNarrativeSource {
 }
 
 impl NarrativeSource for StoredNarrativeSource {
-    fn branch(&self, branch_id: &str) -> Result<NarrativeBranch, HostError> {
-        let first = self
-            .branches
-            .get(branch_id)
-            .ok_or_else(|| HostError::from_agent(AgentError::UnknownBranch(branch_id.into())))?;
-        let head = first.sequence;
-        let mut chain = vec![branch_id.to_owned()];
-        let mut parent = first.info.parent.as_deref();
-        while let Some(next) = parent {
-            if chain.len() > self.branches.len() {
-                return Err(HostError::from_agent(AgentError::Storage(
-                    "stored branch lineage contains a cycle".into(),
-                )));
+    fn branch<'a>(&'a self, branch_id: &'a str) -> HostFuture<'a, NarrativeBranch> {
+        Box::pin(async move {
+            let first = self.branches.get(branch_id).ok_or_else(|| {
+                HostError::from_agent(AgentError::UnknownBranch(branch_id.into()))
+            })?;
+            let head = first.sequence;
+            let parent = first.info.parent.clone();
+            let mut chain = vec![branch_id.to_owned()];
+            let mut ancestor = parent.as_deref();
+            while let Some(next) = ancestor {
+                if chain.len() > self.branches.len() {
+                    return Err(HostError::from_agent(AgentError::Storage(
+                        "stored branch lineage contains a cycle".into(),
+                    )));
+                }
+                let found = self
+                    .branches
+                    .get(next)
+                    .ok_or_else(|| HostError::from_agent(AgentError::UnknownBranch(next.into())))?;
+                chain.push(next.to_owned());
+                ancestor = found.info.parent.as_deref();
             }
-            let ancestor = self
-                .branches
-                .get(next)
-                .ok_or_else(|| HostError::from_agent(AgentError::UnknownBranch(next.into())))?;
-            chain.push(next.to_owned());
-            parent = ancestor.info.parent.as_deref();
-        }
-        chain.reverse();
-        Ok(NarrativeBranch { head, chain })
+            chain.reverse();
+            let replace = match (parent.as_deref(), first.info.create_anchor) {
+                (Some(parent), Some(anchor)) => crate::timeline_tree::creation_at(
+                    self.store.as_ref(),
+                    self.stored_scope(parent, anchor, anchor),
+                    branch_id,
+                )
+                .await
+                .map_err(HostError::from_agent)?
+                .is_some_and(|creation| creation.replaces()),
+                _ => false,
+            };
+            Ok(NarrativeBranch {
+                head,
+                chain,
+                replace,
+            })
+        })
     }
 
     fn read<'a>(
@@ -311,8 +335,11 @@ pub async fn read_from(
     query: &Query,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let branch = source.branch(branch_id)?;
     let cancelled = || HostError::Cancelled(query.reader.into());
+    let branch = tokio::select! {
+        _ = cancel.cancelled() => return Err(cancelled()),
+        branch = source.branch(branch_id) => branch?,
+    };
     if query.open.is_none() && (query.about.is_some() || query.tool.is_some()) {
         return tokio::select! {
             _ = cancel.cancelled() => Err(cancelled()),
@@ -537,6 +564,7 @@ struct Narrative<'a> {
     own_start: usize,
     floor: usize,
     person: Person,
+    replace: bool,
 }
 
 #[cfg(feature = "testing")]
@@ -554,10 +582,16 @@ fn tell<'a>(told: &mut Told<'a>, id: &'a str) {
 impl<'a> Narrative<'a> {
     #[cfg(feature = "testing")]
     fn new(events: &'a [Arc<AgentEvent>]) -> Self {
-        Self::fold(events, 0, events.len(), Person::Second)
+        Self::fold(events, 0, events.len(), Person::Second, false)
     }
 
-    fn fold(events: &'a [Arc<AgentEvent>], floor: usize, own_start: usize, person: Person) -> Self {
+    fn fold(
+        events: &'a [Arc<AgentEvent>],
+        floor: usize,
+        own_start: usize,
+        person: Person,
+        replace: bool,
+    ) -> Self {
         let own_start = events
             .iter()
             .rposition(|event| matches!(event.kind, EventKind::BranchStart(_)))
@@ -872,6 +906,7 @@ impl<'a> Narrative<'a> {
                     open_turn = None;
                     turn_interrupted = false;
                     if index == own_start
+                        && !replace
                         && let Some(parent) = &data.parent
                     {
                         things.push(Thing {
@@ -953,6 +988,7 @@ impl<'a> Narrative<'a> {
             own_start,
             floor,
             person,
+            replace,
         }
     }
 
@@ -1262,7 +1298,8 @@ impl<'a> Narrative<'a> {
         match turn.outcome {
             Some(outcome) => outcome.text(),
             None if turn.turn_id == calling_turn => "in progress",
-            None if turn.start < self.own_start => "continued on the parent line",
+            None if turn.start < self.own_start && !self.replace => "continued on the parent line",
+            None if turn.start < self.own_start => "cut off",
             None => "in progress",
         }
     }
@@ -2071,6 +2108,7 @@ mod stored_tests {
                     "bc-1",
                     8,
                     EventKind::BranchCreate(BranchCreateData {
+                        replace: false,
                         creation_key: None,
                         branch: "child".into(),
                         at: BranchCreateAt::Sequence { sequence: 7 },
@@ -2168,7 +2206,7 @@ mod stored_tests {
         let source = StoredNarrativeSource::load(store, "s1".into(), &cancel)
             .await
             .unwrap();
-        let branch = source.branch("child").unwrap();
+        let branch = source.branch("child").await.unwrap();
         assert_eq!(branch.head, 8);
         assert_eq!(branch.chain, vec!["main", "child"]);
 

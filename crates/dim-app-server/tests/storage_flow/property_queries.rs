@@ -28,6 +28,7 @@ async fn frozen_query_rows_keep_branch_order_and_the_legacy_output_default() {
         record(
             2,
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 1 },
                 source: BranchSource::Host {
@@ -2454,6 +2455,7 @@ async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
         record(
             3,
             EventKind::BranchCreate(BranchCreateData {
+                replace: false,
                 creation_key: None,
                 at: BranchCreateAt::Sequence { sequence: 2 },
                 source: BranchSource::Host {
@@ -3899,6 +3901,7 @@ async fn query_cursors_reject_changed_logical_scope_and_queries_in_both_stores()
             record(
                 4,
                 EventKind::BranchCreate(BranchCreateData {
+                    replace: false,
                     creation_key: None,
                     at: BranchCreateAt::Sequence { sequence: 3 },
                     source: BranchSource::Host {
