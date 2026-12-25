@@ -30,3 +30,10 @@ impl ToolMode {
         }
     }
 }
+
+pub fn canonical_tool_name(name: &str) -> &str {
+    match name {
+        "codemode" => "run_js",
+        other => other,
+    }
+}

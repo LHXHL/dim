@@ -1281,6 +1281,25 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_codemode_call_still_groups_as_a_program() {
+        let mut program = call(
+            "codemode",
+            json!({"code": "return 1", "title": "Read the manifest"}),
+            Some("ok"),
+        );
+        program.call_id = Some("c1".into());
+        program.tool_lookup_done = true;
+        let mut child = call("read", json!({"path": "Cargo.toml"}), Some("manifest"));
+        child.call_id = Some("c2".into());
+        child.parent_call_id = Some("c1".into());
+        let rows = [program, child];
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["✓ Read the manifest · 1 tool call"]
+        );
+    }
+
+    #[test]
     fn a_program_title_stands_for_the_group_and_keeps_its_child_count() {
         let mut program = call(
             "run_js",

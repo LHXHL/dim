@@ -147,6 +147,8 @@ describe('tool labels', () => {
     expect(getTimelineToolLabelKey('agent', 'subagent', { action: 'cancel' })).toBe('toolDisplay.cancelAgent')
     expect(getTimelineToolLabelKey('agent', 'subagent', { action: 'models' })).toBe('toolDisplay.agent')
     expect(getTimelineToolLabelKey(undefined, 'unknown')).toBe('timelineToolSummary.usedTool')
+    expect(getTimelineToolLabelKey('run_js', 'unknown')).toBe('toolDisplay.runCode')
+    expect(getTimelineToolLabelKey('codemode', 'unknown')).toBe('toolDisplay.runCode')
   })
 
   it('uses action-specific keys for browser and computer-use calls', () => {

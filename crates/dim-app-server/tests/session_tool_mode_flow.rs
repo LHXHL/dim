@@ -941,7 +941,7 @@ async fn a_top_level_call_outside_the_mode_is_refused() {
     let errors = error_results(&events);
     assert_eq!(errors.len(), 2, "{errors:?}");
     for name in ["echo", "codemod"] {
-        let expected = format!("Unknown tool: {name}. Available tools: codemode");
+        let expected = format!("Unknown tool: {name}. Available tools: run_js");
         assert!(
             errors.contains(&serde_json::to_string(&expected).unwrap()),
             "{errors:?}"

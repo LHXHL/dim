@@ -5086,6 +5086,31 @@ async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_codemode_matcher_still_selects_run_js() {
+    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "run_js"]).await;
+    let pre = env.path("run-js-pre");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [serde_json::json!({
+            "matcher": "codemode",
+            "hooks": [{"type": "command", "command": marking(&pre, "codemode")}],
+        })],
+    })));
+    let session = env.codemode_session().await;
+    session
+        .submit("tool:run_js {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    wait_file(
+        &pre,
+        "the stored codemode matcher did not select run_js at PreToolUse",
+    )
+    .await;
+    env.codemode.started.notified().await;
+    env.codemode.release.notify_one();
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bound() {
     let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "run_js"]).await;
     let pre = env.path("read-pre");

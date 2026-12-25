@@ -57,10 +57,20 @@ pub enum FileAccess {
 pub struct PermissionPolicy {
     #[serde(default)]
     pub preset: PermissionPreset,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "canonical_tool_list")]
     pub allowed_tools: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "canonical_tool_list")]
     pub disallowed_tools: Vec<String>,
+}
+
+fn canonical_tool_list<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    let names = Vec::<String>::deserialize(deserializer)?;
+    Ok(names
+        .into_iter()
+        .map(|name| crate::canonical_tool_name(&name).to_owned())
+        .collect())
 }
 
 impl PermissionPolicy {

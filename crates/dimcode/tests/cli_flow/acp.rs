@@ -6712,6 +6712,7 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
             ("skill", "skill", json!({"skill_name":"test-audit"}), Value::Null),
             ("skill-multiline", "skill", json!({"skill_name":"test-audit\nreview"}), Value::Null),
             ("codemode", "run_js", json!({"title":"Check the CLI","code":"return 1"}), Value::Null),
+            ("codemode-legacy", "codemode", json!({"title":"Legacy program","code":"return 1"}), Value::Null),
             ("wait", "wait", json!({"taskId":"task-1"}), Value::Null),
             ("exec_stop", "exec_stop", json!({"taskId":"task-2"}), Value::Null),
             ("schedule", "schedule", json!({"action":"create","job":{"name":"nightly","schedule":{"every_minutes":30}}}), Value::Null),
@@ -6779,6 +6780,8 @@ fn acp_stdio_titles_builtin_and_mcp_tools_and_trims_blank_titles() {
     );
     assert_eq!(announced("codemode")["title"], "Check the CLI");
     assert_eq!(announced("codemode")["kind"], "execute");
+    assert_eq!(announced("codemode-legacy")["title"], "Legacy program");
+    assert_eq!(announced("codemode-legacy")["kind"], "execute");
     assert_eq!(announced("wait")["title"], "Wait for task task-1");
     assert_eq!(announced("exec_stop")["title"], "Stop task task-2");
     assert_eq!(announced("schedule")["title"], "Create schedule nightly");

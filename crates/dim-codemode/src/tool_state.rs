@@ -205,9 +205,11 @@ async fn last_codemode_call_sequence(
     };
     let had_codemode = match tools {
         QueryValue::Value { value } => value.as_array().is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|tool| tool.get("name").and_then(|name| name.as_str()) == Some("run_js"))
+            tools.iter().any(|tool| {
+                tool.get("name")
+                    .and_then(|name| name.as_str())
+                    .is_some_and(|name| dim_agent_types::canonical_tool_name(name) == "run_js")
+            })
         }),
         _ => false,
     };
@@ -258,6 +260,10 @@ async fn prior_configured(
         serde_json::from_value(value).expect("settings follow their event contract");
     Ok(Some(match configuration.tools {
         Some(tools) => {
+            let mut tools = tools;
+            for tool in &mut tools {
+                tool.name = dim_agent_types::canonical_tool_name(&tool.name).to_owned();
+            }
             let delegated = project_delegated(ToolMode::Codemode, &tools);
             PriorConfigured::Declared(delegated_fingerprint(&delegated))
         }

@@ -20391,8 +20391,8 @@ mod tests {
 
         drawn.app.tool_detail = Detail::Summary;
         let tree = vec![
-            call("tree", "parent-a", None, "run_js", ""),
-            call("tree", "parent-b", None, "run_js", ""),
+            call("tree", "parent-a", None, "codemode", ""),
+            call("tree", "parent-b", None, "codemode", ""),
             call("tree", "one", Some("parent-a"), "exec", "first child"),
             call("tree", "nested", Some("parent-a"), "run_js", ""),
             call("tree", "deep", Some("nested"), "exec", "deep output"),

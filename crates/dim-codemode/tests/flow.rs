@@ -3401,6 +3401,147 @@ async fn resume_after_offline_tool_change_emits_dim_state_once() {
     host_c.close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_with_history_naming_the_retired_entry_keeps_code_mode_and_notices_once() {
+    use dim_agent_runtime::{Timeline, TimelineKey, TimelineStore};
+    let store = Arc::new(MemoryTimelineStore::default());
+    let legacy = definition("codemode", "Run a program", json!({"type": "object"}));
+    store
+        .create_session(
+            "legacy-entry",
+            &SessionConfig {
+                tools: Some(vec!["codemode".into(), "echo".into(), "wait".into()]),
+                interactive: false,
+                permission_policy: PermissionPolicy::default(),
+                tool_mode: ToolMode::Codemode,
+                ..SessionConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    let timeline = Timeline::new(
+        rutis::Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: "legacy-entry".into(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        store.clone(),
+    );
+    timeline
+        .append(
+            EventKind::BranchStart(BranchStartData {
+                parent: None,
+                create_event: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    timeline
+        .append(
+            EventKind::ContextConfigured(ContextConfiguredData {
+                timeline: "main".into(),
+                revision: "legacy".into(),
+                previous: None,
+                prompt: None,
+                settings: Box::new(ModelConfiguration {
+                    provider_id: "test".into(),
+                    model_id: "mock".into(),
+                    capability_snapshot: None,
+                    tools: Some(vec![legacy.clone()]),
+                    tool_sources: vec![],
+                    config: None,
+                    metadata: None,
+                }),
+                system: None,
+                system_source: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    let mut request = ModelRequest::new("test", "mock", vec![]);
+    request.tools = Some(Arc::new(vec![legacy]));
+    timeline
+        .append(
+            EventKind::ModelCall(ModelCallData {
+                turn_id: "t1".into(),
+                request_id: "r1".into(),
+                request: Arc::new(request),
+                configuration: None,
+                prompt: None,
+                failure_chain: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    dim_agent_runtime::core::close_timeline(&timeline)
+        .await
+        .unwrap();
+
+    let model = Arc::new(Script::default());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(model.clone())))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install(&mut builder);
+    defaults::tool_host(&mut builder, Arc::new(TestTools { inner: MockTools }));
+    dim_codemode::install_required_with_config(&mut builder, CodeModeConfig::default());
+    let host = MinimalHost::start(&builder).await.unwrap();
+    let session = host
+        .restore_session("legacy-entry".into(), Default::default())
+        .await
+        .unwrap();
+    let registry = session.session_service::<ToolRegistry>().unwrap();
+    assert_eq!(registry.effective_mode(), ToolMode::Codemode);
+    let names: Vec<String> = registry
+        .visible_declarations()
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    assert!(names.contains(&"run_js".to_owned()), "{names:?}");
+    assert!(!names.contains(&"codemode".to_owned()), "{names:?}");
+    let notices = |events: &[Arc<AgentEvent>]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::InputMessage(data) => Some(&data.blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|block| {
+                let InputBlock::Raw { text, key, .. } = block;
+                key.as_deref()
+                    .is_some_and(|k| k.starts_with("state:dim/codemode/tools:"))
+                    .then_some(text.clone())
+            })
+            .collect()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let blocks = loop {
+        let blocks = notices(&branch_events(&session, "main", ..).await.unwrap());
+        if !blocks.is_empty() || tokio::time::Instant::now() >= deadline {
+            break blocks;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        blocks.len(),
+        1,
+        "a resumed legacy session whose delegated set changed emits one notice: {blocks:?}"
+    );
+    session.close().await.unwrap();
+    host.close().await.unwrap();
+}
+
 async fn wait_for_nested_tool_call(session: &Session, parent_call_id: &str) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -4817,7 +4958,7 @@ async fn core_builtin_context_handles_child_branches_and_forks_without_duplicate
 async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frames() {
     let fixture = Fixture::new().await;
 
-    let line1_runtime = run_one(&fixture, vec!["codemode"], r#"throw new Error("line one")"#).await;
+    let line1_runtime = run_one(&fixture, vec!["run_js"], r#"throw new Error("line one")"#).await;
     let msg = text(&line1_runtime);
     assert_eq!(line1_runtime.is_error, Some(true));
     assert!(msg.contains("Error: line one (program.js:1:11)"), "{msg}");
@@ -4830,7 +4971,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
     assert!(!msg.contains("<codemode-host>"), "{msg}");
     assert!(!msg.contains("program.js:2"), "{msg}");
 
-    let line1_syntax = run_one(&fixture, vec!["codemode"], "const x = ;").await;
+    let line1_syntax = run_one(&fixture, vec!["run_js"], "const x = ;").await;
     let msg = text(&line1_syntax);
     assert_eq!(line1_syntax.is_error, Some(true));
     assert!(msg.contains("SyntaxError:"), "{msg}");
@@ -4839,7 +4980,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
     assert!(!msg.contains("eval_script"), "{msg}");
     assert!(!msg.contains("<codemode-host>"), "{msg}");
 
-    let eof_syntax = run_one(&fixture, vec!["codemode"], "const a = 1;\nreturn (").await;
+    let eof_syntax = run_one(&fixture, vec!["run_js"], "const a = 1;\nreturn (").await;
     let msg = text(&eof_syntax);
     assert_eq!(eof_syntax.is_error, Some(true));
     assert!(msg.contains("SyntaxError:"), "{msg}");
@@ -4850,7 +4991,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let mut syntax_1170_lines = vec!["void 0;".to_owned(); 1169];
     syntax_1170_lines.push("const broken = String.raw`a`[[`;".to_owned());
-    let syntax_1170 = run_one(&fixture, vec!["codemode"], &syntax_1170_lines.join("\n")).await;
+    let syntax_1170 = run_one(&fixture, vec!["run_js"], &syntax_1170_lines.join("\n")).await;
     let msg = text(&syntax_1170);
     assert_eq!(syntax_1170.is_error, Some(true));
     assert!(msg.contains("SyntaxError:"), "{msg}");
@@ -4865,7 +5006,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let mut backtick_lines = vec!["void 0;".to_owned(); 40];
     backtick_lines.push("const bad = `foo` `bar`;".to_owned());
-    let backtick_41 = run_one(&fixture, vec!["codemode"], &backtick_lines.join("\n")).await;
+    let backtick_41 = run_one(&fixture, vec!["run_js"], &backtick_lines.join("\n")).await;
     let msg = text(&backtick_41);
     assert_eq!(backtick_41.is_error, Some(true));
     assert!(msg.contains("TypeError: not a function"), "{msg}");
@@ -4877,7 +5018,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let leading_comment_ok = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "// leading comment\nreturn 42; // trailing comment",
     )
     .await;
@@ -4886,7 +5027,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let comment_error = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "// leading comment\nconst a = 1;\nthrow new ReferenceError(\"on three\") // trailing",
     )
     .await;
@@ -4905,7 +5046,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let nested = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "function inner() {\n  return missingName;\n}\nfunction outer() {\n  return inner();\n}\nreturn outer();",
     )
     .await;
@@ -4922,7 +5063,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let async_err = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         "const r = await tools.call(\"echo\", {text: \"ok\"});\nconst empty = null;\nreturn empty.missing;",
     )
     .await;
@@ -4935,7 +5076,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let tool_err = run_one(
         &fixture,
-        vec!["codemode", "fail"],
+        vec!["run_js", "fail"],
         "const step = 1;\nawait tools.call(\"fail\", {});",
     )
     .await;
@@ -4950,7 +5091,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let job_err = run_one(
         &fixture,
-        vec!["codemode", "slow"],
+        vec!["run_js", "slow"],
         "queueMicrotask(() => {\n  throw new Error(\"microtask boom\");\n});\nawait tools.call(\"slow\", {millis: 50});\nreturn \"ok\";",
     )
     .await;
@@ -4971,7 +5112,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
     let huge_line = format!(
         "const a = \"{huge_prefix}\"; const bad = missingHugeIdentifier; const b = \"{huge_suffix}\";"
     );
-    let huge_err = run_one(&fixture, vec!["codemode"], &huge_line).await;
+    let huge_err = run_one(&fixture, vec!["run_js"], &huge_line).await;
     let msg = text(&huge_err);
     assert_eq!(huge_err.is_error, Some(true));
     assert!(msg.contains("ReferenceError:"), "{msg}");
@@ -4997,7 +5138,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let circular = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = {}; a.self = a; return a;",
     )
     .await;
@@ -5008,19 +5149,19 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let lf_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\nthrow new Error(\"eol\")",
     )
     .await;
     let crlf_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\r\nthrow new Error(\"eol\")",
     )
     .await;
     let cr_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\rthrow new Error(\"eol\")",
     )
     .await;
@@ -5038,7 +5179,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let trailing_cr_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\nthrow new Error(\"eol\")\r",
     )
     .await;
@@ -5069,7 +5210,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let leading_newline = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "\nthrow new Error(\"after leading newline\")",
     )
     .await;
@@ -5088,7 +5229,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let u2028_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\nconst b = 2;\u{2028}throw new Error(\"u2028\")",
     )
     .await;
@@ -5102,7 +5243,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let u2028_col1_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\u{2028}missingAfterU2028()",
     )
     .await;
@@ -5117,7 +5258,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let u2029_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\nconst b = 2;\u{2029}throw new Error(\"u2029\")",
     )
     .await;
@@ -5131,7 +5272,7 @@ async fn quickjs_diagnostics_report_exact_user_lines_excerpts_and_isolated_frame
 
     let u2029_col1_err = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         "const a = 1;\u{2029}missingAfterU2029()",
     )
     .await;
@@ -5153,7 +5294,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_known = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         "const step = 1;\nawait tools.echo({text: \"hi\"});",
     )
     .await;
@@ -5174,7 +5315,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_known_line1 = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"tools.echo({text: "hi"});"#,
     )
     .await;
@@ -5192,7 +5333,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_known_bracket = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"await tools["echo"]({text: "hi"});"#,
     )
     .await;
@@ -5209,7 +5350,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let caught_known = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"try { await tools.echo({text: "hi"}); } catch (error) { return { name: error.name, message: error.message }; }"#,
     )
     .await;
@@ -5220,7 +5361,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let nullish_fallback = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"const callEcho = tools.echo ?? ((args) => tools.call("echo", args)); return await callEcho({text: "fallback"});"#,
     )
     .await;
@@ -5234,7 +5375,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_unknown_exec = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         "const step = 1;\nawait tools.exec_stop({taskId: \"t1\"});",
     )
     .await;
@@ -5255,7 +5396,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_unknown_read = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         r#"const label = "中文中文中文中文中文中文中文中文中文中文"; await tools.read({path: "a.txt"});"#,
     )
     .await;
@@ -5277,7 +5418,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let direct_bracket = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         r#"await tools["exec_stop"]({taskId: "t1"});"#,
     )
     .await;
@@ -5292,7 +5433,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let shadowed_tools = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         "const tools = { exec: 5 }; tools.exec();",
     )
     .await;
@@ -5314,7 +5455,7 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
 
     let unrelated_call = run_one(
         &fixture,
-        vec!["codemode"],
+        vec!["run_js"],
         r#"const bad = null; bad(); tools.exec_stop({taskId: "t1"});"#,
     )
     .await;
@@ -5323,13 +5464,13 @@ async fn tools_direct_method_calls_report_tools_call_hint_and_preserve_object_se
     assert!(msg.contains("TypeError: not a function"), "{msg}");
     assert!(!msg.contains("tools.call("), "{msg}");
 
-    let return_tools = run_one(&fixture, vec!["codemode", "echo"], "return tools;").await;
+    let return_tools = run_one(&fixture, vec!["run_js", "echo"], "return tools;").await;
     assert_eq!(return_tools.is_error, None, "{}", text(&return_tools));
     assert_eq!(text(&return_tools), "{}");
 
     let semantics = run_one(
         &fixture,
-        vec!["codemode", "echo"],
+        vec!["run_js", "echo"],
         r#"
         return {
           echoType: typeof tools.echo,

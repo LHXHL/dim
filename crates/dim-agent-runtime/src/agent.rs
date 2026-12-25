@@ -192,6 +192,8 @@ impl Agent {
         if self.0.closing.is_cancelled() {
             return Err(AgentError::Closed("agent".into()));
         }
+        let mut config = config;
+        config.canonical_tool_names();
         let assembly = self.0.assembly.clone();
         let (send, mut recv) = watch::channel(None);
         {
