@@ -26,6 +26,18 @@ use uuid::Uuid;
 
 type Key = (String, PromptScope);
 
+pub(crate) fn branch_entry<'a>(
+    prompts: &'a PromptSnapshot,
+    source: &str,
+) -> Option<&'a PromptEntry> {
+    prompts.entries.get(&(
+        source.to_owned(),
+        PromptScope::Branch {
+            timeline: ROOT_BRANCH_ID.into(),
+        },
+    ))
+}
+
 #[derive(Clone)]
 pub(crate) struct TurnDelivery {
     pub turn_id: String,

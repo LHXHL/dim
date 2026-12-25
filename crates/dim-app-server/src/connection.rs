@@ -1765,6 +1765,7 @@ impl Connection {
             Call::PromptRefresh(p) => (Some(&p.session_id), None),
             Call::HostConfigGet(p) => (Some(&p.session_id), None),
             Call::HostConfigUpdate(p) => (Some(&p.session_id), None),
+            Call::BasePromptGet(p) | Call::BasePromptRefresh(p) => (Some(&p.session_id), None),
             Call::PermissionUpdate(p) => (Some(&p.session_id), None),
             Call::ExecStop(p) => (Some(&p.session_id), None),
             Call::ModelUpdate(p) => (Some(&p.session_id), None),
@@ -2167,6 +2168,22 @@ impl Connection {
                 )
                 .await?,
             ),
+            Call::BasePromptGet(_) | Call::BasePromptRefresh(_) if usage.host.driver.is_some() => {
+                return Err(RpcError::app(
+                    -32000,
+                    "unsupported",
+                    format!(
+                        "External agent driver `{}` manages its own base prompt",
+                        usage.host.driver.as_ref().expect("driver").driver_id
+                    ),
+                ));
+            }
+            Call::BasePromptGet(_) => {
+                Reply::BasePrompt(host_config::base_prompt_get(session).await?)
+            }
+            Call::BasePromptRefresh(_) => {
+                Reply::BasePrompt(host_config::base_prompt_refresh(session).await?)
+            }
             Call::PermissionGet(p) => {
                 let state = session
                     .line(&p.branch_id)
@@ -4660,6 +4677,7 @@ impl RpcService {
             Call::PromptRefresh(p) => Some(&p.session_id),
             Call::HostConfigGet(p) => Some(&p.session_id),
             Call::HostConfigUpdate(p) => Some(&p.session_id),
+            Call::BasePromptGet(p) | Call::BasePromptRefresh(p) => Some(&p.session_id),
             Call::PermissionUpdate(p) => Some(&p.session_id),
             Call::ExecStop(p) => Some(&p.session_id),
             Call::ModelUpdate(p) => Some(&p.session_id),

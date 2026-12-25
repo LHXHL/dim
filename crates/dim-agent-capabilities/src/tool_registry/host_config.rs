@@ -1,18 +1,19 @@
 use crate::{
     prompt::{Prompt, PromptConfigure, PromptSourceAdoption},
-    prompt_sources::{self, SESSION, sha256_version},
+    prompt_sources::{self, BASE, SESSION, sha256_version},
     prompt_state::PromptSnapshot,
+    skills::INSTRUCTIONS_SOURCE,
     tool_registry::{Adoption, Declarations, ToolError, ToolRegistry},
 };
 use dim_agent_runtime::{
-    AgentError, ConfigureOutcome, Dispatcher, InstructionMode, InstructionSources, QueryFilter,
-    QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect,
-    QuerySpec, QueryValue, Result, Session, SessionConfig, Timeline, TimelineQuery,
-    TimelineQueryDirection, TimelineQueryScope,
+    AgentError, BranchDirectoryState, ConfigureOutcome, Dispatcher, InstructionMode,
+    InstructionSources, Line, QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput,
+    QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Result, Session, SessionConfig,
+    Timeline, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
-    EventDraft, EventKind, ExtensionEvent, PromptChange, PromptDelivery, PromptEntry, PromptScope,
-    ROOT_BRANCH_ID, ToolDefinition, ToolMode, ToolSourceVersion,
+    EventDraft, EventKind, ExtensionEvent, PromptChange, PromptDelivery, PromptEntry,
+    PromptReference, PromptScope, ROOT_BRANCH_ID, ToolDefinition, ToolMode, ToolSourceVersion,
 };
 use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,28 @@ fn appended(body: &str, scope: PromptScope) -> Option<PromptEntry> {
     })
 }
 
+fn base_prompt_entry(body: &str, scope: PromptScope) -> Option<PromptEntry> {
+    (!body.trim().is_empty()).then(|| PromptEntry {
+        source: BASE.into(),
+        version: sha256_version(body),
+        body: body.into(),
+        scope,
+        delivery: PromptDelivery::System,
+        order: 0,
+    })
+}
+
+fn skills_instructions_entry(body: &str, scope: PromptScope) -> Option<PromptEntry> {
+    (!body.trim().is_empty()).then(|| PromptEntry {
+        source: INSTRUCTIONS_SOURCE.into(),
+        version: sha256_version(body),
+        body: body.into(),
+        scope,
+        delivery: PromptDelivery::System,
+        order: 30,
+    })
+}
+
 impl Creation {
     pub fn capture(system: &mut String, append: Option<&str>) -> Self {
         if let Some(text) = append {
@@ -180,13 +203,28 @@ impl Creation {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    Created,
+    #[default]
+    Update,
+    Text,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub origin: Origin,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub append_system_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills_instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_instructions: Option<InstructionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,7 +258,10 @@ impl Snapshot {
             version: 0,
             settings: Settings {
                 tools: config.tools.clone(),
+                origin: Origin::Created,
                 append_system_prompt: append,
+                base_prompt: None,
+                skills_instructions: None,
                 project_instructions: None,
                 user_instructions: None,
             },
@@ -275,7 +316,7 @@ impl Snapshot {
 
     pub(super) fn effective_tools(&self, config: &SessionConfig) -> Option<Vec<String>> {
         let mut tools = self.settings.tools.clone()?;
-        if self.version != 0 {
+        if self.settings.origin == Origin::Update {
             let leader = config.collaboration_role == dim_agent_runtime::CollaborationRole::Leader;
             tools.retain(|name| match name.as_str() {
                 "ask_user"
@@ -331,6 +372,15 @@ impl Snapshot {
         if let Some(text) = &self.settings.append_system_prompt {
             change(APPEND, appended(text, scope.clone()));
         }
+        if let Some(text) = &self.settings.base_prompt {
+            change(BASE, base_prompt_entry(text, scope.clone()));
+        }
+        if let Some(text) = &self.settings.skills_instructions {
+            change(
+                INSTRUCTIONS_SOURCE,
+                skills_instructions_entry(text, scope.clone()),
+            );
+        }
         Ok(changes)
     }
 }
@@ -342,6 +392,7 @@ pub(crate) struct Shared {
     pending: Option<(Timeline, Arc<Snapshot>)>,
     off_tokens: [CancellationToken; 2],
     instruction_order: Arc<RwLock<()>>,
+    base_prompt_refresh: Arc<tokio::sync::Mutex<()>>,
 }
 
 fn reloading() -> AgentError {
@@ -475,10 +526,40 @@ pub(crate) struct HostAdoption {
     pub split_creation: bool,
 }
 
+fn adopted_body(prompts: &PromptSnapshot, source: &str, target: Option<&String>) -> bool {
+    let Some(target) = target else {
+        return true;
+    };
+    let target = (!target.trim().is_empty()).then_some(target.as_str());
+    crate::prompt::branch_entry(prompts, source).map(|entry| entry.body.as_str()) == target
+}
+
+pub(crate) fn branch_adopted(
+    registry: &ToolRegistry,
+    previous: &Mount,
+    snapshot: &Snapshot,
+    prompts: impl FnOnce() -> PromptSnapshot,
+) -> bool {
+    if snapshot.version != previous.version
+        || previous.tools != snapshot.effective_tools(&registry.config)
+    {
+        return false;
+    }
+    let prompts = prompts();
+    adopted_body(&prompts, BASE, snapshot.settings.base_prompt.as_ref())
+        && (registry.config.skills.as_ref().is_some_and(Vec::is_empty)
+            || adopted_body(
+                &prompts,
+                INSTRUCTIONS_SOURCE,
+                snapshot.settings.skills_instructions.as_ref(),
+            ))
+}
+
 pub(crate) fn at_turn_start<T>(
     registry: &ToolRegistry,
     root: bool,
     previous: &Mount,
+    prompts: impl FnOnce() -> PromptSnapshot,
     on_pin: impl FnOnce(TurnPin),
     write: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Option<HostAdoption>)> {
@@ -495,7 +576,8 @@ pub(crate) fn at_turn_start<T>(
     let effective = snapshot.as_ref().map_or(registry.config.instructions, |s| {
         s.effective_instructions(&registry.config)
     });
-    let pending_snapshot = snapshot.filter(|s| s.version > 0 && s.version != previous.version);
+    let pending_snapshot =
+        snapshot.filter(|s| s.version > 0 && !branch_adopted(registry, previous, s, prompts));
     let turn_pin = TurnPin {
         modes: [effective.project_instructions, effective.user_instructions],
     };
@@ -763,6 +845,20 @@ pub fn get(session: &Session) -> Result<Snapshot> {
     }
 }
 
+fn ensure_open(session: &Session, root: &Line, registry: &ToolRegistry) -> Result<()> {
+    if let Some(error) = session.failure() {
+        return Err(error);
+    }
+    if root.is_closing()
+        || session.is_closing()
+        || session.is_unloading()
+        || registry.closed.is_cancelled()
+    {
+        return Err(AgentError::Closed(session.id().into()));
+    }
+    Ok(())
+}
+
 pub async fn update(
     session: &Session,
     mut current: Snapshot,
@@ -771,20 +867,7 @@ pub async fn update(
 ) -> std::result::Result<Snapshot, UpdateError> {
     let root = session.line(ROOT_BRANCH_ID)?;
     let registry = session.session_service::<ToolRegistry>()?;
-    let ensure_open = || {
-        if let Some(error) = session.failure() {
-            return Err(error);
-        }
-        if root.is_closing()
-            || session.is_closing()
-            || session.is_unloading()
-            || registry.closed.is_cancelled()
-        {
-            return Err(AgentError::Closed(session.id().into()));
-        }
-        Ok(())
-    };
-    ensure_open()?;
+    ensure_open(session, &root, &registry)?;
     if let Some(tools) = &patch.tools {
         let mut seen = std::collections::HashSet::new();
         for name in tools {
@@ -827,11 +910,40 @@ pub async fn update(
             }
         }
     }
+    let changed = current.settings != original;
+    if changed {
+        current.settings.origin = Origin::Update;
+    }
     let generation = registry.host_config.lock().unwrap().active_generation()?;
+    let (snapshot, written) = commit(
+        session,
+        &root,
+        &registry,
+        generation,
+        Some(expected),
+        |latest| {
+            if latest.version != current.version {
+                return Err(UpdateError::Conflict {
+                    current: latest.version,
+                });
+            }
+            Ok(changed.then(|| current.clone()))
+        },
+    )
+    .await?;
+    Ok(if written { snapshot } else { current })
+}
+
+async fn commit(
+    session: &Session,
+    root: &Line,
+    registry: &ToolRegistry,
+    generation: CancellationToken,
+    expected: Option<u64>,
+    next: impl Fn(&Snapshot) -> std::result::Result<Option<Snapshot>, UpdateError>,
+) -> std::result::Result<(Snapshot, bool), UpdateError> {
     let consumed = |sequence| {
         let generation = &generation;
-        let root = &root;
-        let registry = &registry;
         async move {
             tokio::select! {
                 biased;
@@ -852,23 +964,27 @@ pub async fn update(
             Ok(())
         }
     };
-    let committed = loop {
-        let wait = {
+    loop {
+        let (wait, committed) = {
             let mut state = registry.host_config.lock().unwrap();
-            ensure_open()?;
+            ensure_open(session, root, registry)?;
             if generation.is_cancelled() {
                 return Err(reloading().into());
             }
             if let Some((_, pending)) = &state.pending {
-                pending.version
+                (pending.version, None)
             } else {
                 let version = state.published.as_ref().map_or(0, |v| v.version);
-                if version != expected || current.version != version {
+                if expected.is_some_and(|expected| expected != version) {
                     return Err(UpdateError::Conflict { current: version });
                 }
-                if current.settings == original {
-                    return Ok(current);
-                }
+                let current = match state.current() {
+                    Some(snapshot) => (*snapshot).clone(),
+                    None => Snapshot::initial(&registry.config, None)?,
+                };
+                let Some(mut next) = next(&current)? else {
+                    return Ok((current, false));
+                };
                 let order = state.instruction_order.clone();
                 let _order = match order.try_write() {
                     Ok(guard) => guard,
@@ -879,16 +995,262 @@ pub async fn update(
                     }
                     Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                 };
-                let event = root.timeline().append(draft("updated", &current))?;
-                current.version = event.sequence;
-                state.pending = Some((root.timeline().clone(), Arc::new(current.clone())));
+                let event = root.timeline().append(draft("updated", &next))?;
+                next.version = event.sequence;
+                state.pending = Some((root.timeline().clone(), Arc::new(next.clone())));
                 state.sync_tokens(&registry.config);
-                break event.sequence;
+                (event.sequence, Some(next))
             }
         };
         consumed(wait).await?;
+        if let Some(next) = committed {
+            ensure_open(session, root, registry)?;
+            return Ok((next, true));
+        }
+    }
+}
+
+pub struct BasePromptText {
+    pub version: String,
+    pub adopted_version: Option<String>,
+}
+
+impl BasePromptText {
+    fn current(&self) -> bool {
+        self.adopted_version.as_deref() == Some(self.version.as_str())
+    }
+}
+
+pub struct BasePromptState {
+    pub base: BasePromptText,
+    pub skills: Option<BasePromptText>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BasePromptError {
+    #[error(transparent)]
+    Runtime(#[from] AgentError),
+    #[error("prompt settings could not be read: {message}")]
+    Settings { message: String },
+}
+
+impl From<UpdateError> for BasePromptError {
+    fn from(error: UpdateError) -> Self {
+        match error {
+            UpdateError::Runtime(error) => Self::Runtime(error),
+            UpdateError::Conflict { current } => Self::Runtime(AgentError::InvalidInput(format!(
+                "base prompt refresh conflict, current version is {current}"
+            ))),
+        }
+    }
+}
+
+type BranchAdoptions = Vec<Option<String>>;
+
+#[derive(PartialEq, Eq)]
+struct BranchState {
+    lines: Vec<(String, BranchDirectoryState)>,
+    open: Vec<(String, Option<PromptReference>)>,
+}
+
+struct BranchScan {
+    state: BranchState,
+    prompts: Vec<PromptSnapshot>,
+}
+fn branch_prompts(session: &Session) -> Result<BranchScan> {
+    let tree = session.session_service::<crate::timeline_tree::TimelineTree>()?;
+    let mut state = BranchState {
+        lines: Vec::new(),
+        open: Vec::new(),
     };
-    consumed(committed).await?;
-    ensure_open()?;
-    Ok(current)
+    let mut prompts = Vec::new();
+    for entry in tree.directory().lines {
+        state.lines.push((entry.info.id.clone(), entry.state));
+        if entry.state != BranchDirectoryState::Open {
+            continue;
+        }
+        let line = match session.line(&entry.info.id) {
+            Ok(line) => line,
+            Err(error) if entry.info.id == ROOT_BRANCH_ID => return Err(error),
+            Err(_) => continue,
+        };
+        let Some(snapshot) = line.get::<PromptSnapshot>() else {
+            if entry.info.id != ROOT_BRANCH_ID && (line.is_closing() || line.ended()) {
+                continue;
+            }
+            return Err(reloading());
+        };
+        state.open.push((entry.info.id, snapshot.revision.clone()));
+        prompts.push(snapshot);
+    }
+    Ok(BranchScan { state, prompts })
+}
+
+fn branch_adoptions(branches: &[PromptSnapshot], source: &str) -> BranchAdoptions {
+    branches
+        .iter()
+        .map(|prompts| {
+            crate::prompt::branch_entry(prompts, source).map(|entry| sha256_version(&entry.body))
+        })
+        .collect()
+}
+
+fn ensure_same_generation(
+    session: &Session,
+    root: &Line,
+    registry: &ToolRegistry,
+    generation: &CancellationToken,
+) -> Result<()> {
+    if generation.is_cancelled() {
+        return Err(reloading());
+    }
+    ensure_open(session, root, registry)
+}
+
+async fn stable_prompt_inputs(
+    session: &Session,
+    registry: &ToolRegistry,
+) -> std::result::Result<
+    Option<(
+        prompt_sources::ResolvedBasePrompts,
+        Snapshot,
+        Vec<PromptSnapshot>,
+        Line,
+        CancellationToken,
+    )>,
+    BasePromptError,
+> {
+    let root = session.line(ROOT_BRANCH_ID)?;
+    let generation = registry.host_config.lock().unwrap().active_generation()?;
+    let (settings, _) = commit(session, &root, registry, generation.clone(), None, |_| {
+        Ok(None)
+    })
+    .await?;
+    let no_skills = session.config().skills.as_ref().is_some_and(Vec::is_empty);
+    if settings.settings.base_prompt.is_some()
+        && (settings.settings.skills_instructions.is_some() || no_skills)
+    {
+        let Some(resolved) = prompt_sources::resolve_base_prompts(session).await? else {
+            ensure_same_generation(session, &root, registry, &generation)?;
+            return Ok(None);
+        };
+        ensure_same_generation(session, &root, registry, &generation)?;
+        return Ok(Some((resolved, settings, Vec::new(), root, generation)));
+    }
+    let mut before = branch_prompts(session)?;
+    loop {
+        let Some(resolved) = prompt_sources::resolve_base_prompts(session).await? else {
+            ensure_same_generation(session, &root, registry, &generation)?;
+            return Ok(None);
+        };
+        let after = branch_prompts(session)?;
+        if before.state == after.state {
+            ensure_same_generation(session, &root, registry, &generation)?;
+            return Ok(Some((resolved, settings, after.prompts, root, generation)));
+        }
+        before = after;
+    }
+}
+
+fn prompt_text(text: &str, adopted: Option<&String>, branches: &BranchAdoptions) -> BasePromptText {
+    let version = sha256_version(text);
+    let adopted_version = if let Some(adopted) = adopted {
+        Some(sha256_version(adopted))
+    } else if branches.iter().any(|branch| branch.is_none()) {
+        None
+    } else {
+        branches
+            .iter()
+            .flatten()
+            .find(|branch| *branch != &version)
+            .cloned()
+            .or_else(|| Some(version.clone()))
+    };
+    BasePromptText {
+        version,
+        adopted_version,
+    }
+}
+
+fn base_prompt_state(
+    settings: &Snapshot,
+    resolved: &prompt_sources::ResolvedBasePrompts,
+    base: &BranchAdoptions,
+    skills: &BranchAdoptions,
+) -> BasePromptState {
+    BasePromptState {
+        base: prompt_text(&resolved.base, settings.settings.base_prompt.as_ref(), base),
+        skills: resolved
+            .skills
+            .as_ref()
+            .map(|text| prompt_text(text, settings.settings.skills_instructions.as_ref(), skills)),
+    }
+}
+
+pub async fn base_prompt_get(
+    session: &Session,
+) -> std::result::Result<Option<BasePromptState>, BasePromptError> {
+    let registry = session.session_service::<ToolRegistry>()?;
+    let refresh = registry
+        .host_config
+        .lock()
+        .unwrap()
+        .base_prompt_refresh
+        .clone();
+    let _refresh = refresh.lock().await;
+    let Some((resolved, settings, branches, _, _)) =
+        stable_prompt_inputs(session, &registry).await?
+    else {
+        return Ok(None);
+    };
+    let base = branch_adoptions(&branches, BASE);
+    let skills = branch_adoptions(&branches, INSTRUCTIONS_SOURCE);
+    Ok(Some(base_prompt_state(
+        &settings, &resolved, &base, &skills,
+    )))
+}
+
+pub async fn base_prompt_refresh(
+    session: &Session,
+) -> std::result::Result<Option<(bool, BasePromptState)>, BasePromptError> {
+    let registry = session.session_service::<ToolRegistry>()?;
+    let refresh = registry
+        .host_config
+        .lock()
+        .unwrap()
+        .base_prompt_refresh
+        .clone();
+    let _refresh = refresh.lock().await;
+    let Some((resolved, _, branches, root, generation)) =
+        stable_prompt_inputs(session, &registry).await?
+    else {
+        return Ok(None);
+    };
+    let base = branch_adoptions(&branches, BASE);
+    let skills = branch_adoptions(&branches, INSTRUCTIONS_SOURCE);
+    let (committed, written) = commit(session, &root, &registry, generation, None, |latest| {
+        let state = base_prompt_state(latest, &resolved, &base, &skills);
+        let changed = !state.base.current()
+            || state
+                .skills
+                .as_ref()
+                .is_some_and(|skills| !skills.current());
+        if !changed {
+            return Ok(None);
+        }
+        let mut next = latest.clone();
+        next.settings.origin = if latest.settings.origin == Origin::Update {
+            Origin::Update
+        } else {
+            Origin::Text
+        };
+        next.settings.base_prompt = Some(resolved.base.clone());
+        if resolved.skills.is_some() {
+            next.settings.skills_instructions = resolved.skills.clone();
+        }
+        Ok(Some(next))
+    })
+    .await?;
+    let state = base_prompt_state(&committed, &resolved, &base, &skills);
+    Ok(Some((written, state)))
 }
