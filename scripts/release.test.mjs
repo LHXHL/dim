@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {spawn,spawnSync} from 'node:child_process';
-import {cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmSync,writeFileSync} from 'node:fs';
+import {cpSync,existsSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {describe,test} from 'node:test';
@@ -143,6 +143,44 @@ test('workflow actions use immutable commits',()=>{
       assert.match(action,/^[\w.-]+\/[\w./-]+@[a-f0-9]{40}$/,`${label}: ${action} must use a full commit SHA`);
     }
   }
+});
+
+test('self-hosted checkouts clear only a stale config lock they own, without a download',{skip:process.platform==='win32'},(t)=>{
+  const workflows=path.join(root,'.github/workflows');
+  const scripts=new Set();
+  for (const file of readdirSync(workflows)) {
+    const source=readFileSync(path.join(workflows,file),'utf8');
+    assert.doesNotMatch(source,/raw\.githubusercontent\.com/,`${file} must not depend on the static host`);
+    for (const [,script] of source.matchAll(/name: Clear stale git config lock\n(?: {8}if: .*\n)? {8}shell: bash\n {8}run: \|\n((?: {10}.*\n)+)/g)) {
+      scripts.add(script.replace(/^ {10}/gm,''));
+    }
+  }
+  assert.equal(scripts.size,1,'every workflow uses the same bash cleanup');
+  const [script]=scripts;
+  const clear=(workspace)=>spawnSync('bash',['--noprofile','--norc','-eo','pipefail','-c',script],{
+    encoding:'utf8',env:{...process.env,GITHUB_WORKSPACE:workspace},
+  });
+
+  const temporary=fixture(t);
+  const owned=path.join(temporary,'owned');
+  assert.equal(clear(owned).status,0,'a missing workspace is a fresh checkout');
+  mkdirSync(path.join(owned,'.git'),{recursive:true});
+  assert.equal(clear(owned).status,0,'an unlocked checkout passes');
+  writeFileSync(path.join(owned,'.git/config.lock'),'');
+  writeFileSync(path.join(owned,'.git/index.lock'),'');
+
+  const linked=path.join(temporary,'linked');
+  mkdirSync(linked);
+  symlinkSync(path.join(owned,'.git'),path.join(linked,'.git'));
+  assert.equal(clear(linked).status,1,'a linked .git is refused');
+  assert.ok(existsSync(path.join(owned,'.git/config.lock')));
+
+  const cleared=clear(owned);
+  assert.equal(cleared.status,0,cleared.stderr);
+  assert.deepEqual(readdirSync(path.join(owned,'.git')),['index.lock']);
+
+  mkdirSync(path.join(owned,'.git/config.lock'));
+  assert.notEqual(clear(owned).status,0,'a lock that cannot be removed fails the step');
 });
 
 /** A checkout carrying `version` in every product field the release PR writes. */
