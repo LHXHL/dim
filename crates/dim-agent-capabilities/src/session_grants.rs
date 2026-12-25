@@ -33,38 +33,32 @@ pub trait ReadSessionGrants: Send + Sync + 'static {
 
 pub struct SessionGrantsHost(pub Arc<dyn ReadSessionGrants>);
 
-pub(crate) async fn command_grants(
-    grants: &[SessionGrant],
+pub(crate) async fn session_file_grants(
     files: Option<&SessionFiles>,
     session_id: &str,
     output_dir: &Path,
 ) -> Result<Vec<SandboxGrant>, HostError> {
-    let mut entries = sandbox_grants(grants);
     let Some(files) = files else {
-        return Ok(entries);
+        return Ok(Vec::new());
     };
     let owned = files
         .0
         .owned_paths(session_id.to_owned())
         .await
         .map_err(|error| HostError::failed(error.to_string()))?;
-    let outside_output = owned.iter().filter(|path| !path.starts_with(output_dir));
-    for path in std::iter::once(output_dir).chain(outside_output.map(PathBuf::as_path)) {
-        let (Some(text), Ok(metadata)) = (path.to_str(), tokio::fs::metadata(path).await) else {
-            continue;
-        };
-        entries.push(SandboxGrant {
-            path: text.to_owned(),
-            kind: if metadata.is_dir() {
-                GrantKind::Dir
-            } else {
-                GrantKind::File
-            },
-            mode: GrantMode::Read,
-        });
+    let mut entries = Vec::new();
+    for path in std::iter::once(output_dir).chain(owned.iter().map(PathBuf::as_path)) {
+        let is_real_directory = tokio::fs::symlink_metadata(path)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir());
+        if let Some(path) = path.to_str().filter(|_| is_real_directory) {
+            entries.push(SandboxGrant {
+                path: path.to_owned(),
+                kind: GrantKind::Dir,
+                mode: GrantMode::Read,
+            });
+        }
     }
-    entries.sort();
-    entries.dedup();
     Ok(entries)
 }
 

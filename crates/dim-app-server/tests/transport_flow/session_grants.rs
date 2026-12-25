@@ -1526,16 +1526,36 @@ async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_
                 .unwrap()
         }
     };
+    let early = client_b
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": sid_b, "text": "early attachment"}),
+        )
+        .await;
+    assert_ok(&early);
     let setup_b = run_shell(
         &shell_b,
         "b-setup",
         format!(
-            "cd '{}' && export KEEP_ME=session_b_var && pwd -P",
+            "cat '{}' && cd '{}' && export KEEP_ME=session_b_var && pwd -P",
+            early["result"]["path"].as_str().unwrap(),
             work_sub.display()
         ),
     )
     .await;
     assert_ne!(setup_b.is_error, Some(true), "{setup_b:?}");
+    assert!(
+        format!("{:?}", setup_b.content).contains("early attachment"),
+        "{setup_b:?}"
+    );
+    assert_ok(
+        &client_b
+            .rpc(
+                "attachment.put",
+                json!({"sessionId": sid_b, "text": "late attachment"}),
+            )
+            .await,
+    );
     assert_ok(
         &client_a
             .rpc(

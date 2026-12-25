@@ -308,6 +308,57 @@ async fn execution_settings_decide_the_next_process_boundary() {
             .expect("a long output is saved to a file");
         let read = run!(json!({"command": format!("tail -n 1 '{}'", saved.display())}));
         assert_eq!(read.is_error, None, "{read:?}");
+        std::fs::remove_file(&saved).unwrap();
+        std::os::unix::fs::symlink(&secret, &saved).unwrap();
+        let linked = json!({"command": format!("cat '{}'", saved.display())});
+        let denied = run!(linked);
+        assert_eq!(denied.is_error, Some(true), "{denied:?}");
+        let forked = client
+            .rpc(
+                "session.fork",
+                json!({"sessionId":sid,"at":session.sequence("main").unwrap()}),
+            )
+            .await;
+        assert_ok(&forked);
+        let fork_id = forked["result"]["sessionId"].as_str().unwrap().to_owned();
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId":fork_id}))
+                .await,
+        );
+        let fork = server.agent().unwrap().get_session(&fork_id).unwrap();
+        let before = fork.sequence("main").unwrap();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId":fork_id,"branchId":"main","text":format!("tool:exec {linked}")}),
+                )
+                .await,
+        );
+        assert_ok(
+            &client
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId":fork_id,"branchId":"main"}),
+                )
+                .await,
+        );
+        let results: Vec<_> = chain_events(&fork, "main", before + 1..)
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::ToolResult(data) => Some(data.results[0].result.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results[0].is_error,
+            Some(true),
+            "a fork follows a link in inherited output to a credential: {results:?}"
+        );
 
         let current_perm = client.rpc("session.permission.get", branch.clone()).await;
         assert_ok(&current_perm);

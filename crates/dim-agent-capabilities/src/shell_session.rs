@@ -965,20 +965,12 @@ impl ShellSession {
         if !self.host.is_local() {
             return Ok((0, Vec::new()));
         }
-        let (revision, active) = match self.grants.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) {
-            Some(grants) => {
-                let revision = grants.0.revision();
-                (revision, grants.0.grants(self.lifecycle.clone()).await?)
-            }
-            None => (0, Vec::new()),
+        let Some(grants) = self.grants.as_ref().and_then(|(ctx, key)| ctx.get_at(key)) else {
+            return Ok((0, Vec::new()));
         };
-        let entries = crate::session_grants::command_grants(
-            &active,
-            self.owner.as_deref(),
-            &self.session_id,
-            &self.config.output_dir,
-        )
-        .await?;
+        let revision = grants.0.revision();
+        let active = grants.0.grants(self.lifecycle.clone()).await?;
+        let entries = crate::session_grants::sandbox_grants(&active);
         Ok((revision, entries))
     }
 
@@ -1221,6 +1213,17 @@ impl ShellSession {
             crate::host_platform::SpawnConfine::Unsandboxed
             | crate::host_platform::SpawnConfine::None => (0, Vec::new()),
         };
+        let mut launch_grants = sandbox_grants.clone();
+        if self.host.is_local() && live_confine == crate::host_platform::SpawnConfine::Settings {
+            launch_grants.extend(
+                crate::session_grants::session_file_grants(
+                    self.owner.as_deref(),
+                    &self.session_id,
+                    &self.config.output_dir,
+                )
+                .await?,
+            );
+        }
         if let Err(refused) = self.verify_scope(scope) {
             return Ok(ShellReady::Refused(refused));
         }
@@ -1231,7 +1234,7 @@ impl ShellSession {
                 cwd: cwd.clone(),
                 workspace: cwd,
                 roots,
-                grants: sandbox_grants.clone(),
+                grants: launch_grants,
                 output_dir,
                 cols: 500,
                 rows: 50,

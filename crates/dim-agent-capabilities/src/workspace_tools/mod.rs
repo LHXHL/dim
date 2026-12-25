@@ -158,13 +158,16 @@ impl WorkspaceTools {
             Some(grants) => grants.0.grants(cancel).await?,
             None => Vec::new(),
         };
-        crate::session_grants::command_grants(
-            &active,
-            self.owner.as_deref(),
-            &self.session_id,
-            &self.output_dir,
-        )
-        .await
+        let mut entries = crate::session_grants::sandbox_grants(&active);
+        entries.extend(
+            crate::session_grants::session_file_grants(
+                self.owner.as_deref(),
+                &self.session_id,
+                &self.output_dir,
+            )
+            .await?,
+        );
+        Ok(entries)
     }
 
     fn environments(&self) -> Arc<SessionEnvironments> {
