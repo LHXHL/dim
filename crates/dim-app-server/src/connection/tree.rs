@@ -1057,7 +1057,7 @@ impl Connection {
     pub(super) async fn create_branch(
         &self,
         rpc: &RpcService,
-        params: BranchCreate,
+        mut params: BranchCreate,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
         let tree = crate::session_tree::tree(&session)?;
@@ -1089,6 +1089,19 @@ impl Connection {
             .is_none_or(|tools| tools.iter().any(|name| name == "branch"))
         {
             return Err(RpcError::invalid("Branch tool is not enabled"));
+        }
+        match crate::agents::cut_before_attachment_companion(
+            &tree,
+            &params.parent_branch_id,
+            params.at,
+        )
+        .await
+        {
+            Ok(at) => params.at = at,
+            Err(
+                AgentError::InvalidInput(_) | AgentError::UnknownBranch(_) | AgentError::Closed(_),
+            ) => {}
+            Err(error) => return Err(RpcError::from(error)),
         }
         let line = dim_agent_capabilities::timeline_tree::CreateLine {
             creation_key: params.creation_key.clone(),
