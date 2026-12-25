@@ -4864,9 +4864,18 @@ async fn sandbox_temporary_storage_follows_the_tree_and_fails_closed() {
 
 #[cfg(unix)]
 async fn collect_agent_exec_env(platform: &HostPlatform, dir: &std::path::Path) -> String {
+    collect_agent_exec(platform, dir, "env").await
+}
+
+#[cfg(unix)]
+async fn collect_agent_exec(
+    platform: &HostPlatform,
+    dir: &std::path::Path,
+    command: &str,
+) -> String {
     let task_id = unique("agent-proxy-exec");
     platform
-        .spawn(agent_command(dir, &task_id, "env"), never_cancelled())
+        .spawn(agent_command(dir, &task_id, command), never_cancelled())
         .await
         .unwrap();
     let reply = platform
@@ -5202,6 +5211,52 @@ async fn agent_persistent_shell_filters_proxy_userinfo_variants_and_honors_expli
         );
     }
 
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn networked_macos_sandbox_reaches_system_services_except_sensitive_ones() {
+    let dir = std::env::temp_dir().join(unique("dim-agent-system-services"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let bundle = std::fs::read_to_string("/etc/ssl/cert.pem").unwrap();
+    let end = "-----END CERTIFICATE-----";
+    let start = bundle.find("-----BEGIN CERTIFICATE-----").unwrap();
+    let length = bundle[start..].find(end).unwrap() + end.len();
+    std::fs::write(dir.join("root.pem"), &bundle[start..start + length]).unwrap();
+    let probe = "id -un; \
+         security verify-cert -c root.pem -l -L 2>&1; \
+         security list-keychains >/dev/null 2>&1 && echo keychain-open || echo keychain-denied; \
+         shortcuts list >/dev/null 2>&1 && echo shortcuts-open || echo shortcuts-denied";
+    let run = |network| {
+        let platform = proxy_platform(
+            &dir,
+            &[],
+            Switches {
+                sandbox: true,
+                network,
+                strict: false,
+                env: Vec::new(),
+            },
+        );
+        let dir = dir.clone();
+        async move { collect_agent_exec(&platform, &dir, probe).await }
+    };
+    let (networked, offline) = tokio::join!(run(true), run(false));
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() }.to_string();
+    let resolved_user = |output: &str| output.lines().next().unwrap() != uid;
+    let verified = "certificate verification successful";
+
+    assert!(resolved_user(&networked), "{networked}");
+    assert!(networked.contains(verified), "{networked}");
+    assert!(!resolved_user(&offline), "{offline}");
+    assert!(!offline.contains(verified), "{offline}");
+    for output in [&networked, &offline] {
+        assert!(output.contains("keychain-denied"), "{output}");
+        assert!(output.contains("shortcuts-denied"), "{output}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

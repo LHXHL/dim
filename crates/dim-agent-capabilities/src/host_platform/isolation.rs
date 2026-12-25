@@ -828,7 +828,13 @@ fn prepare_model_a(
         builder.profile.push_str(
             "(allow network* (local ip) (remote ip))\
              (allow file-read-metadata (literal \"/var\"))\
-             (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))",
+             (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\
+             (allow mach-lookup)\
+             (deny mach-lookup \
+             (global-name \"com.apple.SecurityServer\") \
+             (global-name-regex #\"^com\\.apple\\.securityd\") \
+             (global-name-regex #\"^com\\.apple\\.(pasteboard|pboard)\") \
+             (global-name-regex #\"^com\\.apple\\.(siri|shortcuts)\"))",
         );
     }
     builder.args.extend([
