@@ -3817,7 +3817,9 @@ async fn read_page(
     };
     let offset = chain.offset(index);
     let cut = chain.cut(index);
-    if before.is_some() && through.is_some_and(|through| before.unwrap() > through) {
+    if before.is_some()
+        && through.is_some_and(|through| before.unwrap() > through.saturating_add(1))
+    {
         return Err(invalid_cursor());
     }
     let mut window = match cut {
@@ -3833,7 +3835,10 @@ async fn read_page(
                 ),
                 None => None,
             };
-            Window::page(before.map(|_| local_top + 1), local)
+            match local {
+                Some(local) if local_top == local => Window::through(local),
+                _ => Window::page(before.map(|_| local_top + 1), local),
+            }
         }
     };
     let branch = chain.branch(index);

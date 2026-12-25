@@ -3141,7 +3141,7 @@ async fn a_gateway_history_read_pages_an_old_snapshot_after_a_reload() {
         json!({"through":17,"before":null,"complete":true}),
         "the new default's parent pages to its beginning: {fresh}"
     );
-    send(&mut write,json!({"jsonrpc":"2.0","id":7,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"before":13,"through":12}})).await;
+    send(&mut write,json!({"jsonrpc":"2.0","id":7,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"before":14,"through":12}})).await;
     let future = reply(&mut read, 7).await;
     assert_eq!(
         future["error"]["code"], -32602,
@@ -6915,4 +6915,188 @@ async fn a_gateway_root_pages_a_large_image_after_a_large_text_to_a_reading_peer
     let _ = write.shutdown().await;
     stop.send(()).unwrap();
     server.await.unwrap();
+}
+
+async fn unresolved_child_body(position: u64) {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let cwd = home.path().to_str().unwrap().to_owned();
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon_cwd = cwd.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let hello = frame(&mut read).await;
+        send(&mut write, hello_reply(&hello, FEATURES)).await;
+        let mut main_reads = 0;
+        let mut advanced = false;
+        while let Some(request) = read_frame(&mut read).await {
+            let method = request["method"].as_str().unwrap_or_default().to_owned();
+            let branch = request["params"]["branchId"]
+                .as_str()
+                .unwrap_or("child")
+                .to_owned();
+            let before = request["params"]["before"].as_u64();
+            let through = request["params"]["through"].as_u64();
+            let id = request["id"].clone();
+            if before.is_some() && through.is_some() && before.unwrap() > through.unwrap() {
+                send(&mut write,json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"invalid cursor","data":{"code":"invalid_history_cursor"}}})).await;
+                continue;
+            }
+            match method.as_str() {
+                "session.attach" => send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"sequence":24,"cwd":daemon_cwd,"defaultBranch":{"branchId":"child","sequence":24}}})).await,
+                "session.branches" => send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{
+                    "defaultBranchId":"child",
+                    "branches":[
+                        {"branchId":"main","state":"open","head":10},
+                        {"branchId":"child","parentBranchId":"main","branchPoint":10,"state":"open","head":24}]}})).await,
+                "session.history" => {
+                    if branch == "main" {
+                        main_reads += 1;
+                        if main_reads == 1 {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"History is temporarily unavailable","data":{"appError":"history_unavailable"}}})).await;
+                        } else {
+                            let mut events: Vec<Value> = vec![item(2,"late-body","input","message",json!({"user":{"content":[{"type":"text","text":"late body"}]},"mode":"queue"}))];
+                            events.extend((1..=10).filter(|sequence| *sequence != 2).map(|sequence| item(sequence,&format!("parent-{sequence}"),"step","text",json!({"turn_id":"t0","request_id":format!("r0-{sequence}"),"delta":format!("parent {sequence}")}))));
+                            events.sort_by_key(|event| event["sequence"].as_u64().unwrap());
+                            send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{
+                                "events":events,"through":10,"nextBefore":1,"nextAfter":10,"done":true}})).await;
+                        }
+                    } else {
+                        if advanced && before.is_none() {
+                            assert_eq!(through, Some(24), "the retry pins the snapshot through: {request}");
+                        }
+                        let last = if advanced { 28 } else { 24 };
+                        let mut events: Vec<Value> = (1..=last)
+                            .filter(|sequence| *sequence != position)
+                            .map(|sequence| item(sequence,&format!("child-{sequence}"),"step","text",json!({"turn_id":"t1","request_id":format!("r1-{sequence}"),"delta":format!("child {sequence}")})))
+                            .collect();
+                        events.push(item(position,"late-consumed","input","consumed",json!({"input_id":"late-body"})));
+                        events.sort_by_key(|event| event["sequence"].as_u64().unwrap());
+                        if let Some(before) = before {
+                            events.retain(|event| event["sequence"].as_u64().unwrap() < before);
+                        }
+                        if let Some(through) = through {
+                            events.retain(|event| event["sequence"].as_u64().unwrap() <= through);
+                        }
+                        send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{
+                            "events":events,"through":24,"nextBefore":1,"nextAfter":24,"done":true}})).await;
+                        if before.is_none() && through.is_none() {
+                            advanced = true;
+                        }
+                    }
+                }
+                "session.model.get" => send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"branchId":branch,"through":34}})).await,
+                "session.methods" => serve_methods(&mut write, &request).await,
+                "session.question.pending" | "session.input.pending" | "session.exec.pending" | "session.turn.get" => {
+                    serve_empty(&mut write, &method, &request).await;
+                }
+                "session.detach" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                    assert_eq!(main_reads, 3, "the load, retry, and parent page read main once each");
+                    break;
+                }
+                other => panic!("unexpected {other}: {request}"),
+            }
+        }
+    });
+    let (stream, stop) = start_gateway(endpoint).await;
+    let (read_half, mut write) = tokio::io::split(stream);
+    let mut read = BufReader::new(read_half);
+    send(&mut write,json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}})).await;
+    assert!(reply(&mut read, 1).await["error"].is_null());
+    send(&mut write,json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"session","cwd":cwd,"mcpServers":[]}})).await;
+    let mut load_frames = Vec::new();
+    let loaded = loop {
+        let frame = frame(&mut read).await;
+        if frame["id"] == json!(2) {
+            break frame;
+        }
+        load_frames.push(frame);
+    };
+    assert!(loaded["error"].is_null(), "{loaded}");
+    assert!(
+        !update_text(&load_frames, "user_message_chunk")
+            .iter()
+            .any(|text| text == "late body"),
+        "the load does not send the unresolved body: {load_frames:?}"
+    );
+    let meta = loaded["result"]["_meta"]["dim/history"].clone();
+    let expected = if position == 24 { 35 } else { 34 };
+    assert_eq!(
+        meta,
+        json!({"through":34,"before":expected,"complete":false}),
+        "{loaded}"
+    );
+    let mut frames = Vec::new();
+    send(&mut write,json!({"jsonrpc":"2.0","id":3,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"before":meta["before"],"through":meta["through"]}})).await;
+    let page = loop {
+        let frame = frame(&mut read).await;
+        if frame["id"] == json!(3) {
+            break frame;
+        }
+        frames.push(frame);
+    };
+    assert!(page["error"].is_null(), "{page}");
+    assert_eq!(page["result"]["complete"], json!(false), "{page}");
+    assert_eq!(
+        page["result"]["through"], 34,
+        "the snapshot edge does not move: {page}"
+    );
+    assert_eq!(
+        update_text(&frames, "user_message_chunk"),
+        ["late body"],
+        "the missing body appears once: {frames:?}"
+    );
+    let texts = update_text(&frames, "agent_message_chunk");
+    for sequence in 25..=28 {
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == &format!("child {sequence}")),
+            "new events stay out: {frames:?}"
+        );
+    }
+    let mut parent_frames = Vec::new();
+    send(&mut write,json!({"jsonrpc":"2.0","id":4,"method":"_lody/session/history/read","params":{"sessionId":"session","version":2,"before":page["result"]["before"],"through":page["result"]["through"]}})).await;
+    let parent = loop {
+        let frame = frame(&mut read).await;
+        if frame["id"] == json!(4) {
+            break frame;
+        }
+        parent_frames.push(frame);
+    };
+    assert!(parent["error"].is_null(), "{parent}");
+    assert_eq!(parent["result"]["complete"], json!(true), "{parent}");
+    assert!(
+        update_text(&parent_frames, "user_message_chunk").is_empty(),
+        "the parent page does not repeat the body: {parent_frames:?}"
+    );
+    let texts = update_text(&parent_frames, "agent_message_chunk");
+    assert_eq!(
+        texts.iter().filter(|text| *text == "parent 1").count(),
+        1,
+        "{parent_frames:?}"
+    );
+    assert_eq!(
+        texts.iter().filter(|text| *text == "parent 10").count(),
+        1,
+        "{parent_frames:?}"
+    );
+    drop(read);
+    let _ = write.shutdown().await;
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_gateway_retries_the_last_unresolved_body_at_the_snapshot_edge() {
+    unresolved_child_body(24).await;
+}
+
+#[tokio::test]
+async fn a_gateway_retries_the_second_last_unresolved_body() {
+    unresolved_child_body(23).await;
 }
