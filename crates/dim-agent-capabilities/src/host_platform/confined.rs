@@ -1,4 +1,4 @@
-use super::{HostPlatform, ProcessSpec, ProcessTree, env_var};
+use super::{HostPlatform, ProcessSpec, ProcessStderr, ProcessStdout, ProcessTree, env_var};
 use std::{
     ffi::{OsStr, OsString},
     io,
@@ -6,10 +6,7 @@ use std::{
     process::ExitStatus,
     time::Duration,
 };
-use tokio::{
-    io::AsyncReadExt,
-    process::{ChildStderr, ChildStdout},
-};
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -318,8 +315,8 @@ enum Event {
 
 async fn collect(
     tree: &mut ProcessTree,
-    mut stdout_pipe: ChildStdout,
-    mut stderr_pipe: ChildStderr,
+    mut stdout_pipe: ProcessStdout,
+    mut stderr_pipe: ProcessStderr,
     confinement: &Confinement,
 ) -> Outcome {
     let mut stdout = Vec::new();

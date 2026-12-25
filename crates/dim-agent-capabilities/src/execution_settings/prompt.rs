@@ -57,38 +57,64 @@ fn boundary(
 }
 
 fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset, os: Os) -> String {
-    let (writable, readable, temp_lifetime) = match boundary {
+    let (writable, readable, network, temp_lifetime) = match boundary {
         LaunchBoundary::Open => {
             return format!(
                 "{}New local commands run without a sandbox, with the host user's access. {EARLIER_PROCESSES}",
                 admission(preset)
             );
         }
-        LaunchBoundary::Refused { .. } => {
+        LaunchBoundary::Refused { reason } => {
+            let reason = reason.trim_end_matches('.');
             return format!(
-                "{}New local commands are refused: isolation is required and this host has no sandbox. {EARLIER_PROCESSES}",
+                "{}New local commands are refused: {reason}. {EARLIER_PROCESSES}",
                 admission(preset)
             );
         }
         LaunchBoundary::Workspace => (
-            "the workspace, its active worktrees, /tmp, $TMPDIR and granted paths",
+            if os == Os::Windows {
+                "the workspace, its active worktrees, %TEMP% and granted paths"
+            } else {
+                "the workspace, its active worktrees, /tmp, $TMPDIR and granted paths"
+            },
             "everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted",
+            if settings.network {
+                "on; the sandbox does not restrict it"
+            } else {
+                "off by user setting; retrying does not help"
+            },
             if os == Os::Linux {
                 "/tmp and $TMPDIR are private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+            } else if os == Os::Windows {
+                "%TEMP% is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
             } else {
                 "/tmp is shared with the host; $TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
             },
         ),
-        LaunchBoundary::StrictWorkspace => (
-            "the workspace, its active worktrees and $TMPDIR; path grants do not apply to commands",
-            "only those paths and system directories",
-            "$TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace.",
+        LaunchBoundary::WriteOnlyWorkspace => (
+            "the workspace, its active worktrees, %TEMP% and granted write paths",
+            "everything the host user can read; this legacy Windows write-only sandbox does not mask credential stores or restrict reads",
+            "on; kernel network-off isolation requires Windows 11 container isolation and is unsupported on this legacy Windows sandbox",
+            "%TEMP% is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace.",
         ),
-    };
-    let network = if settings.network {
-        "on; the sandbox does not restrict it"
-    } else {
-        "off by user setting; retrying does not help"
+        LaunchBoundary::StrictWorkspace => (
+            if os == Os::Windows {
+                "the workspace, its active worktrees and %TEMP%; path grants do not apply to commands"
+            } else {
+                "the workspace, its active worktrees and $TMPDIR; path grants do not apply to commands"
+            },
+            "only those paths and system directories",
+            if settings.network {
+                "on; the sandbox does not restrict it"
+            } else {
+                "off by user setting; retrying does not help"
+            },
+            if os == Os::Windows {
+                "%TEMP% is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+            } else {
+                "$TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+            },
+        ),
     };
     format!(
         "{}New local commands run in a sandbox. Writable: {writable}. Readable: {readable}. Network: {network}. {temp_lifetime} {EARLIER_PROCESSES}",
@@ -102,6 +128,15 @@ fn admission(preset: PermissionPreset) -> &'static str {
     } else {
         ""
     }
+}
+
+#[cfg(feature = "testing")]
+pub fn snapshot_for_test(
+    settings: &Switches,
+    platform: Option<&HostPlatform>,
+    preset: PermissionPreset,
+) -> String {
+    snapshot(settings, platform, preset)
 }
 
 fn snapshot(
@@ -507,7 +542,11 @@ mod tests {
         let state = |platform: &HostPlatform, strict, preset| {
             snapshot(&switches(strict), Some(platform), preset)
         };
-        let has_sandbox = cfg!(target_os = "macos");
+        let has_full_sandbox = cfg!(target_os = "macos");
+        let is_windows_write_only = matches!(
+            ordinary.sandbox_backend(),
+            crate::host_platform::SandboxBackend::WriteOnly { .. }
+        );
 
         for (platform, strict, preset, expected) in [
             (
@@ -520,8 +559,10 @@ mod tests {
                 &ordinary,
                 false,
                 PermissionPreset::WorkspaceWrite,
-                if has_sandbox {
+                if has_full_sandbox {
                     "/tmp, $TMPDIR and granted paths."
+                } else if is_windows_write_only {
+                    "legacy Windows write-only sandbox"
                 } else {
                     "run without a sandbox"
                 },
@@ -530,8 +571,10 @@ mod tests {
                 &ordinary,
                 true,
                 PermissionPreset::WorkspaceWrite,
-                if has_sandbox {
+                if has_full_sandbox {
                     "/tmp, $TMPDIR and granted paths."
+                } else if is_windows_write_only {
+                    "legacy Windows write-only sandbox"
                 } else {
                     "are refused"
                 },
@@ -540,8 +583,10 @@ mod tests {
                 &rooted,
                 false,
                 PermissionPreset::FullAccess,
-                if has_sandbox {
+                if has_full_sandbox {
                     "path grants do not apply to commands"
+                } else if is_windows_write_only {
+                    "are refused"
                 } else if cfg!(windows) {
                     "run without a sandbox"
                 } else {
@@ -611,6 +656,49 @@ mod tests {
             Os::Linux,
         );
         assert!(!strict_linux.contains("/tmp"), "{strict_linux}");
+
+        let windows_write_only = body(
+            &switches(false),
+            LaunchBoundary::WriteOnlyWorkspace,
+            PermissionPreset::WorkspaceWrite,
+            Os::Windows,
+        );
+        assert!(
+            windows_write_only.contains(
+                "Writable: the workspace, its active worktrees, %TEMP% and granted write paths."
+            ),
+            "{windows_write_only}"
+        );
+        assert!(
+            windows_write_only.contains("legacy Windows write-only sandbox does not mask credential stores or restrict reads"),
+            "{windows_write_only}"
+        );
+        assert!(
+            windows_write_only
+                .contains("kernel network-off isolation requires Windows 11 container isolation"),
+            "{windows_write_only}"
+        );
+        assert!(!windows_write_only.contains("/tmp"), "{windows_write_only}");
+
+        let windows_refused = body(
+            &Switches {
+                sandbox: true,
+                network: false,
+                strict: false,
+                env: Vec::new(),
+            },
+            LaunchBoundary::Refused {
+                reason: "Kernel network-off isolation is unsupported on the legacy Windows write-only sandbox",
+            },
+            PermissionPreset::WorkspaceWrite,
+            Os::Windows,
+        );
+        assert!(
+            windows_refused.contains(
+                "New local commands are refused: Kernel network-off isolation is unsupported"
+            ),
+            "{windows_refused}"
+        );
     }
 
     #[tokio::test]

@@ -33,6 +33,46 @@ pub fn with_strict_boundary(mut platform: HostPlatform) -> HostPlatform {
     platform
 }
 
+pub fn with_product_home(mut platform: HostPlatform, home: impl Into<PathBuf>) -> HostPlatform {
+    platform.product_home = Some(home.into());
+    platform
+}
+
+#[cfg(windows)]
+pub fn with_windows_write_restricted(platform: HostPlatform) -> HostPlatform {
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let _ = cell.set(super::windows_sandbox::WindowsBackend::WriteRestricted);
+    HostPlatform {
+        windows_backend: cell,
+        ..platform
+    }
+}
+
+#[cfg(windows)]
+pub fn with_windows_unavailable(platform: HostPlatform, reason: &'static str) -> HostPlatform {
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let _ = cell.set(super::windows_sandbox::WindowsBackend::Unavailable(reason));
+    HostPlatform {
+        windows_backend: cell,
+        ..platform
+    }
+}
+
+#[cfg(windows)]
+pub fn revoke_write_root_ace(product_home: &Path, root: &Path) -> io::Result<bool> {
+    super::windows_sandbox::write_restricted::revoke_write_root_ace(product_home, root)
+}
+
+#[cfg(windows)]
+pub fn ensure_write_root_ace_raw(path: &Path, sid: &str, is_dir: bool) -> io::Result<bool> {
+    let local_sid = super::windows_sandbox::write_restricted::token::LocalSid::from_string(sid)?;
+    super::windows_sandbox::write_restricted::acl::ensure_allow_write_ace(
+        path,
+        local_sid.as_ptr(),
+        is_dir,
+    )
+}
+
 pub fn current(shell: ShellStatus) -> HostPlatform {
     platform_with(HostFacts::from_process(shell).expect("the process names a home"))
 }
