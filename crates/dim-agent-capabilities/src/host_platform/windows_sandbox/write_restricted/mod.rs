@@ -11,9 +11,11 @@ use crate::host_platform::{
     ProcessSpec, ProcessTree, PtyProcessTree, PtySize, SpawnStdin,
     WRITE_ONLY_NETWORK_OFF_UNSUPPORTED, WRITE_ONLY_STRICT_UNSUPPORTED, native,
 };
-#[cfg(any(test, feature = "testing"))]
-use std::path::Path;
-use std::{io, os::windows::io::OwnedHandle, path::PathBuf};
+use std::{
+    io,
+    os::windows::io::OwnedHandle,
+    path::{Path, PathBuf},
+};
 
 const WRITE_RESTRICTED_PROBE_FAILED: &str =
     "The legacy Windows write-only sandbox could not initialize a restricted token on this host";

@@ -649,9 +649,9 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
     let end_marker = "__DIM_END_55556666_77778888__";
     let script = format!(
         "Write-Output ('__DIM_START_11112222_' + '33334444__'); \
-         Set-Content -LiteralPath '{}' -Value 'from-conpty'; \
+         [System.IO.File]::WriteAllText('{}', 'from-conpty'); \
          $blocked = $false; \
-         try {{ Set-Content -LiteralPath '{}' -Value 'escape' -ErrorAction Stop }} catch {{ $blocked = $true }}; \
+         try {{ [System.IO.File]::WriteAllText('{}', 'escape') }} catch [System.UnauthorizedAccessException] {{ $blocked = $true }}; \
          Write-Output ('CONPTY_BLOCKED=' + $blocked); \
          Write-Output ('__DIM_END_55556666_' + '77778888__' + '0')\r\n",
         conpty_out.display(),
@@ -802,16 +802,16 @@ async fn write_restricted_enforces_workspace_temp_grants_and_blocks_outside_and_
         "$ErrorActionPreference = 'Stop'; \
          function Check([string]$name, [scriptblock]$op) {{ \
            try {{ & $op; Write-Output ($name + '=OK') }} \
-           catch {{ Write-Output ($name + '=DENIED:' + $_.Exception.GetType().Name) }} \
+           catch {{ Write-Output ($name + '=DENIED:' + $_.Exception.GetType().Name + ':' + $_.Exception.Message) }} \
          }}; \
-         Check 'WS' {{ Set-Content -LiteralPath '{}' -Value 'ws' }}; \
-         Check 'TEMP' {{ Set-Content -LiteralPath (Join-Path $env:TEMP 't.txt') -Value 'tmp' }}; \
-         Check 'GDIR' {{ Set-Content -LiteralPath '{}' -Value 'gd' }}; \
-         Check 'GFILE' {{ Set-Content -LiteralPath '{}' -Value 'gf' }}; \
-         Check 'GFILE_SIB' {{ Set-Content -LiteralPath '{}' -Value 'no' }}; \
-         Check 'SIBLING' {{ Set-Content -LiteralPath '{}' -Value 'no' }}; \
-         Check 'DIMHOME' {{ Set-Content -LiteralPath '{}' -Value 'no' }}; \
-         Check 'JUNCTION' {{ Set-Content -LiteralPath '{}' -Value 'no' }}",
+         Check 'WS' {{ [System.IO.File]::WriteAllText('{}', 'ws') }}; \
+         Check 'TEMP' {{ [System.IO.File]::WriteAllText((Join-Path $env:TEMP 't.txt'), 'tmp') }}; \
+         Check 'GDIR' {{ [System.IO.File]::WriteAllText('{}', 'gd') }}; \
+         Check 'GFILE' {{ [System.IO.File]::WriteAllText('{}', 'gf') }}; \
+         Check 'GFILE_SIB' {{ [System.IO.File]::WriteAllText('{}', 'no') }}; \
+         Check 'SIBLING' {{ [System.IO.File]::WriteAllText('{}', 'no') }}; \
+         Check 'DIMHOME' {{ [System.IO.File]::WriteAllText('{}', 'no') }}; \
+         Check 'JUNCTION' {{ [System.IO.File]::WriteAllText('{}', 'no') }}",
         ws_file.display(),
         gd_file.display(),
         granted_file.display(),
@@ -1234,6 +1234,12 @@ async fn write_restricted_cancellation_terminates_descendant_tree_via_job_object
         .await
         .unwrap();
     assert_eq!(reply.status, WaitStatus::Cancelled, "{reply:?}");
+    for _ in 0..80 {
+        if !process_alive(child_pid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(
         !process_alive(child_pid),
         "descendant PID {child_pid} must be terminated with its JobObject"

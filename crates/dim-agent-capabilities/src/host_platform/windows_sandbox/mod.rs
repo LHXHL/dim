@@ -339,7 +339,7 @@ async fn compact_sensitive_denylist(
             .any(|home| normalize_path_key(home) == key)
     };
 
-    let mut dirs = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
     for path in candidate_dirs {
         if !path.is_absolute() {
             continue;
@@ -364,7 +364,7 @@ async fn compact_sensitive_denylist(
     }
     dirs.sort_by_key(|path| path.components().count());
 
-    let mut files = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
     for path in candidate_files {
         if !path.is_absolute() {
             continue;

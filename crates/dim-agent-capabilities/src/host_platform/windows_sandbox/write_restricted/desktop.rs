@@ -8,7 +8,7 @@ use windows_sys::Win32::{
             EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_WINDOW_OBJECT,
             SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
         },
-        DACL_SECURITY_INFORMATION, PSID, WinWorldSid,
+        DACL_SECURITY_INFORMATION, WinWorldSid,
     },
     System::StationsAndDesktops::{
         CloseDesktop, CreateDesktopW, DESKTOP_CREATEMENU, DESKTOP_CREATEWINDOW, DESKTOP_DELETE,
