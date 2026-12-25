@@ -342,7 +342,7 @@ impl SettingsPanel {
             Item::heading(t("Permissions")),
             row(Setting::Permission, "Permission", link(&values.permission)),
             row(Setting::AutoReview, "Auto-review model", link("")),
-            row(Setting::Isolation, "Process isolation", link("")),
+            row(Setting::Isolation, "Command sandbox", link("")),
         ]);
         items.push(Item::heading(t("Tools")));
         items.push(row(Setting::ToolMode, "Tool mode", link(&values.tool_mode)));

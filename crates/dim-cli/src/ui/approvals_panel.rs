@@ -1,6 +1,6 @@
 use dim_agent_types::{PermissionPolicy, PermissionPreset};
 
-use crate::model::session::Area;
+use crate::model::session::{Area, ExecutionSnapshot, SandboxBackend};
 use crate::permission::PRESETS;
 use crate::ui::i18n::{t, tf};
 use crate::ui::list_panel::{Event, Item, ListPanel};
@@ -8,32 +8,192 @@ use crate::ui::prompts::Effect;
 use crate::ui::terminal::KeyEvent;
 use crate::ui::theme::Palette;
 
+const SANDBOX: &str = "sandbox";
+const NETWORK: &str = "network";
+
+#[derive(Clone, Debug)]
+pub struct CommandBoundary {
+    pub execution: Option<ExecutionSnapshot>,
+    pub backend: Option<SandboxBackend>,
+    pub auto_review_supported: bool,
+    pub computer: Option<String>,
+}
+
+impl CommandBoundary {
+    pub fn on(computer: Option<String>) -> Self {
+        Self {
+            execution: None,
+            backend: None,
+            auto_review_supported: true,
+            computer,
+        }
+    }
+
+    fn unavailable_reason(&self) -> Option<&str> {
+        match &self.backend {
+            Some(SandboxBackend::Unavailable { reason }) => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub fn warning(&self, preset: PermissionPreset) -> Option<&'static str> {
+        if !confined(preset) {
+            return None;
+        }
+        if self.unavailable_reason().is_some() {
+            return Some(t("No sandbox"));
+        }
+        let execution = self.execution.as_ref()?;
+        if !execution.sandbox {
+            Some(t("Sandbox off"))
+        } else if !execution.network {
+            Some(t("No network"))
+        } else {
+            None
+        }
+    }
+
+    fn effect(&self, preset: PermissionPreset) -> Option<String> {
+        match preset {
+            PermissionPreset::ReadOnly => return None,
+            PermissionPreset::FullAccess => {
+                return Some(t("Now: commands run without a sandbox.").into());
+            }
+            PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview => {}
+        }
+        if let Some(reason) = self.unavailable_reason() {
+            return Some(tf(
+                "Sandbox is unavailable on this host: {reason}",
+                &[("reason", reason)],
+            ));
+        }
+        let execution = self.execution.as_ref()?;
+        Some(
+            t(match (execution.sandbox, execution.network) {
+                (false, _) => {
+                    "Now: commands run without a sandbox; only file tools stay in the workspace."
+                }
+                (true, true) => {
+                    "Now: commands write only the workspace and granted paths, cannot read credentials, and can use the network."
+                }
+                (true, false) => {
+                    "Now: commands write only the workspace and granted paths, cannot read credentials, and have no network."
+                }
+            })
+            .into(),
+        )
+    }
+}
+
+fn confined(preset: PermissionPreset) -> bool {
+    matches!(
+        preset,
+        PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview
+    )
+}
+
+fn switch_label(on: bool) -> &'static str {
+    t(if on { "On" } else { "Off" })
+}
+
 pub struct ApprovalsPanel {
     list: ListPanel,
     preset: Option<PermissionPreset>,
+    boundary: CommandBoundary,
+    saving: bool,
+    error: Option<String>,
 }
 
 impl ApprovalsPanel {
-    pub fn new(policy: Option<&PermissionPolicy>) -> Self {
+    pub fn new(policy: Option<&PermissionPolicy>, boundary: CommandBoundary) -> Self {
         let mut panel = Self {
             list: ListPanel::new("Permissions", "", "", "", "", false)
                 .without_filter()
                 .with_inline_rows()
                 .with_section_headings(),
             preset: policy.map(|policy| policy.preset),
+            boundary,
+            saving: false,
+            error: None,
         };
-        panel.refresh();
+        let focus = panel.preset.map(preset_name);
+        panel.refresh(focus);
         panel
+    }
+
+    pub fn focus_sandbox(mut self) -> Self {
+        self.refresh(Some(SANDBOX));
+        self
     }
 
     pub fn set_policy(&mut self, policy: Option<&PermissionPolicy>) {
         self.preset = policy.map(|policy| policy.preset);
-        self.refresh();
+        self.keep_focus();
     }
 
-    fn refresh(&mut self) {
-        let current = self.preset;
+    pub fn set_boundary(&mut self, boundary: CommandBoundary) {
+        self.boundary = boundary;
+        self.keep_focus();
+    }
+
+    pub fn settle_save(&mut self, error: Option<String>) {
+        self.saving = false;
+        self.error = error.or(self.error.take());
+        self.keep_focus();
+    }
+
+    fn keep_focus(&mut self) {
         let selected = self.list.selected_id();
+        self.refresh(selected.as_deref());
+    }
+
+    fn supports(&self, preset: PermissionPreset) -> bool {
+        preset != PermissionPreset::AutoReview || self.boundary.auto_review_supported
+    }
+
+    fn switches(&self) -> Option<&ExecutionSnapshot> {
+        let usable = self.preset != Some(PermissionPreset::FullAccess)
+            && self.boundary.unavailable_reason().is_none();
+        self.boundary.execution.as_ref().filter(|_| usable)
+    }
+
+    fn switch_detail(&self, id: &str) -> &'static str {
+        if self.preset == Some(PermissionPreset::FullAccess) {
+            return t("Not used in Full access");
+        }
+        match self.switches() {
+            None => t("Not available"),
+            Some(execution) if id == SANDBOX => switch_label(execution.sandbox),
+            Some(execution) if !execution.sandbox => t("Not used while the sandbox is off"),
+            Some(execution) => switch_label(execution.network),
+        }
+    }
+
+    fn toggled(&self, id: &str) -> Option<Effect> {
+        let execution = self.switches().filter(|_| !self.saving)?;
+        let (sandbox, network) = match id {
+            SANDBOX => (!execution.sandbox, execution.network),
+            _ if execution.sandbox => (true, !execution.network),
+            _ => return None,
+        };
+        Some(Effect::SaveIsolation {
+            expected_revision: execution.revision.clone(),
+            sandbox,
+            network,
+        })
+    }
+
+    fn refresh(&mut self, focus: Option<&str>) {
+        let current = self.preset;
+        let scope = self.boundary.computer.as_ref().map_or_else(
+            || t("Command sandbox · all sessions on this computer").to_owned(),
+            |computer| {
+                tf(
+                    "Command sandbox · all sessions on {computer}",
+                    &[("computer", computer)],
+                )
+            },
+        );
         let items = std::iter::once(Item::heading(t("Permission mode")))
             .chain(PRESETS.into_iter().map(|preset| {
                 let marker = if Some(preset) == current {
@@ -44,22 +204,25 @@ impl ApprovalsPanel {
                 Item::new(
                     preset_name(preset),
                     format!("{marker} {}", preset_label(preset)),
-                    "",
+                    if self.supports(preset) {
+                        ""
+                    } else {
+                        t("Not available")
+                    },
                 )
             }))
             .chain([
+                Item::heading(scope),
+                Item::new(SANDBOX, t("Sandbox"), self.switch_detail(SANDBOX)),
+                Item::new(NETWORK, t("Network access"), self.switch_detail(NETWORK)),
                 Item::heading(t("Related settings")),
                 Item::new("rules", t("Command rules"), "›"),
                 Item::new("grants", t("Workspace grants"), "›"),
                 Item::new("auto-review-model", t("Auto-review model"), "›"),
-                Item::new("isolation", t("Process isolation"), "›"),
             ])
             .collect::<Vec<_>>();
-        let focus = selected
-            .as_deref()
-            .or(current.map(preset_name))
-            .unwrap_or_else(|| preset_name(PRESETS[0]));
-        self.list.set_items(Ok(items), Some(focus));
+        self.list
+            .set_items(Ok(items), Some(focus.unwrap_or(preset_name(PRESETS[0]))));
         self.focus_hint();
     }
 
@@ -79,10 +242,14 @@ impl ApprovalsPanel {
                 t("open"),
                 t("Choose the model used for Auto review.").to_owned(),
             ),
-            Some("isolation") => (
-                t("open"),
-                t("Opens Settings; host sandbox options for bounded modes; does not restrict Full access.")
+            Some(SANDBOX) => (
+                t("switch"),
+                t("Confines commands in Workspace write and Auto review. Applies to new commands.")
                     .to_owned(),
+            ),
+            Some(NETWORK) => (
+                t("switch"),
+                t("Network access for sandboxed commands. Applies to new commands.").to_owned(),
             ),
             name => {
                 let preset = PRESETS
@@ -95,10 +262,15 @@ impl ApprovalsPanel {
                     } else {
                         t("use mode")
                     },
-                    tf(
-                        "Current session; remembered for new sessions. {consequence}",
-                        &[("consequence", consequence(preset))],
-                    ),
+                    if self.supports(preset) {
+                        tf(
+                            "Current session; remembered for new sessions. {consequence}",
+                            &[("consequence", consequence(preset))],
+                        )
+                    } else {
+                        t("The connected server is too old for Auto review. Update Dim there to use it.")
+                            .to_owned()
+                    },
                 )
             }
         };
@@ -106,7 +278,14 @@ impl ApprovalsPanel {
             "↑↓/Tab move · Enter {action} · Esc close",
             &[("action", action)],
         ));
-        self.list.set_notes(vec![note]);
+        self.list.set_notes(
+            self.error
+                .clone()
+                .into_iter()
+                .chain([note])
+                .chain(self.preset.and_then(|preset| self.boundary.effect(preset)))
+                .collect(),
+        );
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {
@@ -126,10 +305,18 @@ impl ApprovalsPanel {
                 "auto-review-model" => {
                     Effect::Setting(crate::ui::settings_panel::Setting::AutoReview)
                 }
-                "isolation" => Effect::Setting(crate::ui::settings_panel::Setting::Isolation),
+                SANDBOX | NETWORK => match self.toggled(&id) {
+                    Some(effect) => {
+                        self.saving = true;
+                        self.error = None;
+                        self.focus_hint();
+                        effect
+                    }
+                    None => Effect::None,
+                },
                 name => match PRESETS
                     .into_iter()
-                    .find(|preset| preset_name(*preset) == name)
+                    .find(|preset| preset_name(*preset) == name && self.supports(*preset))
                 {
                     Some(preset) => Effect::SetPermission(preset),
                     None => Effect::None,
@@ -161,7 +348,7 @@ fn consequence(preset: PermissionPreset) -> &'static str {
     t(match preset {
         PermissionPreset::ReadOnly => "Writes and commands denied; external reads may ask.",
         PermissionPreset::WorkspaceWrite => {
-            "Workspace and granted paths writable (enforced for files and commands); other risks usually ask."
+            "Workspace and granted paths writable; other risks usually ask."
         }
         PermissionPreset::AutoReview => {
             "Safe asks are auto-reviewed; risky actions escalate to you with a summary."
@@ -183,7 +370,10 @@ mod tests {
     fn the_panel_draws_its_title_and_rows_in_the_interface_language() {
         let previous = crate::ui::i18n::active();
         crate::ui::i18n::set(crate::ui::i18n::Locale::ZhCn);
-        let panel = ApprovalsPanel::new(Some(&PermissionPolicy::default()));
+        let panel = ApprovalsPanel::new(
+            Some(&PermissionPolicy::default()),
+            CommandBoundary::on(None),
+        );
         let palette = terminal_palette(ColorMode::TrueColor, Appearance::Dark);
         let drawn = panel
             .render(80, 24, &palette)

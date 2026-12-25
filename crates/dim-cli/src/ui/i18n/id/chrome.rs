@@ -1175,13 +1175,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "↑↓/Tab move · Enter select · Esc close" => "↑↓/Tab pindah · Enter pilih · Esc tutup",
         "Permission mode" => "Mode izin",
         "Related settings" => "Pengaturan terkait",
-        "Process isolation" => "Isolasi proses",
         "open" => "buka",
         "User-wide command rules. Allow skips asks, never denials." => {
             "Aturan perintah untuk seluruh pengguna. Izinkan melewati pertanyaan, tidak pernah melewati penolakan."
-        }
-        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
-            "Membuka Pengaturan; opsi sandbox host untuk mode terbatas; tidak membatasi Akses penuh."
         }
         "keep mode" => "pertahankan mode",
         "use mode" => "pakai mode",
@@ -1194,26 +1190,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "Penulisan dan perintah ditolak; pembacaan eksternal bisa meminta izin."
         }
-        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
-            "Ruang kerja dan jalur yang diizinkan dapat ditulis (diterapkan untuk berkas dan perintah); risiko lain biasanya meminta konfirmasi."
-        }
         "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
             "Berkas dan perintah tanpa batas dan tanpa konfirmasi (tanpa sandbox lokal). Penolakan eksplisit tetap berlaku."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ pindah · Enter pilih · Esc tutup",
-        "Loading process isolation…" => "Memuat isolasi proses…",
         "Sandbox is unavailable on this host: {reason}" => {
             "Sandbox tidak tersedia di host ini: {reason}"
         }
-        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
-            "Berlaku untuk proses dan shell baru pada mode izin terbatas; Akses penuh berjalan tanpa sandbox."
-        }
-        "Off: commands use your OS permissions, not file-tool limits." => {
-            "Mati: perintah memakai izin OS Anda, bukan batas tool file."
-        }
         "Off" => "Mati",
-        "Sandboxed · No network" => "Sandbox · Tanpa jaringan",
-        "Sandboxed · Network allowed" => "Sandbox · Jaringan diizinkan",
         "selected" => "dipilih",
         "Save" => "Simpan",
         "Reset to defaults" => "Atur ulang ke bawaan",
@@ -1221,11 +1205,46 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Discard edits and read the current settings" => {
             "Buang perubahan dan baca pengaturan saat ini"
         }
-        "Reset the execution switches to defaults?" => "Atur ulang sakelar eksekusi ke bawaan?",
-        "Discard unsaved changes?" => "Buang perubahan yang belum disimpan?",
         "Yes (y)" => "Ya (y)",
         "Cancel (n)" => "Batal (n)",
         "y confirm · Enter/Esc cancel" => "y konfirmasi · Enter/Esc batal",
+        "On" => "Nyala",
+        "Sandbox" => "Sandbox",
+        "Network access" => "Akses jaringan",
+        "switch" => "ubah",
+        "Sandbox off" => "Sandbox mati",
+        "No network" => "Tanpa jaringan",
+        "Not used in Full access" => "Tidak berlaku pada Akses penuh",
+        "Not used while the sandbox is off" => "Tidak berlaku saat sandbox mati",
+        "Command sandbox" => "Sandbox perintah",
+        "Command sandbox · all sessions on this computer" => {
+            "Sandbox perintah · semua sesi di komputer ini"
+        }
+        "Command sandbox · all sessions on {computer}" => {
+            "Sandbox perintah · semua sesi di {computer}"
+        }
+        "Confines commands in Workspace write and Auto review. Applies to new commands." => {
+            "Membatasi perintah dalam mode tulis ruang kerja dan tinjauan otomatis. Berlaku untuk perintah baru."
+        }
+        "Network access for sandboxed commands. Applies to new commands." => {
+            "Akses jaringan untuk perintah di dalam sandbox. Berlaku untuk perintah baru."
+        }
+        "The connected server is too old for Auto review. Update Dim there to use it." => {
+            "Server yang terhubung terlalu lama untuk tinjauan otomatis. Perbarui Dim di komputer itu."
+        }
+        "Now: commands run without a sandbox." => "Saat ini: perintah berjalan tanpa sandbox.",
+        "Now: commands run without a sandbox; only file tools stay in the workspace." => {
+            "Saat ini: perintah berjalan tanpa sandbox; hanya alat berkas yang dibatasi ke ruang kerja."
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and can use the network." => {
+            "Saat ini: perintah hanya menulis ke ruang kerja dan jalur yang diizinkan, tidak dapat membaca kredensial, dan dapat memakai jaringan."
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and have no network." => {
+            "Saat ini: perintah hanya menulis ke ruang kerja dan jalur yang diizinkan, tidak dapat membaca kredensial, dan tanpa jaringan."
+        }
+        "Workspace and granted paths writable; other risks usually ask." => {
+            "Ruang kerja dan jalur yang diizinkan dapat ditulis; risiko lain biasanya meminta konfirmasi."
+        }
         "No sandbox" => "Tanpa sandbox",
         "Read only" => "Hanya baca",
         "Workspace write" => "Tulis ruang kerja",

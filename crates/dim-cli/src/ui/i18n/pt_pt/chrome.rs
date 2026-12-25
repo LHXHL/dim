@@ -1205,13 +1205,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Permission mode" => "Modo de permissões",
         "Related settings" => "Definições relacionadas",
-        "Process isolation" => "Isolamento de processos",
         "open" => "abrir",
         "User-wide command rules. Allow skips asks, never denials." => {
             "Regras de comando para todo o utilizador. Permitir salta as perguntas, nunca as negações."
-        }
-        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
-            "Abre Definições; opções de sandbox do anfitrião para modos limitados; não restringe Acesso total."
         }
         "keep mode" => "manter modo",
         "use mode" => "usar modo",
@@ -1224,26 +1220,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "Escritas e comandos negados; as leituras externas podem perguntar."
         }
-        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
-            "Escrita no espaço de trabalho e caminhos autorizados (aplicada a ficheiros e comandos); outros riscos costumam perguntar."
-        }
         "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
             "Ficheiros e comandos sem restrições nem confirmações (sem sandbox local). As recusas explícitas mantêm-se."
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ mover · Enter selecionar · Esc fechar",
-        "Loading process isolation…" => "A carregar o isolamento de processos…",
         "Sandbox is unavailable on this host: {reason}" => {
             "O isolamento não está disponível neste anfitrião: {reason}"
         }
-        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
-            "Aplica-se a processos e shells novos em modos de permissão limitados; Acesso total corre sem sandbox."
-        }
-        "Off: commands use your OS permissions, not file-tool limits." => {
-            "Desligado: os comandos usam as permissões do seu sistema, não os limites das ferramentas de ficheiros."
-        }
         "Off" => "Desligado",
-        "Sandboxed · No network" => "Isolado · Sem rede",
-        "Sandboxed · Network allowed" => "Isolado · Rede permitida",
         "selected" => "selecionado",
         "Save" => "Guardar",
         "Reset to defaults" => "Repor as predefinições",
@@ -1251,13 +1235,46 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Discard edits and read the current settings" => {
             "Descartar as edições e ler as definições atuais"
         }
-        "Reset the execution switches to defaults?" => {
-            "Repor os interruptores de execução nas predefinições?"
-        }
-        "Discard unsaved changes?" => "Descartar as alterações não guardadas?",
         "Yes (y)" => "Sim (y)",
         "Cancel (n)" => "Cancelar (n)",
         "y confirm · Enter/Esc cancel" => "y confirmar · Enter/Esc cancelar",
+        "On" => "Ligado",
+        "Sandbox" => "Sandbox",
+        "Network access" => "Acesso à rede",
+        "switch" => "alternar",
+        "Sandbox off" => "Sandbox desligado",
+        "No network" => "Sem rede",
+        "Not used in Full access" => "Não se aplica em Acesso total",
+        "Not used while the sandbox is off" => "Não se aplica com o sandbox desligado",
+        "Command sandbox" => "Sandbox de comandos",
+        "Command sandbox · all sessions on this computer" => {
+            "Sandbox de comandos · todas as sessões neste computador"
+        }
+        "Command sandbox · all sessions on {computer}" => {
+            "Sandbox de comandos · todas as sessões em {computer}"
+        }
+        "Confines commands in Workspace write and Auto review. Applies to new commands." => {
+            "Limita os comandos nos modos de escrita no espaço de trabalho e revisão automática. Aplica-se a comandos novos."
+        }
+        "Network access for sandboxed commands. Applies to new commands." => {
+            "Acesso à rede para comandos no sandbox. Aplica-se a comandos novos."
+        }
+        "The connected server is too old for Auto review. Update Dim there to use it." => {
+            "O servidor ligado é demasiado antigo para a revisão automática. Atualize o Dim nesse computador."
+        }
+        "Now: commands run without a sandbox." => "Agora: os comandos correm sem sandbox.",
+        "Now: commands run without a sandbox; only file tools stay in the workspace." => {
+            "Agora: os comandos correm sem sandbox; só as ferramentas de ficheiros ficam no espaço de trabalho."
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and can use the network." => {
+            "Agora: os comandos só escrevem no espaço de trabalho e nos caminhos autorizados, não leem credenciais e podem usar a rede."
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and have no network." => {
+            "Agora: os comandos só escrevem no espaço de trabalho e nos caminhos autorizados, não leem credenciais e ficam sem rede."
+        }
+        "Workspace and granted paths writable; other risks usually ask." => {
+            "Escrita no espaço de trabalho e caminhos autorizados; outros riscos costumam perguntar."
+        }
         "No sandbox" => "Sem sandbox",
         "Read only" => "Apenas leitura",
         "Workspace write" => "Escrita no espaço de trabalho",

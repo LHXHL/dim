@@ -1153,13 +1153,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "↑↓/Tab move · Enter select · Esc close" => "↑↓/Tab 移動 · Enter 選択 · Esc 閉じる",
         "Permission mode" => "権限モード",
         "Related settings" => "関連設定",
-        "Process isolation" => "プロセス分離",
         "open" => "開く",
         "User-wide command rules. Allow skips asks, never denials." => {
             "ユーザー全体のコマンドルール。許可は確認を省略しますが、拒否を越えることはありません。"
-        }
-        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
-            "設定を開きます。制限付きモード向けのホストサンドボックス設定で、フルアクセスは制限しません。"
         }
         "keep mode" => "モードを維持",
         "use mode" => "モードを使用",
@@ -1172,36 +1168,61 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "書き込みとコマンドは拒否されます。外部の読み取りは確認を求めることがあります。"
         }
-        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
-            "ワークスペースと許可済みパスに書き込み可能（ファイルとコマンド両方に適用）。その他のリスクは通常確認します。"
-        }
         "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
             "確認なしでファイルとコマンドを無制限に実行（ローカルサンドボックスなし）。明示的な拒否は有効です。"
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ 移動 · Enter 選択 · Esc 閉じる",
-        "Loading process isolation…" => "プロセス分離を読み込んでいます…",
         "Sandbox is unavailable on this host: {reason}" => {
             "このホストではサンドボックスを利用できません：{reason}"
         }
-        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
-            "制限付き権限モードの新しいプロセスとシェルに適用されます。フルアクセスはサンドボックスなしで実行されます。"
-        }
-        "Off: commands use your OS permissions, not file-tool limits." => {
-            "オフ：コマンドはファイルツールの制限ではなく OS の権限を使います。"
-        }
         "Off" => "オフ",
-        "Sandboxed · No network" => "サンドボックス · ネットワークなし",
-        "Sandboxed · Network allowed" => "サンドボックス · ネットワーク許可",
         "selected" => "選択中",
         "Save" => "保存",
         "Reset to defaults" => "既定値にリセット",
         "Reload" => "再読み込み",
         "Discard edits and read the current settings" => "編集を破棄して現在の設定を読み込む",
-        "Reset the execution switches to defaults?" => "実行スイッチを既定値にリセットしますか？",
-        "Discard unsaved changes?" => "保存されていない変更を破棄しますか？",
         "Yes (y)" => "はい (y)",
         "Cancel (n)" => "キャンセル (n)",
         "y confirm · Enter/Esc cancel" => "y 確認 · Enter/Esc キャンセル",
+        "On" => "オン",
+        "Sandbox" => "サンドボックス",
+        "Network access" => "ネットワークアクセス",
+        "switch" => "切り替え",
+        "Sandbox off" => "サンドボックスオフ",
+        "No network" => "ネットワークなし",
+        "Not used in Full access" => "フルアクセスでは適用されません",
+        "Not used while the sandbox is off" => "サンドボックスがオフの間は適用されません",
+        "Command sandbox" => "コマンドサンドボックス",
+        "Command sandbox · all sessions on this computer" => {
+            "コマンドサンドボックス · このコンピューターの全セッション"
+        }
+        "Command sandbox · all sessions on {computer}" => {
+            "コマンドサンドボックス · {computer} の全セッション"
+        }
+        "Confines commands in Workspace write and Auto review. Applies to new commands." => {
+            "ワークスペース書き込みと自動レビューでコマンドを制限します。新しいコマンドに適用されます。"
+        }
+        "Network access for sandboxed commands. Applies to new commands." => {
+            "サンドボックス内のコマンドのネットワークアクセス。新しいコマンドに適用されます。"
+        }
+        "The connected server is too old for Auto review. Update Dim there to use it." => {
+            "接続先のサーバーは古く、自動レビューに対応していません。そのコンピューターの Dim を更新してください。"
+        }
+        "Now: commands run without a sandbox." => {
+            "現在：コマンドはサンドボックスなしで実行されます。"
+        }
+        "Now: commands run without a sandbox; only file tools stay in the workspace." => {
+            "現在：コマンドはサンドボックスなしで実行され、ファイルツールだけがワークスペース内に制限されます。"
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and can use the network." => {
+            "現在：コマンドはワークスペースと許可済みパスにのみ書き込め、認証情報は読めず、ネットワークを使えます。"
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and have no network." => {
+            "現在：コマンドはワークスペースと許可済みパスにのみ書き込め、認証情報は読めず、ネットワークも使えません。"
+        }
+        "Workspace and granted paths writable; other risks usually ask." => {
+            "ワークスペースと許可済みパスに書き込み可能。その他のリスクは通常確認します。"
+        }
         "No sandbox" => "サンドボックスなし",
         "Read only" => "読み取り専用",
         "Workspace write" => "ワークスペース書き込み",

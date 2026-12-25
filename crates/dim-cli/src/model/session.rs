@@ -345,7 +345,6 @@ pub enum Command {
         sandbox: bool,
         network: bool,
     },
-    ResetIsolation(String),
     ReadAutoReview,
     SaveAutoReview {
         expected_revision: String,
@@ -1298,6 +1297,7 @@ pub enum Update {
     ModelPolicy(ModelPolicyUpdate),
     Isolation(Result<ExecutionSnapshot, String>),
     IsolationBackend(Result<SandboxBackend, String>),
+    AutoReviewSupported(bool),
     AutoReview(Result<AutoReviewSnapshot, String>),
     SuggestionMethods(bool),
     SuggestionSetting(Result<SuggestionSetting, String>),

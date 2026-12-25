@@ -1057,13 +1057,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "↑↓/Tab move · Enter select · Esc close" => "↑↓/Tab 切換 · Enter 選擇 · Esc 關閉",
         "Permission mode" => "權限模式",
         "Related settings" => "相關設定",
-        "Process isolation" => "進程隔離",
         "open" => "開啟",
         "User-wide command rules. Allow skips asks, never denials." => {
             "使用者層級指令規則。允許只會跳過詢問，不會越過拒絕。"
-        }
-        "Opens Settings; host sandbox options for bounded modes; does not restrict Full access." => {
-            "開啟設定；用於受限模式的主機沙箱選項；不限制完全存取。"
         }
         "keep mode" => "保持模式",
         "use mode" => "使用模式",
@@ -1076,34 +1072,53 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Writes and commands denied; external reads may ask." => {
             "寫入和指令一律拒絕；外部讀取可能會詢問。"
         }
-        "Workspace and granted paths writable (enforced for files and commands); other risks usually ask." => {
-            "工作區與已授權路徑可寫（檔案和命令共同受限）；其他風險通常會詢問。"
-        }
         "Unrestricted files and commands without prompts (no local sandbox). Explicit denies remain." => {
             "不限路徑、跳過審批，且本機命令無沙箱執行；明確的拒絕仍然有效。"
         }
         "↑↓ move · Enter select · Esc close" => "↑↓ 移動 · Enter 選擇 · Esc 關閉",
-        "Loading process isolation…" => "正在讀取進程隔離…",
         "Sandbox is unavailable on this host: {reason}" => "此主機上沙箱不可用：{reason}",
-        "Applies to new processes and shells in bounded permission modes; Full access runs unsandboxed." => {
-            "作用於受限權限模式下的新進程和 shell；完全存取無沙箱執行。"
-        }
-        "Off: commands use your OS permissions, not file-tool limits." => {
-            "關閉：指令使用作業系統的權限，不受檔案工具限制。"
-        }
         "Off" => "關閉",
-        "Sandboxed · No network" => "沙箱 · 無網路",
-        "Sandboxed · Network allowed" => "沙箱 · 允許網路",
         "selected" => "已選",
         "Save" => "儲存",
         "Reset to defaults" => "重設為預設值",
         "Reload" => "重新載入",
         "Discard edits and read the current settings" => "捨棄修改並讀取目前設定",
-        "Reset the execution switches to defaults?" => "將執行開關重設為預設值？",
-        "Discard unsaved changes?" => "捨棄未儲存的修改？",
         "Yes (y)" => "是 (y)",
         "Cancel (n)" => "取消 (n)",
         "y confirm · Enter/Esc cancel" => "y 確認 · Enter/Esc 取消",
+        "On" => "開啟",
+        "Sandbox" => "沙箱",
+        "Network access" => "網路存取",
+        "switch" => "切換",
+        "Sandbox off" => "沙箱已關",
+        "No network" => "無網路",
+        "Not used in Full access" => "完全存取下不適用",
+        "Not used while the sandbox is off" => "沙箱關閉時不適用",
+        "Command sandbox" => "指令沙箱",
+        "Command sandbox · all sessions on this computer" => "指令沙箱 · 此電腦上的所有工作階段",
+        "Command sandbox · all sessions on {computer}" => "指令沙箱 · {computer} 上的所有工作階段",
+        "Confines commands in Workspace write and Auto review. Applies to new commands." => {
+            "在「工作區寫入」和「自動審查」模式下限制指令。對新指令生效。"
+        }
+        "Network access for sandboxed commands. Applies to new commands." => {
+            "沙箱內指令的網路存取。對新指令生效。"
+        }
+        "The connected server is too old for Auto review. Update Dim there to use it." => {
+            "所連線的伺服器版本過舊，不支援自動審查。請在那台電腦上更新 Dim。"
+        }
+        "Now: commands run without a sandbox." => "目前：指令在無沙箱環境中執行。",
+        "Now: commands run without a sandbox; only file tools stay in the workspace." => {
+            "目前：指令在無沙箱環境中執行；僅檔案工具受工作區限制。"
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and can use the network." => {
+            "目前：指令只能寫入工作區和已授權路徑，不能讀取憑證，可以連網。"
+        }
+        "Now: commands write only the workspace and granted paths, cannot read credentials, and have no network." => {
+            "目前：指令只能寫入工作區和已授權路徑，不能讀取憑證，也不能連網。"
+        }
+        "Workspace and granted paths writable; other risks usually ask." => {
+            "工作區與已授權路徑可寫；其他風險通常會詢問。"
+        }
         "No sandbox" => "無沙箱",
         "Read only" => "唯讀",
         "Workspace write" => "工作區寫入",

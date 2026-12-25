@@ -350,6 +350,7 @@ struct Worker {
     suggestion_methods: Option<bool>,
     suggestion_throttle_noted: bool,
     isolation_preserved: Option<PreservedExecution>,
+    auto_review_supported: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1250,6 +1251,26 @@ impl Worker {
         Some(reply.into())
     }
 
+    async fn report_command_boundary(&mut self) {
+        self.report_sandbox_backend().await;
+        if !self.client.supports(&["settings.read", "settings.update"]) {
+            return;
+        }
+        self.read_isolation().await;
+        let review = self
+            .client
+            .typed::<serde_json::Value>(
+                "settings.read",
+                json!({"source": "approval-review", "scope": "user"}),
+            )
+            .await;
+        self.auto_review_supported = !matches!(
+            &review,
+            Err(error) if client::app_error(error) == Some("settings_unknown_source")
+        );
+        self.send(Update::AutoReviewSupported(self.auto_review_supported));
+    }
+
     async fn report_sandbox_backend(&mut self) {
         if self.client.supports(&["host.execution.backend"]) {
             let backend = self
@@ -1259,6 +1280,21 @@ impl Worker {
                 .map_err(|error| error.to_string());
             self.send(Update::IsolationBackend(backend));
         }
+    }
+
+    async fn read_isolation(&mut self) {
+        let response = self
+            .client
+            .typed::<serde_json::Value>(
+                "settings.read",
+                json!({"source": "execution", "scope": "user"}),
+            )
+            .await
+            .map_err(|error| error.to_string());
+        if let Ok(value) = &response {
+            self.isolation_preserved = Some(execution_preserved(value));
+        }
+        self.send(Update::Isolation(response.and_then(execution_snapshot)));
     }
 
     async fn read_session_envs(&mut self) {
@@ -1476,6 +1512,7 @@ impl Worker {
             suggestion_methods: None,
             suggestion_throttle_noted: false,
             isolation_preserved: None,
+            auto_review_supported: true,
         }
     }
 
@@ -1526,6 +1563,7 @@ impl Worker {
             }
             return Ok(());
         }
+        self.report_command_boundary().await;
         let deadline = Instant::now() + STARTUP_PREVIEW_BUDGET;
         let wall_deadline = SystemTime::now() + STARTUP_PREVIEW_BUDGET;
         if self.client.offers("session.model.preview")
@@ -1779,7 +1817,7 @@ impl Worker {
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
         self.send(Update::SuggestionMethods(offered));
-        self.report_sandbox_backend().await;
+        self.report_command_boundary().await;
         self.suggestion_throttle_noted = false;
         self.session_cwd = attached.cwd;
         if register {
@@ -2231,6 +2269,7 @@ impl Worker {
                     result: Err("App Server connection closed".into()),
                 });
             }
+            self.report_command_boundary().await;
             if self.client.offers("session.model.preview") {
                 let _ = self
                     .preview_model(Instant::now() + STARTUP_PREVIEW_BUDGET)
@@ -2389,7 +2428,7 @@ impl Worker {
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
         self.send(Update::SuggestionMethods(offered));
-        self.report_sandbox_backend().await;
+        self.report_command_boundary().await;
         self.read_session_envs().await;
         if self.client.supports(&["session.branches"]) {
             let directory: dim_client::wire::BranchDirectory = self
@@ -2691,12 +2730,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn save_or_reset_isolation(
-        &mut self,
-        expected_revision: String,
-        sandbox: bool,
-        network: bool,
-    ) {
+    async fn save_isolation(&mut self, expected_revision: String, sandbox: bool, network: bool) {
         if self.isolation_preserved.is_none() {
             match self
                 .client
@@ -2726,12 +2760,22 @@ impl Worker {
                     "document": document,
                 }),
             )
-            .await
-            .map_err(|error| error.to_string());
+            .await;
         if let Ok(value) = &response {
             self.isolation_preserved = Some(execution_preserved(value));
         }
-        self.send(Update::Isolation(response.and_then(execution_snapshot)));
+        let conflict = matches!(
+            &response,
+            Err(error) if client::app_error(error) == Some("settings_conflict")
+        );
+        self.send(Update::Isolation(
+            response
+                .map_err(|error| error.to_string())
+                .and_then(execution_snapshot),
+        ));
+        if conflict {
+            self.read_isolation().await;
+        }
     }
 
     async fn query_auto_review_models(
@@ -3974,31 +4018,13 @@ impl Worker {
                 }
             }
             Command::ReadIsolation => {
-                if !self.client.supports(&["settings.read", "settings.update"]) {
+                if self.client.supports(&["settings.read", "settings.update"]) {
+                    self.read_isolation().await;
+                    self.report_sandbox_backend().await;
+                } else {
                     self.send(Update::Isolation(Err(
                         "This daemon does not support execution settings".into(),
                     )));
-                } else {
-                    let response = self
-                        .client
-                        .typed::<serde_json::Value>(
-                            "settings.read",
-                            json!({"source": "execution", "scope": "user"}),
-                        )
-                        .await
-                        .map_err(|error| error.to_string());
-                    if let Ok(value) = &response {
-                        self.isolation_preserved = Some(execution_preserved(value));
-                    }
-                    self.send(Update::Isolation(response.and_then(execution_snapshot)));
-                    if self.client.supports(&["host.execution.backend"]) {
-                        let backend = self
-                            .client
-                            .typed::<SandboxBackend>("host.execution.backend", json!({}))
-                            .await
-                            .map_err(|error| error.to_string());
-                        self.send(Update::IsolationBackend(backend));
-                    }
                 }
             }
             Command::SaveIsolation {
@@ -4006,11 +4032,7 @@ impl Worker {
                 sandbox,
                 network,
             } => {
-                self.save_or_reset_isolation(expected_revision, sandbox, network)
-                    .await;
-            }
-            Command::ResetIsolation(expected_revision) => {
-                self.save_or_reset_isolation(expected_revision, true, true)
+                self.save_isolation(expected_revision, sandbox, network)
                     .await;
             }
             Command::ReadAutoReview => {
@@ -4283,6 +4305,7 @@ impl Worker {
                             self.options
                                 .permission
                                 .unwrap_or(dim_agent_types::PermissionPreset::WorkspaceWrite),
+                            self.auto_review_supported,
                         ),
                         ..Default::default()
                     })
@@ -4293,6 +4316,7 @@ impl Worker {
                         &session_id,
                         &self.default_branch,
                         change,
+                        self.auto_review_supported,
                     )
                     .await
                     .map_err(|error| error.to_string())
@@ -8476,9 +8500,16 @@ async fn test_worker_answering(
                     }
                 }
                 if request["method"] == "settings.read" {
-                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{
-                        "code":-32603,"message":"the test daemon refuses settings.read"
-                    }});
+                    let reply = if request["params"]["source"] == "approval-review" {
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                            "code":-32000,"message":"unknown settings source",
+                            "data":{"appError":"settings_unknown_source"}
+                        }})
+                    } else {
+                        json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                            "code":-32603,"message":"the test daemon refuses settings.read"
+                        }})
+                    };
                     if writer
                         .write_all(format!("{reply}\n").as_bytes())
                         .await
@@ -10177,6 +10208,36 @@ mod tests {
             isolation_update_document(true, false, Some(&PreservedExecution::default())),
             json!({"sandbox": true, "network": false})
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cycling_skips_auto_review_on_a_server_without_it() {
+        use dim_agent_types::PermissionPreset;
+
+        let features = [&TEST_FEATURES[..], &["settings.read", "settings.update"]].concat();
+        let (mut worker, updates, _) = test_worker(&features).await;
+        worker.session_id.clear();
+        worker.options.permission = Some(PermissionPreset::WorkspaceWrite);
+        worker.open().await.expect("the client opens at home");
+        worker
+            .command(Command::SetPermission {
+                change: permission::PresetSelection::Next,
+                session: Origin::Home,
+                line: String::new(),
+            })
+            .await
+            .expect("the command is handled");
+        let updates: Vec<_> = updates.try_iter().collect();
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, Update::AutoReviewSupported(false)))
+        );
+        assert!(updates.iter().any(|update| matches!(
+            update,
+            Update::PermissionSelected(PermissionPreset::FullAccess)
+        )));
     }
 
     #[cfg(unix)]

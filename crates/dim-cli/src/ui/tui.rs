@@ -24,7 +24,7 @@ use crate::model::view::{
 };
 use crate::ui::Env;
 use crate::ui::Initial;
-use crate::ui::approvals_panel::{ApprovalsPanel, preset_label};
+use crate::ui::approvals_panel::{ApprovalsPanel, CommandBoundary, preset_label};
 use crate::ui::commands::{COMMANDS, Context as CommandContext, Needs};
 use crate::ui::composer::{
     Composer, Outcome as ComposerOutcome, SavedDraft, Shell, history, is_branch_command_text,
@@ -1490,7 +1490,7 @@ struct App {
     suggestion: Option<Suggestion>,
     suggestion_setting: Option<SuggestionSetting>,
     suggestion_methods: bool,
-    sandbox_unavailable: bool,
+    command_boundary: CommandBoundary,
     suggestion_flip: bool,
     compaction_setting: Option<CompactionSetting>,
     compaction_adopted: Option<crate::wire::Configuration>,
@@ -1830,7 +1830,6 @@ enum Prompt {
     Settings(Box<SettingsPanel>),
     RemoteAccess(Box<super::remote_access::RemoteAccess>),
     AutoReview(Box<crate::ui::auto_review_panel::AutoReviewPanel>),
-    Isolation(Box<crate::ui::isolation_panel::IsolationPanel>),
     Exit(ExitConfirm),
     Upgrade(UpgradeDialog),
     Permission(PermissionPrompt),
@@ -1861,6 +1860,7 @@ impl App {
         cwd_key: String,
     ) -> Self {
         let remote = target.as_ref().filter(|target| target.address.is_some());
+        let remote_name = remote.map(|target| target.name.clone());
         let history_key = remote.map_or_else(
             || cwd_key.clone(),
             |target| format!("{}:{cwd_key}", target.id),
@@ -2028,7 +2028,7 @@ impl App {
             suggestion: None,
             suggestion_setting: None,
             suggestion_methods: false,
-            sandbox_unavailable: false,
+            command_boundary: CommandBoundary::on(remote_name),
             suggestion_flip: false,
             compaction_setting: None,
             compaction_adopted: None,
@@ -2339,7 +2339,6 @@ impl App {
                 | Prompt::Settings(_)
                 | Prompt::RemoteAccess(_)
                 | Prompt::AutoReview(_)
-                | Prompt::Isolation(_)
                 | Prompt::Effort(_)
         )
     }
@@ -2713,6 +2712,20 @@ impl App {
         });
     }
 
+    fn show_command_boundary(&mut self) {
+        if let Some(Prompt::Approvals(panel)) = &mut self.prompt {
+            panel.set_boundary(self.command_boundary.clone());
+        }
+    }
+
+    fn permissions_panel(&mut self) -> ApprovalsPanel {
+        self.host.send(Command::ReadIsolation);
+        ApprovalsPanel::new(
+            self.permission_policy.as_ref(),
+            self.command_boundary.clone(),
+        )
+    }
+
     fn show_permission_unknown(&mut self) {
         if let Some(Prompt::Approvals(panel)) = &mut self.prompt {
             panel.set_policy(None);
@@ -2881,7 +2894,6 @@ impl App {
             | Some(Prompt::Devices(_))
             | Some(Prompt::Settings(_))
             | Some(Prompt::AutoReview(_))
-            | Some(Prompt::Isolation(_))
             | Some(Prompt::Lines(_))
             | Some(Prompt::Timeline(_))
             | Some(Prompt::Queue(_))
@@ -3956,20 +3968,27 @@ impl App {
                 }
             }
             Update::Isolation(result) => {
-                if let Some(Prompt::Isolation(panel)) = &mut self.prompt {
-                    panel.set_snapshot(result);
+                let error = match result {
+                    Ok(execution) => {
+                        self.command_boundary.execution = Some(execution);
+                        None
+                    }
+                    Err(error) => Some(error),
+                };
+                self.show_command_boundary();
+                if let Some(Prompt::Approvals(panel)) = &mut self.prompt {
+                    panel.settle_save(error);
                 }
             }
             Update::IsolationBackend(result) => {
-                if let Ok(backend) = &result {
-                    self.sandbox_unavailable = matches!(
-                        backend,
-                        crate::model::session::SandboxBackend::Unavailable { .. }
-                    );
+                if let Ok(backend) = result {
+                    self.command_boundary.backend = Some(backend);
+                    self.show_command_boundary();
                 }
-                if let Some(Prompt::Isolation(panel)) = &mut self.prompt {
-                    panel.set_backend(result);
-                }
+            }
+            Update::AutoReviewSupported(supported) => {
+                self.command_boundary.auto_review_supported = supported;
+                self.show_command_boundary();
             }
             Update::AutoReview(result) => {
                 if let Some(Prompt::AutoReview(panel)) = &mut self.prompt {
@@ -4530,7 +4549,6 @@ impl App {
                     Some(Prompt::RemoteAccess(panel)) => panel.paste(&text),
                     Some(Prompt::Settings(panel)) => panel.paste(&text),
                     Some(Prompt::AutoReview(panel)) => panel.paste(&text),
-                    Some(Prompt::Isolation(panel)) => panel.paste(&text),
                     Some(Prompt::Management(panel)) => panel.paste(&text),
                     Some(Prompt::Ask(prompt)) => prompt.paste(&text),
                     Some(_) => {}
@@ -4734,7 +4752,6 @@ impl App {
                 Prompt::RemoteAccess(p) => p.handle_key(key),
                 Prompt::Settings(p) => p.handle_key(key),
                 Prompt::AutoReview(p) => p.handle_key(key),
-                Prompt::Isolation(p) => p.handle_key(key),
                 Prompt::Exit(p) => p.handle_key(key),
                 Prompt::Upgrade(p) => p.handle_key(key),
                 Prompt::Permission(p) => p.handle_key(key),
@@ -6010,9 +6027,8 @@ impl App {
                 _ => {}
             },
             Effect::OpenPermissions => {
-                self.open_prompt(Prompt::Approvals(ApprovalsPanel::new(
-                    self.permission_policy.as_ref(),
-                )));
+                let panel = self.permissions_panel();
+                self.open_prompt(Prompt::Approvals(panel));
             }
             Effect::OpenArea { area, note } => {
                 let taken = self.prompt.take();
@@ -6109,7 +6125,7 @@ impl App {
                 self.host.send(Command::EnvDetach { target });
             }
             Effect::Setting(setting) => {
-                let from_permissions = matches!(setting, Setting::Isolation | Setting::AutoReview)
+                let from_permissions = setting == Setting::AutoReview
                     && matches!(self.prompt, Some(Prompt::Approvals(_)));
                 if from_permissions && let Some(Prompt::Approvals(panel)) = self.prompt.take() {
                     self.permissions_return = Some(panel);
@@ -6400,7 +6416,6 @@ impl App {
                     ));
                 }
             }
-            Effect::ReadIsolation => self.host.send(Command::ReadIsolation),
             Effect::SaveIsolation {
                 expected_revision,
                 sandbox,
@@ -6410,7 +6425,6 @@ impl App {
                 sandbox,
                 network,
             }),
-            Effect::ResetIsolation(revision) => self.host.send(Command::ResetIsolation(revision)),
             Effect::ReadModelPolicy => self.host.send(Command::ReadModelPolicy),
             Effect::ReadAutoReview => self.host.send(Command::ReadAutoReview),
             Effect::SaveAutoReview {
@@ -6434,6 +6448,7 @@ impl App {
             && let Some(mut panel) = self.permissions_return.take()
         {
             panel.set_policy(self.permission_policy.as_ref());
+            panel.set_boundary(self.command_boundary.clone());
             self.open_prompt(Prompt::Approvals(panel));
         }
         if self.prompt.is_none() && std::mem::take(&mut self.remote_login_return) {
@@ -6923,7 +6938,7 @@ impl App {
                 self.settings_return = None;
             }
             Setting::Permission => {
-                let panel = ApprovalsPanel::new(self.permission_policy.as_ref());
+                let panel = self.permissions_panel();
                 self.open_prompt(Prompt::Approvals(panel));
             }
             Setting::ToolMode => {
@@ -6941,9 +6956,8 @@ impl App {
                 self.host.send(Command::ReadAutoReview);
             }
             Setting::Isolation => {
-                let panel = crate::ui::isolation_panel::IsolationPanel::new();
-                self.open_prompt(Prompt::Isolation(Box::new(panel)));
-                self.host.send(Command::ReadIsolation);
+                let panel = self.permissions_panel().focus_sandbox();
+                self.open_prompt(Prompt::Approvals(panel));
             }
             Setting::StartupForm => {
                 let fullscreen = !crate::ui::config::saved_fullscreen(&self.home);
@@ -7647,7 +7661,7 @@ impl App {
             }
             "permissions" | "approvals" | "approval" => {
                 if args.trim().is_empty() {
-                    let panel = ApprovalsPanel::new(self.permission_policy.as_ref());
+                    let panel = self.permissions_panel();
                     self.open_prompt(Prompt::Approvals(panel));
                 } else {
                     self.open_management(
@@ -8620,9 +8634,6 @@ impl App {
                         Some(Prompt::AutoReview(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
-                        Some(Prompt::Isolation(prompt)) => {
-                            Some(prompt.render(list_width, budget, p))
-                        }
                         _ => None,
                     };
                     let cursor = panel_cursor(list_width, budget)
@@ -8666,7 +8677,6 @@ impl App {
             Some(Prompt::RemoteAccess(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Settings(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::AutoReview(prompt)) => Some(prompt.render(outer, panel_rows, p)),
-            Some(Prompt::Isolation(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Exit(prompt)) => Some(prompt.render(outer, p)),
             Some(Prompt::Upgrade(prompt)) => {
                 Some(prompt.render(outer, panel_rows, self.update_blocked(), p))
@@ -11172,19 +11182,11 @@ impl App {
                     PermissionPreset::FullAccess => &p.permission_full,
                 };
                 let base = fg(&format!("⏵⏵ {}", preset_label(policy.preset)), color);
-                if self.sandbox_unavailable
-                    && matches!(
-                        policy.preset,
-                        PermissionPreset::WorkspaceWrite | PermissionPreset::AutoReview
-                    )
-                {
-                    format!(
-                        "{base} {} {}",
-                        fg("·", &p.muted),
-                        fg(t("No sandbox"), &p.warning)
-                    )
-                } else {
-                    base
+                match self.command_boundary.warning(policy.preset) {
+                    Some(warning) => {
+                        format!("{base} {} {}", fg("·", &p.muted), fg(warning, &p.warning))
+                    }
+                    None => base,
                 }
             }
             None => fg(&format!("⏵⏵ {}", t("Permission unavailable")), &p.muted),
@@ -12341,20 +12343,27 @@ mod tests {
             panel.handle_key(key(KeyCode::Char('x')));
             Prompt::Lines(Box::new(panel))
         };
-        let isolation = || {
-            let mut panel = crate::ui::isolation_panel::IsolationPanel::new();
-            panel.set_snapshot(Ok(ExecutionSnapshot {
-                revision: "r1".into(),
-                sandbox: false,
-                network: false,
-            }));
-            Prompt::Isolation(Box::new(panel))
+        let permissions = || {
+            Prompt::Approvals(ApprovalsPanel::new(
+                Some(&dim_agent_types::PermissionPolicy {
+                    preset: dim_agent_types::PermissionPreset::WorkspaceWrite,
+                    ..Default::default()
+                }),
+                CommandBoundary {
+                    execution: Some(ExecutionSnapshot {
+                        revision: "r1".into(),
+                        sandbox: true,
+                        network: true,
+                    }),
+                    ..CommandBoundary::on(None)
+                },
+            ))
         };
         let render = |prompt: &Prompt, app: &App, width: usize, rows: usize| match prompt {
             Prompt::Sessions(panel) => panel.render(width, rows, &app.palette),
             Prompt::Management(panel) => panel.render(width, rows, &app.palette),
             Prompt::Lines(panel) => panel.render(width, rows, &app.palette, &app.markdown),
-            Prompt::Isolation(panel) => panel.render(width, rows, &app.palette),
+            Prompt::Approvals(panel) => panel.render(width, rows, &app.palette),
             _ => unreachable!(),
         };
 
@@ -12383,7 +12392,7 @@ mod tests {
             let mut expected_rows = None;
             let mut reached = false;
             let mut budgets = Vec::new();
-            for height in 8..=40u16 {
+            for height in 8..=60u16 {
                 let size = (40, height);
                 drawn.app.composer.set_draft("l1\nl2\nl3\nl4\nl5\nl6\nl7");
                 drawn.app.prompt = Some(open());
@@ -12474,20 +12483,20 @@ mod tests {
                 }
                 if notes {
                     let entries = [
-                        "No network",
-                        "Network allowed",
-                        "Save",
-                        "Reset to defaults",
-                        "Reload",
+                        "Permission mode",
+                        "Read only",
+                        "Workspace write",
+                        "Auto review",
+                        "Full access",
+                        "Network access",
+                        "Command rules",
+                        "Workspace grants",
                     ];
                     let rows = panel
                         .iter()
-                        .filter(|row| {
-                            (row.contains("Off") && row.contains("selected"))
-                                || entries.iter().any(|entry| row.contains(entry))
-                        })
+                        .filter(|row| entries.iter().any(|entry| row.contains(entry)))
                         .count();
-                    let note = panel.iter().any(|row| row.contains("Applies to"));
+                    let note = panel.iter().any(|row| row.contains("Current session;"));
                     assert!(
                         !note || rows >= 3,
                         "{title} {size:?} fullscreen={fullscreen}: {rows} list rows beside a note: {text}"
@@ -12571,9 +12580,9 @@ mod tests {
             sweep(fullscreen, &lines, "Lines", "b-7c", "y end it", false);
             sweep(
                 fullscreen,
-                &isolation,
-                "Process isolation",
-                "Off",
+                &permissions,
+                "Permissions",
+                "Workspace write",
                 "Esc close",
                 true,
             );
@@ -16299,7 +16308,7 @@ mod tests {
             assert!(!settings.contains("Model"), "{settings}");
             drawn.key(KeyCode::End);
             let settings = screen(&mut drawn);
-            assert!(settings.contains("Process isolation"), "{settings}");
+            assert!(settings.contains("Command sandbox"), "{settings}");
             assert!(settings.contains("Permission"), "{settings}");
             drawn.key(KeyCode::Esc);
             drawn.key(KeyCode::Esc);
@@ -17427,83 +17436,187 @@ mod tests {
     }
 
     #[test]
-    fn process_isolation_select_and_save() {
-        use crate::model::session::ExecutionSnapshot;
-        for (command, via_permissions) in [
-            ("settings", false),
-            ("permissions", false),
-            ("settings", true),
-        ] {
-            let home = tempfile::tempdir().unwrap();
-            let theme = test_theme();
+    fn the_command_sandbox_switches_apply_on_the_permissions_page() {
+        use crate::model::session::{ExecutionSnapshot, SandboxBackend};
+        use crate::ui::render::panel::strip_escapes;
+        use dim_agent_types::{PermissionPolicy, PermissionPreset};
+
+        let execution = |revision: &str, sandbox, network| {
+            Update::Isolation(Ok(ExecutionSnapshot {
+                revision: revision.into(),
+                sandbox,
+                network,
+            }))
+        };
+        let mode = |preset| {
+            Update::Permissions(Ok(PermissionPolicy {
+                preset,
+                ..Default::default()
+            }))
+        };
+        for from_settings in [false, true] {
+            let mut drawn = Drawn::new((112, 40), None, true);
             let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let mut app = App::new(
-                Box::new(Recorder(sent.clone())),
-                MarkdownRenderer::new(&theme),
-                theme.palette.clone(),
-                home.path().to_path_buf(),
-                "/work".into(),
-            );
-            let key =
-                |code| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, Modifiers::NONE));
-            app.run_command(command, "");
-            if command == "settings" {
-                app.handle_input(key(KeyCode::End));
-                app.handle_input(key(KeyCode::Up));
-                if via_permissions {
-                    app.handle_input(key(KeyCode::Up));
-                    app.handle_input(key(KeyCode::Up));
-                }
+            drawn.app.host = Box::new(Recorder(sent.clone()));
+            drawn.app.command_boundary.computer = from_settings.then(|| "workstation".into());
+            let render = |drawn: &mut Drawn| {
+                let frame = drawn.app.frame((112, 40));
+                frame
+                    .overlay
+                    .as_ref()
+                    .map_or(&frame.live, |overlay| &overlay.rows)
+                    .iter()
+                    .map(|row| strip_escapes(row))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .replace('│', " ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let saves = || {
+                sent.borrow()
+                    .iter()
+                    .filter_map(|command| match command {
+                        Command::SaveIsolation {
+                            expected_revision,
+                            sandbox,
+                            network,
+                        } => Some((expected_revision.clone(), *sandbox, *network)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if from_settings {
+                drawn.app.open_settings(Setting::Isolation);
+                drawn.key(KeyCode::Enter);
             } else {
-                app.handle_input(key(KeyCode::End));
-            }
-            app.handle_input(key(KeyCode::Enter));
-            if via_permissions {
-                app.handle_input(key(KeyCode::End));
-                app.handle_input(key(KeyCode::Enter));
+                typed(&mut drawn.app, "/permissions");
+                drawn.key(KeyCode::Enter);
+                for _ in 0..3 {
+                    drawn.key(KeyCode::Down);
+                }
             }
             assert!(matches!(sent.borrow().last(), Some(Command::ReadIsolation)));
-            app.apply(Update::Isolation(Ok(ExecutionSnapshot {
-                revision: "r1".into(),
-                sandbox: false,
-                network: false,
-            })));
-            app.handle_input(key(KeyCode::Down));
-            app.handle_input(key(KeyCode::Enter));
-            app.handle_input(key(KeyCode::Down));
-            app.handle_input(key(KeyCode::Down));
-            app.handle_input(key(KeyCode::Enter));
-            assert!(matches!(
-                sent.borrow().last(),
-                Some(Command::SaveIsolation {
-                    expected_revision,
-                    sandbox: true,
-                    network: false,
-                }) if expected_revision == "r1"
-            ));
-            app.apply(Update::Isolation(Ok(ExecutionSnapshot {
-                revision: "r2".into(),
-                sandbox: true,
-                network: false,
-            })));
-            app.handle_input(key(KeyCode::Esc));
-            let rendered = app.frame((112, 40));
-            let frame = rendered
-                .overlay
-                .as_ref()
-                .map_or(&rendered.live, |overlay| &overlay.rows)
-                .join("\n");
-            let parent = if command == "permissions" || via_permissions {
-                "Command rules"
+            let loading = render(&mut drawn);
+            assert!(loading.contains("Sandbox Not available"), "{loading}");
+            drawn.key(KeyCode::Enter);
+            assert_eq!(saves(), []);
+
+            drawn.app.apply(execution("r1", true, true));
+            let open = render(&mut drawn);
+            let scope = if from_settings {
+                "all sessions on workstation"
             } else {
-                "Settings"
+                "all sessions on this computer"
             };
-            assert!(frame.contains(parent), "{frame}");
-            if via_permissions {
-                app.handle_input(key(KeyCode::Esc));
-                assert!(matches!(app.prompt, Some(Prompt::Settings(_))));
+            assert!(open.contains(scope), "{open}");
+            assert!(open.contains("Sandbox On"), "{open}");
+            assert!(open.contains("Network access On"), "{open}");
+            assert!(open.contains("can use the network."), "{open}");
+
+            drawn.key(KeyCode::Enter);
+            drawn.key(KeyCode::Enter);
+            assert_eq!(
+                saves(),
+                [("r1".into(), false, true)],
+                "a second press waits for the first save"
+            );
+            drawn.app.apply(execution("r2", false, true));
+            let off = render(&mut drawn);
+            assert!(off.contains("Sandbox Off"), "{off}");
+            assert!(off.contains("Not used while the sandbox is off"), "{off}");
+            assert!(
+                off.contains("only file tools stay in the workspace"),
+                "{off}"
+            );
+            drawn.key(KeyCode::Down);
+            drawn.key(KeyCode::Enter);
+            assert_eq!(
+                saves().len(),
+                1,
+                "the network has no effect without a sandbox"
+            );
+
+            drawn.key(KeyCode::Up);
+            drawn.key(KeyCode::Enter);
+            drawn
+                .app
+                .apply(Update::Isolation(Err("disk is full".into())));
+            let failed = render(&mut drawn);
+            assert!(failed.contains("disk is full"), "{failed}");
+            assert!(failed.contains("Sandbox Off"), "{failed}");
+            drawn.key(KeyCode::Enter);
+            drawn.app.apply(execution("r3", true, true));
+            assert!(!render(&mut drawn).contains("disk is full"));
+            drawn.key(KeyCode::Down);
+            drawn.key(KeyCode::Enter);
+            assert_eq!(
+                saves()[1..],
+                [
+                    ("r2".into(), true, true),
+                    ("r2".into(), true, true),
+                    ("r3".into(), true, false)
+                ]
+            );
+            drawn.app.apply(execution("r4", true, false));
+            assert!(render(&mut drawn).contains("have no network."));
+
+            drawn.app.apply(mode(PermissionPreset::FullAccess));
+            let full = render(&mut drawn);
+            assert_eq!(full.matches("Not used in Full access").count(), 2, "{full}");
+            drawn.key(KeyCode::Enter);
+            assert_eq!(saves().len(), 4, "Full access leaves the switches alone");
+
+            drawn.app.apply(mode(PermissionPreset::WorkspaceWrite));
+            drawn
+                .app
+                .apply(Update::IsolationBackend(Ok(SandboxBackend::Unavailable {
+                    reason: "bubblewrap not found".into(),
+                })));
+            assert!(render(&mut drawn).contains("bubblewrap not found"));
+            drawn.key(KeyCode::Esc);
+            if from_settings {
+                assert!(matches!(drawn.app.prompt, Some(Prompt::Settings(_))));
+            } else {
+                assert!(drawn.app.prompt.is_none());
             }
         }
+    }
+
+    #[test]
+    fn a_server_without_auto_review_shows_it_unavailable() {
+        use crate::ui::render::panel::strip_escapes;
+
+        let mut drawn = Drawn::new((112, 40), None, true);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        drawn.app.host = Box::new(Recorder(sent.clone()));
+        drawn.app.apply(Update::AutoReviewSupported(false));
+        typed(&mut drawn.app, "/permissions");
+        drawn.key(KeyCode::Enter);
+        drawn.key(KeyCode::Down);
+        let frame = drawn.app.frame((112, 40));
+        let panel = strip_escapes(
+            &frame
+                .overlay
+                .as_ref()
+                .map_or(&frame.live, |overlay| &overlay.rows)
+                .join("\n"),
+        );
+        assert!(
+            panel
+                .lines()
+                .any(|row| row.contains("( ) Auto review") && row.contains("Not available")),
+            "{panel}"
+        );
+        assert!(panel.contains("too old for Auto review"), "{panel}");
+        drawn.key(KeyCode::Enter);
+        assert!(
+            !sent
+                .borrow()
+                .iter()
+                .any(|command| matches!(command, Command::SetPermission { .. }))
+        );
     }
 
     #[test]
@@ -17586,6 +17699,9 @@ mod tests {
                         assert!(!refreshed.contains("Writes and commands denied;"));
                     }
                     drawn.key(KeyCode::Down);
+                    action_hint(&render(&mut drawn), "Enter switch");
+                    drawn.key(KeyCode::Down);
+                    drawn.key(KeyCode::Down);
                     let rules = render(&mut drawn);
                     assert!(rules.contains("Command rules"), "{rules}");
                     action_hint(&rules, "Enter open");
@@ -17600,8 +17716,10 @@ mod tests {
                     let refreshed = render(&mut drawn);
                     action_hint(&refreshed, "Enter open");
                     if size.1 >= 24 {
-                        assert!(refreshed.contains("(*) Workspace write"));
                         assert!(refreshed.contains("User-wide command rules."));
+                    }
+                    if size.0 == 100 {
+                        assert!(refreshed.contains("(*) Workspace write"), "{refreshed}");
                     }
                     drawn.key(KeyCode::Enter);
                     assert!(matches!(
@@ -17624,22 +17742,14 @@ mod tests {
                     drawn.key(KeyCode::End);
                     drawn.key(KeyCode::BackTab);
                     drawn.key(KeyCode::Tab);
-                    let isolation = render(&mut drawn);
-                    assert!(isolation.contains("Process isolation"), "{isolation}");
-                    action_hint(&isolation, "Enter open");
-                    if size.1 >= 24 {
-                        assert!(isolation.contains("Opens Settings;"));
-                        assert!(isolation.contains("bounded modes;"));
-                        assert!(!isolation.contains("User-wide command rules."));
-                    }
+                    let review = render(&mut drawn);
+                    assert!(review.contains("Auto-review model"), "{review}");
+                    action_hint(&review, "Enter open");
                     drawn.key(KeyCode::Enter);
-                    assert!(matches!(sent.borrow().last(), Some(Command::ReadIsolation)));
+                    assert!(matches!(drawn.app.prompt, Some(Prompt::AutoReview(_))));
                     drawn.key(KeyCode::Esc);
                     let returned = render(&mut drawn);
                     action_hint(&returned, "Enter open");
-                    drawn.key(KeyCode::Enter);
-                    assert!(matches!(drawn.app.prompt, Some(Prompt::Isolation(_))));
-                    drawn.key(KeyCode::Esc);
                     drawn.key(KeyCode::Esc);
                     if from_settings {
                         assert!(matches!(drawn.app.prompt, Some(Prompt::Settings(_))));
@@ -17760,6 +17870,25 @@ mod tests {
         )));
         let (_, _, footer) = composer_chrome(&mut app, 100);
         assert_eq!(footer.trim(), "⏵⏵ Workspace write · No sandbox");
+
+        app.apply(Update::IsolationBackend(Ok(
+            crate::model::session::SandboxBackend::Available,
+        )));
+        for (sandbox, network, expected) in [
+            (false, true, "⏵⏵ Workspace write · Sandbox off"),
+            (true, false, "⏵⏵ Workspace write · No network"),
+            (true, true, "⏵⏵ Workspace write"),
+        ] {
+            app.apply(Update::Isolation(Ok(
+                crate::model::session::ExecutionSnapshot {
+                    revision: "r1".into(),
+                    sandbox,
+                    network,
+                },
+            )));
+            let (_, _, footer) = composer_chrome(&mut app, 100);
+            assert_eq!(footer.trim(), expected);
+        }
 
         app.apply(Update::PermissionSelected(PermissionPreset::FullAccess));
         assert!(app.notice.is_none(), "{:?}", app.notice);
