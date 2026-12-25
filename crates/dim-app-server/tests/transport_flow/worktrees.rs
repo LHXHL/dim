@@ -60,7 +60,20 @@ struct Work {
 }
 impl Work {
     fn new() -> Self {
-        let root = PathBuf::from("/tmp").join(format!("dim-wt-{}", uuid::Uuid::new_v4()));
+        let base = {
+            let var_tmp = Path::new("/var/tmp");
+            if var_tmp.is_dir()
+                && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize("/tmp").ok()
+            {
+                var_tmp.to_path_buf()
+            } else {
+                std::env::temp_dir()
+            }
+        };
+        let root = base.join(format!(
+            "wt-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
         let home = root.join("dimhome");
         let ws = root.join("ws");
         std::fs::create_dir_all(&home).unwrap();

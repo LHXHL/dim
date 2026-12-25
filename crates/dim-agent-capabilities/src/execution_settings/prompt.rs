@@ -76,7 +76,7 @@ fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset,
             if os == Os::Linux {
                 "/tmp and $TMPDIR are private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
             } else {
-                "$TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
+                "/tmp is shared with the host; $TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace."
             },
         ),
         LaunchBoundary::StrictWorkspace => (
@@ -594,7 +594,9 @@ mod tests {
             "{macos_ws}"
         );
         assert!(
-            macos_ws.contains(". $TMPDIR is private to each command or persistent shell"),
+            macos_ws.contains(
+                "/tmp is shared with the host; $TMPDIR is private to each command or persistent shell"
+            ),
             "{macos_ws}"
         );
         assert!(
