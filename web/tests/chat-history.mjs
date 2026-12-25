@@ -3196,6 +3196,106 @@ test("two hydrated tools keep their result order until their calls are read", as
   assert.deepEqual(order, controls)
 })
 
+
+const longSlices = (events, points, cut, calls = []) => params => {
+  const end = params.before ?? cut + 1
+  const start = points.find(point => point < end) ?? 1
+  calls.push([start, end])
+  const padding = Array.from({ length: 100 }, (_, index) => ({
+    id: `pad-${start}-${index}`, sequence: start, createAt: start,
+    content: { kind: "input", text: "pad", content: [], blocks: [] },
+  }))
+  return {
+    ...page([...events.filter(event => event.sequence >= start && event.sequence < end), ...padding], cut),
+    done: start === 1,
+    ...(start === 1 ? {} : { nextBefore: start }),
+  }
+}
+
+async function openLong(t, events, points, cut) {
+  const calls = []
+  const child = Array.from({ length: 10 }, (_, index) => input(index + 1, "child " + index))
+  const chat = session(t, params => params.branchId === "main"
+    ? longSlices(events, points, cut, calls)(params)
+    : page(child, 10), inheritedDirectory(cut, 10), true, true, true)
+  const view = chat.views.session
+  await eventually(() => view.status === "ready", "the centre")
+  return { chat, view, calls }
+}
+
+const longTurn = () => [
+  event(1, { kind: "turn-start", turnId: "long" }),
+  ...["T1 ", "T2 ", "T3 ", "T4 ", "T5 ", "T6 ", "T7 ", "T8 "].map((delta, index) => event(index + 2, { kind: "thinking", requestId: "long", delta })),
+  ...["A1 ", "A2 ", "A3 ", "A4 ", "A5 ", "A6 "].map((delta, index) => event(index + 10, { kind: "text", requestId: "long", delta })),
+  event(16, { kind: "turn-end", turnId: "long", outcome: "completed" }),
+]
+
+test("an ancestor thought keeps its key when an earlier page adds its beginning", async t => {
+  const { chat, view, calls } = await openLong(t, longTurn(), [7], 16)
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  const before = view.rows.find(row => row.kind === "thinking")
+  assert.equal(before.text, "T6 T7 T8 ")
+  const key = before.key
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  assert.deepEqual(calls.map(([start]) => start), [7, 1])
+  const after = view.rows.find(row => row.kind === "thinking")
+  assert.equal(after.key, key)
+  assert.equal(after.text, "T1 T2 T3 T4 T5 T6 T7 T8 ")
+})
+
+test("an ancestor answer keeps its key when an earlier page adds its beginning", async t => {
+  const { chat, view, calls } = await openLong(t, longTurn(), [12], 16)
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  const before = view.rows.find(row => row.kind === "assistant")
+  assert.equal(before.text, "A3 A4 A5 A6 ")
+  const key = before.key
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  assert.deepEqual(calls.map(([start]) => start), [12, 1])
+  const after = view.rows.find(row => row.kind === "assistant")
+  assert.equal(after.key, key)
+  assert.equal(after.text, "A1 A2 A3 A4 A5 A6 ")
+})
+
+test("an ancestor answer keeps its key across three pages", async t => {
+  const { chat, view, calls } = await openLong(t, longTurn(), [13, 10], 16)
+  const keys = []
+  for (let page = 0; page < 3; page++) {
+    assert.equal(await chat.loadEarlier("session", "worker"), true)
+    keys.push(view.rows.find(row => row.kind === "assistant").key)
+  }
+  assert.deepEqual(calls.map(([start]) => start), [13, 10, 1])
+  assert.equal(new Set(keys).size, 1)
+  assert.equal(view.rows.find(row => row.kind === "assistant").text, "A1 A2 A3 A4 A5 A6 ")
+})
+
+test("an ancestor answer keeps each block's key when a tool sits between them", async t => {
+  const events = [
+    event(1, { kind: "turn-start", turnId: "blocks" }),
+    ...["T1 ", "T2 ", "T3 ", "T4 "].map((delta, index) => event(index + 2, { kind: "thinking", requestId: "blocks", delta })),
+    ...["A1 ", "A2 ", "A3 ", "A4 "].map((delta, index) => event(index + 6, { kind: "text", requestId: "blocks", delta })),
+    event(10, { kind: "tool-use", requestId: "blocks", callId: "tool", name: "read", input: {} }),
+    ...["B1 ", "B2 ", "B3 ", "B4 "].map((delta, index) => event(index + 11, { kind: "text", requestId: "blocks", delta })),
+    event(15, { kind: "turn-end", turnId: "blocks", outcome: "completed" }),
+  ]
+  const { chat, view, calls } = await openLong(t, events, [12, 9], 15)
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  const last = () => view.rows.filter(row => row.key.startsWith("main:assistant"))
+  const block = last()
+  assert.equal(block.length, 1)
+  const later = block[0].key
+  assert.equal(block[0].text, "B2 B3 B4 ")
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  assert.equal(last().length, 2)
+  const first = last()[0].key
+  assert.notEqual(first, later)
+  assert.equal(last()[1].key, later)
+  assert.equal(await chat.loadEarlier("session", "worker"), true)
+  assert.deepEqual(calls.map(([start]) => start), [12, 9, 1])
+  assert.deepEqual(last().map(row => row.key), [first, later])
+  assert.deepEqual(last().map(row => row.text), ["A1 A2 A3 A4 ", "B1 B2 B3 B4 "])
+  assert.equal(view.rows.find(row => row.kind === "tool").key, "main:tool-tool")
+})
+
 const inheritedKinds = () => [
   input(3, "queued text"),
   event(4, { kind: "input-applied", inputId: "e3" }),

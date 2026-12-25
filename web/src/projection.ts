@@ -359,7 +359,8 @@ export class Projection {
         committed.thinking += [...content.delta].length
         if (first) committed.partId = event.id
         commit(thought, content.delta)
-        this.update(thought.index, { text: shown(thought, committed.thinking) })
+        const key = this.replayKeys ? `thinking-${content.requestId}-${event.sequence}` : this.rows[thought.index]!.key
+        this.update(thought.index, { key, text: shown(thought, committed.thinking) })
         break
       }
       case "text": {
@@ -371,8 +372,9 @@ export class Projection {
         else this.closeThinking(content.requestId, event.createAt)
         const answer = this.openAnswer(content.requestId, event.sequence)
         commit(answer, content.delta)
-        this.update(answer.index, { text: shown(answer, committed.text), at: event.createAt, sourceId: event.id })
-        this.lastAnswerKey = this.rows[answer.index]!.key
+        const key = this.replayKeys ? `assistant-${content.requestId}-${event.sequence}` : this.rows[answer.index]!.key
+        this.update(answer.index, { key, text: shown(answer, committed.text), at: event.createAt, sourceId: event.id })
+        this.lastAnswerKey = key
         break
       }
       case "tool-use":

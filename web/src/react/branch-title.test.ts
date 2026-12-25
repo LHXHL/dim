@@ -2068,4 +2068,88 @@ describe("workspace UI", () => {
     }).toEqual({ key, retained: true, expanded: kind === "thinking" ? "true" : null })
   })
 
+  it("an inherited thought keeps its node and disclosure when an earlier page adds its beginning", async () => {
+    connection.hello = makeHello([
+      "session.branch_create", BRANCH_CREATE_TITLE_FEATURE, BRANCH_CREATE_KEY_FEATURE, "session.fork",
+      "session.branches", "session.branch.get", "session.history", "session.history.latestTurn", "session.history.display", "session.history.display.tail",
+      "session.history.display.transcript", "session.history.display.entries", "session.history.detail",
+      "session.methods", "schedule.list",
+    ])
+    const thought = (sequence: number, delta: string) => ({
+      id: `t${sequence}`, sequence, create_at: sequence, type: "step", name: "thinking", data: { request_id: "long", delta },
+    })
+    const answer = (sequence: number, delta: string) => ({
+      id: `a${sequence}`, sequence, create_at: sequence, type: "step", name: "text", data: { request_id: "long", delta },
+    })
+    const shown = (sequence: number, delta: string) => sequence < 10 ? thought(sequence, delta) : answer(sequence, delta)
+    const prefix = [1, 2, 3, 4, 5, 6].map(sequence => sequence === 1
+      ? { id: "start", sequence, create_at: sequence, type: "turn", name: "start", data: { turn_id: "long" } }
+      : shown(sequence, "T" + (sequence - 1) + " "))
+    const suffix = [
+      ...[7, 8, 9].map(sequence => thought(sequence, "T" + (sequence - 1) + " ")),
+      answer(10, "A1 "),
+    ]
+    const pad = (start: number) => Array.from({ length: 100 }, (_, index) => ({
+      id: `pad-${start}-${index}`, sequence: start, create_at: start, type: "input", name: "message", data: { blocks: [] },
+    }))
+    const child = Array.from({ length: 8 }, (_, index) => ({
+      id: `c${index}`, sequence: index + 1, create_at: index + 1, type: "input", name: "message",
+      data: { user: { content: [{ type: "text", text: "child " + index }] }, blocks: [], mode: "queue" },
+    }))
+    const page = (items: unknown[], start: number, end: number, done: boolean) => ({
+      items: [...items, ...pad(start)],
+      through: end, nextAfter: end, done, ...(done ? {} : { nextBefore: start }),
+    })
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      const branchId = String(params.branchId ?? ROOT_BRANCH_ID)
+      const through = Number(params.through ?? 0)
+      const line = { branchId, through }
+      let reply: unknown
+      switch (method) {
+        case "session.attach": reply = { model: { providerId: "p", modelId: "m" } }; break
+        case "session.methods": reply = { methods: ["session.input.pending", "session.question.pending", "session.turn.get"].map(name => ({ name })) }; break
+        case "session.branches":
+          reply = {
+            branches: [
+              { branchId: "worker", parentBranchId: ROOT_BRANCH_ID, branchPoint: 10, state: "open", head: 8 },
+              { branchId: ROOT_BRANCH_ID, state: "open", head: 9 },
+            ],
+            defaultBranchId: "worker",
+          }
+          break
+        case "session.branch.get": reply = { ...params, parentBranchId: ROOT_BRANCH_ID, branchPoint: 10, state: "open", head: 8 }; break
+        case "session.history.display": {
+          if (branchId === "worker") reply = { items: child, through: 8, nextAfter: 8, done: true }
+          else if (params.before === undefined) reply = page(suffix, 7, 10, false)
+          else reply = page(prefix, 1, 10, true)
+          break
+        }
+        case "session.input.pending": reply = { ...line, inputs: [], next: null }; break
+        case "session.question.pending": reply = { ...line, batches: [], next: null }; break
+        case "session.turn.get": reply = { ...line, turn: null, output: null }; break
+        case "ui.extensions.list": reply = { revision: 1, extensions: [], errors: [] }; break
+        case "schedule.list": reply = { jobs: [] }; break
+        default: throw new Error("Unexpected RPC " + method)
+      }
+      return read ? read(reply) : reply
+    })
+    chat.open("s-1")
+    const view = chat.views["s-1"]!
+    await waitForState(() => view.status === "ready" && view.earlier)
+    await render(createElement(SessionPane, {
+      id: "s-1", active: true, readOnly: false, sessionDirectoryError: "", connected: true,
+      openSession() {}, openMember() {}, openBranch() {}, newSession() {}, scheduled() {}, openSettings() {},
+    }))
+    await act(async () => { expect(await chat.loadEarlier("s-1", "worker")).toBe(true) })
+    const before = await waitForElement(".rw-reasoning")
+    expect(before.textContent).toContain("T6 ")
+    await act(async () => { before.querySelector("button")!.click() })
+    expect(before.querySelector("button")!.getAttribute("aria-expanded")).toBe("true")
+    const key = view.rows.find(row => row.kind === "thinking")!.key
+    await act(async () => { expect(await chat.loadEarlier("s-1", "worker")).toBe(true) })
+    await waitForState(() => view.rows.find(row => row.kind === "thinking")?.text.startsWith("T1 ") === true)
+    expect(view.rows.find(row => row.kind === "thinking")!.key).toBe(key)
+    expect(container.querySelector(".rw-reasoning")).toBe(before)
+    expect(before.querySelector("button")!.getAttribute("aria-expanded")).toBe("true")
+  })
 })
