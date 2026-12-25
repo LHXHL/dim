@@ -92,7 +92,7 @@ fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset)
 
 fn admission(preset: PermissionPreset) -> &'static str {
     if preset == PermissionPreset::ReadOnly {
-        "The read-only permission mode denies commands and file writes, except tools the user explicitly allowed. For an allowed command: "
+        "The read-only permission mode denies every file-tool write, and denies commands unless the user explicitly allowed the command tool. For an allowed command: "
     } else {
         ""
     }
@@ -551,8 +551,10 @@ mod tests {
             assert!(!text.contains("denies commands"), "{text}");
         }
         assert!(
-            state(&ordinary, false, PermissionPreset::ReadOnly).contains("denies commands"),
-            "read-only says commands are denied"
+            state(&ordinary, false, PermissionPreset::ReadOnly).contains(
+                "denies every file-tool write, and denies commands unless the user explicitly allowed"
+            ),
+            "an explicit allow lifts the command denial only"
         );
     }
 
