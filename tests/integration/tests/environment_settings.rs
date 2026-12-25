@@ -89,16 +89,12 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     .await;
     let session = env.session(&cwd, "").await.unwrap();
 
-    until_block(
-        &session,
-        "<dim-state source=\"dim/settings/execution\">New local commands run without a sandbox",
-    )
-    .await;
+    until_block(&session, "New local commands run without a sandbox").await;
     run(&session, "hello").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "<dim-state source=\"dim/settings/execution\">New local commands run without a sandbox, with the host user's access. A persistent shell or background command that started earlier can keep the boundary it started with.</dim-state>"
+            "New local commands run without a sandbox, with the host user's access. A persistent shell or background command that started earlier can keep the boundary it started with.</dim-state>"
         ),
         "{text}"
     );
@@ -116,7 +112,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "<dim-state source=\"dim/settings/execution\">New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off by user setting; retrying does not help."
+            "New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off by user setting; retrying does not help."
         ),
         "{text}"
     );
@@ -150,7 +146,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "<dim-state source=\"dim/settings/execution\">New local commands run without a sandbox, with the host user's access. A persistent shell or background command that started earlier can keep the boundary it started with.</dim-state>"
+            "New local commands run without a sandbox, with the host user's access. A persistent shell or background command that started earlier can keep the boundary it started with.</dim-state>"
         ),
         "{text}"
     );
@@ -271,7 +267,7 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     held.release();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off",
+        "New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off",
     )
     .await;
     assert_eq!(
@@ -314,7 +310,7 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     held.release();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off",
+        "New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off",
     )
     .await;
     assert_eq!(
@@ -347,11 +343,14 @@ async fn unavailable_backend_adopts_degraded_execution_state() {
     let session = env.session(&cwd, "").await.unwrap();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">New local commands run without a sandbox, with the host user's access: this host has none.",
+        "New local commands run without a sandbox, with the host user's access.",
     )
     .await;
     run(&session, "hello").await;
     let text = request_text(requests(&session).await.last().unwrap());
-    assert!(text.contains("New local commands run without a sandbox, with the host user's access: this host has none."), "{text}");
+    assert!(
+        text.contains("New local commands run without a sandbox, with the host user's access."),
+        "{text}"
+    );
     env.agent.close().await.unwrap();
 }

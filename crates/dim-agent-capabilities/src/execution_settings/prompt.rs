@@ -2,6 +2,7 @@ use super::{ExecutionSettings, SOURCE, Switches};
 use crate::{
     branch_input::{append_own, append_own_dispatched},
     host::{ToolExecutionContext, cancelled_on},
+    host_platform::{HostPlatform, LaunchBoundary},
     permission::Permission,
     settings::{SettingsChanged, settings_changes},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
@@ -35,45 +36,76 @@ pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error>
     })
 }
 
-#[derive(Clone, Copy)]
-struct Host {
-    available: bool,
-    strict_boundary: bool,
+const EARLIER_PROCESSES: &str = "A persistent shell or background command that started earlier can keep the boundary it started with.";
+
+fn boundary(
+    platform: Option<&HostPlatform>,
+    settings: &Switches,
+    preset: PermissionPreset,
+) -> LaunchBoundary {
+    match platform {
+        Some(platform)
+            if platform.has_strict_boundary() || preset != PermissionPreset::FullAccess =>
+        {
+            platform.launch_boundary(settings)
+        }
+        None if settings.sandbox && preset != PermissionPreset::FullAccess => {
+            LaunchBoundary::Workspace
+        }
+        _ => LaunchBoundary::Open,
+    }
 }
 
-fn body(settings: &Switches, host: Host, preset: PermissionPreset) -> String {
-    let confined =
-        settings.sandbox && (host.strict_boundary || preset != PermissionPreset::FullAccess);
-    if !confined {
-        return "New local commands run without a sandbox, with the host user's access. A persistent shell or background command that started earlier can keep the boundary it started with.".into();
-    }
-    if !host.available {
-        return if settings.strict || host.strict_boundary {
-            "Local commands are refused: isolation is required and this host has no sandbox."
-        } else {
-            "New local commands run without a sandbox, with the host user's access: this host has none."
+fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset) -> String {
+    let (writable, readable) = match boundary {
+        LaunchBoundary::Open => {
+            return format!(
+                "{}New local commands run without a sandbox, with the host user's access. {EARLIER_PROCESSES}",
+                admission(preset)
+            );
         }
-        .into();
-    }
-    let read = if host.strict_boundary {
-        "Readable: only those paths and system directories."
-    } else {
-        "Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted."
+        LaunchBoundary::Refused { .. } => {
+            return format!(
+                "{}New local commands are refused: isolation is required and this host has no sandbox. {EARLIER_PROCESSES}",
+                admission(preset)
+            );
+        }
+        LaunchBoundary::Workspace => (
+            "the workspace, its active worktrees, $TMPDIR and granted paths",
+            "everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted",
+        ),
+        LaunchBoundary::StrictWorkspace => (
+            "the workspace, its active worktrees and $TMPDIR; path grants do not apply to commands",
+            "only those paths and system directories",
+        ),
     };
     let network = if settings.network {
-        "Network: on; the sandbox does not restrict it."
+        "on; the sandbox does not restrict it"
     } else {
-        "Network: off by user setting; retrying does not help."
+        "off by user setting; retrying does not help"
     };
     format!(
-        "New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. {read} {network} $TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace. A persistent shell or background command that started earlier can keep the boundary it started with."
+        "{}New local commands run in a sandbox. Writable: {writable}. Readable: {readable}. Network: {network}. $TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace. {EARLIER_PROCESSES}",
+        admission(preset)
     )
 }
 
-fn snapshot(settings: &Switches, host: Host, preset: PermissionPreset) -> String {
+fn admission(preset: PermissionPreset) -> &'static str {
+    if preset == PermissionPreset::ReadOnly {
+        "The read-only permission mode denies commands and file writes, except tools the user explicitly allowed. For an allowed command: "
+    } else {
+        ""
+    }
+}
+
+fn snapshot(
+    settings: &Switches,
+    platform: Option<&HostPlatform>,
+    preset: PermissionPreset,
+) -> String {
     format!(
         "<dim-state source=\"{SNAPSHOT_SOURCE}\">{}</dim-state>",
-        body(settings, host, preset)
+        body(settings, boundary(platform, settings, preset), preset)
     )
 }
 
@@ -235,7 +267,7 @@ impl DynPlugin for SettingsTool {
 
 struct SettingsSnapshotBranch {
     host: Key<ExecutionSettings>,
-    platform: Key<crate::host_platform::HostPlatform>,
+    platform: Key<HostPlatform>,
     permission: Key<Permission>,
     timeline: Key<Timeline>,
     phase: Key<BranchLifecycle>,
@@ -273,15 +305,6 @@ impl DynPlugin for SettingsSnapshotBranch {
         Box::pin(async move {
             let host = ctx.require_at(&self.host)?;
             let platform = ctx.get_at(&self.platform);
-            let sandbox_host = Host {
-                available: platform.as_ref().is_none_or(|platform| {
-                    matches!(
-                        platform.sandbox_backend(),
-                        crate::host_platform::SandboxBackend::Available
-                    )
-                }),
-                strict_boundary: platform.is_some_and(|platform| platform.has_strict_boundary()),
-            };
             let permission = ctx.require_at(&self.permission)?;
             let mut permission_changes = permission.changes();
             let timeline = ctx.require_at(&self.timeline)?;
@@ -304,6 +327,7 @@ impl DynPlugin for SettingsSnapshotBranch {
             if phase.phase() == BranchPhase::Loading {
                 let host = host.clone();
                 let permission = permission.clone();
+                let platform = platform.clone();
                 let timeline = timeline.clone();
                 let dispatcher = dispatcher.clone();
                 let lifecycle = lifecycle.clone();
@@ -323,7 +347,7 @@ impl DynPlugin for SettingsSnapshotBranch {
                             Ok(Ok(settings)) => {
                                 let current = snapshot(
                                     &settings,
-                                    sandbox_host,
+                                    platform.as_deref(),
                                     permission.state().policy.preset,
                                 );
                                 if lifecycle.is_cancelled() {
@@ -378,7 +402,7 @@ impl DynPlugin for SettingsSnapshotBranch {
                             Ok(settings) => {
                                 let current = snapshot(
                                     &settings,
-                                    sandbox_host,
+                                    platform.as_deref(),
                                     permission.state().policy.preset,
                                 );
                                 if last.as_deref() == Some(current.as_str()) {
@@ -450,6 +474,86 @@ mod tests {
                 env: Vec::new(),
             })),
         }
+    }
+
+    #[tokio::test]
+    async fn the_state_matches_what_the_host_does_with_a_new_command() {
+        use crate::host_platform::{HostFacts, ShellStatus, testing};
+
+        let platform = || {
+            let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
+                code: "test",
+                reason: String::new(),
+            })
+            .unwrap();
+            facts.env.clear();
+            testing::platform_with(facts)
+        };
+        let ordinary = platform();
+        let rooted = testing::with_strict_boundary(platform());
+        let switches = |strict| Switches {
+            sandbox: true,
+            network: true,
+            strict,
+            env: Vec::new(),
+        };
+        let state = |platform: &HostPlatform, strict, preset| {
+            snapshot(&switches(strict), Some(platform), preset)
+        };
+        let has_sandbox = cfg!(target_os = "macos");
+
+        for (platform, strict, preset, expected) in [
+            (
+                &ordinary,
+                false,
+                PermissionPreset::FullAccess,
+                "run without a sandbox",
+            ),
+            (
+                &ordinary,
+                false,
+                PermissionPreset::WorkspaceWrite,
+                if has_sandbox {
+                    "$TMPDIR and granted paths."
+                } else {
+                    "run without a sandbox"
+                },
+            ),
+            (
+                &ordinary,
+                true,
+                PermissionPreset::WorkspaceWrite,
+                if has_sandbox {
+                    "$TMPDIR and granted paths."
+                } else {
+                    "are refused"
+                },
+            ),
+            (
+                &rooted,
+                false,
+                PermissionPreset::FullAccess,
+                if has_sandbox {
+                    "path grants do not apply to commands"
+                } else if cfg!(windows) {
+                    "run without a sandbox"
+                } else {
+                    "are refused"
+                },
+            ),
+        ] {
+            let text = state(platform, strict, preset);
+            assert!(
+                text.contains(expected),
+                "{preset:?} strict={strict}: {text}"
+            );
+            assert!(text.contains(EARLIER_PROCESSES), "{text}");
+            assert!(!text.contains("denies commands"), "{text}");
+        }
+        assert!(
+            state(&ordinary, false, PermissionPreset::ReadOnly).contains("denies commands"),
+            "read-only says commands are denied"
+        );
     }
 
     #[tokio::test]

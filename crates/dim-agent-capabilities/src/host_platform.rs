@@ -448,6 +448,14 @@ pub enum SandboxBackend {
     Unavailable { reason: &'static str },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchBoundary {
+    Open,
+    Workspace,
+    StrictWorkspace,
+    Refused { reason: &'static str },
+}
+
 pub(crate) struct TemporaryDirectory {
     pub(crate) path: PathBuf,
     pub(crate) stubs: Option<PathBuf>,
@@ -1252,6 +1260,25 @@ impl HostPlatform {
             None => SandboxBackend::Unavailable {
                 reason: isolation::BWRAP_UNAVAILABLE,
             },
+        }
+    }
+
+    pub(crate) fn launch_boundary(
+        &self,
+        settings: &crate::execution_settings::Switches,
+    ) -> LaunchBoundary {
+        if !settings.sandbox {
+            return LaunchBoundary::Open;
+        }
+        match self.sandbox_backend() {
+            SandboxBackend::Available if self.strict_boundary => LaunchBoundary::StrictWorkspace,
+            SandboxBackend::Available => LaunchBoundary::Workspace,
+            SandboxBackend::Unavailable { reason }
+                if settings.strict || (cfg!(unix) && self.strict_boundary) =>
+            {
+                LaunchBoundary::Refused { reason }
+            }
+            SandboxBackend::Unavailable { .. } => LaunchBoundary::Open,
         }
     }
 
@@ -2243,10 +2270,10 @@ impl HostPlatform {
         if !settings.sandbox {
             return Ok((spec, None));
         }
-        if settings.strict {
+        if let LaunchBoundary::Refused { reason } = self.launch_boundary(&settings) {
             return Err(ProcessSpecError {
                 code: "isolation_unavailable",
-                reason: WINDOWS_SANDBOX_UNAVAILABLE.into(),
+                reason: reason.into(),
             });
         }
         spec.env

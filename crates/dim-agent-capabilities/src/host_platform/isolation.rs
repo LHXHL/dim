@@ -1,5 +1,6 @@
 use super::{
-    HostPlatform, ProcessSpec, ProcessSpecError, SandboxGrant, SystemServices, TemporaryDirectory,
+    HostPlatform, LaunchBoundary, ProcessSpec, ProcessSpecError, SandboxGrant, SystemServices,
+    TemporaryDirectory,
 };
 use dim_agent_types::grant::{GrantKind, GrantMode};
 use std::path::Path;
@@ -347,22 +348,25 @@ impl HostPlatform {
         if !settings.sandbox {
             return Ok((spec, None));
         }
-        if self.strict_boundary {
-            return self
-                .prepare_strict_isolated_process(spec, workspaces, output_dir, &settings)
-                .await;
-        }
-        #[cfg(not(target_os = "macos"))]
-        if bubblewrap(&self.env).is_none() {
-            if settings.strict {
+        match self.launch_boundary(&settings) {
+            LaunchBoundary::Workspace => {}
+            LaunchBoundary::StrictWorkspace => {
+                return self
+                    .prepare_strict_isolated_process(spec, workspaces, output_dir, &settings)
+                    .await;
+            }
+            LaunchBoundary::Refused { reason } => {
                 return Err(ProcessSpecError {
                     code: "isolation_unavailable",
-                    reason: BWRAP_UNAVAILABLE.into(),
+                    reason: reason.into(),
                 });
             }
-            spec.env
-                .retain(|(name, value)| super::is_agent_allowed_env(name, value, &settings.env));
-            return Ok((spec, None));
+            LaunchBoundary::Open => {
+                spec.env.retain(|(name, value)| {
+                    super::is_agent_allowed_env(name, value, &settings.env)
+                });
+                return Ok((spec, None));
+            }
         }
 
         let (workspace_dirs, _) = roots(workspaces.to_vec(), false).await.map_err(invalid)?;
