@@ -217,6 +217,11 @@ func (b *mobileBusiness) historySync(ctx context.Context, raw json.RawMessage) (
 			b.projectInputIDs(ctx, target, rows)
 		}
 		for _, row := range rows {
+			fitted, _, err := fitMobileRow(row)
+			if err != nil {
+				return nil, err
+			}
+			row = fitted
 			published := endedAfter && row.artifactWindow != nil && row.artifactWindow.sequence > after &&
 				slices.ContainsFunc(row.Parts, func(part mobilePart) bool { return part.Type == "file" || part.Type == "image" })
 			if changed[row.ID] || published {

@@ -612,10 +612,11 @@ func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget,
 		}
 	}
 	for bytes, i := 0, len(rows)-1; i >= start; i-- {
-		encoded, err := json.Marshal(rows[i])
+		fitted, encoded, err := fitMobileRow(rows[i])
 		if err != nil {
-			return mobileLoadReply{}, saved, errMobileHistoryIncomplete
+			return mobileLoadReply{}, saved, err
 		}
+		rows[i] = fitted
 		if len(encoded)+1 > mobileReplyBytes {
 			if i < len(rows)-1 || seed != nil && rows[i].branch != target.BranchID {
 				start = i + 1
@@ -1165,6 +1166,9 @@ func (active *mobileSubscription) project(event v4MobileFact) (*mobileNotificati
 		}
 	case "user":
 		message, err := event.user(active.order, active.v4MobileTarget)
+		if err == nil {
+			message, _, err = fitMobileRow(message)
+		}
 		if err != nil {
 			return nil, err
 		}

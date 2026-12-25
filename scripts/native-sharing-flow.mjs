@@ -1434,6 +1434,9 @@ async function exerciseStandaloneMobilePlugin(t, product, history = false) {
     started = running.promise;
     release = gate.resolve;
     const fixture = await startModelFixture({ respond: async (request, { index }) => {
+      if (JSON.stringify(request.messages ?? []).includes('LONG-TURN')) {
+        return { text: 'L'.repeat(520 * 1024), chunkSize: 4096 };
+      }
       if (index === 0) {
         running.resolve();
         await gate.promise;
@@ -1701,6 +1704,69 @@ async function exerciseStandaloneMobilePlugin(t, product, history = false) {
     } while (continuation);
     assert.deepEqual([...merged.keys()].sort(), replay.messages.map(row => row.messageId).sort());
     assert.equal(removals, 2);
+
+    assert.ifError((await call('session.submit', { mode: 'queue', text: 'LONG-TURN', submissionId: randomUUID() })).error);
+    await call('session.idle', {});
+
+    const viewer = await plugin();
+    const view = await viewer.call('open', admission);
+    const viewLoad = await reply(viewer, view.connectionId,
+      await receive(viewer, view.connectionId, 'session.load', { sessionId, includeCheckpoint: true }));
+    assert.ok(viewLoad.checkpoint);
+    const viewBytes = Buffer.byteLength(JSON.stringify(viewLoad.messages));
+    assert.ok(viewBytes <= 512 * 1024, `the first page is bounded: ${viewBytes}`);
+    const viewRows = viewLoad.messages.flatMap(row => row.parts.map(part => part.text ?? ''));
+    assert.ok(viewRows.includes('CHECK-A'), 'the first page reaches the earlier turn');
+    assert.ok(viewRows.some(text => text.endsWith('[Message truncated; full content is available on the host.]')),
+      'the long answer is bounded with a notice');
+    let oldest = viewLoad;
+    for (let pages = 0; oldest.hasMore; pages++) {
+      assert.ok(pages < 20, 'the earlier conversation stays reachable');
+      oldest = await reply(viewer, view.connectionId,
+        await receive(viewer, view.connectionId, 'session.messages.load_older',
+          { sessionId, beforeMessageId: oldest.beforeMessageId }));
+    }
+
+    const head = (await call('session.keys', {})).through;
+    const branch = await native.call('session.branch_create',
+      { sessionId, parentBranchId: actualBranch, at: head, prompt: 'CHILD' });
+    assert.ifError(branch.error);
+    const child = branch.result.branch.branchId;
+    assert.ifError((await native.call('session.branch_set_default', { sessionId, branchId: child })).error);
+    let streamEnded = false;
+    for (let framesLeft = 0; framesLeft < 64 && !streamEnded; framesLeft++) {
+      streamEnded = (await viewer.call('next', { connectionId: view.connectionId })).ended === true;
+    }
+    assert.ok(streamEnded, 'the stream of the former default ends');
+
+    const reloaded = await plugin();
+    const back = await reloaded.call('open', admission);
+    const stale = await reply(reloaded, back.connectionId,
+      await receive(reloaded, back.connectionId, 'session.history.sync',
+        { sessionId, branchId: actualBranch, checkpoint: viewLoad.checkpoint }));
+    assert.deepEqual(stale, { kind: 'reset', reason: 'target_changed' });
+    const fresh = await reply(reloaded, back.connectionId,
+      await receive(reloaded, back.connectionId, 'session.load', { sessionId, includeTarget: true }));
+    assert.equal(fresh.branchId, child);
+    const orderKeys = fresh.messages.map(row => row.orderKey);
+    assert.deepEqual(orderKeys, orderKeys.slice().sort());
+    const freshText = fresh.messages.flatMap(row => row.parts.map(part => part.text ?? ''));
+    assert.ok(freshText.includes('CHECK-A'), 'inherited rows are shown on the new default');
+    assert.ok(freshText.some(text => text.endsWith('[Message truncated; full content is available on the host.]')),
+      'the inherited long answer is bounded with a notice');
+    assert.ok(Buffer.byteLength(JSON.stringify(fresh.messages)) <= 512 * 1024, 'the inherited page is bounded');
+    assert.ok(freshText.some(text => text.includes('CHILD')), 'the new default carries its own rows');
+
+    const staleSubmission = randomUUID();
+    const refused = await native.call('session.submit', { sessionId, branchId: actualBranch,
+      submissionId: staleSubmission, mode: 'queue', text: 'STALE-DEFAULT', requireDefault: true });
+    assert.equal(refused.error.data.appError, 'branch_not_default');
+    assert.equal((await native.call('session.input_lookup',
+      { sessionId, branchId: actualBranch, submissionId: staleSubmission })).result.status, 'unknown');
+    const former = await native.call('session.history', { sessionId, branchId: actualBranch, after: 0, limit: 512 });
+    assert.ok(!JSON.stringify(former.result.events).includes('STALE-DEFAULT'));
+    await reloaded.stop();
+    await viewer.stop();
     await first.stop();
     return;
   }

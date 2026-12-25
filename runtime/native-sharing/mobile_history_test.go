@@ -318,12 +318,15 @@ func TestMobileHistoryRowFrameBoundary(t *testing.T) {
 		text = strings.Repeat("a", n-len(encoded))
 		b := mobileBusiness{}
 		reply, _, err := b.historyPage(t.Context(), v4MobileTarget{}, mobileHistoryCursor{done: true, older: []mobileMessage{row}}, 80, nil)
-		if n < mobileReplyBytes {
-			if err != nil || len(reply.Messages) != 1 {
-				t.Fatalf("fitting row: %v", err)
-			}
-		} else if err != errMobileHistoryIncomplete {
+		if err != nil || len(reply.Messages) != 1 {
 			t.Fatalf("row of %d bytes: %v", n, err)
+		}
+		fitted := reply.Messages[0]
+		if wire, err := json.Marshal(fitted); err != nil || len(wire)+1 > mobileReplyBytes {
+			t.Fatalf("row of %d bytes was not bounded: %d", n, len(wire))
+		}
+		if n >= mobileReplyBytes && !strings.Contains(testMobileRowText(fitted), "[Message truncated; full content is available on the host.]") {
+			t.Fatalf("row of %d bytes carries no truncation notice", n)
 		}
 	}
 }
