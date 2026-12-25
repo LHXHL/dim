@@ -1301,3 +1301,173 @@ async fn a_parent_disable_waits_for_a_prepared_member_turn_start() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+async fn create_off_host(client: &mut Client, root: &Path) -> String {
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":root.join("work"), "tools":["glob","late_tool"],
+                "projectInstructions":"off", "systemPrompt":"BASE_HOST",
+                "appendSystemPrompt":"OLD_HOST",
+                "permissionPolicy":{"preset":"read-only","allowedTools":["read","glob","late_tool"]}
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    created["result"]["sessionId"].as_str().unwrap().to_owned()
+}
+
+fn tool_names(request: &dim_agent_types::ModelRequest) -> Vec<String> {
+    request
+        .tools
+        .as_ref()
+        .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect())
+        .unwrap_or_default()
+}
+
+fn register_tool(server: &RunningServer, session: &dim_agent_runtime::Session, name: &'static str) {
+    use dim_agent_capabilities::tool_registry::{ToolRegistry, definition};
+    let registry = session.session_service::<ToolRegistry>().unwrap();
+    let mut tool = definition(name, name, json!({"type":"object"}));
+    tool.risk = Some("read".into());
+    registry
+        .register(
+            server.root(),
+            tool,
+            move |_, _| Box::pin(async move { Ok(ToolResult::text(format!("handled {name}"))) }),
+            None,
+        )
+        .unwrap();
+}
+
+async fn first_and_second_tool_requests(
+    client: &mut Client,
+    server: &RunningServer,
+    model: &Recorder,
+    id: &str,
+) {
+    use dim_agent_capabilities::prompt::testing::{
+        hold_tool_adopt, hold_tool_adopted, hold_tool_watch,
+    };
+
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let mut adopt = hold_tool_adopt(id, "main");
+    let mut watch = hold_tool_watch(id);
+    let mut adopted = hold_tool_adopted(id);
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"tool after off"}),
+        )
+        .await;
+    settled(
+        "the host adoption holds the tool admission",
+        adopt.arrived(),
+    )
+    .await;
+    register_tool(server, &session, "late_tool");
+    settled("the tool watcher is waiting for adoption", watch.arrived()).await;
+    let registry = session
+        .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
+        .unwrap();
+    settled("the new tool is visible to the registry", async {
+        while !registry
+            .visible_declarations()
+            .iter()
+            .any(|tool| tool.name == "late_tool")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    adopt.release();
+    settled("the tool watcher finished", adopted.arrived()).await;
+    assert_ok(&client.response(submit).await);
+    session.idle("main").await.unwrap();
+
+    let _ = turn_messages(client, model, id, "main", "second turn after off").await;
+    let requests = model.requests.lock().unwrap();
+    let request = requests
+        .iter()
+        .rev()
+        .find(|request| {
+            request
+                .metadata
+                .as_ref()
+                .and_then(|m| m.session_id.as_deref())
+                == Some(id)
+        })
+        .expect("a model request for the session");
+    assert!(
+        tool_names(request).iter().any(|name| name == "late_tool"),
+        "the new tool is missing from the request after the watcher ran: {:?}",
+        tool_names(request)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instruction_only_adoption_keeps_the_first_tools() {
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    files(&root);
+    let _ = create_host_with(&mut client, &root, &["glob"]).await;
+    let id = create_off_host(&mut client, &root).await;
+    first_and_second_tool_requests(&mut client, &server, &model, &id).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instruction_only_adoption_keeps_the_first_member_tools() {
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    files(&root);
+    let work = root.join("work");
+    let lead = create_leader(&mut client, &work, Some("off"), None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) = delegate_default(&mut client, &server, &model, &lead, "hello").await;
+    let version = client.rpc(GET, json!({"sessionId":member})).await["result"]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":member,"expectedVersion":version,"tools":["agent","late_tool"]}),
+            )
+            .await,
+    );
+    refresh_main(&mut client, &member).await;
+    first_and_second_tool_requests(&mut client, &server, &model, &member).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mid_life_disable_does_not_swallow_the_next_tool() {
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    files(&root);
+    let work = root.join("work");
+    let lead = create_leader(&mut client, &work, None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) = delegate_default(&mut client, &server, &model, &lead, "hello").await;
+    let version = client.rpc(GET, json!({"sessionId":member})).await["result"]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":member,"expectedVersion":version,"tools":["agent","late_tool"]}),
+            )
+            .await,
+    );
+    turn_messages(&mut client, &model, &member, "main", "settle member tools").await;
+    set_project_mode(&mut client, &lead, "off").await;
+    first_and_second_tool_requests(&mut client, &server, &model, &member).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

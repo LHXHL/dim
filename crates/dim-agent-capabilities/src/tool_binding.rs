@@ -72,6 +72,7 @@ pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
     ctx: Ctx,
     branch_id: String,
+    session_id: String,
     origins: Arc<crate::mcp_names::LegacyOrigins>,
     state: Mutex<State>,
     adoption: tokio::sync::Mutex<()>,
@@ -789,20 +790,16 @@ impl ToolBinding {
         delivery: Option<crate::prompt::TurnDelivery>,
     ) -> dim_agent_runtime::Result<()> {
         let _admission = self.adoption.lock().await;
+        #[cfg(feature = "testing")]
+        if host.is_some() {
+            crate::prompt::testing::tool_adopt(&self.session_id, &self.branch_id).await;
+        }
         let host = match host {
             Some(host) if !host.apply => {
                 let instructions = host.pin.modes;
-                let outcome = crate::prompt::adopt_tools(
-                    prompt,
-                    ToolSetAdoption {
-                        tools: Vec::new(),
-                        tool_sources: Vec::new(),
-                    },
-                    Some(host),
-                    delivery,
-                    cancel.clone(),
-                )
-                .await?;
+                let outcome =
+                    crate::prompt::adopt_instructions(prompt, host, delivery, cancel.clone())
+                        .await?;
                 if !matches!(outcome, ToolAdoptOutcome::Superseded) {
                     self.state.lock().unwrap().instructions = Some(instructions);
                 }
@@ -964,6 +961,7 @@ impl DynPlugin for ToolBindingPlugin {
                 registry: registry.clone(),
                 ctx: ctx.clone(),
                 branch_id: phase.identity().branch_id,
+                session_id: phase.identity().session_id,
                 origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
                 state: Mutex::new(State {
                     mount: Arc::new(mount),
@@ -1056,10 +1054,14 @@ impl DynPlugin for ToolBindingPlugin {
                         _ = phase.closing() => return,
                         _ = watcher.changed.notified() => {},
                     }
-                    if let Err(error) = watcher
+                    #[cfg(feature = "testing")]
+                    crate::prompt::testing::tool_watch(&watcher.session_id);
+                    let adopted = watcher
                         .adopt(&prompt, &watcher_timeline, &cancel, None, None)
-                        .await
-                    {
+                        .await;
+                    #[cfg(feature = "testing")]
+                    crate::prompt::testing::tool_adopted(&watcher.session_id);
+                    if let Err(error) = adopted {
                         if matches!(error, AgentError::Closed(_)) {
                             return;
                         }
@@ -1259,6 +1261,7 @@ mod tests {
             registry: Arc::new(ToolRegistry::empty_for_test()),
             ctx: rutis::Ctx::root().unwrap(),
             branch_id: ROOT_BRANCH_ID.into(),
+            session_id: "session".into(),
             origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
             state: Mutex::default(),
             adoption: tokio::sync::Mutex::default(),

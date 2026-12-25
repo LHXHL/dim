@@ -13,6 +13,9 @@ pub(crate) enum Stage {
     TurnStart,
     TurnFence,
     TurnWritten,
+    ToolAdopt,
+    ToolWatch,
+    ToolAdopted,
 }
 
 type Hold = (
@@ -151,6 +154,30 @@ pub fn hold_turn_fence(session_id: &str) -> HeldRebuild {
 
 pub fn hold_turn_written(session_id: &str) -> HeldRebuild {
     hold_stage(session_id, MEMBER_BRANCH, Stage::TurnWritten)
+}
+
+pub fn hold_tool_adopt(session_id: &str, branch_id: &str) -> HeldRebuild {
+    hold_stage(session_id, branch_id, Stage::ToolAdopt)
+}
+
+pub fn hold_tool_watch(session_id: &str) -> HeldRebuild {
+    hold_stage(session_id, MEMBER_BRANCH, Stage::ToolWatch)
+}
+
+pub fn hold_tool_adopted(session_id: &str) -> HeldRebuild {
+    hold_stage(session_id, MEMBER_BRANCH, Stage::ToolAdopted)
+}
+
+pub(crate) async fn tool_adopt(session_id: &str, branch_id: &str) {
+    stop(session_id, branch_id, Stage::ToolAdopt).await;
+}
+
+pub(crate) fn tool_watch(session_id: &str) {
+    member_order_blocked(session_id, Stage::ToolWatch);
+}
+
+pub(crate) fn tool_adopted(session_id: &str) {
+    member_order_blocked(session_id, Stage::ToolAdopted);
 }
 
 pub(crate) fn turn_start_captured(session_id: &str) {
