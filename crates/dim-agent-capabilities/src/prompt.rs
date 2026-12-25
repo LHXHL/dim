@@ -26,6 +26,18 @@ use uuid::Uuid;
 
 type Key = (String, PromptScope);
 
+pub(crate) fn branch_entry<'a>(
+    prompts: &'a PromptSnapshot,
+    source: &str,
+) -> Option<&'a PromptEntry> {
+    prompts.entries.get(&(
+        source.to_owned(),
+        PromptScope::Branch {
+            timeline: ROOT_BRANCH_ID.into(),
+        },
+    ))
+}
+
 #[derive(Clone)]
 pub(crate) struct TurnDelivery {
     pub turn_id: String,
@@ -189,6 +201,7 @@ pub struct Prompt {
     state: Mutex<PromptState>,
     snapshot: Arc<StateCell<PromptSnapshot>>,
     projection: Mutex<recovery::Projection>,
+    pending_settled: tokio::sync::watch::Sender<u64>,
     adoption: tokio::sync::mpsc::UnboundedSender<Adoption>,
     this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
@@ -458,6 +471,7 @@ impl Prompt {
             if state.configuration_owner.as_deref() == Some(id) {
                 state.configuration_owner = None;
             }
+            self.pending_settled.send_modify(|version| *version += 1);
             for reply in pending.reply {
                 let _ = reply.send(result.clone());
             }
@@ -1211,6 +1225,7 @@ impl DynPlugin for PromptPlugin {
                 state: Mutex::new(PromptState::default()),
                 snapshot: state.clone(),
                 projection: Mutex::new(recovery::Projection::default()),
+                pending_settled: tokio::sync::watch::channel(0).0,
                 adoption,
             });
 
@@ -1996,4 +2011,37 @@ pub fn snapshot(prompt: &Prompt) -> crate::prompt_state::PromptSnapshot {
 
 pub async fn adopted_configuration(prompt: &Prompt) -> Result<(Option<ModelConfiguration>, u64)> {
     prompt.adopted_configuration_inner().await
+}
+
+pub async fn wait_pending(prompt: &Prompt, targets: &[PromptSourceTarget]) {
+    let mut settled = prompt.pending_settled.subscribe();
+    loop {
+        let active = {
+            let state = prompt.state.lock().unwrap();
+            if state.closed {
+                return;
+            }
+            let _ = settled.borrow_and_update();
+            targets.iter().any(|target| {
+                state
+                    .owners
+                    .get(&(target.source.clone(), target.scope.clone()))
+                    .and_then(|owner| state.pending.get(owner))
+                    .is_some_and(|pending| !pending.cancel.is_cancelled())
+            })
+        };
+        if !active {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = prompt.branch_phase.closing() => return,
+            _ = prompt.lifecycle.cancelled() => return,
+            changed = settled.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
 }

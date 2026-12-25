@@ -209,6 +209,8 @@ pub enum OutputPageError {
     Unknown,
     #[error("the task's output file is no longer available")]
     Unavailable,
+    #[error("environment `{target}` is offline")]
+    EnvOffline { target: String },
     #[error("BackgroundExec is closed")]
     Closed,
     #[error("limit must be at least 1")]

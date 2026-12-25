@@ -1,6 +1,7 @@
 use super::{CatalogView, SkillDefinition, SkillStatus, SkillView, SkillsError};
 use dim_agent_runtime::{
-    Names, SESSION_GROUP, SessionInstance, SessionInstanceDefinition, SessionLoader,
+    Names, SESSION_GROUP, SessionInstance, SessionInstanceDefinition, SessionInstanceError,
+    SessionLoader,
 };
 use rutis::host::{CtxHost, InstanceId, Key};
 use rutis::{Ctx, Plugin};
@@ -12,12 +13,23 @@ use tokio_util::sync::CancellationToken;
 
 pub(super) const GROUP: &str = "SkillContentInstances";
 
-#[derive(Debug, thiserror::Error)]
-pub(super) enum ContentError {
-    #[error(transparent)]
-    Catalog(#[from] SkillsError),
-    #[error("Skill content lifecycle failed: {0}")]
-    Lifecycle(String),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MissingReason {
+    Create,
+    NotReady,
+    Cleanup,
+    NoContent,
+}
+
+pub(super) struct Missing {
+    pub(super) name: String,
+    pub(super) reason: MissingReason,
+    pub(super) error: String,
+}
+
+pub(super) struct Update {
+    pub(super) view: Arc<SkillView>,
+    pub(super) missing: Vec<Missing>,
 }
 
 struct Contribution(Arc<SkillDefinition>);
@@ -40,6 +52,14 @@ impl Plugin for ContentPlugin {
         "SkillContent"
     }
     async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+        #[cfg(feature = "testing")]
+        match super::testing::content_start(&self.definition.name) {
+            Some(super::testing::ContentStart::Fail | super::testing::ContentStart::FailOnce) => {
+                return Err(rutis::Error::msg("the test made this Skill content fail"));
+            }
+            Some(super::testing::ContentStart::Withhold) => return Ok(()),
+            None => {}
+        }
         ctx.provide_at(
             self.key.clone(),
             Arc::new(Contribution(self.definition.clone())),
@@ -63,11 +83,11 @@ impl Contents {
             instances: BTreeMap::new(),
         }
     }
-    pub(super) async fn close(&mut self) -> Result<(), ContentError> {
+    pub(super) async fn close(&mut self) -> Result<(), SessionInstanceError> {
         let mut error = None;
         for (_, (instance, _)) in std::mem::take(&mut self.instances) {
             if let Err(failure) = self.loader.remove(instance).await {
-                error = Some(ContentError::Lifecycle(failure.to_string()));
+                error = Some(failure);
             }
         }
         error.map_or(Ok(()), Err)
@@ -76,26 +96,20 @@ impl Contents {
         &mut self,
         view: Result<CatalogView, SkillsError>,
         cancel: &CancellationToken,
-    ) -> Result<Arc<SkillView>, SkillsError> {
-        let mut result = self.reconcile(view, cancel).await;
+    ) -> Result<Update, SkillsError> {
+        let result = self.reconcile(view, cancel).await;
         if result.is_err()
             && let Err(error) = self.close().await
         {
-            result = Err(error);
+            tracing::error!(%error, "Skill content instances were not closed after a failed update");
         }
-        result.map_err(|error| match error {
-            ContentError::Catalog(error) => error,
-            ContentError::Lifecycle(error) => {
-                tracing::error!(%error, "Skill contents unavailable");
-                SkillsError::Closed
-            }
-        })
+        result
     }
     async fn reconcile(
         &mut self,
         view: Result<CatalogView, SkillsError>,
         cancel: &CancellationToken,
-    ) -> Result<Arc<SkillView>, ContentError> {
+    ) -> Result<Update, SkillsError> {
         let view = view?;
         let selected: BTreeMap<_, _> = view
             .entries
@@ -123,21 +137,25 @@ impl Contents {
                 .collect()
         };
         for id in obsolete {
-            let (instance, _) = self.instances.remove(&id).unwrap();
-            self.loader
-                .remove(instance)
-                .await
-                .map_err(|error| ContentError::Lifecycle(error.to_string()))?;
+            let (instance, key) = self.instances.remove(&id).unwrap();
+            let name = self
+                .ctx
+                .get_at(&key)
+                .map_or_else(|| id.clone(), |service| service.0.name.clone());
+            if let Err(error) = self.loader.remove(instance).await {
+                tracing::error!(skill = ?name, %error, "Skill content instance was not removed");
+            }
         }
+        let mut missing = Vec::new();
         for (id, definition) in selected {
             if cancel.is_cancelled() {
-                return Err(SkillsError::Closed.into());
+                return Err(SkillsError::Closed);
             }
             if self.instances.contains_key(&id) {
                 continue;
             }
             let provided = Key::<Contribution>::dynamic(id.clone()).instance(self.session);
-            let instance = self
+            let instance = match self
                 .loader
                 .create(SessionInstanceDefinition {
                     group: GROUP.to_owned(),
@@ -145,27 +163,52 @@ impl Contents {
                     instance_data: serde_json::json!(definition),
                 })
                 .await
-                .map_err(|error| ContentError::Lifecycle(error.to_string()))?;
-            if cancel.is_cancelled() || self.ctx.get_at(&provided).is_none() {
-                self.loader
-                    .remove(instance)
-                    .await
-                    .map_err(|error| ContentError::Lifecycle(error.to_string()))?;
-                return Err(if cancel.is_cancelled() {
-                    SkillsError::Closed.into()
-                } else {
-                    ContentError::Lifecycle("content instance did not become ready".into())
+            {
+                Ok(instance) => instance,
+                Err(error) => {
+                    if cancel.is_cancelled() {
+                        return Err(SkillsError::Closed);
+                    }
+                    let reason = match &error {
+                        SessionInstanceError::Create(_) => MissingReason::Create,
+                        SessionInstanceError::NotReady(_) => MissingReason::NotReady,
+                        SessionInstanceError::Cleanup(_) => MissingReason::Cleanup,
+                    };
+                    missing.push(Missing {
+                        name: definition.name.clone(),
+                        reason,
+                        error: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if cancel.is_cancelled() {
+                self.instances.insert(id, (instance, provided));
+                return Err(SkillsError::Closed);
+            }
+            if self.ctx.get_at(&provided).is_none() {
+                if let Err(error) = self.loader.remove(instance).await {
+                    tracing::warn!(skill = ?definition.name, %error, "Skill content instance was not removed");
+                }
+                missing.push(Missing {
+                    name: definition.name.clone(),
+                    reason: MissingReason::NoContent,
+                    error: "the Skill content started without providing its contribution".into(),
                 });
+                continue;
             }
             self.instances.insert(id, (instance, provided));
         }
-        Ok(Arc::new(SkillView::from_contributions(
-            self.instances
-                .values()
-                .filter_map(|(_, key)| self.ctx.get_at(key))
-                .map(|service| (service.0.name.clone(), service.0.clone()))
-                .collect(),
-            disabled,
-        )))
+        Ok(Update {
+            view: Arc::new(SkillView::from_contributions(
+                self.instances
+                    .values()
+                    .filter_map(|(_, key)| self.ctx.get_at(key))
+                    .map(|service| (service.0.name.clone(), service.0.clone()))
+                    .collect(),
+                disabled,
+            )),
+            missing,
+        })
     }
 }

@@ -7,9 +7,16 @@ use dim_agent_types::native_files::{Complete, Completions, FileCandidate};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-pub(super) fn complete(index: &MentionIndex, request: Complete) -> Result<Completions, RpcError> {
+pub(super) fn complete(
+    index: &MentionIndex,
+    request: Complete,
+    platform_home: Option<&Path>,
+) -> Result<Completions, RpcError> {
     let root = super::canonical_cwd(&request.cwd)?;
-    let home = std::env::home_dir().and_then(|path| path.canonicalize().ok());
+    let home = platform_home
+        .map(Path::to_path_buf)
+        .or_else(std::env::home_dir)
+        .and_then(|path| path.canonicalize().ok());
     let spelling = request.query;
     #[cfg(windows)]
     let spelling = spelling.replace('\\', "/");

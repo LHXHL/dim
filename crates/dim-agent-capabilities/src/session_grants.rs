@@ -50,21 +50,142 @@ pub fn sandbox_grants(grants: &[SessionGrant]) -> Vec<SandboxGrant> {
     entries
 }
 
-pub fn resolve_grant_path(cwd: &Path, path: &str) -> Result<PathBuf, String> {
-    let home = if path.starts_with('~') {
-        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-            .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
+pub fn resolve_grant_path_with_home(
+    cwd: &Path,
+    home: Option<&Path>,
+    path: &str,
+) -> Result<PathBuf, String> {
+    let resolved_home = if path.starts_with('~') {
+        home.filter(|home| !home.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                    .filter(|home| !home.is_empty())
+                    .map(PathBuf::from)
+            })
             .ok_or_else(|| format!("Cannot expand {}: no home directory", path))?
     } else {
         PathBuf::new()
     };
     crate::workspace_tools::files::resolve_path(
         cwd,
-        &home,
+        &resolved_home,
         None,
         crate::workspace_tools::files::Access::Write,
         path,
     )
     .map_err(String::from)
+}
+
+pub enum GrantRemovalTargets {
+    Direct(PathBuf),
+    Tilde {
+        primary: Result<PathBuf, String>,
+        legacy_process: Result<PathBuf, String>,
+        suffix: Option<PathBuf>,
+    },
+}
+
+fn tilde_rest(path: &str) -> Option<&str> {
+    if path == "~" {
+        Some("")
+    } else {
+        path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"))
+    }
+}
+
+fn tilde_suffix(rest: &str) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in Path::new(rest).components() {
+        match component {
+            std::path::Component::Normal(segment) => normalized.push(segment),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    (!normalized.as_os_str().is_empty()).then_some(normalized)
+}
+
+pub fn resolve_grant_removal_targets(
+    cwd: &Path,
+    home: Option<&Path>,
+    path: &str,
+) -> Result<GrantRemovalTargets, String> {
+    let Some(rest) = tilde_rest(path) else {
+        return Ok(GrantRemovalTargets::Direct(resolve_grant_path_with_home(
+            cwd, home, path,
+        )?));
+    };
+    let primary = resolve_grant_path_with_home(cwd, home, path);
+    let legacy_process = resolve_grant_path_with_home(cwd, None, path);
+    match (primary, legacy_process) {
+        (Ok(primary_path), Ok(legacy_path)) if primary_path == legacy_path => {
+            Ok(GrantRemovalTargets::Direct(primary_path))
+        }
+        (Err(error), Err(_)) => Err(error),
+        (primary, legacy_process) => Ok(GrantRemovalTargets::Tilde {
+            primary,
+            legacy_process,
+            suffix: tilde_suffix(rest),
+        }),
+    }
+}
+
+pub fn select_grant_removal_target<'a, I>(
+    targets: GrantRemovalTargets,
+    existing_paths: I,
+) -> Result<Option<PathBuf>, String>
+where
+    I: Iterator<Item = &'a Path>,
+{
+    let (primary, legacy_process, suffix) = match targets {
+        GrantRemovalTargets::Direct(path) => return Ok(Some(path)),
+        GrantRemovalTargets::Tilde {
+            primary,
+            legacy_process,
+            suffix,
+        } => (primary, legacy_process, suffix),
+    };
+    let primary_ok = primary.as_ref().ok();
+    let legacy_ok = legacy_process.as_ref().ok();
+    let unresolved_side = primary.is_err() || legacy_process.is_err();
+    let mut has_primary = false;
+    let mut has_legacy = false;
+    let mut has_unresolved_match = false;
+    for path in existing_paths {
+        if primary_ok.is_some_and(|candidate| candidate.as_path() == path) {
+            has_primary = true;
+        } else if legacy_ok.is_some_and(|candidate| candidate.as_path() == path) {
+            has_legacy = true;
+        } else if unresolved_side
+            && suffix
+                .as_ref()
+                .is_none_or(|tail| path.ends_with(tail.as_path()))
+        {
+            has_unresolved_match = true;
+        }
+    }
+    if has_primary && has_legacy {
+        return Err(
+            "Tilde grant path matches both the configured home and process home; pass an exact absolute path to remove"
+                .into(),
+        );
+    }
+    if has_unresolved_match {
+        return Err(
+            "Cannot verify whether a stored grant matches this tilde path; pass an exact absolute path to remove"
+                .into(),
+        );
+    }
+    match (has_primary, has_legacy) {
+        (true, false) => Ok(primary.ok()),
+        (false, true) => Ok(legacy_process.ok()),
+        (false, false) => match primary {
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        },
+        (true, true) => unreachable!(),
+    }
 }

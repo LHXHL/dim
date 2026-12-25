@@ -5691,3 +5691,188 @@ async fn model_a_sandbox_blocks_sensitive_reads_allows_grants_and_worktrees_insi
 
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn protected_files_are_denied_in_sandbox_and_grant_checks() {
+    use dim_agent_capabilities::host_platform::{
+        SandboxBackend, SandboxGrant, SpawnConfine, SpawnRequest, SpawnStdin, StderrSink,
+        StdoutSink, TaskRequest, WaitRequest,
+    };
+
+    let visible_temp = {
+        #[cfg(target_os = "linux")]
+        {
+            let var_tmp = std::path::Path::new("/var/tmp");
+            let sys_tmp = std::env::temp_dir();
+            if var_tmp.is_dir()
+                && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize(&sys_tmp).ok()
+            {
+                var_tmp.to_path_buf()
+            } else {
+                sys_tmp
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::env::temp_dir()
+        }
+    };
+    let base = visible_temp.join(unique("dim-protected-files"));
+    let home = base.join("product-home");
+    let work = base.join("work");
+    let shared = base.join("shared");
+    for dir in [&home, &work, &shared] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let home = home.canonicalize().unwrap();
+    let work = work.canonicalize().unwrap();
+    let shared = shared.canonicalize().unwrap();
+    let vault = shared.join("secrets.enc");
+    let key = shared.join("secrets.enc.key");
+    let sibling = shared.join("readable.txt");
+    std::fs::write(&vault, "vault-ciphertext-sentinel").unwrap();
+    std::fs::write(&key, "vault-key-sentinel").unwrap();
+    std::fs::write(&sibling, "public-sibling").unwrap();
+
+    let root = rutis::Ctx::root_with(tokio::runtime::Handle::current());
+    let storage = root
+        .plugin(dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![home.clone()]));
+    (&storage).await.unwrap();
+    let catalog = dim_agent_capabilities::catalog();
+    let build = Default::default();
+    let names = dim_agent_runtime::Names::copy(&catalog, &build);
+    let _execution = root
+        .provide(ExecutionSettings::fixed(Switches::default()))
+        .unwrap();
+    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
+    let platform = root.plugin(
+        HostPlatformPlugin::new(
+            &names,
+            HostPlatformConfig {
+                execution: names.key().unwrap(),
+                toolchain: names.key().unwrap(),
+                exec_shell_file: Some((0, "exec-shell.json".into())),
+                home: None,
+            },
+        )
+        .unwrap()
+        .with_product_home(Some(home.clone()))
+        .with_protected_files(vec![vault.clone(), key.clone()]),
+    );
+    (&platform).await.unwrap();
+    let platform = root.get::<HostPlatform>().unwrap();
+    if !matches!(platform.sandbox_backend(), SandboxBackend::Available) {
+        root.shutdown().await.unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        return;
+    }
+
+    let run = |task_id: &str, command: String, grants: Vec<SandboxGrant>| {
+        let platform = platform.clone();
+        let work = work.clone();
+        let task_id = task_id.to_owned();
+        async move {
+            platform
+                .spawn(
+                    SpawnRequest {
+                        task_id: task_id.clone(),
+                        command,
+                        cwd: path_string(&work),
+                        workspace: path_string(&work),
+                        roots: vec![path_string(&work)],
+                        grants,
+                        output_dir: path_string(&work),
+                        timeout_ms: Some(10_000),
+                        confine: SpawnConfine::Settings,
+                        program: None,
+                        args: Vec::new(),
+                        stdin: SpawnStdin::Null,
+                        stdout: StdoutSink::Capture,
+                        stderr: StderrSink::Merge,
+                        env: Default::default(),
+                        remove_env_prefixes: Vec::new(),
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            let reply = platform
+                .wait(
+                    WaitRequest {
+                        task_id: task_id.clone(),
+                        timeout_ms: None,
+                    },
+                    never_cancelled(),
+                )
+                .await
+                .unwrap();
+            platform.settle(TaskRequest { task_id }).await.unwrap();
+            reply
+        }
+    };
+
+    let sibling_read = run(
+        "protected-sibling-read",
+        format!("cat '{}'", sibling.display()),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(sibling_read.exit_code, Some(0), "{sibling_read:?}");
+    assert_eq!(sibling_read.text.as_deref(), Some("public-sibling"));
+
+    let vault_read = run(
+        "protected-vault-read",
+        format!("cat '{}'", vault.display()),
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(vault_read.exit_code, Some(0), "{vault_read:?}");
+    assert!(
+        !vault_read
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("vault-ciphertext-sentinel"),
+        "{vault_read:?}"
+    );
+
+    let key_read = run(
+        "protected-key-read",
+        format!("cat '{}'", key.display()),
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(key_read.exit_code, Some(0), "{key_read:?}");
+    assert!(
+        !key_read
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("vault-key-sentinel"),
+        "{key_read:?}"
+    );
+
+    let key_write = run(
+        "protected-key-write",
+        format!("printf pwn > '{}'", key.display()),
+        vec![
+            SandboxGrant {
+                path: key.to_string_lossy().into_owned(),
+                kind: dim_agent_types::grant::GrantKind::File,
+                mode: dim_agent_types::grant::GrantMode::Write,
+            },
+            SandboxGrant {
+                path: shared.to_string_lossy().into_owned(),
+                kind: dim_agent_types::grant::GrantKind::Dir,
+                mode: dim_agent_types::grant::GrantMode::Write,
+            },
+        ],
+    )
+    .await;
+    assert_ne!(key_write.exit_code, Some(0), "{key_write:?}");
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), "vault-key-sentinel");
+
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
+}

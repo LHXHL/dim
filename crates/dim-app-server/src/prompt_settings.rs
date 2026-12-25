@@ -3,7 +3,7 @@ use crate::settings::{
 };
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, cancelled_on},
-    prompt_settings::{PromptSettings, PromptSettingsRead},
+    prompt_settings::{PromptSettings, PromptSettingsRead, PromptTexts},
 };
 use dim_agent_runtime::Names;
 use rutis::Ctx;
@@ -54,6 +54,15 @@ impl Storage {
 }
 
 impl PromptSettingsRead for Storage {
+    fn texts(&self, cancel: CancellationToken) -> HostFuture<'_, PromptTexts> {
+        Box::pin(async move {
+            let document = self.read(&cancel).await?;
+            Ok(PromptTexts {
+                base: document.base,
+                skills: document.skills,
+            })
+        })
+    }
     fn base(&self, cancel: CancellationToken) -> HostFuture<'_, Option<String>> {
         Box::pin(async move { Ok(self.read(&cancel).await?.base) })
     }

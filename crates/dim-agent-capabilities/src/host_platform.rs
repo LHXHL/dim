@@ -396,6 +396,7 @@ impl HostFacts {
 #[derive(Clone)]
 pub struct HostPlatform {
     home: PathBuf,
+    process_home: Option<PathBuf>,
     os: Os,
     arch: String,
     timezone: Option<String>,
@@ -410,6 +411,7 @@ pub struct HostPlatform {
     execution: Option<Arc<ExecutionSettings>>,
     toolchain: Option<Arc<ToolchainSourceHost>>,
     product_home: Option<PathBuf>,
+    protected_files: Vec<PathBuf>,
     strict_boundary: bool,
 }
 
@@ -969,8 +971,10 @@ impl HostPlatform {
         Self::from_facts(HostFacts::from_process(shell)?)
     }
     pub fn from_facts(facts: HostFacts) -> io::Result<Self> {
+        let process_home = native::home(&facts.env).ok();
         Ok(Self {
             home: facts.home,
+            process_home,
             os: facts.os,
             arch: facts.arch,
             timezone: facts.timezone,
@@ -988,11 +992,15 @@ impl HostPlatform {
             execution: facts.execution.clone(),
             toolchain: facts.toolchain.map(Arc::new),
             product_home: None,
+            protected_files: Vec::new(),
             strict_boundary: false,
         })
     }
     pub(crate) fn has_strict_boundary(&self) -> bool {
         self.strict_boundary
+    }
+    pub(crate) fn process_home(&self) -> Option<&Path> {
+        self.process_home.as_deref()
     }
     fn command(spec: &ProcessSpec, stdin: Stdio) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&spec.executable);
@@ -2321,25 +2329,55 @@ pub(crate) fn protected_product_homes(platform: &HostPlatform) -> Vec<PathBuf> {
         push(dimcode_home);
     }
     push(platform.home.join(".dimcode"));
+    if let Some(process_home) = &platform.process_home {
+        push(process_home.join(".dimcode"));
+    }
     homes
+}
+
+pub(crate) fn protected_files(platform: &HostPlatform) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut push = |path: PathBuf| {
+        if !path.is_absolute() {
+            return;
+        }
+        if !files.contains(&path) {
+            files.push(path.clone());
+        }
+        if let Ok(canonical) = crate::workspace_tools::files::canonical_prefix(path)
+            && !files.contains(&canonical)
+        {
+            files.push(canonical);
+        }
+    };
+    for path in &platform.protected_files {
+        push(path.clone());
+    }
+    files
 }
 
 pub(crate) fn is_protected_product_home_path(platform: &HostPlatform, path: &Path) -> bool {
     let canonical = crate::workspace_tools::files::canonical_prefix(path.to_path_buf()).ok();
-    protected_product_homes(platform).iter().any(|home| {
-        path.starts_with(home)
-            || canonical
-                .as_ref()
-                .is_some_and(|resolved| resolved.starts_with(home))
-    })
+    protected_product_homes(platform)
+        .into_iter()
+        .chain(protected_files(platform))
+        .any(|protected| {
+            path.starts_with(&protected)
+                || canonical
+                    .as_ref()
+                    .is_some_and(|resolved| resolved.starts_with(&protected))
+        })
 }
 
 pub(crate) fn is_platform_protected_product_home_grant_write(
     platform: &HostPlatform,
     path: &Path,
 ) -> bool {
-    let homes = protected_product_homes(platform);
-    overlaps_protected_homes(homes.iter().map(PathBuf::as_path), path)
+    let protected: Vec<PathBuf> = protected_product_homes(platform)
+        .into_iter()
+        .chain(protected_files(platform))
+        .collect();
+    overlaps_protected_homes(protected.iter().map(PathBuf::as_path), path)
 }
 
 pub(crate) fn is_managed_worktree_path(platform: &HostPlatform, path: &Path) -> bool {
@@ -2922,6 +2960,7 @@ pub struct HostPlatformPlugin {
     execution: Option<Key<ExecutionSettings>>,
     toolchain: Option<Key<ToolchainSourceHost>>,
     product_home: Option<PathBuf>,
+    protected_files: Vec<PathBuf>,
     strict_boundary: bool,
     target: crate::environment::MountTarget,
     plugin_name: String,
@@ -2939,6 +2978,7 @@ impl HostPlatformPlugin {
             execution,
             toolchain,
             product_home: None,
+            protected_files: Vec::new(),
             strict_boundary: false,
             target: crate::environment::MountTarget::Local,
             plugin_name: "HostPlatform".into(),
@@ -2958,6 +2998,7 @@ impl HostPlatformPlugin {
             execution: None,
             toolchain: None,
             product_home: None,
+            protected_files: Vec::new(),
             strict_boundary: false,
             target,
             plugin_name,
@@ -2966,6 +3007,11 @@ impl HostPlatformPlugin {
 
     pub fn with_product_home(mut self, home: Option<PathBuf>) -> Self {
         self.product_home = home;
+        self
+    }
+
+    pub fn with_protected_files(mut self, files: Vec<PathBuf>) -> Self {
+        self.protected_files = files;
         self
     }
 
@@ -3029,7 +3075,24 @@ impl DynPlugin for HostPlatformPlugin {
             {
                 platform.home = canonical;
             }
+            if self.config.home.is_some() {
+                let keys: &[&str] = if cfg!(windows) {
+                    &["USERPROFILE", "HOME"]
+                } else {
+                    &["HOME"]
+                };
+                platform
+                    .env
+                    .retain(|(name, _)| !keys.iter().any(|key| name.eq_ignore_ascii_case(key)));
+                for key in keys {
+                    platform.env.push((
+                        OsString::from(key),
+                        platform.home.as_os_str().to_os_string(),
+                    ));
+                }
+            }
             platform.product_home = self.product_home.clone();
+            platform.protected_files = self.protected_files.clone();
             platform.strict_boundary = self.strict_boundary;
             platform.shell_file = shell_file;
             let execution = match &self.execution {

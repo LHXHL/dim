@@ -1,6 +1,8 @@
 use super::{
     CatalogChanged, CatalogView, SkillDefinition, SkillSummary, SkillView, SkillsError,
-    SkillsFaceError, management_key,
+    SkillsFaceError,
+    content::{Missing, MissingReason},
+    management_key,
 };
 use crate::{
     host::{HostError, HostFuture, LoadPrompt, ToolExecutionContext},
@@ -9,8 +11,8 @@ use crate::{
     },
     prompt::{Prompt, PromptConfigure, PromptConfigureError, PromptSourceAdoption},
     prompt_sources::{
-        PromptRegistryReady, PromptSources, registry_ready_key, sha256_version, source_callback,
-        targets,
+        PromptRegistryReady, PromptSetting, PromptSources, registry_ready_key, sha256_version,
+        source_callback, targets,
     },
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
 };
@@ -25,6 +27,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -33,6 +36,30 @@ pub const LIST: &str = "dim/skills/list";
 pub const INSTRUCTIONS_SOURCE: &str = "dim/skills/instructions";
 
 type View = Result<Arc<SkillView>, SkillsError>;
+
+const RETRY_START: Duration = Duration::from_millis(100);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+fn retry_delays(_missing: &[Missing]) -> (Duration, Duration) {
+    #[cfg(feature = "testing")]
+    if let Some(delays) = super::testing::retry_delays(_missing) {
+        return delays;
+    }
+    (RETRY_START, RETRY_MAX)
+}
+
+fn log_missing(logged: &mut BTreeMap<String, MissingReason>, missing: &[Missing]) {
+    logged.retain(|name, _| missing.iter().any(|missing| &missing.name == name));
+    for missing in missing {
+        if logged.insert(missing.name.clone(), missing.reason) != Some(missing.reason) {
+            tracing::error!(
+                skill = ?missing.name,
+                error = %missing.error,
+                "Skill content is unavailable",
+            );
+        }
+    }
+}
 
 fn view_version(view: &View) -> String {
     match view {
@@ -67,24 +94,44 @@ fn visible(view: View, selection: &Option<Vec<String>>) -> View {
     view
 }
 
-struct SessionSkills {
+pub(crate) struct SessionSkills {
     current: Mutex<View>,
     selection: Option<Vec<String>>,
     instructions: Arc<str>,
+    factory_instructions: Option<Arc<str>>,
     changed: watch::Sender<()>,
 }
 impl SessionSkills {
-    fn new(view: View, selection: Option<Vec<String>>, instructions: Arc<str>) -> Self {
+    fn new(
+        view: View,
+        selection: Option<Vec<String>>,
+        instructions: Arc<str>,
+        factory_instructions: Option<Arc<str>>,
+    ) -> Self {
         let view = visible(view, &selection);
         Self {
             current: Mutex::new(view),
             selection,
             instructions,
+            factory_instructions,
             changed: watch::Sender::new(()),
         }
     }
     fn is_empty_selection(&self) -> bool {
         is_empty_selection(&self.selection)
+    }
+
+    pub(crate) fn resolve_instructions_from(&self, text: Option<&String>) -> Option<String> {
+        if self.is_empty_selection() {
+            return None;
+        }
+        if let Some(factory) = &self.factory_instructions {
+            return Some(factory.to_string());
+        }
+        Some(
+            text.cloned()
+                .unwrap_or_else(|| super::INSTRUCTIONS.to_owned()),
+        )
     }
     fn offers(&self, name: &str) -> bool {
         self.selection
@@ -114,6 +161,8 @@ impl SessionSkills {
             *current = view;
             drop(current);
             self.changed.send_replace(());
+            #[cfg(feature = "testing")]
+            super::testing::view_replaced();
         }
     }
 }
@@ -256,6 +305,8 @@ impl DynPlugin for SkillsPlugin {
                     );
                     let selection = config.skills.clone();
                     async move {
+                        #[cfg(feature = "testing")]
+                        super::testing::update_started(&cwd);
                         let view = catalog.first_view(Some(&cwd)).await;
                         let view = offered(view, &selection);
                         contents.lock().await.update(view, &stopped).await
@@ -265,37 +316,37 @@ impl DynPlugin for SkillsPlugin {
             let factory = ctx
                 .get_at(&super::config_key(self.session))
                 .and_then(|config| config.instructions.clone());
-            let instructions: Arc<str> = match factory {
-                Some(text) => text,
-                None => {
-                    let settings = match &self.settings {
-                        Some(key) => ctx.get_at(key),
-                        None => None,
-                    };
-                    match settings {
-                        Some(settings) => match settings
-                            .skills(crate::host::cancelled_on(
-                                &ctx.cancellation_token().child_token(),
-                            ))
-                            .await
-                        {
-                            Ok(reply) => match reply.text {
-                                Some(text) => Arc::from(text),
-                                None => super::INSTRUCTIONS.into(),
-                            },
-                            Err(error) => {
-                                tracing::warn!(%error, "skills instructions setting was not read");
-                                super::INSTRUCTIONS.into()
-                            }
-                        },
-                        None => super::INSTRUCTIONS.into(),
+            let instructions: Arc<str> = match &factory {
+                Some(text) => text.clone(),
+                None => match PromptSetting::Skills
+                    .read(
+                        ctx,
+                        self.settings.as_ref(),
+                        ctx.cancellation_token().child_token(),
+                    )
+                    .await
+                {
+                    Ok(Some(text)) => Arc::from(text),
+                    Ok(None) => super::INSTRUCTIONS.into(),
+                    Err(error) => {
+                        tracing::warn!(%error, "skills instructions setting was not read");
+                        super::INSTRUCTIONS.into()
                     }
+                },
+            };
+            let mut logged: BTreeMap<String, MissingReason> = BTreeMap::new();
+            let (initial_view, initial_missing) = match initial {
+                Ok(update) => {
+                    log_missing(&mut logged, &update.missing);
+                    (Ok(update.view), update.missing)
                 }
+                Err(error) => (Err(error), Vec::new()),
             };
             let skills = Arc::new(SessionSkills::new(
-                initial,
+                initial_view,
                 config.skills.clone(),
                 instructions,
+                factory,
             ));
             for source in [INSTRUCTIONS_SOURCE, LIST] {
                 prompts.register(
@@ -312,30 +363,68 @@ impl DynPlugin for SkillsPlugin {
                     _ = stopped.cancelled() => return,
                     published = session.activated() => if !published { return },
                 }
+                let mut retry = (!initial_missing.is_empty()).then(tokio::time::Instant::now);
+                let mut retries = 0u32;
                 loop {
+                    #[cfg(feature = "testing")]
+                    super::testing::loop_waiting(&cwd, retry.is_some());
+                    let retry_at = retry;
                     tokio::select! {
                         biased;
                         _ = stopped.cancelled() => return,
                         _ = session.closing() => return,
-                        changed = changes.changed() => if changed.is_err() { return },
+                        changed = changes.changed() => {
+                            if changed.is_err() { return }
+                            retries = 0;
+                        }
+                        _ = async {
+                            tokio::time::sleep_until(retry_at.expect("guarded by retry_at.is_some()"))
+                                .await;
+                        }, if retry_at.is_some() => {}
                     }
-                    let cancel = stopped.child_token();
-                    let update = async {
+                    let query = async {
+                        #[cfg(feature = "testing")]
+                        super::testing::update_started(&cwd);
                         let view = catalog.query(Some(&cwd)).await;
-                        let view = offered(view, &selection);
-                        contents.lock().await.update(view, &cancel).await
+                        offered(view, &selection)
                     };
-                    tokio::pin!(update);
+                    tokio::pin!(query);
                     let view = tokio::select! {
+                        biased;
+                        _ = stopped.cancelled() => return,
+                        _ = session.closing() => return,
+                        view = &mut query => view,
+                    };
+                    let cancel = stopped.child_token();
+                    let update = async { contents.lock().await.update(view, &cancel).await };
+                    tokio::pin!(update);
+                    let update = tokio::select! {
                         biased;
                         _ = session.closing() => {
                             cancel.cancel();
                             let _ = update.await;
                             return;
                         }
-                        view = &mut update => view,
+                        update = &mut update => update,
                     };
-                    owner.replace(view);
+                    let missing = match update {
+                        Ok(update) => {
+                            owner.replace(Ok(update.view));
+                            update.missing
+                        }
+                        Err(error) => {
+                            owner.replace(Err(error));
+                            logged.clear();
+                            retry = None;
+                            retries = 0;
+                            continue;
+                        }
+                    };
+                    log_missing(&mut logged, &missing);
+                    let (start, max) = retry_delays(&missing);
+                    let delay = start.saturating_mul(1u32 << retries.min(10)).min(max);
+                    retry = (!missing.is_empty()).then(|| tokio::time::Instant::now() + delay);
+                    retries = if missing.is_empty() { 0 } else { retries + 1 };
                 }
             });
             ToolRegistry::register_contribution(
@@ -358,6 +447,12 @@ impl DynPlugin for SkillsPlugin {
                 let check = check.clone();
                 Box::pin(async move { check.check(request, cancelled).await })
             })?;
+            #[cfg(feature = "testing")]
+            crate::prompt::testing::read_checked(
+                &ctx.require_at(&self.config)?.session_id(),
+                "skills-provider",
+            )
+            .await;
             ctx.provide_at(self.skills.clone(), skills)?;
             Ok(Effect::Done)
         })

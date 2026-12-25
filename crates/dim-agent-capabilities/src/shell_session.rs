@@ -1,4 +1,7 @@
-use crate::workspace_tools::background::{AdoptError, AdoptRequest, BackgroundExec, WaitError};
+use crate::workspace_tools::background::{
+    AdoptRefusal, AdoptRequest, BackgroundExec, WaitError, adopt_target, stop_remote_without_wait,
+};
+use crate::workspace_tools::exec::{disconnected_result, start_failed};
 use crate::workspace_tools::files::{
     env_not_allowed_result, env_offline_result, env_unknown_result,
 };
@@ -11,7 +14,7 @@ use crate::{
     host_platform::{
         HostPlatform, HostPlatformError, OutputPageReply, OutputRequest, ShellCommandStart,
         ShellEdition, ShellJobStart, ShellRequest, ShellStatus, ShellWrite, SpawnReply,
-        TaskRequest, WaitReply, WaitRequest, WaitStatus, command::OutputTail,
+        TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus, command::OutputTail,
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -128,6 +131,20 @@ impl ShellBackend {
         match self {
             Self::Local(_) => None,
             Self::Remote { target, .. } => Some(target.as_str().to_owned()),
+        }
+    }
+
+    fn target(&self) -> MountTarget {
+        match self {
+            Self::Local(_) => MountTarget::Local,
+            Self::Remote { target, .. } => target.clone(),
+        }
+    }
+
+    fn remote_client(&self) -> Option<RemotePlatformClient> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote { client, .. } => Some(client.clone()),
         }
     }
 
@@ -526,7 +543,15 @@ impl ShellSession {
                     RemoteShellLookup::Failed(error) => return Err(error),
                 };
                 return match remote.run_in_queue(request, Some(scope)).await {
-                    Ok(result) => Ok(result),
+                    Ok(result) => {
+                        if !crate::environment::env_online(ctx, &resolved.target) {
+                            let stale = self.remote_shells.lock().await.remove(&resolved.target);
+                            if let Some(stale) = stale {
+                                stale.close_session().await;
+                            }
+                        }
+                        Ok(result)
+                    }
                     Err(error) => {
                         if !crate::environment::env_online(ctx, &resolved.target) {
                             let stale = self.remote_shells.lock().await.remove(&resolved.target);
@@ -1504,6 +1529,17 @@ impl ShellSession {
             .await
         {
             Ok(reply) if reply.status != WaitStatus::Running => {
+                if let ShellBackend::Remote { target, .. } = &self.host
+                    && matches!(reply.failure, Some(TaskFailure::OwnerUnloaded))
+                {
+                    let _ = self
+                        .host
+                        .settle(TaskRequest {
+                            task_id: command_id.clone(),
+                        })
+                        .await;
+                    return Ok(ran(disconnected_result(target, on_demand), command, None));
+                }
                 if reply.status == WaitStatus::Failed
                     && reply.exit_code.is_none()
                     && reply.signal.is_none()
@@ -1722,6 +1758,36 @@ impl ShellSession {
             .map_err(|failure| failure.to_string())
     }
 
+    fn adopt_refusal_result(
+        &self,
+        refusal: AdoptRefusal,
+        on_demand: bool,
+    ) -> Result<ToolResult, String> {
+        match &self.host {
+            ShellBackend::Local(_) => Err(match refusal {
+                AdoptRefusal::Disconnected | AdoptRefusal::Closing { .. } => {
+                    "shell session closed".to_owned()
+                }
+                AdoptRefusal::Timeline { reason, .. } => reason,
+            }),
+            ShellBackend::Remote { target, .. } => {
+                let mut result = match refusal {
+                    AdoptRefusal::Disconnected => disconnected_result(target, on_demand),
+                    AdoptRefusal::Closing { stop } => {
+                        start_failed("the branch is closing", stop, target, on_demand)
+                    }
+                    AdoptRefusal::Timeline { reason, stop } => {
+                        start_failed(&reason, stop, target, on_demand)
+                    }
+                };
+                if let Some(fields) = result.structured_content.as_mut() {
+                    fields.insert("env".into(), target.as_str().into());
+                }
+                Ok(result)
+            }
+        }
+    }
+
     async fn occupy_current(
         self: &Arc<Self>,
         command: &str,
@@ -1732,6 +1798,14 @@ impl ShellSession {
         on_demand: bool,
     ) -> Result<ToolResult, String> {
         if self.lifecycle.is_cancelled() {
+            if let ShellBackend::Remote { target, client } = &self.host {
+                let stop = stop_remote_without_wait(client, command_id).await;
+                let mut result = start_failed("shell session closed", stop, target, on_demand);
+                if let Some(fields) = result.structured_content.as_mut() {
+                    fields.insert("env".into(), target.as_str().into());
+                }
+                return Ok(result);
+            }
             return Err("shell session closed".into());
         }
         let output_path_text = output_path
@@ -1752,27 +1826,28 @@ impl ShellSession {
             .map(|page| page.text.clone())
             .unwrap_or_default();
         let omitted = page.as_ref().is_some_and(|page| page.truncated);
-        let started = self
-            .background
-            .adopt_with_on_demand(
-                AdoptRequest {
-                    turn_id: context.turn_id.clone(),
-                    request_id: context.request_id.clone(),
-                    call_id: context.call_id.clone(),
-                    task_id: command_id.to_owned(),
-                    host_task_id: command_id.to_owned(),
-                    description: describe(command),
-                    title: title.map(str::to_owned),
-                    output_path: output_path_text.clone(),
-                    env: self.env_label(),
-                },
-                on_demand,
-            )
-            .await
-            .map_err(|error| match error {
-                AdoptError::Closing => "shell session closed".to_owned(),
-                AdoptError::Timeline { reason } => reason,
-            })?;
+        let started = match adopt_target(
+            &self.background,
+            AdoptRequest {
+                turn_id: context.turn_id.clone(),
+                request_id: context.request_id.clone(),
+                call_id: context.call_id.clone(),
+                task_id: command_id.to_owned(),
+                host_task_id: command_id.to_owned(),
+                description: describe(command),
+                title: title.map(str::to_owned),
+                output_path: output_path_text.clone(),
+                env: self.env_label(),
+            },
+            self.host.target(),
+            on_demand,
+            self.host.remote_client(),
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err(refusal) => return self.adopt_refusal_result(refusal, on_demand),
+        };
         {
             let mut inner = self.inner.lock().await;
             inner.occupying = Some(OccupyingTask {
@@ -1870,27 +1945,32 @@ impl ShellSession {
         )
         .await
         .map_err(|error| error.to_string())?;
-        let started = self
-            .background
-            .adopt_with_on_demand(
-                AdoptRequest {
-                    turn_id: context.turn_id.clone(),
-                    request_id: context.request_id.clone(),
-                    call_id: context.call_id.clone(),
-                    task_id: task_id.clone(),
-                    host_task_id: task_id,
-                    description,
-                    title: queued.title.clone(),
-                    output_path: output_path_text,
-                    env: self.env_label(),
-                },
-                on_demand,
-            )
-            .await
-            .map_err(|error| match error {
-                AdoptError::Closing => "shell session closed".to_owned(),
-                AdoptError::Timeline { reason } => reason,
-            })?;
+        let started = match adopt_target(
+            &self.background,
+            AdoptRequest {
+                turn_id: context.turn_id.clone(),
+                request_id: context.request_id.clone(),
+                call_id: context.call_id.clone(),
+                task_id: task_id.clone(),
+                host_task_id: task_id,
+                description,
+                title: queued.title.clone(),
+                output_path: output_path_text,
+                env: self.env_label(),
+            },
+            self.host.target(),
+            on_demand,
+            self.host.remote_client(),
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err(refusal) => {
+                return self
+                    .adopt_refusal_result(refusal, on_demand)
+                    .map(|result| ran(result, command, None));
+            }
+        };
         let env = self.env_label();
         let mut text = match &env {
             Some(env_name) => format!(

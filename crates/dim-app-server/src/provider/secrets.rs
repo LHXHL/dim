@@ -17,6 +17,16 @@ pub(super) enum StaticCredential {
     },
 }
 
+pub(super) const MANAGED_SECRET_PREFIX: &str = "managed:";
+
+pub(super) fn new_managed_secret_ref() -> String {
+    format!("{MANAGED_SECRET_PREFIX}{}", uuid::Uuid::new_v4())
+}
+
+pub(super) fn is_managed_secret_ref(reference: &str) -> bool {
+    reference.starts_with(MANAGED_SECRET_PREFIX)
+}
+
 pub trait ResolveProviderSecret: Send + Sync + 'static {
     fn resolve(
         &self,
@@ -24,6 +34,33 @@ pub trait ResolveProviderSecret: Send + Sync + 'static {
         reference: String,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ProviderSecret>;
+
+    fn supports_write(&self) -> bool {
+        false
+    }
+
+    fn put(
+        &self,
+        _reference: String,
+        _secret: ProviderSecret,
+        _cancel: CancellationToken,
+    ) -> HostFuture<'_, SecretSummary> {
+        Box::pin(async {
+            Err(HostError::classified(
+                HostErrorKind::Unsupported,
+                "Provider secret store is read-only",
+            ))
+        })
+    }
+
+    fn delete(&self, _reference: String, _cancel: CancellationToken) -> HostFuture<'_, bool> {
+        Box::pin(async {
+            Err(HostError::classified(
+                HostErrorKind::Unsupported,
+                "Provider secret store is read-only",
+            ))
+        })
+    }
 }
 
 pub struct ProviderSecretHost(pub Arc<dyn ResolveProviderSecret>);
@@ -101,5 +138,42 @@ impl ProviderService {
         self.check(cancel)?;
         value.validate(auth)?;
         Ok(Some(value))
+    }
+
+    pub(super) fn writable_secret_host(&self) -> Option<&Arc<ProviderSecretHost>> {
+        self.secret_host
+            .as_ref()
+            .filter(|host| host.0.supports_write())
+    }
+
+    pub(super) async fn store_managed_secret(
+        self: &Arc<Self>,
+        reference: String,
+        secret: ProviderSecret,
+        cancel: &CancellationToken,
+    ) -> Result<(), ProviderError> {
+        let Some(host) = self.writable_secret_host().cloned() else {
+            return Err(ProviderError::Failed);
+        };
+        self.owned(cancel, move |cancel| {
+            Box::pin(async move {
+                host.0
+                    .put(reference, secret, cancel)
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| ProviderError::Failed)
+            })
+        })
+        .await
+    }
+
+    pub(super) async fn delete_managed_secret(self: &Arc<Self>, reference: String) {
+        if !is_managed_secret_ref(&reference) {
+            return;
+        }
+        let Some(host) = self.writable_secret_host().cloned() else {
+            return;
+        };
+        let _ = host.0.delete(reference, CancellationToken::new()).await;
     }
 }

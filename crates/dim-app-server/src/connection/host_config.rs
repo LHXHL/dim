@@ -1,6 +1,11 @@
-use super::{AgentIndex, HostConfigResult, RpcError, Session, UpdateHostConfig, sha256_hex};
+use super::{
+    AgentIndex, BasePromptResult, BasePromptTextVersion, HostConfigResult, RpcError, Session,
+    UpdateHostConfig, sha256_hex,
+};
 use crate::storage::LaunchKeyLookup;
-use dim_agent_capabilities::host_config::{self, Snapshot, UpdateError};
+use dim_agent_capabilities::host_config::{
+    self, BasePromptError, BasePromptState, Snapshot, UpdateError,
+};
 use dim_agent_runtime::AgentError;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -192,4 +197,56 @@ pub(super) async fn update(
         UpdateError::Conflict { current } => conflict(current),
         UpdateError::Runtime(error) => runtime_error(error),
     })
+}
+
+fn base_prompt_text(text: host_config::BasePromptText) -> BasePromptTextVersion {
+    BasePromptTextVersion {
+        version: text.version,
+        adopted_version: text.adopted_version,
+    }
+}
+
+fn base_prompt_state(state: BasePromptState, outcome: Option<&'static str>) -> BasePromptResult {
+    BasePromptResult {
+        outcome,
+        base: base_prompt_text(state.base),
+        skills: state.skills.map(base_prompt_text),
+    }
+}
+
+fn base_prompt_error(error: BasePromptError) -> RpcError {
+    match error {
+        BasePromptError::Settings { message } => RpcError::app(-32000, "settings_failed", message),
+        BasePromptError::Runtime(AgentError::Cancelled(message)) => {
+            RpcError::app(-32000, "operation_cancelled", message)
+        }
+        BasePromptError::Runtime(error) => runtime_error(error),
+    }
+}
+
+fn base_prompt_unavailable() -> RpcError {
+    RpcError::app(
+        -32000,
+        "unsupported",
+        "This Session has no built-in base prompt",
+    )
+}
+
+pub(super) async fn base_prompt_get(session: &Session) -> Result<BasePromptResult, RpcError> {
+    let state = host_config::base_prompt_get(session)
+        .await
+        .map_err(base_prompt_error)?
+        .ok_or_else(base_prompt_unavailable)?;
+    Ok(base_prompt_state(state, None))
+}
+
+pub(super) async fn base_prompt_refresh(session: &Session) -> Result<BasePromptResult, RpcError> {
+    let Some((written, state)) = host_config::base_prompt_refresh(session)
+        .await
+        .map_err(base_prompt_error)?
+    else {
+        return Err(base_prompt_unavailable());
+    };
+    let outcome = if written { "adopted" } else { "unchanged" };
+    Ok(base_prompt_state(state, Some(outcome)))
 }

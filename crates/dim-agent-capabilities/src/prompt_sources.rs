@@ -1,8 +1,8 @@
 use crate::{
     context_block,
     environment::{
-        MountTarget, RemoteFsClient, RemoteHostInfo, RemotePlatformClient, RemoteShellStatus,
-        SessionEnvSnapshot, SessionEnvironments, describe_env, env_online,
+        MountTarget, REMOTE_DESCRIBE_TIMEOUT, RemoteFsClient, RemoteHostInfo, RemotePlatformClient,
+        RemoteShellStatus, SessionEnvSnapshot, SessionEnvironments, describe_env, env_online,
         resolve_managed_session_environments, resolve_remote_path, resolve_session_environments,
     },
     host::{
@@ -13,16 +13,17 @@ use crate::{
         ExecShellRuntime, HostInfo, HostPlatform, Os, OutputEncoding, ShellEdition, ShellStatus,
     },
     prompt::Prompt,
+    prompt_settings::{PromptSettingsError, PromptTexts, read_texts},
     prompt_state::PromptSnapshot,
     tool_registry::{
         ToolRegistry,
-        host_config::{self, InstructionGate, InstructionSource},
+        host_config::{self, BasePromptError, InstructionGate, InstructionSource},
     },
 };
 use dim_agent_runtime::{
-    AgentBuilder, BranchLifecycle, BranchPhase, ConfigureUpdate, InstructionMode, Names,
-    PromptSourceTarget, Registrations, ReplyLanguage, SESSION_GROUP, SessionConfig, SessionScope,
-    StateCell,
+    AgentBuilder, AgentError, BranchLifecycle, BranchPhase, ConfigureUpdate, InstructionMode,
+    Names, PromptSourceTarget, Registrations, ReplyLanguage, SESSION_GROUP, Session, SessionConfig,
+    SessionScope, StateCell,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
@@ -248,7 +249,12 @@ When mentioning a file, especially a local file, render it as a markdown link (e
 When linking to a local file outside the current workspace, preserve the complete absolute path or use an exact workspace-relative path including every required `..` segment (for example, `../Documents/file.md`); never shorten it to a workspace-relative-looking path such as `Documents/file.md`.";
 
 const POSIX_GUIDANCE: &str = "Use POSIX shell syntax. Quote paths with single quotes and escape an embedded single quote as '\\''.";
+
 const FILE_ENCODING_GUIDANCE: &str = "The read, edit, and write tools receive text as Unicode strings and do not pass it through the shell code page. Shell encoding concerns do not change the dedicated file tool selection rules. If read returns text_encoding_required, retry with an explicit read.encoding such as gbk or cp936; do not guess legacy encodings.";
+
+fn builtin_base() -> String {
+    format!("{IDENTITY}\n{DEFAULTS}")
+}
 
 fn shell_guidance(edition: ShellEdition) -> (&'static str, &'static str) {
     match edition {
@@ -438,14 +444,14 @@ async fn render_session_environments(
                 let online = env_online(ctx, target);
                 if online {
                     if let Ok(remote) = RemotePlatformClient::resolve(ctx, target)
-                        && let Ok(RemoteHostInfo {
+                        && let Ok(Ok(RemoteHostInfo {
                             os,
                             arch,
                             home,
                             timezone,
                             exec_shell,
                             ..
-                        }) = remote.info().await
+                        })) = tokio::time::timeout(REMOTE_DESCRIBE_TIMEOUT, remote.info()).await
                     {
                         fields.push(xml_tag("home", &home));
                         push_remote_shell_entries(&mut fields, os, &exec_shell, policy, shell_mode);
@@ -556,18 +562,33 @@ fn load_failed(message: impl Into<String>) -> PromptLoadError {
     }
 }
 
-fn read_project_instructions(path: &Path) -> Result<String, HostError> {
+fn read_local_instructions(source_name: &str, path: &Path) -> Option<String> {
     #[cfg(feature = "testing")]
     crate::prompt::testing::instruction_read(path);
-    let bytes = std::fs::read(path).map_err(|error| {
-        HostError::failed(format!(
-            "{PROJECT_INSTRUCTIONS}: AGENTS.md not readable: {}",
-            error.kind()
-        ))
-    })?;
-    String::from_utf8(bytes).map_err(|_| {
-        HostError::failed(format!("{PROJECT_INSTRUCTIONS}: AGENTS.md not valid UTF-8"))
-    })
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(
+                source = source_name,
+                path = %path.display(),
+                error = %error.kind(),
+                "AGENTS.md not readable"
+            );
+            return None;
+        }
+    };
+    match String::from_utf8(bytes) {
+        Ok(content) => Some(content),
+        Err(_) => {
+            tracing::warn!(
+                source = source_name,
+                path = %path.display(),
+                "AGENTS.md not valid UTF-8"
+            );
+            None
+        }
+    }
 }
 
 fn format_instruction_body(source: InstructionSource, path: &str, content: &str) -> Option<String> {
@@ -601,24 +622,22 @@ fn read_instructions_checked(
     source: InstructionSource,
     dedupe_with_project: bool,
     off_token: &CancellationToken,
-) -> Result<InstructionRead, HostError> {
+) -> InstructionRead {
     if off_token.is_cancelled() {
-        return Ok(InstructionRead::Stale);
+        return InstructionRead::Stale;
     }
     match source {
         InstructionSource::Project => {
             let Some(path) = local_project_path(cwd) else {
-                return Ok(InstructionRead::Loaded(None));
+                return InstructionRead::Loaded(None);
             };
             if off_token.is_cancelled() {
-                return Ok(InstructionRead::Stale);
+                return InstructionRead::Stale;
             }
-            let content = read_project_instructions(&path)?;
-            Ok(InstructionRead::Loaded(format_instruction_body(
-                source,
-                &path.display().to_string(),
-                &content,
-            )))
+            let body = read_local_instructions(PROJECT_INSTRUCTIONS, &path).and_then(|content| {
+                format_instruction_body(source, &path.display().to_string(), &content)
+            });
+            InstructionRead::Loaded(body)
         }
         InstructionSource::User => {
             let user_path = home.join("AGENTS.md");
@@ -630,17 +649,14 @@ fn read_instructions_checked(
                     )
                 })
             {
-                return Ok(InstructionRead::Loaded(None));
+                return InstructionRead::Loaded(None);
             }
             if off_token.is_cancelled() {
-                return Ok(InstructionRead::Stale);
+                return InstructionRead::Stale;
             }
-            #[cfg(feature = "testing")]
-            crate::prompt::testing::instruction_read(&user_path);
-            let body = std::fs::read_to_string(&user_path)
-                .ok()
+            let body = read_local_instructions(USER_INSTRUCTIONS, &user_path)
                 .and_then(|content| format_instruction_body(source, "", &content));
-            Ok(InstructionRead::Loaded(body))
+            InstructionRead::Loaded(body)
         }
     }
 }
@@ -650,6 +666,30 @@ pub struct PromptSourcesConfig {
     pub base: Option<Arc<str>>,
     pub shell_guidance: Option<Arc<dyn Fn(ShellEdition) -> String + Send + Sync>>,
     pub file_encoding_guidance: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PromptSetting {
+    Base,
+    Skills,
+}
+
+impl PromptSetting {
+    pub(crate) async fn read(
+        self,
+        ctx: &Ctx,
+        key: Option<&Key<crate::prompt_settings::PromptSettings>>,
+        cancel: CancellationToken,
+    ) -> std::result::Result<Option<String>, crate::prompt_settings::PromptSettingsError> {
+        let Some(settings) = key.and_then(|key| ctx.get_at(key)) else {
+            return Ok(None);
+        };
+        let reply = match self {
+            Self::Base => settings.base(cancelled_on(&cancel)).await?,
+            Self::Skills => settings.skills(cancelled_on(&cancel)).await?,
+        };
+        Ok(reply.text)
+    }
 }
 
 struct LanguageState {
@@ -1243,11 +1283,57 @@ struct Sources {
     today: Today,
     stopped: CancellationToken,
     policy: PromptSourcesConfig,
+    settings: Option<Key<crate::prompt_settings::PromptSettings>>,
+    initial_base: Arc<str>,
     language: Arc<SessionLanguage>,
     environments: Arc<SessionEnvironments>,
 }
 
+pub(crate) struct ResolvedBasePrompts {
+    pub base: String,
+    pub skills: Option<String>,
+}
+
+pub(crate) async fn resolve_base_prompts(
+    session: &Session,
+) -> std::result::Result<Option<ResolvedBasePrompts>, BasePromptError> {
+    let sources = session.session_service::<PromptSources>()?;
+    let Some(builtin) = &sources.builtin else {
+        return Ok(None);
+    };
+    let cancel = builtin.ctx.cancellation_token().child_token();
+    let skills = Key::<crate::skills::SessionSkills>::of().instance(session.instance()?);
+    let skills = builtin.ctx.get_at(&skills);
+    let texts = match builtin
+        .settings
+        .as_ref()
+        .and_then(|key| builtin.ctx.get_at(key))
+    {
+        Some(settings) => read_texts(&settings, cancelled_on(&cancel))
+            .await
+            .map_err(|error| match error {
+                PromptSettingsError::Cancelled { message } => {
+                    BasePromptError::Runtime(AgentError::Cancelled(message))
+                }
+                PromptSettingsError::Failed { message } => BasePromptError::Settings { message },
+            })?,
+        None => PromptTexts::default(),
+    };
+    #[cfg(feature = "testing")]
+    crate::prompt::testing::read_checked(session.id(), "base-prompt-pair").await;
+    let base = builtin.resolve_base_from(texts.base.as_ref());
+    let skills = skills.and_then(|skills| skills.resolve_instructions_from(texts.skills.as_ref()));
+    Ok(Some(ResolvedBasePrompts { base, skills }))
+}
+
 impl Sources {
+    fn resolve_base_from(&self, text: Option<&String>) -> String {
+        if let Some(base) = &self.policy.base {
+            return base.to_string();
+        }
+        text.cloned().unwrap_or_else(builtin_base)
+    }
+
     async fn load_remote(
         &self,
         target: &MountTarget,
@@ -1318,7 +1404,22 @@ impl Sources {
                 combined.cancel();
                 return Ok(InstructionRead::Stale);
             }
-            reply = &mut read_fut => reply,
+            reply = tokio::time::timeout(REMOTE_DESCRIBE_TIMEOUT, &mut read_fut) => match reply {
+                Ok(reply) => reply,
+                Err(_) => {
+                    combined.cancel();
+                    if off_token.is_cancelled() {
+                        return Ok(InstructionRead::Stale);
+                    }
+                    tracing::warn!(
+                        target = %target,
+                        path = %path,
+                        timeout_secs = REMOTE_DESCRIBE_TIMEOUT.as_secs(),
+                        "timed out reading remote AGENTS.md"
+                    );
+                    return Ok(InstructionRead::Loaded(None));
+                }
+            },
         };
         if off_token.is_cancelled() {
             return Ok(InstructionRead::Stale);
@@ -1396,11 +1497,8 @@ impl Sources {
                         return Ok(None);
                     }
                     match outcome {
-                        Ok(InstructionRead::Loaded(body)) => body,
-                        Ok(InstructionRead::Stale) => return Ok(None),
-                        Err(error) => {
-                            return Err(PromptLoadError::from_host(&target.source, error));
-                        }
+                        InstructionRead::Loaded(body) => body,
+                        InstructionRead::Stale => return Ok(None),
                     }
                 }
                 (remote, Some(entry)) => {
@@ -1450,10 +1548,7 @@ impl LoadPrompt for Sources {
             }
             let (body, delivery, order) = match target.source.as_str() {
                 BASE => (
-                    Some(match &self.policy.base {
-                        Some(base) => base.to_string(),
-                        None => format!("{IDENTITY}\n{DEFAULTS}"),
-                    }),
+                    Some(self.initial_base.to_string()),
                     PromptDelivery::System,
                     0,
                 ),
@@ -1604,30 +1699,24 @@ impl DynPlugin for PromptSourcesPlugin {
                 &scope.session_id(),
                 &config,
             )?);
-            let mut policy = self.policy.clone();
-            if policy.base.is_none() {
-                let settings = match &self.settings {
-                    Some(key) => ctx.get_at(key),
-                    None => None,
-                };
-                if let Some(settings) = settings {
-                    match settings
-                        .base(crate::host::cancelled_on(
-                            &ctx.cancellation_token().child_token(),
-                        ))
-                        .await
-                    {
-                        Ok(reply) => {
-                            if let Some(base) = reply.text {
-                                policy.base = Some(Arc::from(base));
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(%error, "base prompt setting was not read")
-                        }
+            let initial_base = match &self.policy.base {
+                Some(base) => base.clone(),
+                None => match PromptSetting::Base
+                    .read(
+                        ctx,
+                        self.settings.as_ref(),
+                        ctx.cancellation_token().child_token(),
+                    )
+                    .await
+                {
+                    Ok(Some(text)) => Arc::from(text),
+                    Ok(None) => Arc::from(builtin_base()),
+                    Err(error) => {
+                        tracing::warn!(%error, "base prompt setting was not read");
+                        Arc::from(builtin_base())
                     }
-                }
-            }
+                },
+            };
             let builtin = Arc::new(Sources {
                 ctx: ctx.clone(),
                 platform,
@@ -1635,7 +1724,9 @@ impl DynPlugin for PromptSourcesPlugin {
                 tools,
                 today: self.today.clone(),
                 stopped: ctx.cancellation_token(),
-                policy,
+                policy: self.policy.clone(),
+                settings: self.settings.clone(),
+                initial_base,
                 language: language.clone(),
                 environments: environments.clone(),
             });

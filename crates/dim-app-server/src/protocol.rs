@@ -217,6 +217,8 @@ pub enum Call {
     AgentDriverConfigPatch(AgentDriverConfigPatch),
     HostConfigGet(SessionId),
     HostConfigUpdate(UpdateHostConfig),
+    BasePromptGet(SessionId),
+    BasePromptRefresh(SessionId),
     PermissionGet(BranchRequest),
     PermissionUpdate(UpdatePermission),
     ExecStop(StopExec),
@@ -247,6 +249,8 @@ impl Call {
             self,
             Self::HostConfigGet(_)
                 | Self::HostConfigUpdate(_)
+                | Self::BasePromptGet(_)
+                | Self::BasePromptRefresh(_)
                 | Self::PermissionGet(_)
                 | Self::PermissionUpdate(_)
                 | Self::ExecStop(_)
@@ -454,9 +458,11 @@ pub const HOST_INSTRUCTIONS_FEATURE: &str = "session.host_config.instructions";
 pub const HOST_INSTRUCTIONS_UPDATE_FEATURE: &str = "session.host_config.update.instructions";
 pub const HOST_SKILLS_FEATURE: &str = "session.host_config.skills";
 
-pub const LOCAL_EXECUTION_METHODS: [&str; 12] = [
+pub const LOCAL_EXECUTION_METHODS: [&str; 14] = [
     "session.host_config.get",
     "session.host_config.update",
+    "session.base_prompt.get",
+    "session.base_prompt.refresh",
     "session.permission.get",
     "session.permission.update",
     "session.exec.stop",
@@ -561,6 +567,23 @@ pub struct HostConfigResult {
     pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BasePromptResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<&'static str>,
+    pub base: BasePromptTextVersion,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<BasePromptTextVersion>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BasePromptTextVersion {
+    pub version: String,
+    pub adopted_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1566,6 +1589,8 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "agent.driver.config.patch" => Call::AgentDriverConfigPatch(params(raw_params)?),
             "session.host_config.get" => Call::HostConfigGet(params(raw_params)?),
             "session.host_config.update" => Call::HostConfigUpdate(params(raw_params)?),
+            "session.base_prompt.get" => Call::BasePromptGet(params(raw_params)?),
+            "session.base_prompt.refresh" => Call::BasePromptRefresh(params(raw_params)?),
             "session.permission.get" => Call::PermissionGet(params(raw_params)?),
             "session.permission.update" => Call::PermissionUpdate(params(raw_params)?),
             "session.exec.stop" => Call::ExecStop(params(raw_params)?),
@@ -2127,6 +2152,7 @@ pub enum Reply {
     AgentDriverConfigList(dim_agent_capabilities::external_agent::ConfigListReply),
     AgentDriverConfigPatch(dim_agent_capabilities::external_agent::ConfigPatchReply),
     HostConfig(HostConfigResult),
+    BasePrompt(BasePromptResult),
     Permission(PermissionResult),
     ExecEnded(dim_agent_types::ExecEndedData),
     SessionSkills(SessionSkillsResult),

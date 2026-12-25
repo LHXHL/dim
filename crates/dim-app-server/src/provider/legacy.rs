@@ -427,6 +427,9 @@ pub fn convert_legacy_provider(
                 return Err("Unsupported secret reference type".into());
             }
             check_override(header_name, prefix)?;
+            if super::secrets::is_managed_secret_ref(&r#ref) {
+                return Err("Secret references starting with 'managed:' are reserved".into());
+            }
             Some(StaticCredential::Reference { reference: r#ref })
         }
         Some(LegacyCredential::Aws {
