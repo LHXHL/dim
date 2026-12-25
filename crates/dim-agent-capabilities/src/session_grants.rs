@@ -1,5 +1,5 @@
 use crate::{
-    host::{HostError, HostFuture},
+    host::{HostError, HostFuture, SessionFiles},
     host_platform::SandboxGrant,
 };
 use dim_agent_types::grant::{GrantKind, GrantMode, GrantScope, SessionGrant};
@@ -32,6 +32,54 @@ pub trait ReadSessionGrants: Send + Sync + 'static {
 }
 
 pub struct SessionGrantsHost(pub Arc<dyn ReadSessionGrants>);
+
+pub(crate) async fn session_file_grants(
+    files: Option<&SessionFiles>,
+    session_id: &str,
+    output_dir: &Path,
+) -> Result<Vec<SandboxGrant>, HostError> {
+    let Some(files) = files else {
+        return Ok(Vec::new());
+    };
+    let owned = files
+        .0
+        .owned_paths(session_id.to_owned())
+        .await
+        .map_err(|error| HostError::failed(error.to_string()))?;
+    let own_directory = |path: &Path| {
+        path.ancestors()
+            .find(|ancestor| ancestor.file_name().is_some_and(|name| name == session_id))
+            .map(Path::to_path_buf)
+    };
+    let mut paths: Vec<PathBuf> = owned
+        .into_iter()
+        .map(|path| own_directory(&path).unwrap_or(path))
+        .chain([output_dir.to_path_buf()])
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let mut entries = Vec::new();
+    for path in paths {
+        let Ok(metadata) = tokio::fs::symlink_metadata(&path).await else {
+            continue;
+        };
+        let kind = if metadata.is_dir() {
+            GrantKind::Dir
+        } else if metadata.is_file() {
+            GrantKind::File
+        } else {
+            continue;
+        };
+        if let Some(path) = path.to_str() {
+            entries.push(SandboxGrant {
+                path: path.to_owned(),
+                kind,
+                mode: GrantMode::Read,
+            });
+        }
+    }
+    Ok(entries)
+}
 
 pub fn sandbox_grants(grants: &[SessionGrant]) -> Vec<SandboxGrant> {
     let mut entries: Vec<SandboxGrant> = grants

@@ -1532,16 +1532,36 @@ async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_
                 .unwrap()
         }
     };
+    let early = client_b
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": sid_b, "text": "early attachment"}),
+        )
+        .await;
+    assert_ok(&early);
     let setup_b = run_shell(
         &shell_b,
         "b-setup",
         format!(
-            "cd '{}' && export KEEP_ME=session_b_var && pwd -P",
+            "cat '{}' && cd '{}' && export KEEP_ME=session_b_var && pwd -P",
+            early["result"]["path"].as_str().unwrap(),
             work_sub.display()
         ),
     )
     .await;
     assert_ne!(setup_b.is_error, Some(true), "{setup_b:?}");
+    assert!(
+        format!("{:?}", setup_b.content).contains("early attachment"),
+        "{setup_b:?}"
+    );
+    assert_ok(
+        &client_b
+            .rpc(
+                "attachment.put",
+                json!({"sessionId": sid_b, "text": "late attachment"}),
+            )
+            .await,
+    );
     assert_ok(
         &client_a
             .rpc(
@@ -1619,6 +1639,34 @@ async fn review_regressions_atomic_settlement_pair_preservation_shell_scope_and_
     assert!(
         after_notice_text.contains(work.to_string_lossy().as_ref()),
         "{after_notice_text}"
+    );
+
+    let attached = std::path::Path::new(early["result"]["path"].as_str().unwrap());
+    let enter = run_shell(
+        &shell_b,
+        "b-enter-attachment",
+        format!("cd '{}'", attached.parent().unwrap().display()),
+    )
+    .await;
+    assert_ne!(enter.is_error, Some(true), "{enter:?}");
+    assert_ok(
+        &client_b
+            .rpc(
+                "session.grants.add",
+                json!({"sessionId": sid_b, "path": shared_dir, "kind": "dir", "mode": "read"}),
+            )
+            .await,
+    );
+    let relative = run_shell(
+        &shell_b,
+        "b-relative-attachment",
+        format!("cat '{}'", attached.file_name().unwrap().to_str().unwrap()),
+    )
+    .await;
+    assert_ne!(
+        relative.is_error,
+        Some(true),
+        "a restarted shell keeps its place in an attachment directory: {relative:?}"
     );
 
     let created_overlap = client_a

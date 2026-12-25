@@ -1213,6 +1213,17 @@ impl ShellSession {
             crate::host_platform::SpawnConfine::Unsandboxed
             | crate::host_platform::SpawnConfine::None => (0, Vec::new()),
         };
+        let mut launch_grants = sandbox_grants.clone();
+        if self.host.is_local() && live_confine == crate::host_platform::SpawnConfine::Settings {
+            launch_grants.extend(
+                crate::session_grants::session_file_grants(
+                    self.owner.as_deref(),
+                    &self.session_id,
+                    &self.config.output_dir,
+                )
+                .await?,
+            );
+        }
         if let Err(refused) = self.verify_scope(scope) {
             return Ok(ShellReady::Refused(refused));
         }
@@ -1223,7 +1234,7 @@ impl ShellSession {
                 cwd: cwd.clone(),
                 workspace: cwd,
                 roots,
-                grants: sandbox_grants.clone(),
+                grants: launch_grants.clone(),
                 output_dir,
                 cols: 500,
                 rows: 50,
@@ -1345,7 +1356,7 @@ impl ShellSession {
                     ));
                 }
                 Some(prev) => {
-                    if live_cwd_within_boundary(&prev, live_confine, &roots_paths, &sandbox_grants)
+                    if live_cwd_within_boundary(&prev, live_confine, &roots_paths, &launch_grants)
                         && self.restore_live_cwd(&prev).await
                     {
                         return Ok(ShellReady::Ready(Some(format!(

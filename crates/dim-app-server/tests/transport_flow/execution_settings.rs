@@ -295,6 +295,110 @@ async fn execution_settings_decide_the_next_process_boundary() {
         let allowed = run!(json!({"command":"printf inside > networked.txt"}));
         assert_eq!(allowed.is_error, None);
 
+        let other = client.rpc("session.create", json!({"cwd":work})).await;
+        assert_ok(&other);
+        let mut attached = Vec::new();
+        for (session, text) in [
+            (&json!(sid), "own-file"),
+            (&other["result"]["sessionId"], "other-file"),
+        ] {
+            let put = client
+                .rpc("attachment.put", json!({"sessionId":session,"text":text}))
+                .await;
+            assert_ok(&put);
+            attached.push(put["result"]["path"].as_str().unwrap().to_owned());
+        }
+        let [own, foreign] = attached.try_into().unwrap();
+        assert!(
+            std::path::Path::new(&own).starts_with(home.canonicalize().unwrap()),
+            "{own}"
+        );
+        let read = run!(json!({"command": format!("cat '{own}'")}));
+        assert_eq!(read.is_error, None, "{read:?}");
+        assert!(
+            format!("{:?}", read.content).contains("own-file"),
+            "{read:?}"
+        );
+        let secret = home.join("auth.json");
+        std::fs::write(&secret, "secret").unwrap();
+        for command in [
+            format!("cat '{foreign}'"),
+            format!("cat '{}'", secret.display()),
+            format!("chmod u+w '{own}' && printf changed > '{own}'"),
+        ] {
+            let denied = run!(json!({"command": command}));
+            assert_eq!(denied.is_error, Some(true), "{command}: {denied:?}");
+            assert!(!format!("{:?}", denied.content).contains("other-file"));
+        }
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "own-file");
+        let long = run!(json!({"command":"seq 1 100000"}));
+        assert_eq!(long.is_error, None, "{long:?}");
+        let saved = std::fs::read_dir(native.join("outputs").join(&sid))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|extension| extension == "log"))
+            .expect("a long output is saved to a file");
+        let read = run!(json!({"command": format!("tail -n 1 '{}'", saved.display())}));
+        assert_eq!(read.is_error, None, "{read:?}");
+        let forked = client
+            .rpc(
+                "session.fork",
+                json!({"sessionId":sid,"at":session.sequence("main").unwrap()}),
+            )
+            .await;
+        assert_ok(&forked);
+        let fork_id = forked["result"]["sessionId"].as_str().unwrap().to_owned();
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId":fork_id}))
+                .await,
+        );
+        let fork = server.agent().unwrap().get_session(&fork_id).unwrap();
+        macro_rules! run_in_fork {
+            ($command:expr) => {{
+                let before = fork.sequence("main").unwrap();
+                let input = json!({"command": $command});
+                assert_ok(
+                    &client
+                        .rpc(
+                            "session.submit",
+                            json!({"sessionId":fork_id,"branchId":"main","text":format!("tool:exec {input}")}),
+                        )
+                        .await,
+                );
+                assert_ok(
+                    &client
+                        .rpc("session.idle", json!({"sessionId":fork_id,"branchId":"main"}))
+                        .await,
+                );
+                chain_events(&fork, "main", before + 1..)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .find_map(|event| match &event.kind {
+                        EventKind::ToolResult(data) => Some(data.results[0].result.clone()),
+                        _ => None,
+                    })
+                    .expect("the fork ran the command")
+            }};
+        }
+        let inherited = run_in_fork!(format!("tail -n 1 '{}'", saved.display()));
+        assert_eq!(inherited.is_error, None, "{inherited:?}");
+        assert!(format!("{:?}", inherited.content).contains("100000"));
+        let changed = run_in_fork!(format!("printf x >> '{}'", saved.display()));
+        assert_eq!(changed.is_error, Some(true), "{changed:?}");
+
+        std::fs::remove_file(&saved).unwrap();
+        std::os::unix::fs::symlink(&secret, &saved).unwrap();
+        let read_link = format!("cat '{}'", saved.display());
+        for denied in [run!(json!({"command": read_link})), run_in_fork!(read_link)] {
+            assert_eq!(
+                denied.is_error,
+                Some(true),
+                "a link in saved output opened a credential: {denied:?}"
+            );
+        }
+
         let current_perm = client.rpc("session.permission.get", branch.clone()).await;
         assert_ok(&current_perm);
         let perm_v = current_perm["result"]["version"].as_u64().unwrap();
