@@ -508,13 +508,7 @@ async fn a_turn_reads_writes_and_runs_an_approved_command_with_real_tools() {
         })
         .collect();
     assert!(exec.len() > 1 && exec.iter().all(|description| *description == exec[0]));
-    assert_eq!(
-        exec[0].contains("Process isolation in /settings")
-            && !exec[0].contains("host-isolation.json"),
-        cfg!(unix),
-        "{}",
-        exec[0]
-    );
+    assert!(!exec[0].to_lowercase().contains("sandbox"), "{}", exec[0]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

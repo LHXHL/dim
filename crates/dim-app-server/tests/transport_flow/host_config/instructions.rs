@@ -2856,6 +2856,11 @@ async fn r3_compact_after_revoke_then_restart_and_fork() {
         );
         assert!(next.contains("PROJECT_RULE_2986"));
         assert_eq!(
+            next.matches("dim/settings/execution").count(),
+            1,
+            "compaction keeps the current execution state: {next}"
+        );
+        assert_eq!(
             instruction_revokes(
                 &chain_events(&session, branch, ..).await.unwrap(),
                 USER_INSTRUCTIONS

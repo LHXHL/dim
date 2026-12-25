@@ -91,14 +91,14 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
 
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">Execution sandbox: off.",
+        "<dim-state source=\"dim/settings/execution\">New local commands run without a sandbox",
     )
     .await;
     run(&session, "hello").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "<dim-state source=\"dim/settings/execution\">Execution sandbox: off. New processes run with the host's normal access.</dim-state>"
+            "<dim-state source=\"dim/settings/execution\">New local commands run without a sandbox, with the host user's access. A persistent shell or background command that started earlier can keep the boundary it started with.</dim-state>"
         ),
         "{text}"
     );
@@ -111,17 +111,17 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     });
     changed(&env, "1");
     run(&session, "sandbox").await;
-    until_block(&session, "network: off.").await;
+    until_block(&session, "Network: off").await;
     run(&session, "after").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "<dim-state source=\"dim/settings/execution\">Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: off. New processes only; an idle local shell refreshes on grant or mode changes.</dim-state>"
+            "<dim-state source=\"dim/settings/execution\">New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off by user setting; retrying does not help."
         ),
         "{text}"
     );
     assert_eq!(
-        text.matches("network: off.").count(),
+        text.matches("Network: off").count(),
         1,
         "an unchanged value must not write another block:\n{text}"
     );
@@ -134,23 +134,23 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     });
     changed(&env, "2");
     run(&session, "network").await;
-    until_block(&session, "network: on.").await;
+    until_block(&session, "Network: on").await;
     run(&session, "after-network").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
-        text.contains("Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: on."),
+        text.contains("New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: on"),
         "{text}"
     );
 
     execution.set(Switches::unsandboxed());
     changed(&env, "3");
     run(&session, "off").await;
-    until_block(&session, "Execution sandbox: off.").await;
+    until_block(&session, "New local commands run without a sandbox").await;
     run(&session, "after-off").await;
     let text = request_text(requests(&session).await.last().unwrap());
     assert!(
         text.contains(
-            "<dim-state source=\"dim/settings/execution\">Execution sandbox: off. New processes run with the host's normal access.</dim-state>"
+            "<dim-state source=\"dim/settings/execution\">New local commands run without a sandbox, with the host user's access. A persistent shell or background command that started earlier can keep the boundary it started with.</dim-state>"
         ),
         "{text}"
     );
@@ -271,7 +271,7 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     held.release();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: off.",
+        "<dim-state source=\"dim/settings/execution\">New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off",
     )
     .await;
     assert_eq!(
@@ -314,7 +314,7 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     held.release();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">Execution sandbox: on for bounded permission modes (workspace-write isolation with protected credential paths; full-access runs unsandboxed); network: off.",
+        "<dim-state source=\"dim/settings/execution\">New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. Readable: everything except credential stores such as ~/.ssh and ~/.config/gh, unless granted. Network: off",
     )
     .await;
     assert_eq!(
@@ -347,11 +347,11 @@ async fn unavailable_backend_adopts_degraded_execution_state() {
     let session = env.session(&cwd, "").await.unwrap();
     until_block(
         &session,
-        "<dim-state source=\"dim/settings/execution\">Execution sandbox: unavailable",
+        "<dim-state source=\"dim/settings/execution\">New local commands run without a sandbox, with the host user's access: this host has none.",
     )
     .await;
     run(&session, "hello").await;
     let text = request_text(requests(&session).await.last().unwrap());
-    assert!(text.contains("Execution sandbox: unavailable"), "{text}");
+    assert!(text.contains("New local commands run without a sandbox, with the host user's access: this host has none."), "{text}");
     env.agent.close().await.unwrap();
 }

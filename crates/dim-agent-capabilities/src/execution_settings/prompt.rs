@@ -45,13 +45,13 @@ fn body(settings: &Switches, host: Host, preset: PermissionPreset) -> String {
     let confined =
         settings.sandbox && (host.strict_boundary || preset != PermissionPreset::FullAccess);
     if !confined {
-        return "Local commands run without a sandbox, with the host user's access.".into();
+        return "New local commands run without a sandbox, with the host user's access. A persistent shell or background command that started earlier can keep the boundary it started with.".into();
     }
     if !host.available {
-        return if settings.strict {
-            "Local commands are refused: strict isolation is on and this host has no sandbox."
+        return if settings.strict || host.strict_boundary {
+            "Local commands are refused: isolation is required and this host has no sandbox."
         } else {
-            "Local commands run without a sandbox, with the host user's access: this host has none."
+            "New local commands run without a sandbox, with the host user's access: this host has none."
         }
         .into();
     }
@@ -66,7 +66,7 @@ fn body(settings: &Switches, host: Host, preset: PermissionPreset) -> String {
         "Network: off by user setting; retrying does not help."
     };
     format!(
-        "Local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. {read} {network}"
+        "New local commands run in a sandbox. Writable: the workspace, its active worktrees, $TMPDIR and granted paths. {read} {network} $TMPDIR is private to each command or persistent shell and deleted when it ends; put files that later commands need in the workspace. A persistent shell or background command that started earlier can keep the boundary it started with."
     )
 }
 
@@ -81,7 +81,7 @@ fn input(text: String) -> InputMessageData {
     InputMessageData {
         blocks: vec![InputBlock::Raw {
             text,
-            key: None,
+            key: Some(SNAPSHOT_SOURCE.into()),
             retire: false,
         }],
         ..InputMessageData::default()
@@ -93,7 +93,7 @@ fn settings_view(settings: &Switches) -> Value {
         "settings": [
             {
                 "name": "execution.sandbox",
-                "description": "Enable the local sandbox for bounded permission modes (workspace-write / auto-review); full-access runs unsandboxed.",
+                "description": "Run local commands in a sandbox where the permission mode or workspace boundary calls for one; the execution state in context says whether it applies now.",
                 "type": "boolean",
                 "value": settings.sandbox,
                 "writable": false
