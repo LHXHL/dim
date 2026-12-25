@@ -1288,7 +1288,7 @@ impl Reader {
         Ok(Some(element.value.clone()))
     }
 
-    fn array(
+    pub(super) fn array(
         &mut self,
         connection: &Connection,
         session: &str,
