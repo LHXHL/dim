@@ -5809,6 +5809,159 @@ fn acp_load_bounds_a_long_turn_and_marks_the_omitted_prefix() {
     daemon.join().unwrap();
 }
 
+fn replayed_text(updates: &[Value]) -> Vec<(String, String)> {
+    updates
+        .iter()
+        .filter_map(|frame| {
+            let update = &frame["params"]["update"];
+            let kind = match update["sessionUpdate"].as_str()? {
+                "user_message_chunk" => "user",
+                "agent_message_chunk" => "agent",
+                _ => return None,
+            };
+            let text = update["content"]["text"].as_str()?.to_owned();
+            Some((kind.to_owned(), text))
+        })
+        .collect()
+}
+
+#[test]
+fn real_acp_load_replays_the_turns_before_an_edited_default_branch() {
+    use dim_agent_capabilities::defaults;
+    use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionLines};
+    use dim_agent_types::{InputMode, ROOT_BRANCH_ID};
+    use dim_app_server::{ServerConfig, serve};
+
+    let home = Home::new();
+    let project = home.0.join("work");
+    fs::create_dir(&project).unwrap();
+    let project = fs::canonicalize(&project).unwrap();
+    let socket = home.0.join("rust/daemon.sock");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (server, session_id) = runtime.block_on(async {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::mock_hosts(&mut builder);
+        defaults::install(&mut builder);
+        let server = serve(
+            builder,
+            ServerConfig {
+                unix_path: Some(socket.clone()),
+                database_path: Some(home.0.join("rust/dimcode.sqlite")),
+                daemon_profile: dim_app_server::protocol::DaemonProfile::Product,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut client = dim_client::Client::connect(&dim_client::ConnectionConfig {
+            endpoint: socket.clone(),
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-acp-replay-test",
+            protocol_version: 3,
+        })
+        .await
+        .unwrap();
+        let created: Value = client
+            .typed("session.create", json!({"cwd": project}))
+            .await
+            .unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+        let session = server.agent().unwrap().get_session(&session_id).unwrap();
+        session
+            .submit("first question".into(), InputMode::Queue, ROOT_BRANCH_ID)
+            .await
+            .unwrap();
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        session
+            .submit("second question".into(), InputMode::Queue, ROOT_BRANCH_ID)
+            .await
+            .unwrap();
+        session.idle(ROOT_BRANCH_ID).await.unwrap();
+        let history: Value = client
+            .typed(
+                "session.history",
+                json!({"sessionId":session_id,"branchId":ROOT_BRANCH_ID}),
+            )
+            .await
+            .unwrap();
+        let second = history["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["type"] == "input"
+                    && event["name"] == "message"
+                    && event["data"]["user"]["content"][0]["text"] == json!("second question")
+            })
+            .map(|event| event["sequence"].as_u64().unwrap())
+            .expect("the second message is on the root branch");
+        let replaced: Value = client
+            .typed(
+                "session.branch_replace",
+                json!({
+                    "sessionId": session_id,
+                    "parentBranchId": ROOT_BRANCH_ID,
+                    "at": second,
+                    "submissionId": uuid::Uuid::new_v4().to_string(),
+                    "text": "edited question",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            replaced["defaultBranchId"], replaced["branch"]["branchId"],
+            "editing the default line moves the default onto the edit: {replaced}"
+        );
+        let edited = replaced["branch"]["branchId"].as_str().unwrap().to_owned();
+        session.idle(&edited).await.unwrap();
+        let directory: Value = client
+            .typed("session.branches", json!({"sessionId":session_id}))
+            .await
+            .unwrap();
+        assert_eq!(directory["defaultBranchId"], json!(edited));
+        let entry = directory["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["branchId"] == json!(edited))
+            .expect("the edit is in the directory");
+        assert_eq!(entry["parentBranchId"], json!(ROOT_BRANCH_ID));
+        assert!(entry["branchPoint"].as_u64().unwrap() > 0);
+        (server, session_id)
+    });
+
+    let mut peer = Peer::start(&home);
+    peer.initialize();
+    peer.send(
+        2,
+        "session/load",
+        json!({"sessionId":session_id,"cwd":project,"mcpServers":[]}),
+    );
+    let loaded = peer.response(2);
+    assert!(loaded["error"].is_null(), "{loaded}");
+    assert_eq!(
+        replayed_text(&peer.updates),
+        vec![
+            ("user".into(), "first question".into()),
+            ("agent".into(), "Echo: first question".into()),
+            ("user".into(), "edited question".into()),
+            ("agent".into(), "Echo: edited question".into()),
+        ],
+        "the load replays the root turn the edit kept: {loaded}"
+    );
+    peer.close();
+    drop(server);
+}
+
 #[test]
 fn acp_load_gives_a_message_the_same_id_on_replay_and_live_streaming() {
     let home = Home::new();

@@ -84,13 +84,23 @@ async fn a_gateway_call_without_a_line_targets_the_default_branch() {
                             {"branchId":"line-1","parentBranchId":"main","branchPoint":1,"state":"open","head":2}]}})).await;
                 }
                 "session.history" => {
-                    assert_eq!(branch, "line-1", "the recovery reads the default branch");
-                    send(
-                        &mut write,
-                        json!({"jsonrpc":"2.0","id":id,"result":{
-                        "events":[],"through":2,"nextBefore":null,"nextAfter":2}}),
-                    )
-                    .await;
+                    let cut = request["params"]["through"].as_u64().unwrap_or(2);
+                    if branch == "main" {
+                        send(
+                            &mut write,
+                            json!({"jsonrpc":"2.0","id":id,"result":{
+                            "events":[],"through":cut,"nextBefore":null,"nextAfter":cut}}),
+                        )
+                        .await;
+                    } else {
+                        assert_eq!(branch, "line-1", "the recovery reads the default branch");
+                        send(
+                            &mut write,
+                            json!({"jsonrpc":"2.0","id":id,"result":{
+                            "events":[],"through":2,"nextBefore":null,"nextAfter":2}}),
+                        )
+                        .await;
+                    }
                 }
                 "session.methods" => {
                     let methods: Vec<_> = [
@@ -294,6 +304,11 @@ async fn a_gateway_load_folds_the_default_branchs_cursor() {
                         send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"defaultBranchId":listed_line,"branches":branches}})).await;
                     }
                     "session.history" => {
+                        if branch != line {
+                            let cut = request["params"]["through"].as_u64().unwrap_or(1);
+                            send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"events":[],"through":cut,"nextBefore":null,"nextAfter":cut}})).await;
+                            continue;
+                        }
                         assert_eq!(branch, line, "the recovery reads the default branch");
                         assert!(
                             request["params"].get("before").is_none(),
@@ -441,8 +456,13 @@ async fn a_gateway_line_reads_its_model_when_display_omits_the_configuration() {
                     send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"defaultBranchId":"line-1","branches":[{"branchId":"main","state":"open","head":2},{"branchId":"line-1","parentBranchId":"main","branchPoint":1,"state":"open","head":5}]}})).await;
                 }
                 "session.history.display" => {
-                    assert_eq!(request["params"]["branchId"], json!("line-1"));
-                    send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"items":[],"through":5,"nextBefore":1,"nextAfter":5,"done":true}})).await;
+                    let cut = request["params"]["through"].as_u64().unwrap_or(5);
+                    if request["params"]["branchId"] != json!("line-1") {
+                        send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"items":[],"through":cut,"nextBefore":null,"nextAfter":cut,"done":true}})).await;
+                    } else {
+                        assert_eq!(request["params"]["branchId"], json!("line-1"));
+                        send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"items":[],"through":5,"nextBefore":1,"nextAfter":5,"done":true}})).await;
+                    }
                 }
                 "session.model.get" => {
                     assert_eq!(request["params"]["branchId"], json!("line-1"));
@@ -601,8 +621,13 @@ async fn a_gateway_refresh_keeps_its_cutoff_against_a_delayed_configuration() {
                     send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"defaultBranchId":"line-1","branches":[{"branchId":"main","state":"open","head":2},{"branchId":"line-1","parentBranchId":"main","branchPoint":1,"state":"open","head":7}]}})).await;
                 }
                 "session.history.display" => {
-                    assert_eq!(request["params"]["branchId"], json!("line-1"));
-                    send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"items":[],"through":5,"nextBefore":1,"nextAfter":5,"done":true}})).await;
+                    let cut = request["params"]["through"].as_u64().unwrap_or(5);
+                    if request["params"]["branchId"] != json!("line-1") {
+                        send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"items":[],"through":cut,"nextBefore":null,"nextAfter":cut,"done":true}})).await;
+                    } else {
+                        assert_eq!(request["params"]["branchId"], json!("line-1"));
+                        send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"items":[],"through":5,"nextBefore":1,"nextAfter":5,"done":true}})).await;
+                    }
                 }
                 "session.model.get" => {
                     assert_eq!(request["params"]["branchId"], json!("line-1"));
@@ -784,10 +809,11 @@ async fn serve_recovery(
                 .await;
             }
             "session.history" => {
+                let through = request["params"]["through"].as_u64().unwrap_or(cursor);
                 send(
                     write,
                     json!({"jsonrpc":"2.0","id":id,"result":{
-                    "events":[],"through":cursor,"nextBefore":null,"nextAfter":cursor}}),
+                    "events":[],"through":through,"nextBefore":null,"nextAfter":through}}),
                 )
                 .await;
             }
@@ -1061,8 +1087,13 @@ async fn a_gateway_load_keeps_the_default_line_apart_from_the_root() {
                     send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"defaultBranchId":"line-1","branches":[{"branchId":"main","state":"open","head":2},{"branchId":"line-1","parentBranchId":"main","branchPoint":1,"state":"open","head":5}]}})).await;
                 }
                 "session.history" => {
-                    assert_eq!(branch, "line-1", "the recovery reads the default line");
-                    send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"events":[],"through":5,"nextBefore":null,"nextAfter":5}})).await;
+                    if branch != "line-1" {
+                        let cut = request["params"]["through"].as_u64().unwrap_or(1);
+                        send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"events":[],"through":cut,"nextBefore":null,"nextAfter":cut}})).await;
+                    } else {
+                        assert_eq!(branch, "line-1", "the recovery reads the default line");
+                        send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"events":[],"through":5,"nextBefore":null,"nextAfter":5}})).await;
+                    }
                 }
                 "session.methods" => {
                     send(&mut write,json!({"jsonrpc":"2.0","id":id,"result":{"methods":[{"name":"session.model.update","mutating":true}]}})).await;
