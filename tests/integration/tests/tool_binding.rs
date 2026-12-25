@@ -1776,7 +1776,8 @@ async fn a_persisted_contributed_version_names_one_generation_across_restores() 
     agent.close().await.unwrap();
 }
 
-async fn instruction_only_source_tool(project: InstructionMode) {
+#[tokio::test]
+async fn an_off_source_keeps_a_source_tool_added_during_instruction_only_adoption() {
     use dim_agent_capabilities::prompt::testing::{
         hold_tool_adopt, hold_tool_adopted, hold_tool_watch, tool_applied,
     };
@@ -1790,7 +1791,7 @@ async fn instruction_only_source_tool(project: InstructionMode) {
         .create_session(
             SessionConfig {
                 instructions: InstructionSources {
-                    project_instructions: project,
+                    project_instructions: InstructionMode::Off,
                     ..Default::default()
                 },
                 tools: Some(vec!["gate".into()]),
@@ -1815,13 +1816,11 @@ async fn instruction_only_source_tool(project: InstructionMode) {
         adopt.arrived(),
     )
     .await;
-    if project == InstructionMode::Off {
-        assert_eq!(
-            tool_applied(&id),
-            Some(false),
-            "the source Off case entered a full host adoption"
-        );
-    }
+    assert_eq!(
+        tool_applied(&id),
+        Some(false),
+        "the source Off case entered a full host adoption"
+    );
     source.offer(vec![set(
         "mcp:a",
         "v2",
@@ -1847,11 +1846,6 @@ async fn instruction_only_source_tool(project: InstructionMode) {
         "the new source tool is missing from the second request: {:?}",
         declared(request)
     );
-}
-
-#[tokio::test]
-async fn an_off_source_keeps_a_source_tool_added_during_instruction_only_adoption() {
-    instruction_only_source_tool(InstructionMode::Off).await;
 }
 
 #[tokio::test]
