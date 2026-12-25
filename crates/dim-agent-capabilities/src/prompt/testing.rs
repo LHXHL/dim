@@ -10,6 +10,9 @@ pub(crate) enum Stage {
     Preparation,
     MemberSeed,
     MemberOrder,
+    TurnStart,
+    TurnFence,
+    TurnWritten,
 }
 
 type Hold = (
@@ -136,6 +139,31 @@ pub(crate) fn member_order_held(session_id: &str) {
 
 pub(crate) fn member_order_blocked(session_id: &str, stage: Stage) {
     let _ = stopped(session_id, MEMBER_BRANCH, stage).map(|(arrived, _)| arrived.send(()));
+}
+
+pub fn hold_turn_start(session_id: &str) -> HeldRebuild {
+    hold_stage(session_id, MEMBER_BRANCH, Stage::TurnStart)
+}
+
+pub fn hold_turn_fence(session_id: &str) -> HeldRebuild {
+    hold_stage(session_id, MEMBER_BRANCH, Stage::TurnFence)
+}
+
+pub fn hold_turn_written(session_id: &str) -> HeldRebuild {
+    hold_stage(session_id, MEMBER_BRANCH, Stage::TurnWritten)
+}
+
+pub(crate) fn turn_start_captured(session_id: &str) {
+    if stopped(session_id, MEMBER_BRANCH, Stage::TurnStart).is_none() {
+        return;
+    }
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(stop(
+            session_id,
+            MEMBER_BRANCH,
+            Stage::TurnStart,
+        ));
+    });
 }
 
 fn hold_stage(session_id: &str, branch_id: &str, stage: Stage) -> HeldRebuild {

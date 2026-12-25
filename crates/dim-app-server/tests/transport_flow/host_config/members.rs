@@ -1153,3 +1153,162 @@ async fn a_disable_before_the_first_member_registration_in_process() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_disable_waits_for_a_member_turn_start_that_captured_auto() {
+    use dim_agent_capabilities::prompt::testing::{
+        hold_turn_fence, hold_turn_start, hold_turn_written,
+    };
+
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    files(&root);
+    let work = root.join("work");
+    let lead = create_leader(&mut client, &work, None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) = delegate_default(&mut client, &server, &model, &lead, "hello").await;
+    assert!(body_for(&model, &member).contains("PROJECT_RULE_2986"));
+
+    let mut start = hold_turn_start(&member);
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":member,"branchId":"main","text":"captured-auto"}),
+        )
+        .await;
+    settled("the member captured its effective modes", start.arrived()).await;
+    let mut fence = hold_turn_fence(&member);
+    let version = updates.rpc(GET, json!({"sessionId":lead})).await["result"]["version"].clone();
+    let disable = updates
+        .send(
+            UPDATE,
+            json!({"sessionId":lead,"expectedVersion":version,"projectInstructions":"off"}),
+        )
+        .await;
+    let mut disable = Box::pin(updates.response(disable));
+    settled("the parent reached the member turn fence", fence.arrived()).await;
+    for _ in 0..1024 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        futures_util::poll!(&mut disable).is_pending(),
+        "the parent disable returned before the member turn wrote TurnStart"
+    );
+
+    let mut written = hold_turn_written(&member);
+    start.release();
+    tokio::select! {
+        _ = written.arrived() => {}
+        reply = &mut disable => panic!("the parent disable returned before TurnStart: {reply}"),
+    }
+    assert_ok(&client.response(submit).await);
+    assert_ok(&disable.await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":member,"branchId":"main"}),
+            )
+            .await,
+    );
+    let body = turn_messages(&mut client, &model, &member, "main", "after captured auto").await;
+    assert!(rule_revoked(&body, PROJECT_INSTRUCTIONS), "{body}");
+    assert!(body.contains("USER_RULE_2986"), "{body}");
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_disable_waits_for_a_prepared_member_turn_start() {
+    use dim_agent_capabilities::agent_loop::submit_prepared;
+    use dim_agent_capabilities::prompt::testing::{
+        hold_turn_fence, hold_turn_start, hold_turn_written,
+    };
+    use dim_agent_types::InputMessageData;
+
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    files(&root);
+    let work = root.join("work");
+    let lead = create_leader(&mut client, &work, None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) = delegate_default(&mut client, &server, &model, &lead, "hello").await;
+    assert!(body_for(&model, &member).contains("PROJECT_RULE_2986"));
+
+    let session = server.agent().unwrap().get_session(&member).unwrap();
+    let line = session.line("main").unwrap();
+    let through = line.sequence();
+    let identity = session.config().model.clone();
+    let mut start = hold_turn_start(&member);
+    let prepared = tokio::spawn(async move {
+        submit_prepared(
+            &line,
+            through,
+            InputMessageData {
+                submission_id: Some(uuid::Uuid::new_v4().to_string()),
+                ..InputMessageData::text("prepared-captured-auto", None)
+            },
+            dim_agent_types::ModelId {
+                provider_id: identity.provider_id,
+                model_id: identity.model_id,
+            },
+            dim_agent_capabilities::host::ResolvedModelConnection {
+                connection: ModelConnection::Local,
+                failure_policy: None,
+                recovery: None,
+            },
+        )
+        .await
+        .unwrap()
+        .is_some_and(|write| write.written)
+    });
+    settled(
+        "the prepared member captured its effective modes",
+        start.arrived(),
+    )
+    .await;
+    let mut fence = hold_turn_fence(&member);
+    let version = updates.rpc(GET, json!({"sessionId":lead})).await["result"]["version"].clone();
+    let disable = updates
+        .send(
+            UPDATE,
+            json!({"sessionId":lead,"expectedVersion":version,"projectInstructions":"off"}),
+        )
+        .await;
+    let mut disable = Box::pin(updates.response(disable));
+    settled(
+        "the parent reached the prepared turn fence",
+        fence.arrived(),
+    )
+    .await;
+    for _ in 0..1024 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        futures_util::poll!(&mut disable).is_pending(),
+        "the parent disable returned before the prepared turn wrote TurnStart"
+    );
+
+    let mut written = hold_turn_written(&member);
+    start.release();
+    tokio::select! {
+        _ = written.arrived() => {}
+        reply = &mut disable => panic!("the parent disable returned before the prepared TurnStart: {reply}"),
+    }
+    assert!(prepared.await.unwrap());
+    assert_ok(&disable.await);
+    session.idle("main").await.unwrap();
+    let body = turn_messages(&mut client, &model, &member, "main", "after prepared auto").await;
+    assert!(rule_revoked(&body, PROJECT_INSTRUCTIONS), "{body}");
+    assert!(body.contains("USER_RULE_2986"), "{body}");
+
+    server.shutdown();
+    server.join().await.unwrap();
+}

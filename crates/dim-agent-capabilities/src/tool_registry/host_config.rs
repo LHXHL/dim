@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
-    sync::{Arc, Mutex, RwLock, TryLockError},
+    sync::{Arc, Mutex, RwLock, TryLockError, Weak},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -535,6 +535,7 @@ struct Inheritance {
     tokens: HashMap<String, [CancellationToken; 2]>,
     orders: HashMap<String, Arc<RwLock<()>>>,
     seeds: HashMap<String, InstructionSources>,
+    registries: HashMap<String, Vec<Weak<crate::tool_registry::ToolRegistry>>>,
 }
 
 impl SessionInstructionInheritance {
@@ -555,7 +556,12 @@ impl SessionInstructionInheritance {
         *seed = union_off(*seed, modes);
     }
 
-    pub(crate) fn register(&self, session: &str, state: &mut Shared) -> Result<()> {
+    pub(crate) fn register(
+        &self,
+        session: &str,
+        state: &mut Shared,
+        registry: Weak<crate::tool_registry::ToolRegistry>,
+    ) -> Result<()> {
         let mut inner = self.inner.lock().unwrap();
         if self.families.leader_of(session).is_none() {
             return Ok(());
@@ -575,13 +581,30 @@ impl SessionInstructionInheritance {
         inner
             .tokens
             .insert(session.to_owned(), state.off_tokens.clone());
+        inner
+            .registries
+            .entry(session.to_owned())
+            .or_default()
+            .push(registry);
         Ok(())
     }
 
-    pub(crate) fn unregister(&self, session: &str) {
-        if let Some(tokens) = self.inner.lock().unwrap().tokens.remove(session) {
+    pub(crate) fn unregister(
+        &self,
+        session: &str,
+        registry: &Weak<crate::tool_registry::ToolRegistry>,
+    ) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(registries) = inner.registries.get_mut(session) {
+            registries.retain(|candidate| !Weak::ptr_eq(candidate, registry));
+            if registries.is_empty() {
+                inner.registries.remove(session);
+            }
+        }
+        if let Some(tokens) = inner.tokens.remove(session) {
             tokens.into_iter().for_each(|token| token.cancel());
         }
+        drop(inner);
         #[cfg(feature = "testing")]
         member_order_blocked(session, Stage::MemberOrder);
     }
@@ -591,6 +614,7 @@ impl SessionInstructionInheritance {
         inner.tokens.remove(session);
         inner.orders.remove(session);
         inner.seeds.remove(session);
+        inner.registries.remove(session);
     }
 
     pub(crate) fn turn_off(&self, session: &str, modes: InstructionSources) {
@@ -618,17 +642,28 @@ impl SessionInstructionInheritance {
                 }
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             };
-            let mut inner = self.inner.lock().unwrap();
-            if self.families.leader_of(&member).as_deref() != Some(session) {
-                continue;
-            }
-            let seed = inner.seeds.entry(member.clone()).or_default();
-            *seed = union_off(*seed, modes);
-            if let Some(tokens) = inner.tokens.get(&member).cloned() {
-                for source in InstructionSource::ALL {
-                    if source.mode(modes) == InstructionMode::Off {
-                        tokens[source.index()].cancel();
+            let registries = {
+                let mut inner = self.inner.lock().unwrap();
+                if self.families.leader_of(&member).as_deref() != Some(session) {
+                    continue;
+                }
+                let seed = inner.seeds.entry(member.clone()).or_default();
+                *seed = union_off(*seed, modes);
+                if let Some(tokens) = inner.tokens.get(&member).cloned() {
+                    for source in InstructionSource::ALL {
+                        if source.mode(modes) == InstructionMode::Off {
+                            tokens[source.index()].cancel();
+                        }
                     }
+                }
+                inner.registries.get(&member).cloned().unwrap_or_default()
+            };
+            drop(_order);
+            #[cfg(feature = "testing")]
+            member_order_blocked(&member, Stage::TurnFence);
+            for registry in registries {
+                if let Some(registry) = registry.upgrade() {
+                    drop(registry.host_config.lock().unwrap());
                 }
             }
         }
@@ -772,7 +807,12 @@ pub(crate) fn at_turn_start<T>(
             instructions,
         });
     on_pin(turn_pin);
-    Ok((write()?, adoption))
+    #[cfg(feature = "testing")]
+    crate::prompt::testing::turn_start_captured(&registry.session_id);
+    let written = write()?;
+    #[cfg(feature = "testing")]
+    member_order_blocked(&registry.session_id, Stage::TurnWritten);
+    Ok((written, adoption))
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
