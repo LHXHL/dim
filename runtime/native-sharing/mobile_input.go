@@ -296,7 +296,7 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 				return failed("execution_authorization_unavailable"), nil
 			}
 		}
-	} else if target.WorkspaceID == "" && (b.active == nil || b.active.v4MobileTarget != record.Target) {
+	} else if target.WorkspaceID == "" && !b.isCurrentTarget(record.Target) {
 		return failed("target_changed"), nil
 	}
 	if !resuming {
@@ -359,8 +359,11 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 			}
 		}
 	}
-	if b.active == nil || b.active.v4MobileTarget != record.Target {
-		return record.reply(id), nil
+	if !b.isCurrentTarget(record.Target) {
+		if resuming {
+			return record.reply(id), nil
+		}
+		return b.inputRejected(record, "target_changed"), nil
 	}
 	recovering := resuming && record.Phase == inputSubmitting
 	var user *v4MobileUserInput
@@ -378,6 +381,9 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		message = ""
 	}
 	if record.Phase == inputCreated {
+		if !b.isCurrentTarget(record.Target) {
+			return b.inputRejected(record, "target_changed"), nil
+		}
 		record.Phase = inputSubmitting
 		if err := b.input.save(record); err != nil {
 			return mobileInputReply{State: "unknown", ID: id}, nil
@@ -418,7 +424,14 @@ func (b *mobileBusiness) submitInput(ctx context.Context, record mobileInputReco
 		mode = "steer"
 	}
 	input := v4MobileSubmit{v4MobileInputLookup: lookup, Mode: mode, Text: text, User: user, Authorization: b.eligibility.authorization()}
-	if err := b.call(ctx, "session.submit", input, &receipt); err != nil {
+	if err := b.callTarget(ctx, record.Target, "session.submit", input, &receipt); err != nil {
+		if errors.Is(err, errMobileControlTarget) {
+			if recovering {
+				reply, _ := b.inputReceipt(ctx, record, record.ID)
+				return reply
+			}
+			return b.inputRejected(record, "target_changed")
+		}
 		var failure *mobileBackendError
 		if errors.As(err, &failure) {
 			switch failure.Data.Kind {

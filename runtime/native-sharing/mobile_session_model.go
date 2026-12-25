@@ -168,7 +168,10 @@ func (b *mobileBusiness) updateModel(ctx context.Context, target v4MobileTarget,
 	var update struct {
 		Outcome string `json:"outcome"`
 	}
-	if err := b.call(ctx, mobileNativeModelUpdate, params, &update); err != nil {
+	if err := b.callTarget(ctx, target, mobileNativeModelUpdate, params, &update); err != nil {
+		if errors.Is(err, errMobileControlTarget) {
+			return nil, errMobileModelDenied
+		}
 		var native *mobileBackendError
 		if errors.As(err, &native) {
 			switch native.Data.Kind {

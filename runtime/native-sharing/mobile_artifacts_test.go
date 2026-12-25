@@ -56,7 +56,7 @@ func TestMobileArtifactOnlyServesCompletedInScopeOutputs(t *testing.T) {
 	}
 	project := func() []mobileMessage {
 		t.Helper()
-		rows, err := mobileHistoryRows(b.active.v4MobileTarget, facts)
+		rows, err := mobileHistoryRows(b.active.v4MobileTarget, facts, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

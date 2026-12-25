@@ -125,6 +125,7 @@ impl BoundAccess {
             | "session.input_lookup"
             | "session.history"
             | "session.history.display"
+            | "session.branches"
             | "session.methods"
             | "session.model.get"
             | "session.permission.get"

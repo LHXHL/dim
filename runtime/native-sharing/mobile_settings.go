@@ -104,6 +104,9 @@ func (b *mobileBusiness) setPermissionPreset(ctx context.Context, raw json.RawMe
 		return reply, errMobilePermissionLimit
 	}
 	if current.Policy.Preset == request.Preset {
+		if !b.isCurrentTarget(request.v4MobileTarget) {
+			return reply, errMobileControlDenied
+		}
 		return b.permissionOptions(current), nil
 	}
 	current.Policy.Preset = request.Preset
@@ -116,7 +119,10 @@ func (b *mobileBusiness) setPermissionPreset(ctx context.Context, raw json.RawMe
 		return reply, errMobileControlDenied
 	}
 	var applied mobileNativePermission
-	if err := b.call(ctx, mobileNativePermissionUpdate, update, &applied); err != nil {
+	if err := b.callTarget(ctx, request.v4MobileTarget, mobileNativePermissionUpdate, update, &applied); err != nil {
+		if errors.Is(err, errMobileControlTarget) {
+			return reply, errMobileControlDenied
+		}
 		return reply, errMobilePermissionChanged
 	}
 	if applied.Policy.Preset != request.Preset || applied.Version <= current.Version {
@@ -227,6 +233,9 @@ func (b *mobileBusiness) setGoalMode(ctx context.Context, raw json.RawMessage) (
 		method = "session.goal.set"
 	}
 	if method == "" {
+		if !b.isCurrentTarget(request.v4MobileTarget) {
+			return nil, errMobileControlDenied
+		}
 		return current, nil
 	}
 	var params any = request.v4MobileTarget
@@ -240,7 +249,10 @@ func (b *mobileBusiness) setGoalMode(ctx context.Context, raw json.RawMessage) (
 		return nil, errMobileControlDenied
 	}
 	var result json.RawMessage
-	if err := b.call(ctx, method, params, &result); err != nil {
+	if err := b.callTarget(ctx, request.v4MobileTarget, method, params, &result); err != nil {
+		if errors.Is(err, errMobileControlTarget) {
+			return nil, errMobileControlDenied
+		}
 		return nil, errMobileGoalChanged
 	}
 	if b.inputAuthorize(ctx) != nil {

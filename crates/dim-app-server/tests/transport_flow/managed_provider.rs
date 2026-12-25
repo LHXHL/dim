@@ -2861,6 +2861,136 @@ async fn a_delayed_provider_overview_does_not_block_cold_session_open() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bound_connection_reads_branches_but_cannot_change_them() {
+    let home = std::env::temp_dir().join(format!(
+        "dm-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let (_fixture, row) = fixture_row(false);
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            managed_provider: Some(row),
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut restricted = open_local(&server).await;
+    let hello = restricted
+        .rpc(
+            "hello",
+            json!({
+                "protocolVersion": 4, "clientKind": "other",
+                "features": [
+                    "session.submit.authorization",
+                    "session.submit.authorization.binding"
+                ],
+                "submissionAuthorization": {"providerId":"managed-fixture","claims":{}}
+            }),
+        )
+        .await;
+    assert_ok(&hello);
+    let features = hello["result"]["features"].as_array().unwrap();
+    assert!(
+        features.contains(&json!("session.branches")),
+        "a bound connection may read the branch directory: {hello}"
+    );
+    assert!(
+        !features.contains(&json!("session.branch_replace")),
+        "a bound connection is never offered branch writes: {hello}"
+    );
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &client
+            .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
+            .await,
+    );
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": home, "model": {"provider": "managed-fixture", "modelId": "fixture-model"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": id, "branchId": "main", "text": "ORIGINAL_QUESTION"}),
+        )
+        .await;
+    assert_ok(&submitted);
+    let at = submitted["result"]["event"]["sequence"].as_u64().unwrap();
+    server
+        .agent()
+        .unwrap()
+        .get_session(&id)
+        .unwrap()
+        .idle("main")
+        .await
+        .unwrap();
+    let replaced = client
+        .rpc(
+            "session.branch_replace",
+            json!({
+                "sessionId": id, "parentBranchId": "main", "at": at,
+                "submissionId": uuid::Uuid::new_v4().to_string(), "text": "EDITED_QUESTION"
+            }),
+        )
+        .await;
+    assert_ok(&replaced);
+    let child = replaced["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(child, "main", "{replaced}");
+
+    let branches = restricted
+        .rpc("session.branches", json!({"sessionId": id}))
+        .await;
+    assert_ok(&branches);
+    assert_eq!(branches["result"]["defaultBranchId"], child, "{branches}");
+    let child_view = branches["result"]["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| branch["branchId"] == child)
+        .expect("the restricted read lists the child branch");
+    assert_eq!(child_view["parentBranchId"], "main", "{branches}");
+    assert_eq!(
+        child_view["branchPoint"].as_u64(),
+        Some(at - 1),
+        "a message without attachments is cut right before it: {branches}"
+    );
+
+    for (method, params) in [
+        (
+            "session.branch_set_default",
+            json!({"sessionId": id, "branchId": "main"}),
+        ),
+        (
+            "session.branch_create",
+            json!({"sessionId": id, "parentBranchId": "main", "at": at, "prompt": "ANOTHER"}),
+        ),
+    ] {
+        let refused = restricted.rpc(method, params).await;
+        assert_eq!(
+            refused["error"]["data"]["appError"], "unknown_method",
+            "{method}: {refused}"
+        );
+    }
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bound_connection_cannot_replace_a_sent_message() {
     let home = std::env::temp_dir().join(format!(
         "dm-{}",

@@ -48,6 +48,7 @@ type mobileBusiness struct {
 	endpointID       string
 	active           *mobileSubscription
 	attaching        v4MobileTarget
+	defaults         map[string]string
 	questionThrough  uint64
 
 	notices     []v4MobileNotice
@@ -76,6 +77,59 @@ func (e *mobileBackendError) Unwrap() error {
 		return errMobileBackendInvalidParams
 	}
 	return errMobileBackendRejected
+}
+
+func (b *mobileBusiness) holdDefault(sessionID, branchID string) {
+	if b.defaults == nil {
+		b.defaults = make(map[string]string)
+	}
+	b.defaults[sessionID] = branchID
+}
+
+func (b *mobileBusiness) currentDefault(sessionID string) (string, bool) {
+	branch, held := b.defaults[sessionID]
+	if !held && b.active != nil && b.active.SessionID == sessionID {
+		branch, held = b.active.BranchID, true
+	}
+	return branch, held
+}
+
+func (b *mobileBusiness) drain() {
+	if b.noticeErr != nil {
+		return
+	}
+	for {
+		select {
+		case message, open := <-b.reader:
+			if !open {
+				return
+			}
+			if message.ID == nil && message.Method != "" {
+				if err := b.bufferNotice(message); err != nil {
+					b.noticeErr = err
+					return
+				}
+				continue
+			}
+			b.noticeErr = errMobileBackendRead
+			return
+		default:
+			return
+		}
+	}
+}
+
+func (b *mobileBusiness) isCurrentTarget(target v4MobileTarget) bool {
+	b.drain()
+	current, held := b.currentDefault(target.SessionID)
+	return b.noticeErr == nil && b.active != nil && b.active.v4MobileTarget == target && held && current == target.BranchID
+}
+
+func (b *mobileBusiness) callTarget(ctx context.Context, target v4MobileTarget, method string, params, result any) error {
+	if !b.isCurrentTarget(target) {
+		return errMobileControlTarget
+	}
+	return b.call(ctx, method, params, result)
 }
 
 func (b *mobileBusiness) call(ctx context.Context, method string, params, result any) error {
@@ -128,6 +182,7 @@ func (b *mobileBusiness) control(capability string) bool {
 
 func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mobileResponse {
 	reply := mobileResponse{Version: "2.0", ID: request.ID}
+	b.drain()
 	read, cancel := context.WithTimeout(ctx, mobileBusinessWait)
 	defer cancel()
 	var err error
@@ -240,6 +295,9 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		reply.Error = &mobileError{Code: -32602, Message: "This host is available for read-only mobile access. The message was not sent."}
 	default:
 		reply.Result, err = b.parity(read, request)
+	}
+	if err == nil && reply.Error == nil && b.active != nil && slices.Contains([]string{"model.list", "session.context_usage", "session.input.pending"}, request.Method) && !b.isCurrentTarget(b.active.v4MobileTarget) {
+		reply.Result, err = nil, errMobileHistoryCursor
 	}
 	if err != nil {
 		reply.Result = nil

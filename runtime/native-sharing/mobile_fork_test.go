@@ -40,6 +40,8 @@ func TestMobileForkPinsTheOriginalRootAndOpensOnlyTheReturnedSession(t *testing.
 				t.Errorf("the explicit load did not attach the actual new workspace: %s", request.Params)
 			}
 			return fmt.Sprintf(`{"sessionId":"copy","cwd":%q,"defaultBranch":{"branchId":"main","sequence":20}}`, workspace)
+		case "session.branches":
+			return `{"branches":[{"branchId":"main"}],"defaultBranchId":"main"}`
 		case "session.history":
 			return `{"events":[],"through":20,"nextAfter":20,"done":true}`
 		case "session.detach":
@@ -87,7 +89,7 @@ func TestMobileForkPinsTheOriginalRootAndOpensOnlyTheReturnedSession(t *testing.
 		t.Fatalf("fork lost the authoritative catalog row or switched before the phone: %+v, %s", reply, wire)
 	}
 	loaded := callMobileControl(t, b, "session.load", `{"sessionId":"copy","includeTarget":true}`)
-	if loaded.Error != nil || b.active.v4MobileTarget != (v4MobileTarget{"copy", "main"}) || nativeCalls.Load() != 7 {
+	if loaded.Error != nil || b.active.v4MobileTarget != (v4MobileTarget{"copy", "main"}) || nativeCalls.Load() != 8 {
 		t.Fatalf("fork did not hand off through the existing load path: %+v, %d", loaded, nativeCalls.Load())
 	}
 }
