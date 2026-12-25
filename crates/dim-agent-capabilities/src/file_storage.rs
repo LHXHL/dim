@@ -1442,6 +1442,29 @@ pub(crate) fn verify_pinned_boundary(
     }
 }
 
+pub fn check_workspace_boundary(
+    storage: &FileStorage,
+    path: &Path,
+) -> std::result::Result<(), FileError> {
+    let Some(boundary) = verify_pinned_boundary(storage)? else {
+        return Ok(());
+    };
+    let canonical = std::fs::canonicalize(path).or_else(|_| {
+        crate::workspace_tools::files::canonical_prefix(path.to_path_buf())
+            .map_err(std::io::Error::other)
+    })?;
+    if boundary
+        .write_space()
+        .any(|root| canonical.starts_with(root))
+    {
+        Ok(())
+    } else {
+        Err(FileError::invalid(
+            "cwd is outside the configured workspace roots",
+        ))
+    }
+}
+
 pub(crate) fn verify_registered_roots(storage: &FileStorage) -> Vec<PathBuf> {
     let entries: Vec<(PathBuf, PathBuf, Option<native::RootIdentity>)> = {
         let state = storage.state.lock().unwrap();

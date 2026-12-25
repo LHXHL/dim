@@ -479,6 +479,7 @@ async fn standalone_binary_serves_stdio_with_and_without_endpoint_subcommand() {
                 boundary: Some(dim_agent_capabilities::file_storage::WorkspaceBoundary {
                     workspace: outside_dir.to_string_lossy().into_owned(),
                     home: outside_dir.to_string_lossy().into_owned(),
+                    write_roots: Vec::new(),
                     read_only_roots: vec![outside_dir.to_string_lossy().into_owned()],
                 }),
             },),

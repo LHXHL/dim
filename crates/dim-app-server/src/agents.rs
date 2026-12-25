@@ -2087,6 +2087,9 @@ impl AgentIndex {
                 let mut ownership = None;
                 if let Some(settings) = &self.settings
                     && let Some(local_cwd) = local_cwd
+                    && self
+                        .check_local_cwd(std::path::Path::new(&local_cwd))
+                        .is_ok()
                 {
                     settings
                         .authorize_project(
@@ -2835,6 +2838,18 @@ impl AgentIndex {
         }
     }
 
+    pub(crate) fn check_local_cwd(&self, cwd: &std::path::Path) -> Result<(), RpcError> {
+        let Some(storage) = self
+            .ctx
+            .get()
+            .and_then(|ctx| ctx.get::<dim_agent_capabilities::file_storage::FileStorage>())
+        else {
+            return Ok(());
+        };
+        dim_agent_capabilities::file_storage::check_workspace_boundary(&storage, cwd)
+            .map_err(|error| RpcError::invalid(error.to_string()))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the owner signature mirrors the fields the Session is created with"
@@ -2852,6 +2867,10 @@ impl AgentIndex {
     where
         F: FnOnce(Session) -> BoxFuture<'static, Result<(), CreateSessionError>> + Send + 'static,
     {
+        if let Some(local_cwd) = local_project_cwd(&config) {
+            self.check_local_cwd(std::path::Path::new(&local_cwd))
+                .map_err(CreateSessionError::Rpc)?;
+        }
         let (session, held) = self
             .create_session_with_launch(host, config, version, None, origin, worktree, launch)
             .await

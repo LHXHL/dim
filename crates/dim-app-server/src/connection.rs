@@ -3404,6 +3404,12 @@ impl CreateEnvsPlan {
     }
 }
 
+async fn local_session_cwd(config: &ServerConfig, cwd: &str) -> Result<String, RpcError> {
+    let resolved = session_cwd(cwd).await?;
+    config.check_local_cwd(std::path::Path::new(&resolved))?;
+    Ok(resolved)
+}
+
 async fn plan_create_environments(
     rpc: &RpcService,
     params: &Create,
@@ -3412,11 +3418,12 @@ async fn plan_create_environments(
         if params.default_env.is_some() {
             return Err(RpcError::invalid("defaultEnv requires envs"));
         }
+        let cwd = local_session_cwd(&rpc.config, &params.cwd).await?;
         return Ok(CreateEnvsPlan {
             envs: BTreeMap::new(),
             on_demand_envs: BTreeSet::new(),
             default_target: None,
-            primary_cwd_fallback: Some(session_cwd(&params.cwd).await?),
+            primary_cwd_fallback: Some(cwd),
             worktree_requested: params.worktree.is_some(),
             owned: Vec::new(),
             provisions: Vec::new(),
@@ -3484,9 +3491,9 @@ async fn plan_create_environments(
             continue;
         }
         let cwd = match explicit_cwd {
-            Some(path) if target.is_local() => session_cwd(&path).await?,
+            Some(path) if target.is_local() => local_session_cwd(&rpc.config, &path).await?,
             Some(path) => path,
-            None if target.is_local() => session_cwd(&params.cwd).await?,
+            None if target.is_local() => local_session_cwd(&rpc.config, &params.cwd).await?,
             None => {
                 let registry = registry.as_ref().ok_or_else(|| {
                     RpcError::app(

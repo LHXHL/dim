@@ -234,6 +234,32 @@ impl ServerConfig {
     pub(crate) fn protected_profile(&self) -> bool {
         self.product_home.is_some() || self.model_catalog.is_some()
     }
+
+    pub(crate) fn check_local_cwd(
+        &self,
+        cwd: &Path,
+    ) -> std::result::Result<(), dim_agent_capabilities::methods::RpcError> {
+        let Some(boundary) = &self.workspace_boundary else {
+            return Ok(());
+        };
+        let canonical = std::fs::canonicalize(cwd).map_err(|_| {
+            dim_agent_capabilities::methods::RpcError::invalid(
+                "cwd is outside the configured workspace roots",
+            )
+        })?;
+        let within = boundary.write_space().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|root| canonical.starts_with(root))
+                .unwrap_or_else(|_| canonical.starts_with(root))
+        });
+        if within {
+            Ok(())
+        } else {
+            Err(dim_agent_capabilities::methods::RpcError::invalid(
+                "cwd is outside the configured workspace roots",
+            ))
+        }
+    }
 }
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -1066,6 +1092,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         config.platform_home = Some(canonical);
     }
+    if let Some(boundary) = &config.workspace_boundary {
+        config.workspace_boundary = Some(boundary.canonicalize()?);
+    }
     if config.secrets_key_file.is_some() && config.secrets_store.is_none() {
         return Err(ServerError::Configuration(
             "--secrets-key-file requires --secrets-store".into(),
@@ -1084,12 +1113,11 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         None => None,
     };
     if let (Some(store), Some(boundary)) = (&secret_store, &config.workspace_boundary) {
-        let canonical_boundary = boundary.canonicalize()?;
         for protected in store.protected_paths() {
             let canonical_protected =
                 dim_agent_capabilities::workspace_tools::files::canonical_prefix(protected.clone())
                     .unwrap_or(protected);
-            if canonical_boundary
+            if boundary
                 .write_space()
                 .any(|root| canonical_protected.starts_with(root))
             {
@@ -1382,13 +1410,15 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if builder.requires_part("WorkspaceTools") {
         let projects = execution_root.or(product_root).is_some();
         let workspace_platform_home = config.platform_home.clone();
+        let workspace_boundary = config.workspace_boundary.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
                 Ok(Box::new(
                     workspace_files::WorkspaceFilesPlugin::new(names, projects)?
-                        .with_platform_home(workspace_platform_home.clone()),
+                        .with_platform_home(workspace_platform_home.clone())
+                        .with_workspace_boundary(workspace_boundary.clone()),
                 ))
             },
         )?);

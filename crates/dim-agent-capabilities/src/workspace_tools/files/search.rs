@@ -283,7 +283,10 @@ fn resolve_scope(
     };
     if stat.directory {
         std::fs::read_dir(&resolved).map_err(|error| scope_failure(&error, &resolved, cwd))?;
-        if std::fs::canonicalize(home).ok() == Some(resolved.clone()) {
+        let os_home = std::env::home_dir().and_then(|path| std::fs::canonicalize(path).ok());
+        let is_configured_home = std::fs::canonicalize(home).ok().as_ref() == Some(&resolved)
+            && std::fs::canonicalize(&boundary.workspace).ok().as_ref() != Some(&resolved);
+        if os_home.as_ref() == Some(&resolved) || is_configured_home {
             return Err(input_error(
                 "Open-ended searches cannot use the filesystem root or user home",
             ));

@@ -1927,6 +1927,31 @@ pub(super) async fn execute(
         Some(value) => resolve_cwd(value, &session_cwd, Path::new(&info.home), info.os),
         None => session_cwd.clone(),
     };
+    let boundary = match tools.ctx.get::<crate::file_storage::FileStorage>() {
+        Some(storage) => crate::file_storage::verify_pinned_boundary(&storage)
+            .map_err(|error| HostError::failed(error.to_string()))?,
+        None => None,
+    };
+    if let Some(boundary) = &boundary {
+        for candidate in [&session_cwd, &cwd] {
+            let canonical = std::fs::canonicalize(candidate).ok().or_else(|| {
+                crate::workspace_tools::files::canonical_prefix(candidate.clone()).ok()
+            });
+            if !canonical.is_some_and(|resolved| {
+                boundary
+                    .write_space()
+                    .any(|root| resolved.starts_with(root))
+            }) {
+                return Ok(failed(
+                    format!(
+                        "Working directory is outside the configured workspace roots: {}",
+                        candidate.display()
+                    ),
+                    "outside_file_roots",
+                ));
+            }
+        }
+    }
     let shell = match platform.exec_shell().await {
         ShellStatus::Available(shell) => shell,
         ShellStatus::Unavailable { code, reason } => {
@@ -1963,10 +1988,25 @@ pub(super) async fn execute(
         cwd: cwd_text,
         timeout_ms: effective_timeout.map_or(-1, |timeout| timeout as i64),
     };
-    let roots = match tools.ctx.get_at(&tools.facts) {
+    let mut roots = match tools.ctx.get_at(&tools.facts) {
         Some(facts) => facts.0.workspace_roots(&cwd, cancel.clone()).await?,
         None => vec![tools.cwd.clone()],
     };
+    if let Some(boundary) = &boundary {
+        roots.retain(|root| {
+            let canonical = std::fs::canonicalize(root)
+                .ok()
+                .or_else(|| crate::workspace_tools::files::canonical_prefix(root.clone()).ok());
+            canonical.is_some_and(|resolved| {
+                boundary
+                    .write_space()
+                    .any(|allowed| resolved.starts_with(allowed))
+            })
+        });
+        if roots.is_empty() {
+            roots.push(cwd.clone());
+        }
+    }
     let confine = local_confine(tools, &context.branch_id);
     let grants = match confine {
         SpawnConfine::Settings => tools.local_sandbox_grants(cancel.clone()).await?,

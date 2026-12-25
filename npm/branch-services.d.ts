@@ -311,6 +311,7 @@ export type WorkspaceResolveRootInput = {
 export type WorkspaceBoundary = {
   workspace: string
   home: string
+  writeRoots?: string[]
   readOnlyRoots?: string[]
 }
 

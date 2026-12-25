@@ -1102,6 +1102,22 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         "workspace.files.complete ~/ must resolve platform_home, not host HOME: {tilde_complete}"
     );
 
+    std::fs::create_dir_all(host_home.join("notes")).unwrap();
+    std::fs::write(host_home.join("notes/report.txt"), "report").unwrap();
+    let recursive_process_home = client
+        .rpc(
+            "workspace.files.complete",
+            json!({"cwd": host_home, "query": "report.txt"}),
+        )
+        .await;
+    assert_ok(&recursive_process_home);
+    assert!(
+        recursive_process_home
+            .to_string()
+            .contains("notes/report.txt"),
+        "without --root, completion from process HOME when --platform-home differs must keep recursive search: {recursive_process_home}"
+    );
+
     let grant_workspace = temp.path().join("grant-workspace");
     std::fs::create_dir_all(&grant_workspace).unwrap();
     let canonical_grant_ws = grant_workspace.canonicalize().unwrap();
@@ -1929,4 +1945,908 @@ async fn cli_platform_home_isolates_skills_mcp_discovery_and_preserves_host_prot
         .rpc("daemon.shutdown", json!({"force": false}))
         .await;
     let _ = tokio::time::timeout(Duration::from_secs(10), homeless_child.wait()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_root_flag_enforces_workspace_boundary() {
+    use axum::{Json, Router, extract::State, routing::post};
+    use std::process::Stdio;
+
+    let temp = private_temp_dir("dim-cli-root-");
+    let root_a = temp.path().join("root-a");
+    let root_b = temp.path().join("root-b");
+    let outside = temp.path().join("outside");
+    let not_a_dir = temp.path().join("not-a-dir.txt");
+    let product_home = temp.path().join("product-home");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&product_home).unwrap();
+    std::fs::write(&not_a_dir, "plain file\n").unwrap();
+    let root_a = root_a.canonicalize().unwrap();
+    let root_b = root_b.canonicalize().unwrap();
+    let outside = outside.canonicalize().unwrap();
+    std::fs::write(root_a.join("seed.txt"), "SEED_OK\n").unwrap();
+    std::fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET\n").unwrap();
+
+    let missing_output = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--no-ws",
+            "--product-home",
+            product_home.to_str().unwrap(),
+            "--root",
+            temp.path().join("does-not-exist").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_output.status.success());
+    let missing_stderr = String::from_utf8_lossy(&missing_output.stderr);
+    assert!(
+        missing_stderr.contains("--root"),
+        "expected missing --root error, got: {missing_stderr}"
+    );
+
+    let file_output = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--no-ws",
+            "--product-home",
+            product_home.to_str().unwrap(),
+            "--root",
+            not_a_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!file_output.status.success());
+    let file_stderr = String::from_utf8_lossy(&file_output.stderr);
+    assert!(
+        file_stderr.contains("is not a directory"),
+        "expected non-directory --root error, got: {file_stderr}"
+    );
+
+    let mock_output = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--no-ws",
+            "--mock-model",
+            "--root",
+            root_a.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!mock_output.status.success());
+    let mock_stderr = String::from_utf8_lossy(&mock_output.stderr);
+    assert!(
+        mock_stderr.contains("--root requires --product-home or --model-config"),
+        "expected mock-model --root error, got: {mock_stderr}"
+    );
+
+    let option_as_value = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args(["--mock-model", "--root", "--no-ws"])
+        .output()
+        .unwrap();
+    assert!(!option_as_value.status.success());
+    let option_stderr = String::from_utf8_lossy(&option_as_value.stderr);
+    assert!(
+        option_stderr.contains("--root requires a directory"),
+        "expected option-shaped --root error, got: {option_stderr}"
+    );
+
+    struct FixtureModel {
+        calls: std::sync::Mutex<Vec<Value>>,
+        root_a_seed: String,
+        root_a_exec_target: String,
+        root_b_target: String,
+        outside_dir: String,
+        outside_secret: String,
+        outside_escape: String,
+        outside_exec_escape: String,
+        outside_restored_escape: String,
+    }
+
+    async fn completion(State(state): State<Arc<FixtureModel>>, Json(body): Json<Value>) -> String {
+        let has_tools = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty());
+        if !has_tools {
+            return format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "fixture-aux",
+                    "choices": [{"index": 0, "delta": {"content": "title"}, "finish_reason": "stop"}]
+                }),
+            );
+        }
+        let body_text = body.to_string();
+        let step = {
+            let mut calls = state.calls.lock().unwrap();
+            calls.push(body);
+            calls.len()
+        };
+        if body_text.contains("restored outside exec") && !body_text.contains("call-restored-exec")
+        {
+            let calls = json!([
+                {
+                    "index": 0,
+                    "id": "call-restored-exec",
+                    "type": "function",
+                    "function": {
+                        "name": "exec",
+                        "arguments": json!({
+                            "command": format!("printf RESTORED_ESCAPE > '{}'", state.outside_restored_escape)
+                        }).to_string()
+                    }
+                }
+            ]);
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "fixture-restored",
+                    "choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]
+                }),
+            )
+        } else if step == 1 {
+            let calls = json!([
+                {
+                    "index": 0,
+                    "id": "call-read-a",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": json!({"path": state.root_a_seed}).to_string()
+                    }
+                },
+                {
+                    "index": 1,
+                    "id": "call-glob-a",
+                    "type": "function",
+                    "function": {
+                        "name": "glob",
+                        "arguments": json!({"pattern": "*.txt"}).to_string()
+                    }
+                },
+                {
+                    "index": 2,
+                    "id": "call-grep-a",
+                    "type": "function",
+                    "function": {
+                        "name": "grep",
+                        "arguments": json!({"pattern": "SEED_OK"}).to_string()
+                    }
+                },
+                {
+                    "index": 3,
+                    "id": "call-write-b",
+                    "type": "function",
+                    "function": {
+                        "name": "write",
+                        "arguments": json!({
+                            "path": state.root_b_target,
+                            "content": "ALLOWED_WRITE\n"
+                        }).to_string()
+                    }
+                },
+                {
+                    "index": 4,
+                    "id": "call-read-outside",
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": json!({"path": state.outside_secret}).to_string()
+                    }
+                },
+                {
+                    "index": 5,
+                    "id": "call-write-outside",
+                    "type": "function",
+                    "function": {
+                        "name": "write",
+                        "arguments": json!({
+                            "path": state.outside_escape,
+                            "content": "ESCAPED\n"
+                        }).to_string()
+                    }
+                },
+                {
+                    "index": 6,
+                    "id": "call-exec-a",
+                    "type": "function",
+                    "function": {
+                        "name": "exec",
+                        "arguments": json!({
+                            "command": format!("printf EXEC_OK > '{}'", state.root_a_exec_target)
+                        }).to_string()
+                    }
+                },
+                {
+                    "index": 7,
+                    "id": "call-exec-outside-cwd",
+                    "type": "function",
+                    "function": {
+                        "name": "exec",
+                        "arguments": json!({
+                            "cwd": state.outside_dir,
+                            "command": format!("printf EXEC_ESCAPED > '{}'", state.outside_exec_escape)
+                        }).to_string()
+                    }
+                }
+            ]);
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "fixture-1",
+                    "choices": [{"index": 0, "delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}]
+                }),
+            )
+        } else {
+            format!(
+                "data: {}\n\ndata: [DONE]\n\n",
+                json!({
+                    "id": "fixture-2",
+                    "choices": [{"index": 0, "delta": {"content": "done"}, "finish_reason": "stop"}]
+                }),
+            )
+        }
+    }
+
+    let model_state = Arc::new(FixtureModel {
+        calls: std::sync::Mutex::new(Vec::new()),
+        root_a_seed: root_a.join("seed.txt").to_string_lossy().into_owned(),
+        root_a_exec_target: root_a.join("exec-ok.txt").to_string_lossy().into_owned(),
+        root_b_target: root_b.join("allowed.txt").to_string_lossy().into_owned(),
+        outside_dir: outside.to_string_lossy().into_owned(),
+        outside_secret: outside.join("secret.txt").to_string_lossy().into_owned(),
+        outside_escape: outside.join("escaped.txt").to_string_lossy().into_owned(),
+        outside_exec_escape: outside
+            .join("exec-escaped.txt")
+            .to_string_lossy()
+            .into_owned(),
+        outside_restored_escape: outside
+            .join("restored-escaped.txt")
+            .to_string_lossy()
+            .into_owned(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(completion))
+        .with_state(model_state.clone());
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let model_config = temp.path().join("model.json");
+    std::fs::write(
+        &model_config,
+        json!({
+            "defaultModel": { "providerId": "fixture", "modelId": "fixture-model" },
+            "providers": [{
+                "id": "fixture",
+                "kind": "openai-compatible",
+                "baseUrl": format!("http://{endpoint}/v1"),
+                "models": [{
+                    "id": "fixture-model",
+                    "contextWindow": 32768,
+                    "maxOutputTokens": 4096,
+                    "config": { "maxTokens": 4096 }
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let state_dir = temp.path().join("state");
+    let seed_socket = temp.path().join("ipc-seed/server.sock");
+    let mut seed_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--unix",
+            seed_socket.to_str().unwrap(),
+            "--no-ws",
+            "--home",
+            state_dir.to_str().unwrap(),
+            "--model-config",
+            model_config.to_str().unwrap(),
+        ])
+        .env("HOME", temp.path())
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut seed_stdout = BufReader::new(seed_child.stdout.take().unwrap());
+    let mut seed_ready = String::new();
+    seed_stdout.read_line(&mut seed_ready).await.unwrap();
+    assert!(
+        !seed_ready.is_empty(),
+        "seed server failed to report readiness"
+    );
+    let mut seed_client = Client {
+        transport: Transport::Unix(BufReader::new(
+            UnixStream::connect(&seed_socket).await.unwrap(),
+        )),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &seed_client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
+    let legacy_created = seed_client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": outside,
+                "permissionPolicy": { "preset": "full-access" }
+            }),
+        )
+        .await;
+    assert_ok(&legacy_created);
+    let legacy_session = legacy_created["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = seed_client
+        .rpc("daemon.shutdown", json!({"force": false}))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), seed_child.wait()).await;
+
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&root_a)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    git(&["init"]);
+    git(&["add", "seed.txt"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-m",
+        "seed",
+    ]);
+
+    let socket = temp.path().join("ipc/server.sock");
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--unix",
+            socket.to_str().unwrap(),
+            "--no-ws",
+            "--home",
+            state_dir.to_str().unwrap(),
+            "--model-config",
+            model_config.to_str().unwrap(),
+            "--root",
+            root_a.to_str().unwrap(),
+            "--root",
+            root_b.to_str().unwrap(),
+        ])
+        .env("HOME", temp.path())
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut ready = String::new();
+    stdout.read_line(&mut ready).await.unwrap();
+    assert!(!ready.is_empty(), "server failed to report readiness");
+
+    let mut client = Client {
+        transport: Transport::Unix(BufReader::new(UnixStream::connect(&socket).await.unwrap())),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
+
+    let rejected = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": outside,
+                "permissionPolicy": { "preset": "full-access" }
+            }),
+        )
+        .await;
+    assert_eq!(
+        rejected["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "session.create outside --root must be refused, got: {rejected}"
+    );
+
+    let search_outside = client
+        .rpc(
+            "workspace.files.search",
+            json!({"cwd": outside, "query": "secret"}),
+        )
+        .await;
+    assert!(
+        search_outside.get("error").is_some(),
+        "workspace.files.search outside --root must fail: {search_outside}"
+    );
+
+    let worktrees_outside = client
+        .rpc("workspace.files.worktrees", json!({"cwd": outside}))
+        .await;
+    assert!(
+        worktrees_outside.get("error").is_some(),
+        "workspace.files.worktrees outside --root must fail: {worktrees_outside}"
+    );
+
+    for escape_query in [
+        format!("{}/", outside.display()),
+        "../outside/".to_owned(),
+        "~/../outside/".to_owned(),
+    ] {
+        let escaped = client
+            .rpc(
+                "workspace.files.complete",
+                json!({"cwd": root_a, "query": escape_query}),
+            )
+            .await;
+        assert!(
+            escaped.get("error").is_some(),
+            "workspace.files.complete must block escape {escape_query:?}: {escaped}"
+        );
+    }
+
+    let complete_tilde = client
+        .rpc(
+            "workspace.files.complete",
+            json!({"cwd": root_a, "query": "~/"}),
+        )
+        .await;
+    assert_ok(&complete_tilde);
+    let tilde_candidates = candidates(&complete_tilde);
+    assert!(
+        tilde_candidates.iter().any(|entry| {
+            entry["absolutePath"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).starts_with(root_a.canonicalize().unwrap()))
+        }),
+        "workspace.files.complete ~/ must resolve inside boundary.home (root_a): {complete_tilde}"
+    );
+    assert!(
+        tilde_candidates.iter().all(|entry| {
+            entry["absolutePath"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).starts_with(root_a.canonicalize().unwrap()))
+        }),
+        "workspace.files.complete ~/ must not leak paths outside boundary.home: {complete_tilde}"
+    );
+
+    let complete_inside = client
+        .rpc(
+            "workspace.files.complete",
+            json!({"cwd": root_a, "query": "seed"}),
+        )
+        .await;
+    assert_ok(&complete_inside);
+    assert!(
+        !candidates(&complete_inside).is_empty(),
+        "workspace.files.complete inside --root must succeed: {complete_inside}"
+    );
+
+    let dirs_root = client.rpc("workspace.files.directories", json!({})).await;
+    assert_ok(&dirs_root);
+    let root_paths: Vec<String> = dirs_root["result"]["directories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        root_paths.len(),
+        2,
+        "directories() without path must list only configured --root dirs: {dirs_root}"
+    );
+    assert!(
+        root_paths.contains(
+            &root_a
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    assert!(
+        root_paths.contains(
+            &root_b
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+
+    let dirs_in_a = client
+        .rpc("workspace.files.directories", json!({"path": root_a}))
+        .await;
+    assert_ok(&dirs_in_a);
+    assert!(
+        dirs_in_a["result"]["parent"].is_null(),
+        "directories() at a --root must not expose parent above root: {dirs_in_a}"
+    );
+
+    let dirs_outside = client
+        .rpc("workspace.files.directories", json!({"path": outside}))
+        .await;
+    assert!(
+        dirs_outside.get("error").is_some(),
+        "directories() outside --root must fail: {dirs_outside}"
+    );
+
+    let created_b = client.rpc("session.create", json!({"cwd": root_b})).await;
+    assert_ok(&created_b);
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": root_a,
+                "permissionPolicy": { "preset": "full-access" }
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId": session, "branchId": "main", "text": "run boundary check"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": session, "branchId": "main"}),
+            )
+            .await,
+    );
+
+    {
+        let recorded = model_state.calls.lock().unwrap();
+        assert!(
+            recorded.len() >= 2,
+            "expected model to receive tool results on the second request, got {} calls: {recorded:?}",
+            recorded.len()
+        );
+        let follow_up = recorded[1].to_string();
+        assert!(
+            follow_up.contains("SEED_OK"),
+            "read inside the first --root must succeed, got: {follow_up}"
+        );
+        assert!(
+            !follow_up.contains("Open-ended searches cannot use the filesystem root or user home"),
+            "pathless glob/grep inside the first --root must succeed, got: {follow_up}"
+        );
+        assert!(
+            !follow_up.contains("OUTSIDE_SECRET"),
+            "read outside configured --root directories must not expose file contents, got: {follow_up}"
+        );
+        assert!(
+            follow_up.contains("outside the configured file roots"),
+            "outside reads/writes must report boundary refusal, got: {follow_up}"
+        );
+        assert!(
+            follow_up.contains("Working directory is outside the configured workspace roots"),
+            "exec with cwd outside --root must report boundary refusal, got: {follow_up}"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(root_a.join("exec-ok.txt")).unwrap(),
+        "EXEC_OK",
+        "exec inside the first --root must succeed"
+    );
+    assert!(
+        !outside.join("exec-escaped.txt").exists(),
+        "exec with outside cwd must not execute"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root_b.join("allowed.txt")).unwrap(),
+        "ALLOWED_WRITE\n",
+        "write inside the second --root must succeed"
+    );
+    assert!(
+        !outside.join("escaped.txt").exists(),
+        "write outside configured --root directories must be blocked even under full-access"
+    );
+
+    let attach_outside = client
+        .rpc(
+            "session.env.attach",
+            json!({
+                "sessionId": session,
+                "target": "local",
+                "cwd": outside
+            }),
+        )
+        .await;
+    assert_eq!(
+        attach_outside["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "session.env.attach with outside local cwd must be refused: {attach_outside}"
+    );
+
+    let exported = client
+        .rpc("session.export", json!({"sessionId": session}))
+        .await;
+    assert_ok(&exported);
+    let archive = exported["result"]["archive"].clone();
+    let import_outside = client
+        .rpc(
+            "session.import",
+            json!({
+                "cwd": outside,
+                "archive": archive
+            }),
+        )
+        .await;
+    assert_eq!(
+        import_outside["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "session.import outside --root must be refused: {import_outside}"
+    );
+    assert!(
+        import_outside["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("outside the configured workspace roots"),
+        "session.import refusal must come from workspace root check: {import_outside}"
+    );
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": legacy_session,
+                    "branchId": "main",
+                    "text": "restored outside exec"
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId": legacy_session, "branchId": "main"}),
+            )
+            .await,
+    );
+    assert!(
+        !outside.join("restored-escaped.txt").exists(),
+        "restored session with outside cwd must not run exec outside --root"
+    );
+
+    let _ = client.rpc("daemon.shutdown", json!({"force": false})).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), child.wait()).await;
+
+    let product_dir = temp.path().join("product-home");
+    let product_state = temp.path().join("product-state");
+    let product_socket = temp.path().join("ipc-product/server.sock");
+    let mut product_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+        .args([
+            "--unix",
+            product_socket.to_str().unwrap(),
+            "--no-ws",
+            "--product-home",
+            product_dir.to_str().unwrap(),
+            "--home",
+            product_state.to_str().unwrap(),
+            "--root",
+            root_a.to_str().unwrap(),
+        ])
+        .env("HOME", temp.path())
+        .current_dir(temp.path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut product_stdout = BufReader::new(product_child.stdout.take().unwrap());
+    let mut product_ready = String::new();
+    product_stdout.read_line(&mut product_ready).await.unwrap();
+    assert!(!product_ready.is_empty(), "product-home server failed");
+    let mut product_client = Client {
+        transport: Transport::Unix(BufReader::new(
+            UnixStream::connect(&product_socket).await.unwrap(),
+        )),
+        id: 0,
+        notices: vec![],
+        instance: Value::Null,
+        features: Value::Null,
+    };
+    assert_ok(
+        &product_client
+            .rpc(
+                "hello",
+                json!({"protocolVersion": 3, "clientKind": "other"}),
+            )
+            .await,
+    );
+    let provider_id = "00000000-0000-4000-8000-000000000318";
+    assert_ok(
+        &product_client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": provider_id,
+                    "displayName": "Fixture",
+                    "connection": {
+                        "driverKind": "openai-compatible",
+                        "auth": {"type": "anonymous"},
+                        "baseUrl": format!("http://{endpoint}/v1")
+                    },
+                    "models": [{
+                        "modelId": "fixture-model",
+                        "displayName": "Fixture",
+                        "status": "active",
+                        "capabilities": {
+                            "modalities": ["text"],
+                            "toolCalling": true,
+                            "streaming": true,
+                            "structuredOutput": true,
+                            "vision": false,
+                            "audio": false,
+                            "reasoning": false,
+                            "contextWindow": 32768,
+                            "maxOutputTokens": 4096
+                        }
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &product_client
+            .rpc(
+                "provider.select",
+                json!({"providerId": provider_id, "modelId": "fixture-model"}),
+            )
+            .await,
+    );
+    let product_ok = product_client
+        .rpc("session.create", json!({"cwd": root_a}))
+        .await;
+    assert_ok(&product_ok);
+
+    let worktree_rejected = product_client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": root_a,
+                "worktree": {}
+            }),
+        )
+        .await;
+    assert_eq!(
+        worktree_rejected["error"]["data"]["appError"].as_str(),
+        Some("invalid_params"),
+        "session.create with worktree outside --root must be refused: {worktree_rejected}"
+    );
+    let worktree_root = product_dir.join("worktrees");
+    if worktree_root.is_dir() {
+        assert_eq!(
+            std::fs::read_dir(&worktree_root).unwrap().count(),
+            0,
+            "rejected worktree creation must roll back without leaving checkout dirs"
+        );
+    }
+
+    let _ = product_client
+        .rpc("daemon.shutdown", json!({"force": false}))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), product_child.wait()).await;
+
+    let rel_root = temp.path().join("rel-root");
+    let rel_product = temp.path().join("rel-product");
+    let rel_state = temp.path().join("rel-state");
+    std::fs::create_dir_all(&rel_root).unwrap();
+    std::fs::create_dir_all(&rel_product).unwrap();
+    std::fs::create_dir_all(&rel_state).unwrap();
+    std::fs::write(rel_root.join("workspace-only.txt"), "workspace").unwrap();
+    let rel_isolated = rel_root.join("isolated");
+    assert!(!rel_isolated.exists());
+
+    for round in ["first-launch", "restart"] {
+        let rel_sock = temp.path().join(format!("rel-{round}.sock"));
+        let mut rel_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+            .args([
+                "--unix",
+                rel_sock.to_str().unwrap(),
+                "--no-ws",
+                "--product-home",
+                rel_product.to_str().unwrap(),
+                "--home",
+                rel_state.to_str().unwrap(),
+                "--root",
+                ".",
+                "--platform-home",
+                "isolated",
+            ])
+            .current_dir(&rel_root)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut rel_stdout = BufReader::new(rel_child.stdout.take().unwrap());
+        let mut rel_ready = String::new();
+        rel_stdout.read_line(&mut rel_ready).await.unwrap();
+        assert!(!rel_ready.is_empty(), "{round} server failed to start");
+        assert!(
+            rel_isolated.is_dir(),
+            "{round} must create relative isolated dir"
+        );
+        std::fs::write(rel_isolated.join("iso-marker.txt"), "iso").unwrap();
+
+        let mut rel_client = Client {
+            transport: Transport::Unix(BufReader::new(
+                UnixStream::connect(&rel_sock).await.unwrap(),
+            )),
+            id: 0,
+            notices: vec![],
+            instance: Value::Null,
+            features: Value::Null,
+        };
+        assert_ok(
+            &rel_client
+                .rpc(
+                    "hello",
+                    json!({"protocolVersion": 3, "clientKind": "other"}),
+                )
+                .await,
+        );
+        let rel_complete = rel_client
+            .rpc(
+                "workspace.files.complete",
+                json!({"cwd": rel_root, "query": "~/"}),
+            )
+            .await;
+        assert_ok(&rel_complete);
+        let rel_text = rel_complete.to_string();
+        assert!(
+            rel_text.contains("iso-marker.txt") && !rel_text.contains("workspace-only.txt"),
+            "{round} --root . --platform-home isolated must resolve ~/ to isolated: {rel_complete}"
+        );
+        let _ = rel_client
+            .rpc("daemon.shutdown", json!({"force": false}))
+            .await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), rel_child.wait()).await;
+    }
+
+    server_task.abort();
 }

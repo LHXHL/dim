@@ -548,6 +548,8 @@ impl AgentIndex {
         let cwd = session_cwd(cwd)
             .await
             .map_err(|error| SessionsError::rejected(error.message))?;
+        self.check_local_cwd(std::path::Path::new(&cwd))
+            .map_err(|error| SessionsError::rejected(error.message))?;
         Ok((host, cwd))
     }
 
