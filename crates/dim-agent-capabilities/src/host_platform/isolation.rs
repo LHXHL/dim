@@ -283,6 +283,7 @@ async fn compact_sensitive_denylist(
     {
         candidate_files.push(docker_config.join("config.json"));
     }
+    candidate_files.extend(super::protected_files(platform));
 
     let is_workspace_exact = |candidate: &Path| {
         workspaces

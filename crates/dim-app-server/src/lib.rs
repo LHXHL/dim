@@ -125,6 +125,8 @@ pub struct ServerConfig {
     pub target_home: Option<PathBuf>,
     pub product_home: Option<PathBuf>,
     pub platform_home: Option<PathBuf>,
+    pub secrets_store: Option<PathBuf>,
+    pub secrets_key_file: Option<PathBuf>,
     pub managed_provider: Option<managed_provider::ManagedProviderRow>,
     pub session_typescript: Option<session_typescript::SessionTypeScriptConfig>,
     pub daemon_profile: protocol::DaemonProfile,
@@ -179,6 +181,8 @@ impl Default for ServerConfig {
             target_home: None,
             product_home: None,
             platform_home: None,
+            secrets_store: None,
+            secrets_key_file: None,
             managed_provider: None,
             session_typescript: None,
             daemon_profile: protocol::DaemonProfile::Mock,
@@ -1062,6 +1066,43 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         }
         config.platform_home = Some(canonical);
     }
+    if config.secrets_key_file.is_some() && config.secrets_store.is_none() {
+        return Err(ServerError::Configuration(
+            "--secrets-key-file requires --secrets-store".into(),
+        ));
+    }
+    if config.secrets_store.is_some() && product_root.is_none() {
+        return Err(ServerError::Configuration(
+            "--secrets-store requires --product-home".into(),
+        ));
+    }
+    let secret_store = match &config.secrets_store {
+        Some(path) => Some(Arc::new(
+            provider::EncryptedSecretStore::open(path.clone(), config.secrets_key_file.clone())
+                .map_err(|error| ServerError::Configuration(error.to_string()))?,
+        )),
+        None => None,
+    };
+    if let (Some(store), Some(boundary)) = (&secret_store, &config.workspace_boundary) {
+        let canonical_boundary = boundary.canonicalize()?;
+        for protected in store.protected_paths() {
+            let canonical_protected =
+                dim_agent_capabilities::workspace_tools::files::canonical_prefix(protected.clone())
+                    .unwrap_or(protected);
+            if canonical_boundary
+                .write_space()
+                .any(|root| canonical_protected.starts_with(root))
+            {
+                return Err(ServerError::Configuration(
+                    "--secrets-store paths must lie outside configured workspace roots".into(),
+                ));
+            }
+        }
+    }
+    let protected_secret_files = secret_store
+        .as_ref()
+        .map(|store| store.protected_paths())
+        .unwrap_or_default();
     let config = Arc::new(config);
     let assembly_progress = config.database_path.as_deref().map(|database| {
         Arc::new(storage::AssemblyProgress::new(
@@ -1409,8 +1450,22 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 )?))
             },
         )?);
+        if let Some(store) = &secret_store {
+            let store = store.clone();
+            rows.push(register_part(
+                &mut builtins,
+                builder.catalog(),
+                move |names| {
+                    Ok(Box::new(provider::ProviderSecretHostPlugin::new(
+                        names,
+                        store.clone(),
+                    )?))
+                },
+            )?);
+        }
         let routes = config.provider_routes.clone();
         let adoption = config.provider_adoption.clone();
+        let has_secret_host = secret_store.is_some();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1419,6 +1474,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     names,
                     routes.clone(),
                     adoption.clone(),
+                    has_secret_host,
                 )?))
             },
         )?);
@@ -1542,6 +1598,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             Ok(Box::new(prompt_settings::PromptSettingsPlugin::new(names)?))
         })?);
         let strict_boundary = config.workspace_boundary.is_some();
+        let protected_files = protected_secret_files.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -1557,6 +1614,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                         },
                     )?
                     .with_product_home(product_home.clone())
+                    .with_protected_files(protected_files.clone())
                     .with_strict_boundary(strict_boundary),
                 ))
             },
@@ -2175,7 +2233,7 @@ pub fn catalog() -> dim_agent_runtime::names::ServiceCatalog {
     catalog
 }
 
-fn create_private_directory(path: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
     let mut directory = std::fs::DirBuilder::new();
     directory.recursive(true);
     #[cfg(unix)]
