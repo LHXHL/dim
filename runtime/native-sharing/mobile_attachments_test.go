@@ -348,6 +348,8 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 				return ""
 			}
 			return fmt.Sprintf(`{"sessionId":"new","cwd":%q,"defaultBranch":{"branchId":"main","sequence":0}}`, child)
+		case "session.branches":
+			return `{"branches":[{"branchId":"main"}],"defaultBranchId":"main"}`
 		case "session.history":
 			return `{"events":[],"through":0,"nextAfter":0,"done":true}`
 		case "session.input_lookup":

@@ -195,6 +195,8 @@ func TestMobileGroupedCatalogOpensTheActualWorktree(t *testing.T) {
 				params == (v4MobileAttach{SessionID: "s-b", Cwd: nested}) {
 				return fmt.Sprintf(`{"sessionId":"s-b","cwd":%q,"defaultBranch":{"branchId":"original","sequence":0}}`, nested)
 			}
+		case "session.branches":
+			return `{"branches":[{"branchId":"original"}],"defaultBranchId":"original"}`
 		case "session.history":
 			var params v4MobileHistoryParams
 			if json.Unmarshal(request.Params, &params) == nil && params.v4MobileTarget == (v4MobileTarget{"s-b", "original"}) {

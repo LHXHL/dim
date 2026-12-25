@@ -66,7 +66,7 @@ func TestMobileQuestionsResumeAtTheirOwnCutoffAndAnswerTheOriginalCall(t *testin
 		t.Fatal(err)
 	}
 	for batch, request := range map[string]string{"old": "r1", "open": "r2"} {
-		if err := b.active.toolFacts(v4MobileFact{ID: batch, Kind: "tool_calls", RequestID: request, Dispatched: true, Calls: []v4MobileCall{call}}, nil); err != nil {
+		if err := b.active.toolFacts(v4MobileFact{ID: batch, Kind: "tool_calls", RequestID: request, Dispatched: true, Calls: []v4MobileCall{call}}, nil, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -249,7 +249,7 @@ func TestMobileQuestionResultsMatchHistoryAndLegacyLiveNotifications(t *testing.
 				{ID: "finished", Created: &created, Sequence: 3, Kind: "tool_completed", RequestID: "request", CallEventID: "dispatch", ToolResult: &result},
 				{ID: "batch", Created: &created, Sequence: 4, Kind: "tool_results", RequestID: "request", CallEventID: "dispatch", Results: []v4MobileToolResult{result}},
 			}
-			rows, err := mobileHistoryRows(target, facts)
+			rows, err := mobileHistoryRows(target, facts, 0)
 			if err != nil || len(rows) != 2 || rows[1].Role != "tool_result" || len(rows[1].Parts) != 1 {
 				t.Fatalf("history: %+v %v", rows, err)
 			}

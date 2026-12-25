@@ -32,6 +32,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use tokio::sync::OwnedMutexGuard;
 use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
@@ -860,6 +861,12 @@ pub async fn replacement(tree: &TimelineTree, creation_key: &str) -> Result<Opti
 
 pub async fn replace(tree: &TimelineTree, line: ReplaceLine) -> Result<ReplaceOutcome> {
     tree.replace(line).await
+}
+
+pub async fn lock_default(tree: &TimelineTree, expected: &str) -> Option<OwnedMutexGuard<()>> {
+    let operations = tree.operations.clone().lock_owned().await;
+    let state = tree.state.lock().unwrap();
+    (!state.closing && state.default == expected).then_some(operations)
 }
 
 impl TimelineTree {

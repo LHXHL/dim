@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 )
 
 const (
@@ -17,6 +18,9 @@ const (
 	mobileHistoryBytes     = 3 << 20
 	mobileNoticeLimit      = 512
 	mobileReplyBytes       = 512 << 10
+
+	mobileHistoryReplyReserve = time.Second
+	mobileHistoryMaxSequence  = 9007199254740991
 )
 
 var (
@@ -132,6 +136,7 @@ type mobileMessage struct {
 	Created            string       `json:"createdAt"`
 	Updated            string       `json:"updatedAt,omitempty"`
 	Parts              []mobilePart `json:"parts"`
+	branch             string
 	artifactWindow     *mobileArtifactWindow
 	artifactsProjected bool
 }
@@ -157,17 +162,27 @@ type mobileLoadReply struct {
 // A window cursor belongs to this attachment and is fixed at the first read's head.
 // Messages folded from a complete turn can remain in front of the returned window.
 type mobileHistoryCursor struct {
-	removed map[string]bool
+	removed  map[string]bool
+	consumed map[string]bool
+	through  *uint64
+	done     bool
+	older    []mobileMessage
+	name     string
+	segments []mobileHistorySegment
+	partial  []v4MobileFact
+}
+
+type mobileHistorySegment struct {
+	target  v4MobileTarget
 	through *uint64
 	before  *uint64
-	done    bool
-	older   []mobileMessage
-	name    string
+	order   uint64
 }
 
 type mobileSubscription struct {
 	v4MobileTarget
 	cwd          string
+	order        uint64
 	ended        bool
 	steers       map[string]bool
 	clientIDs    mobileClientIDs
@@ -215,18 +230,18 @@ func mobileMessageID(target v4MobileTarget, kind string, identity ...string) str
 }
 
 func (event v4MobileFact) valid() bool {
-	return event.ID != "" && event.Sequence > 0 && event.Sequence <= 9007199254740991 &&
+	return event.ID != "" && event.Sequence > 0 && event.Sequence <= mobileHistoryMaxSequence &&
 		event.Created != nil && *event.Created <= 253402300799999
 }
 
-func (event v4MobileFact) row(target v4MobileTarget, role, identity string, parts []mobilePart) mobileMessage {
+func (event v4MobileFact) row(order uint64, target v4MobileTarget, role, identity string, parts []mobilePart) mobileMessage {
 	return mobileMessage{
-		ID: mobileMessageID(target, role, identity), Role: role, OrderKey: fmt.Sprintf("%016d", event.Sequence),
-		Created: mobileDate(*event.Created), Updated: mobileDate(*event.Created), Parts: parts,
+		ID: mobileMessageID(target, role, identity), Role: role, OrderKey: fmt.Sprintf("%016d", order+event.Sequence),
+		Created: mobileDate(*event.Created), Updated: mobileDate(*event.Created), Parts: parts, branch: target.BranchID,
 	}
 }
 
-func (event v4MobileFact) user(target v4MobileTarget) (mobileMessage, error) {
+func (event v4MobileFact) user(order uint64, target v4MobileTarget) (mobileMessage, error) {
 	if len(event.Content) == 0 {
 		return mobileMessage{}, errMobileHistoryIncomplete
 	}
@@ -245,10 +260,10 @@ func (event v4MobileFact) user(target v4MobileTarget) (mobileMessage, error) {
 		}
 		parts = append(parts, mobilePart{Type: "text", Text: &text})
 	}
-	return event.row(target, "user", event.ID, parts), nil
+	return event.row(order, target, "user", event.ID, parts), nil
 }
 
-func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact) ([]mobileMessage, error) {
+func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact, order uint64) ([]mobileMessage, error) {
 	rows := make([]mobileMessage, 0)
 	assistants := make(map[string]int)
 	calls := make(map[[2]string]bool)
@@ -261,7 +276,7 @@ func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact) ([]mobileMe
 		if !exists {
 			index = len(rows)
 			assistants[event.RequestID] = index
-			rows = append(rows, event.row(target, "assistant", event.RequestID, nil))
+			rows = append(rows, event.row(order, target, "assistant", event.RequestID, nil))
 		}
 		return &rows[index]
 	}
@@ -280,7 +295,7 @@ func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact) ([]mobileMe
 				turnStart = 0
 			}
 		case "user":
-			row, err := event.user(target)
+			row, err := event.user(order, target)
 			if err != nil {
 				return nil, err
 			}
@@ -340,7 +355,7 @@ func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact) ([]mobileMe
 				}
 				parts = append(parts, mobilePart{Type: "tool_result", ToolUseID: mobileToolID(target, event.RequestID, result.CallID), Content: result.Content, Structured: result.Structured, IsError: result.IsError})
 			}
-			row := event.row(target, "tool_result", event.ID, parts)
+			row := event.row(order, target, "tool_result", event.ID, parts)
 			row.ID = mobileMessageID(target, "result", event.ID)
 			rows = append(rows, row)
 		case "tool_start", "tool_completed":
@@ -351,100 +366,236 @@ func mobileHistoryRows(target v4MobileTarget, events []v4MobileFact) ([]mobileMe
 	return rows, nil
 }
 
-func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget, cursor mobileHistoryCursor, limit int, seed *mobileSubscription) (mobileLoadReply, mobileHistoryCursor, error) {
-	var events []v4MobileFact
-	var rows []mobileMessage
-	execution := "idle"
-	cursor.removed = maps.Clone(cursor.removed)
-	if cursor.removed == nil {
-		cursor.removed = make(map[string]bool)
+type v4MobileBranch struct {
+	BranchID       string  `json:"branchId"`
+	ParentBranchID string  `json:"parentBranchId"`
+	BranchPoint    *uint64 `json:"branchPoint"`
+}
+
+func (b *mobileBusiness) branchSegments(ctx context.Context, target v4MobileTarget) ([]mobileHistorySegment, uint64, bool, error) {
+	var directory struct {
+		Branches        []v4MobileBranch `json:"branches"`
+		DefaultBranchID string           `json:"defaultBranchId"`
 	}
-	before := cursor.before
-	done := cursor.done
-	var size int
-	for reads := 0; !done && len(rows)+len(cursor.older) <= limit; reads++ {
+	err := b.call(ctx, "session.branches", struct {
+		SessionID string `json:"sessionId"`
+	}{target.SessionID}, &directory)
+	if errors.Is(err, errMobileBackendRead) {
+		return nil, 0, false, err
+	}
+	var native *mobileBackendError
+	if err != nil && b.eligibility != nil && errors.As(err, &native) && native.Code == -32601 {
+		return []mobileHistorySegment{{target: target}}, 0, false, nil
+	}
+	if err != nil || directory.DefaultBranchID == "" {
+		return nil, 0, false, errMobileHistoryIncomplete
+	}
+	listed := make(map[string]v4MobileBranch, len(directory.Branches))
+	for _, branch := range directory.Branches {
+		if branch.BranchID == "" || listed[branch.BranchID].BranchID != "" {
+			return nil, 0, false, errMobileHistoryIncomplete
+		}
+		listed[branch.BranchID] = branch
+	}
+	if directory.DefaultBranchID != target.BranchID {
+		return nil, 0, true, nil
+	}
+	var chain []v4MobileBranch
+	var order uint64
+	seen := map[string]bool{target.BranchID: true}
+	for id := target.BranchID; ; {
+		branch, ok := listed[id]
+		if !ok {
+			return nil, 0, false, errMobileHistoryIncomplete
+		}
+		if branch.ParentBranchID == "" {
+			break
+		}
+		if branch.BranchPoint == nil || *branch.BranchPoint > mobileHistoryMaxSequence || seen[branch.ParentBranchID] {
+			return nil, 0, false, errMobileHistoryIncomplete
+		}
+		seen[branch.ParentBranchID], order = true, order+*branch.BranchPoint
+		if order > mobileHistoryMaxSequence {
+			return nil, 0, false, errMobileHistoryIncomplete
+		}
+		chain = append(chain, branch)
+		id = branch.ParentBranchID
+	}
+	segments := []mobileHistorySegment{{target: target, order: order}}
+	offset := order
+	for _, branch := range chain {
+		through := *branch.BranchPoint
+		offset -= through
+		if through == 0 {
+			continue
+		}
+		segments = append(segments, mobileHistorySegment{
+			target:  v4MobileTarget{target.SessionID, branch.ParentBranchID},
+			through: &through,
+			order:   offset,
+		})
+	}
+	return segments, order, true, nil
+}
+
+func (b *mobileBusiness) targetState(ctx context.Context, target v4MobileTarget) (uint64, bool, error) {
+	if b.active != nil && b.active.SessionID == target.SessionID {
+		return b.active.order, b.isCurrentTarget(target), nil
+	}
+	segments, order, checked, err := b.branchSegments(ctx, target)
+	if err != nil {
+		return 0, false, err
+	}
+	if !checked {
+		return 0, true, nil
+	}
+	return order, segments != nil, nil
+}
+
+func cloneMobileSet(set map[string]bool) map[string]bool {
+	if set == nil {
+		return make(map[string]bool)
+	}
+	return maps.Clone(set)
+}
+
+func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget, cursor mobileHistoryCursor, limit int, seed *mobileSubscription) (mobileLoadReply, mobileHistoryCursor, error) {
+	saved := cursor
+	execution := "idle"
+	cursor.removed = cloneMobileSet(cursor.removed)
+	cursor.consumed = cloneMobileSet(cursor.consumed)
+	cursor.segments = slices.Clone(cursor.segments)
+	var defaultEvents []v4MobileFact
+	truncated, size := false, 0
+	for reads := 0; !cursor.done && len(cursor.older) <= limit; reads++ {
 		if reads == mobileHistoryReads {
-			return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
+			truncated = true
+			break
+		}
+		segment := &cursor.segments[0]
+		if seed != nil && segment.target != target {
+			if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= mobileHistoryReplyReserve {
+				truncated = true
+				break
+			}
 		}
 		var page v4MobilePage
-		params := v4MobileHistoryParams{LatestTurn: before == nil, v4MobileTarget: target, Limit: mobileHistoryReadLimit, Before: before, Through: cursor.through}
+		params := v4MobileHistoryParams{LatestTurn: segment.before == nil, v4MobileTarget: segment.target, Limit: mobileHistoryReadLimit, Before: segment.before, Through: segment.through}
 		if err := b.readHistory(ctx, params, &page); err != nil {
-			return mobileLoadReply{}, cursor, err
+			if errors.Is(err, errMobileBackendRead) {
+				return mobileLoadReply{}, saved, err
+			}
+			if segment.target != target {
+				truncated = true
+				break
+			}
+			return mobileLoadReply{}, saved, err
 		}
-		if seed != nil && page.ended {
+		if seed != nil && page.ended && segment.target == target {
 			seed.ended = true
 		}
 		for _, event := range page.Items {
 			size += event.retainedBytes()
-		}
-		if size > mobileHistoryBytes {
-			return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
-		}
-		for _, e := range page.Items {
-			if e.Kind == "input_removed" {
-				if e.InputID == "" || len(cursor.removed) >= mobileHistoryBytes/64 {
-					return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
-				}
-				cursor.removed[e.InputID] = true
-			}
-		}
-		page.Items = slices.DeleteFunc(page.Items, func(f v4MobileFact) bool { return f.Kind == "user" && cursor.removed[f.ID] })
-		cursor.through = page.Through
-		done = *page.Done && (!params.LatestTurn || page.NextBefore == nil || *page.NextBefore <= 1)
-		before = page.NextBefore
-		events = slices.Concat(page.Items, events)
-		// A complete turn starts a fresh set of model request identities. If native
-		// paging cuts through a turn, never create its first row from that suffix.
-		start := 0
-		if !done {
-			start = slices.IndexFunc(events, func(event v4MobileFact) bool { return event.Kind == "turn_start" })
-			if start < 0 {
+			if event.Kind != "input_removed" && event.Kind != "input_consumed" {
 				continue
 			}
+			set := cursor.removed
+			if event.Kind == "input_consumed" {
+				set = cursor.consumed
+			}
+			if event.InputID == "" || len(set) >= mobileHistoryBytes/64 {
+				return mobileLoadReply{}, saved, errMobileHistoryIncomplete
+			}
+			if event.Kind == "input_removed" {
+				set[segment.target.BranchID+"\x00"+event.InputID] = true
+			} else {
+				set[event.InputID] = true
+			}
 		}
-
-		projected, err := mobileHistoryRows(target, events[start:])
-		if err != nil {
-			return mobileLoadReply{}, cursor, err
+		segment.before = page.NextBefore
+		if segment.target == target {
+			cursor.through, segment.through = page.Through, page.Through
+			defaultEvents = slices.Concat(page.Items, defaultEvents)
 		}
-		rows = projected
-		if !done {
-			cursor.before = &events[start].Sequence
+		if *page.Through > mobileHistoryMaxSequence-segment.order {
+			return mobileLoadReply{}, saved, errMobileHistoryIncomplete
+		}
+		finished := *page.Done && (!params.LatestTurn || page.NextBefore == nil || *page.NextBefore <= 1)
+		events := slices.Concat(page.Items, cursor.partial)
+		events = slices.DeleteFunc(events, func(f v4MobileFact) bool {
+			return f.Kind == "user" && cursor.removed[segment.target.BranchID+"\x00"+f.ID]
+		})
+		start := 0
+		if !finished {
+			start = slices.IndexFunc(events, func(event v4MobileFact) bool { return event.Kind == "turn_start" })
+		}
+		if start < 0 {
+			cursor.partial = events
+		} else {
+			projectedEvents := events[start:]
+			if segment.target != target {
+				projectedEvents = slices.DeleteFunc(projectedEvents, func(event v4MobileFact) bool { return event.Kind == "user" && !cursor.consumed[event.ID] })
+			}
+			projected, err := mobileHistoryRows(segment.target, projectedEvents, segment.order)
+			if err != nil {
+				return mobileLoadReply{}, saved, err
+			}
+			cursor.older = slices.Concat(projected, cursor.older)
+			cursor.partial = nil
+			if finished {
+				clear(cursor.removed)
+				cursor.segments = cursor.segments[1:]
+				cursor.done = len(cursor.segments) == 0
+			} else {
+				cursor.partial = slices.Clone(events[:start])
+			}
+		}
+		if !cursor.done && size >= mobileHistoryBytes {
+			truncated = true
+			break
 		}
 	}
 	if seed != nil {
-		for _, e := range events {
-			switch e.Kind {
-			case "turn_start":
-				execution = "running"
-			case "turn_end":
-				execution = "idle"
+		marked := false
+		for _, event := range defaultEvents {
+			if event.Kind == "turn_end" {
+				execution, marked = "idle", true
+			} else if event.Kind != "user" && event.Kind != "input_removed" && event.Kind != "input_consumed" {
+				execution, marked = "running", true
 			}
-			seed.trackSteer(e)
+			seed.trackSteer(event)
 		}
-		for i := len(events) - 1; i >= 0; i-- {
-			if events[i].Kind != "turn_start" {
+		if !marked && !cursor.done && cursor.segments[0].target == target {
+			execution = "unknown"
+		}
+		i := len(defaultEvents) - 1
+		for ; i >= 0; i-- {
+			if defaultEvents[i].Kind != "turn_start" {
 				continue
 			}
-			for _, event := range events[i:] {
-				if err := seed.toolFacts(event, nil); err != nil {
-					return mobileLoadReply{}, cursor, err
+			for _, event := range defaultEvents[i:] {
+				if err := seed.toolFacts(event, nil, false); err != nil {
+					return mobileLoadReply{}, saved, err
 				}
 			}
 			break
 		}
+		if i < 0 && !cursor.done && cursor.segments[0].target == target {
+			for _, event := range defaultEvents {
+				if err := seed.toolFacts(event, nil, true); err != nil {
+					return mobileLoadReply{}, saved, err
+				}
+			}
+		}
 	}
-	rows = slices.Concat(rows, cursor.older)
-	if rows == nil {
-		rows = []mobileMessage{}
-	}
+	rows := append([]mobileMessage{}, cursor.older...)
+	start := max(len(rows)-limit, 0)
 	if seed != nil {
 		seed.clientIDs = b.inputIDs(ctx, target)
-		seed.clientIDs.project(rows)
+		seed.clientIDs.project(rows[start:])
 	} else {
-		b.projectInputIDs(ctx, target, rows)
+		b.projectInputIDs(ctx, target, rows[start:])
 	}
-	start := max(len(rows)-limit, 0)
 	if b.control(mobileArtifactCapability) {
 		active := seed
 		if active == nil && b.hasControlTarget(target) {
@@ -452,33 +603,40 @@ func (b *mobileBusiness) historyPage(ctx context.Context, target v4MobileTarget,
 		}
 		if active != nil {
 			if b.historyAuthorize(ctx) != nil {
-				return mobileLoadReply{}, cursor, errMobileHistoryAuthorization
+				return mobileLoadReply{}, saved, errMobileHistoryAuthorization
 			}
 			active.projectArtifacts(ctx, rows[start:])
 			if b.historyAuthorize(ctx) != nil {
-				return mobileLoadReply{}, cursor, errMobileHistoryAuthorization
+				return mobileLoadReply{}, saved, errMobileHistoryAuthorization
 			}
 		}
 	}
-	// Keep the most recent complete rows that fit one legacy encrypted frame.
 	for bytes, i := 0, len(rows)-1; i >= start; i-- {
-		encoded, err := json.Marshal(rows[i])
-		if err != nil || len(encoded)+1 > mobileReplyBytes {
-			return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
+		fitted, encoded, err := fitMobileRow(rows[i])
+		if err != nil {
+			return mobileLoadReply{}, saved, err
 		}
+		rows[i] = fitted
 		bytes += len(encoded) + 1
 		if bytes > mobileReplyBytes {
 			start = i + 1
 			break
 		}
 	}
-	cursor.done = done
 	cursor.older = slices.Clone(rows[:start])
-	cursor.name = ""
-	reply := mobileLoadReply{Messages: rows[start:], HasMore: start > 0, execution: execution}
+	reply := mobileLoadReply{Messages: rows[start:], HasMore: start > 0 || truncated, execution: execution}
 	if reply.HasMore {
-		cursor.name = reply.Messages[0].ID
+		if len(reply.Messages) != 0 {
+			cursor.name = reply.Messages[0].ID
+		} else if cursor.name == "" {
+			cursor.name = mobileMessageID(target, "before", "0")
+		}
 		reply.BeforeMessageID = cursor.name
+	} else {
+		cursor.name = ""
+	}
+	if len(reply.Messages) == 0 && seed == nil && !cursor.done {
+		return mobileLoadReply{}, cursor, errMobileHistoryIncomplete
 	}
 	return reply, cursor, nil
 }
@@ -527,7 +685,7 @@ func (b *mobileBusiness) projectInputIDs(ctx context.Context, target v4MobileTar
 		ids = b.active.clientIDs
 	}
 	if b.input != nil && slices.ContainsFunc(rows, func(row mobileMessage) bool {
-		return row.Role == "user" && ids[row.ID] == ""
+		return row.Role == "user" && row.branch == target.BranchID && ids[row.ID] == ""
 	}) {
 		ids = b.inputIDs(ctx, target)
 		if attached {
@@ -583,7 +741,7 @@ func (b *mobileBusiness) load(ctx context.Context, raw json.RawMessage) (mobileL
 	return b.loadSession(ctx, params, limit)
 }
 
-func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParams, limit int) (mobileLoadReply, error) {
+func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParams, limit int) (reply mobileLoadReply, loadErr error) {
 	page, err := b.directory.sessions(ctx, v4CatalogParams{
 		mobileCatalogWindow: mobileCatalogWindow{Limit: 1},
 		SessionIDs:          []string{params.SessionID}, WithACPSessions: true, WithAutomation: true,
@@ -623,19 +781,28 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 		}
 		return mobileLoadReply{}, err
 	}
-	installed := false
+	installed, preserved, provisional := false, false, false
 	previousReleased := b.active != nil && b.active.SessionID == params.SessionID
 	defer func() {
-		if !installed {
-			if previousReleased {
-				b.active = nil
-				b.noticeErr = errMobileHistoryIncomplete
+		if installed {
+			return
+		}
+		if errors.Is(loadErr, errMobileBackendRead) {
+			b.noticeErr = loadErr
+		}
+		if provisional || previousReleased && !preserved {
+			b.active = nil
+		}
+		if previousReleased && !preserved {
+			b.noticeErr = errMobileHistoryIncomplete
+		}
+		if !preserved && b.noticeErr == nil {
+			if err := b.detach(ctx, params.SessionID); err != nil {
+				b.noticeErr = err
 			}
-			if b.noticeErr == nil {
-				if err := b.detach(ctx, params.SessionID); err != nil {
-					b.noticeErr = err
-				}
-			}
+		}
+		if !preserved {
+			delete(b.defaults, params.SessionID)
 		}
 	}()
 	if attached.SessionID != params.SessionID || attached.Cwd != row.Cwd || attached.DefaultBranch.ID == "" || attached.DefaultBranch.Sequence == nil {
@@ -647,13 +814,21 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 		return notice.approval != nil && notice.SessionID == params.SessionID
 	})
 	target := v4MobileTarget{SessionID: attached.SessionID, BranchID: attached.DefaultBranch.ID}
+	b.holdDefault(params.SessionID, target.BranchID)
 	b.attaching = target
 	candidate := &mobileSubscription{v4MobileTarget: target, cwd: row.Cwd, endpointID: params.EndpointID, projectID: params.ProjectID}
 	if b.active != nil && b.active.v4MobileTarget == target && b.active.cwd == candidate.cwd {
 		candidate.permission = b.active.permission
 		candidate.artifacts = b.active.artifacts
 	}
-	reply, cursor, err := b.historyPage(ctx, target, mobileHistoryCursor{}, limit, candidate)
+	segments, order, _, err := b.branchSegments(ctx, target)
+	if err != nil {
+		return mobileLoadReply{}, err
+	}
+	if segments == nil {
+		return mobileLoadReply{}, errMobileHistoryIncomplete
+	}
+	reply, cursor, err := b.historyPage(ctx, target, mobileHistoryCursor{segments: segments}, limit, candidate)
 	if err != nil {
 		return mobileLoadReply{}, err
 	}
@@ -666,11 +841,18 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 			return mobileLoadReply{}, err
 		}
 	}
+	if known, held := b.defaults[params.SessionID]; held && known != target.BranchID {
+		if previousReleased {
+			preserved, b.noticeErr = true, errMobileHistoryIncomplete
+		}
+		return mobileLoadReply{}, errMobileHistoryIncomplete
+	}
 	if b.active != nil && b.active.SessionID != params.SessionID {
 		if err := b.detach(ctx, b.active.SessionID); err != nil {
 			b.noticeErr = err
 			return mobileLoadReply{}, err
 		}
+		delete(b.defaults, b.active.SessionID)
 		previousReleased = true
 	}
 	if candidate.questions != nil {
@@ -678,11 +860,24 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 			return mobileLoadReply{}, err
 		}
 	}
-	candidate.history, candidate.lastSequence = cursor, *cursor.through
-	b.active = candidate
-	installed = true
+	candidate.history, candidate.lastSequence, candidate.order = cursor, *cursor.through, order
+	b.active, provisional = candidate, true
+	b.drain()
+	if b.noticeErr != nil {
+		return mobileLoadReply{}, b.noticeErr
+	}
+	if current, held := b.currentDefault(params.SessionID); !held || current != target.BranchID {
+		return mobileLoadReply{}, errMobileHistoryIncomplete
+	}
+	provisional, installed = false, true
 	// The directory can change during attach or describe another branch. Initial
 	// running state belongs to the established branch at the same head H.
+	if reply.execution == "unknown" && summary.Execution != "idle" {
+		reply.execution = "running"
+	}
+	if reply.execution == "unknown" {
+		reply.execution = "idle"
+	}
 	summary.Execution = reply.execution
 	switch {
 	case b.control(mobileApprovalCapability) && b.reconcileApprovalReplay(candidate.SessionID):
@@ -699,7 +894,7 @@ func (b *mobileBusiness) loadSession(ctx context.Context, params mobileLoadParam
 		reply.BranchID = target.BranchID
 	}
 	if params.IncludeCheckpoint {
-		reply.Checkpoint = b.historyTokens.seal(mobileHistoryPosition{v4MobileTarget: target, After: *cursor.through})
+		reply.Checkpoint = b.historyTokens.seal(mobileHistoryPosition{v4MobileTarget: target, After: *cursor.through, Order: order})
 	}
 	if params.ReadAccess {
 		reply.Source = "live_owner"
@@ -719,12 +914,19 @@ func (b *mobileBusiness) loadOlder(ctx context.Context, raw json.RawMessage) (mo
 	active := b.active
 	if active == nil || active.SessionID != params.SessionID || active.history.name != params.BeforeMessageID ||
 		(params.EndpointID != "" && params.EndpointID != active.endpointID) ||
-		(params.ProjectID != "" && params.ProjectID != active.projectID) {
+		(params.ProjectID != "" && params.ProjectID != active.projectID) ||
+		!b.isCurrentTarget(active.v4MobileTarget) {
 		return mobileLoadReply{}, errMobileHistoryCursor
 	}
 	reply, cursor, err := b.historyPage(ctx, active.v4MobileTarget, active.history, limit, nil)
 	if err != nil {
+		if b.isCurrentTarget(active.v4MobileTarget) {
+			active.history = cursor
+		}
 		return mobileLoadReply{}, err
+	}
+	if !b.isCurrentTarget(active.v4MobileTarget) {
+		return mobileLoadReply{}, errMobileHistoryCursor
 	}
 	active.history = cursor
 
@@ -747,6 +949,19 @@ func (b *mobileBusiness) bufferNotice(message mobileBackendMessage) error {
 		}
 		if json.Unmarshal(message.Params, &raw) != nil || raw.SessionID == "" || raw.BranchID == "" {
 			return errMobileHistoryIncomplete
+		}
+		if raw.Event.Type == "branch" && raw.Event.Name == "default" {
+			var changed struct {
+				Branch string `json:"branch"`
+			}
+			if json.Unmarshal(raw.Event.Data, &changed) != nil || changed.Branch == "" {
+				return errMobileHistoryIncomplete
+			}
+			if raw.SessionID != b.attaching.SessionID && (b.active == nil || raw.SessionID != b.active.SessionID) {
+				return nil
+			}
+			b.holdDefault(raw.SessionID, changed.Branch)
+			return nil
 		}
 		if raw.SessionID == b.attaching.SessionID {
 			if b.attaching.BranchID != "" && raw.BranchID != b.attaching.BranchID {
@@ -825,6 +1040,9 @@ func (b *mobileBusiness) flushNotices(ctx context.Context, send func(mobileNotif
 	if active == nil {
 		return nil
 	}
+	if !b.isCurrentTarget(active.v4MobileTarget) {
+		return errMobileHistoryIncomplete
+	}
 	if b.input != nil && slices.ContainsFunc(b.notices, func(notice v4MobileNotice) bool {
 		if notice.v4MobileTarget != active.v4MobileTarget {
 			return false
@@ -843,6 +1061,9 @@ func (b *mobileBusiness) flushNotices(ctx context.Context, send func(mobileNotif
 		cancel()
 		if b.noticeErr != nil {
 			return b.noticeErr
+		}
+		if !b.isCurrentTarget(active.v4MobileTarget) {
+			return errMobileHistoryIncomplete
 		}
 	}
 	if active.questions != nil && active.questions.replay {
@@ -884,9 +1105,12 @@ func (b *mobileBusiness) flushNotices(ctx context.Context, send func(mobileNotif
 			if active.history.removed == nil {
 				active.history.removed = map[string]bool{}
 			}
-			active.history.removed[event.InputID] = true
+			active.history.removed[active.BranchID+"\x00"+event.InputID] = true
 			id := mobileMessageID(active.v4MobileTarget, "user", event.InputID)
 			active.history.older = slices.DeleteFunc(active.history.older, func(m mobileMessage) bool { return m.ID == id })
+			if len(active.history.segments) != 0 && active.history.segments[0].target.BranchID == active.BranchID {
+				active.history.partial = slices.DeleteFunc(active.history.partial, func(f v4MobileFact) bool { return f.Kind == "user" && f.ID == event.InputID })
+			}
 		}
 		steer := active.trackSteer(event)
 		if event.Kind == "input_consumed" {
@@ -896,7 +1120,7 @@ func (b *mobileBusiness) flushNotices(ctx context.Context, send func(mobileNotif
 			}
 			event.Kind = "steer_inserted"
 		}
-		if err := active.toolFacts(event, send); err != nil {
+		if err := active.toolFacts(event, send, false); err != nil {
 			return err
 		}
 		notification, err := active.project(event)
@@ -934,11 +1158,14 @@ func (active *mobileSubscription) project(event v4MobileFact) (*mobileNotificati
 			SessionID: active.SessionID, MessageID: id, SteerCount: 1, ClientMessageID: active.clientIDs[id],
 		}
 	case "user":
-		message, err := event.user(active.v4MobileTarget)
+		message, err := event.user(active.order, active.v4MobileTarget)
 		if err != nil {
 			return nil, err
 		}
 		message.ClientMessageID = active.clientIDs[message.ID]
+		if message, _, err = fitMobileRow(message); err != nil {
+			return nil, err
+		}
 		method, params = "event/message:user", mobileUserNotice{active.SessionID, message}
 	case "input_removed":
 		id, err := event.removedMessageID(active.v4MobileTarget)

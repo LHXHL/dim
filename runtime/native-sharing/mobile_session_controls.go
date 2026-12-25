@@ -32,7 +32,7 @@ type mobileSteerNotice struct {
 }
 
 func (b *mobileBusiness) hasControlTarget(target v4MobileTarget) bool {
-	return target.SessionID != "" && target.BranchID != "" && b.active != nil && b.active.v4MobileTarget == target
+	return target.SessionID != "" && target.BranchID != "" && b.isCurrentTarget(target)
 }
 
 func (b *mobileBusiness) cancelSession(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -49,7 +49,13 @@ func (b *mobileBusiness) cancelSession(ctx context.Context, raw json.RawMessage)
 	var stopped struct {
 		Sequence *uint64 `json:"sequence"`
 	}
-	if err := b.call(ctx, mobileNativeStop, target, &stopped); err != nil || stopped.Sequence == nil {
+	if err := b.callTarget(ctx, target, mobileNativeStop, target, &stopped); err != nil {
+		if errors.Is(err, errMobileControlTarget) {
+			return nil, errMobileControlTarget
+		}
+		return nil, errMobileStopUncertain
+	}
+	if stopped.Sequence == nil {
 		return nil, errMobileStopUncertain
 	}
 	return struct {

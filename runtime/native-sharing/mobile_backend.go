@@ -16,15 +16,16 @@ const mobileBackendVersion = 4
 const mobileBindingFeature = "session.submit.authorization.binding"
 
 type mobileBackend struct {
-	conn          io.ReadWriteCloser
-	frames        *bufio.Scanner
-	instanceID    string
-	mobileRead    bool
-	modelQuery    bool
-	features      []string
-	mobileInput   bool
-	iosInput      bool
-	authorization *v4ExecutionAuthorization
+	conn           io.ReadWriteCloser
+	frames         *bufio.Scanner
+	instanceID     string
+	mobileRead     bool
+	modelQuery     bool
+	features       []string
+	requireDefault bool
+	mobileInput    bool
+	iosInput       bool
+	authorization  *v4ExecutionAuthorization
 }
 
 type mobileBackendPipe struct {
@@ -147,9 +148,10 @@ func openMobileBackend(ctx context.Context, dial func(context.Context) (io.ReadW
 		modelQuery: slices.Contains(features, mobileModelQuery),
 		mobileInput: canRead && slices.Contains(features, "session.create") &&
 			slices.Contains(features, "session.submit") && slices.Contains(features, "session.input_lookup"),
-		features:      features,
-		authorization: authorization,
-		iosInput:      authorization != nil && slices.Contains(features, mobileAuthorizedSubmitFeature),
+		features:       features,
+		requireDefault: slices.Contains(features, mobileRequireDefaultFeature),
+		authorization:  authorization,
+		iosInput:       authorization != nil && slices.Contains(features, mobileAuthorizedSubmitFeature),
 	}, nil
 }
 

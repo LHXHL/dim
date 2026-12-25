@@ -1081,3 +1081,167 @@ async fn node_submit_check_registers_on_the_native_admission_table() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+async fn create_session(
+    client: &mut Client,
+    agent: &dim_agent_runtime::Agent,
+) -> (String, dim_agent_runtime::Session) {
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": std::env::temp_dir(), "tools": ["branch"]}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    (id, session)
+}
+
+async fn open_child(client: &mut Client, session: &str, prompt: &str) -> String {
+    let at = branch_through(client, session, "main").await;
+    let created = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":session,"parentBranchId":"main","at":at,"prompt":prompt}),
+        )
+        .await;
+    assert_ok(&created);
+    created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn switch_default(client: &mut Client, session: &str, branch: &str) {
+    let moved = client
+        .rpc(
+            "session.branch_set_default",
+            json!({"sessionId":session,"branchId":branch}),
+        )
+        .await;
+    assert_ok(&moved);
+}
+
+async fn submission_inputs(
+    session: &dim_agent_runtime::Session,
+    branch: &str,
+    submission: &str,
+) -> usize {
+    branch_events(session, branch, ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, EventKind::InputMessage(data)
+                if data.submission_id.as_deref() == Some(submission))
+        })
+        .count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_default_move_committed_before_admission_refuses_the_input() {
+    let check = Arc::new(TestCheck::default());
+    let (server, agent, _) = launch(check.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut mover = Client::new_version(&server, false, 3).await;
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.submit.requireDefault")),
+        "the server advertises the precondition: {}",
+        client.features
+    );
+    let (id, session) = create_session(&mut client, &agent).await;
+    let first = open_child(&mut client, &id, "first child").await;
+    let second = open_child(&mut client, &id, "second child").await;
+    switch_default(&mut mover, &id, &first).await;
+    let (entered, mut release) = tokio::sync::mpsc::unbounded_channel();
+    *check.entered.lock().unwrap() = Some(entered);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *check.gate.lock().unwrap() = Some(gate.clone());
+    let submission = uuid::Uuid::new_v4().to_string();
+    let sent = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":first,"submissionId":submission,"text":"late","requireDefault":true}),
+        )
+        .await;
+    settled("the submission is being checked", release.recv())
+        .await
+        .unwrap();
+    switch_default(&mut mover, &id, &second).await;
+    gate.add_permits(1);
+    let refused = client.response(sent).await;
+    assert_eq!(refused["error"]["code"], -32000, "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["appError"], "branch_not_default",
+        "{refused}"
+    );
+    assert_eq!(submission_inputs(&session, &first, &submission).await, 0);
+    assert_eq!(submission_inputs(&session, &second, &submission).await, 0);
+    let steer = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":first,"submissionId":uuid::Uuid::new_v4().to_string(),
+                "mode":"steer","text":"late steer","requireDefault":true}),
+        )
+        .await;
+    assert_eq!(
+        steer["error"]["data"]["appError"], "branch_not_default",
+        "{steer}"
+    );
+    let missing_branch = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"submissionId":uuid::Uuid::new_v4().to_string(),"text":"unscoped","requireDefault":true}),
+        )
+        .await;
+    assert_eq!(missing_branch["error"]["code"], -32602, "{missing_branch}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_submission_accepted_before_the_move_keeps_its_receipt() {
+    let check = Arc::new(TestCheck::default());
+    let (server, agent, _) = launch(check).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut mover = Client::new_version(&server, false, 3).await;
+    let (id, session) = create_session(&mut client, &agent).await;
+    let submission = uuid::Uuid::new_v4().to_string();
+    let first = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","submissionId":submission,"text":"kept","requireDefault":true}),
+        )
+        .await;
+    assert_ok(&first);
+    let event = first["result"]["event"]["id"].as_str().unwrap().to_owned();
+    settled("the first turn settles", session.idle("main"))
+        .await
+        .unwrap();
+    let child = open_child(&mut client, &id, "child work").await;
+    switch_default(&mut mover, &id, &child).await;
+    let retried = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","submissionId":submission,"text":"kept","requireDefault":true}),
+        )
+        .await;
+    assert_ok(&retried);
+    assert_eq!(retried["result"]["event"]["id"], event);
+    assert_eq!(submission_inputs(&session, "main", &submission).await, 1);
+    let side = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","submissionId":uuid::Uuid::new_v4().to_string(),
+                "text":"explicit side branch"}),
+        )
+        .await;
+    assert_ok(&side);
+    server.shutdown();
+    server.join().await.unwrap();
+}

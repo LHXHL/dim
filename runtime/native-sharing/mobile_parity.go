@@ -166,7 +166,10 @@ func (b *mobileBusiness) sessionTool(ctx context.Context, method mobileParityMet
 			Status string `json:"status"`
 			Reason string `json:"reason,omitempty"`
 		}
-		err := b.call(ctx, method.native, p.v4MobileTarget, &reply)
+		err := b.callTarget(ctx, p.v4MobileTarget, method.native, p.v4MobileTarget, &reply)
+		if errors.Is(err, errMobileControlTarget) {
+			return nil, errMobileControlDenied
+		}
 		return reply, err
 	}
 	return nil, errMobileMethodUnavailable
@@ -227,10 +230,13 @@ func (b *mobileBusiness) queueOperation(ctx context.Context, method string, p mo
 		var reply struct {
 			Status string `json:"status"`
 		}
-		err := b.call(ctx, method, struct {
+		err := b.callTarget(ctx, p.v4MobileTarget, method, struct {
 			v4MobileTarget
 			InputID string `json:"inputId"`
 		}{p.v4MobileTarget, p.InputID}, &reply)
+		if errors.Is(err, errMobileControlTarget) {
+			return nil, errMobileQueueChanged
+		}
 		return reply, err
 	}
 	return nil, errMobileQueueChanged
