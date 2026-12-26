@@ -2796,3 +2796,82 @@ async fn promoting_an_escaped_name_inside_the_turn_selection_keeps_it() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+async fn list_changes(session: &Session, branch: &str) -> usize {
+    chain_events(session, branch, ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| match &event.kind {
+            EventKind::PromptChanged(data) => data
+                .changes
+                .iter()
+                .any(|change| change_source(change) == "dim/skills/list"),
+            _ => false,
+        })
+        .count()
+}
+
+fn change_source(change: &dim_agent_types::PromptChange) -> &str {
+    match change {
+        dim_agent_types::PromptChange::Set { entry } => &entry.source,
+        dim_agent_types::PromptChange::Revoke { source, .. } => source,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_adoption_does_not_rewrite_an_unchanged_list() {
+    let home = private_temp_dir("dh-skills-unchanged-list-");
+    write_project_skills(home.path());
+    let (server, mut plain, _) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+    let selected = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    let empty = create(
+        &mut client,
+        home.path(),
+        json!({"skills":[],"tools":["skill"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &selected, "warm selected").await;
+    deletion::turn(&mut client, &empty, "warm empty").await;
+    let session = server.agent().unwrap().get_session(&selected).unwrap();
+    let before = list_changes(&session, "main").await;
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":selected,"expectedVersion":0,"appendSystemPrompt":"APPEND_UNCHANGED"}),
+            )
+            .await,
+    );
+    deletion::turn(&mut client, &selected, "unchanged").await;
+    assert_eq!(
+        list_changes(&session, "main").await,
+        before,
+        "an unchanged list wrote another PromptChanged change"
+    );
+    let session = server.agent().unwrap().get_session(&empty).unwrap();
+    let before = list_changes(&session, "main").await;
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":empty,"expectedVersion":0,"appendSystemPrompt":"APPEND_EMPTY"}),
+            )
+            .await,
+    );
+    deletion::turn(&mut client, &empty, "empty unchanged").await;
+    assert_eq!(
+        list_changes(&session, "main").await,
+        before,
+        "an absent list wrote another Revoke"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
