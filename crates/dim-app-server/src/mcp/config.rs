@@ -1,6 +1,7 @@
 use crate::settings::{
     Result, Settings, SettingsError, SettingsScope, SettingsSnapshot, SourceDeclaration,
 };
+use dim_agent_capabilities::environment::{MountTarget, MountTargetError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -408,9 +409,62 @@ fn field_enabled(
 const MIN_TIMEOUT_MILLIS: u64 = 1_000;
 const MAX_TIMEOUT_MILLIS: u64 = 86_400_000;
 
+pub const SESSION_DEFAULT_TARGET: &str = "session_default";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum McpStdioTarget {
+    SessionDefault,
+    Mount(MountTarget),
+}
+
+impl McpStdioTarget {
+    pub fn parse(raw: &str) -> std::result::Result<Self, MountTargetError> {
+        if raw == SESSION_DEFAULT_TARGET {
+            Ok(Self::SessionDefault)
+        } else {
+            MountTarget::parse(raw).map(Self::Mount)
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::SessionDefault => SESSION_DEFAULT_TARGET,
+            Self::Mount(target) => target.as_str(),
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Mount(MountTarget::Local))
+    }
+}
+
+impl fmt::Display for McpStdioTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for McpStdioTarget {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for McpStdioTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 pub(crate) const ENTRY_MEMBERS: &[&str] = &[
-    "type", "command", "args", "env", "cwd", "enabled", "timeout", "url", "headers", "auth",
-    "oauth",
+    "type", "command", "args", "env", "cwd", "target", "enabled", "timeout", "url", "headers",
+    "auth", "oauth",
 ];
 
 pub(crate) const OAUTH_MEMBERS: &[&str] = &[
@@ -467,6 +521,19 @@ fn decode_stdio(
             return Err(entry_error(id, Some("cwd"), "a string or null"));
         }
     };
+    let target = match entry.get("target") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(McpStdioTarget::parse(value).map_err(|_| {
+            entry_error(
+                id,
+                Some("target"),
+                "\"local\", \"session_default\", or lowercase ASCII letters, digits, and `-`",
+            )
+        })?),
+        Some(_) => {
+            return Err(entry_error(id, Some("target"), "a string or null"));
+        }
+    };
     let enabled = field_enabled(entry, id)?;
     let timeout = field_timeout(entry, id)?;
     for member in ["url", "headers", "auth", "oauth"] {
@@ -489,6 +556,7 @@ fn decode_stdio(
         args,
         env,
         cwd,
+        target,
         enabled,
         timeout,
         extra,
@@ -528,7 +596,7 @@ fn decode_remote(
     }
     let enabled = field_enabled(entry, id)?;
     let timeout = field_timeout(entry, id)?;
-    for member in ["command", "args", "env", "cwd"] {
+    for member in ["command", "args", "env", "cwd", "target"] {
         if entry.get(member).is_some_and(|value| !value.is_null()) {
             return Err(entry_error(
                 id,
@@ -688,6 +756,8 @@ pub enum McpServerSettings {
         #[serde(skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        target: Option<McpStdioTarget>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
         #[serde(skip_serializing_if = "Option::is_none")]
         timeout: Option<u64>,
@@ -737,6 +807,13 @@ impl McpServerSettings {
     pub fn timeout(&self) -> Option<u64> {
         match self {
             Self::Stdio { timeout, .. } | Self::Remote { timeout, .. } => *timeout,
+        }
+    }
+
+    pub fn stdio_target(&self) -> Option<Option<&McpStdioTarget>> {
+        match self {
+            Self::Stdio { target, .. } => Some(target.as_ref()),
+            Self::Remote { .. } => None,
         }
     }
 }
@@ -1045,6 +1122,7 @@ pub(crate) fn split_entry(
             args,
             env,
             cwd,
+            target,
             timeout,
             extra,
             ..
@@ -1061,6 +1139,7 @@ pub(crate) fn split_entry(
                 args: Vec::new(),
                 env: BTreeMap::new(),
                 cwd: cwd.clone(),
+                target: target.clone(),
                 enabled: None,
                 timeout: *timeout,
                 extra: BTreeMap::new(),
@@ -1402,7 +1481,9 @@ impl McpPluginServers {
                 Ok((plugin, id)) => {
                     let document = &self.plugins[plugin];
                     let mut config = document.servers.entries()[id].clone();
-                    if let McpServerSettings::Stdio { cwd, .. } = &mut config {
+                    if let McpServerSettings::Stdio { cwd, target, .. } = &mut config
+                        && target.as_ref().is_none_or(McpStdioTarget::is_local)
+                    {
                         let dir = &document.dir;
                         let path = cwd
                             .as_ref()
@@ -1443,7 +1524,12 @@ impl McpPluginServers {
             }
             document.servers.validate()?;
             for config in document.servers.entries().values() {
-                if let McpServerSettings::Stdio { cwd: Some(cwd), .. } = config
+                if let McpServerSettings::Stdio {
+                    cwd: Some(cwd),
+                    target,
+                    ..
+                } = config
+                    && !matches!(target, Some(McpStdioTarget::Mount(MountTarget::Remote(_))))
                     && !Path::new(cwd).components().all(|part| {
                         matches!(
                             part,
@@ -1533,7 +1619,13 @@ impl McpPluginDocument {
     pub(crate) fn confine(&self) -> Result<()> {
         let dir = std::fs::canonicalize(&self.dir).map_err(|_| OUTSIDE_PLUGIN)?;
         for config in self.servers.entries().values() {
-            if let McpServerSettings::Stdio { cwd: Some(cwd), .. } = config {
+            if let McpServerSettings::Stdio {
+                cwd: Some(cwd),
+                target,
+                ..
+            } = config
+                && target.as_ref().is_none_or(McpStdioTarget::is_local)
+            {
                 match std::fs::canonicalize(dir.join(cwd)) {
                     Ok(resolved) if resolved.starts_with(&dir) && resolved.is_dir() => {}
                     _ => return Err(OUTSIDE_PLUGIN),
@@ -1666,6 +1758,7 @@ pub(crate) fn expand(
             args,
             env,
             cwd,
+            target,
             enabled,
             timeout,
             extra,
@@ -1681,12 +1774,13 @@ pub(crate) fn expand(
                 .map(|(name, value)| (name.clone(), text(&mut scan, value, false)))
                 .collect(),
             cwd: cwd.as_ref().map(|cwd| {
-                if origin.expands_cwd() {
+                if origin.expands_cwd() && target.as_ref().is_none_or(McpStdioTarget::is_local) {
                     text(&mut scan, cwd, false)
                 } else {
                     cwd.clone()
                 }
             }),
+            target: target.clone(),
             enabled: *enabled,
             timeout: *timeout,
             extra: extra.clone(),
@@ -1887,7 +1981,9 @@ pub(crate) fn effective(
         let (McpServerSettings::Stdio { enabled, .. } | McpServerSettings::Remote { enabled, .. }) =
             &mut config;
         *enabled = Some(enablement.contains(&workspace, id));
-        if let McpServerSettings::Stdio { cwd, .. } = &mut config {
+        if let McpServerSettings::Stdio { cwd, target, .. } = &mut config
+            && target.as_ref().is_none_or(McpStdioTarget::is_local)
+        {
             let workspace = PathBuf::from(&workspace);
             let path = cwd
                 .as_ref()
@@ -2305,6 +2401,7 @@ mod tests {
             args: vec!["--flag=${FLAG}".into(), "${PLAIN}".into()],
             env: BTreeMap::from([("ENV_NAME".into(), "${VALUE}".into())]),
             cwd: Some("${DIR}".into()),
+            target: None,
             enabled: Some(true),
             timeout: Some(1_000),
             extra: BTreeMap::from([("note".into(), json!("${EXTRA}"))]),
@@ -2326,6 +2423,7 @@ mod tests {
             args,
             env,
             cwd,
+            target: _,
             enabled,
             timeout,
             extra,
@@ -2529,6 +2627,7 @@ mod tests {
             args: vec!["--key=${GITHUB_TOKEN}".into()],
             env: BTreeMap::from([("KEY".into(), "${GITHUB_TOKEN}".into())]),
             cwd: Some("${GITHUB_TOKEN}".into()),
+            target: None,
             enabled: None,
             timeout: None,
             extra: BTreeMap::new(),
@@ -2683,5 +2782,163 @@ mod tests {
         let names = BTreeSet::from(["TEST_PROVIDER_KEY".to_owned()]);
         assert!(protected("test_provider_key", &names));
         assert!(!protected("OTHER_KEY", &names));
+    }
+
+    #[test]
+    fn stdio_target_decodes_validates_serializes_and_stays_in_public_skeleton() {
+        let document = McpSettings::from_file(
+            br#"{"mcpServers":{
+                "local": {"command":"srv","target":"local"},
+                "remote": {"type":"stdio","command":"srv","target":"worker-1","cwd":"sub"},
+                "default": {"command":"srv","target":"session_default"},
+                "null-target": {"command":"srv","target":null},
+                "bad-target": {"command":"srv","target":"Bad_Target"},
+                "bad-type": {"command":"srv","target":42},
+                "remote-with-target": {"type":"http","url":"https://example.test/mcp","target":"worker-1"}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(document.entries().len(), 4);
+        assert_eq!(
+            document.entries()["local"].stdio_target(),
+            Some(Some(&McpStdioTarget::Mount(MountTarget::Local)))
+        );
+        assert_eq!(
+            document.entries()["remote"].stdio_target(),
+            Some(Some(&McpStdioTarget::Mount(
+                MountTarget::remote("worker-1").unwrap()
+            )))
+        );
+        assert_eq!(
+            document.entries()["default"].stdio_target(),
+            Some(Some(&McpStdioTarget::SessionDefault))
+        );
+        assert_eq!(document.entries()["null-target"].stdio_target(), Some(None));
+        assert_eq!(
+            document
+                .invalid_error("bad-target")
+                .unwrap()
+                .field
+                .as_deref(),
+            Some("target")
+        );
+        assert_eq!(
+            document.invalid_error("bad-type").unwrap().field.as_deref(),
+            Some("target")
+        );
+        assert_eq!(
+            document
+                .invalid_error("remote-with-target")
+                .unwrap()
+                .field
+                .as_deref(),
+            Some("target")
+        );
+
+        let (skeleton, secret) = split_entry(&document.entries()["remote"]);
+        assert_eq!(
+            skeleton.stdio_target(),
+            Some(Some(&McpStdioTarget::Mount(
+                MountTarget::remote("worker-1").unwrap()
+            )))
+        );
+        assert!(secret.is_none());
+        let serialized = serde_json::to_value(&skeleton).unwrap();
+        assert_eq!(serialized["target"], "worker-1");
+        assert_eq!(serialized["cwd"], "sub");
+
+        let plugin_escape = McpPluginServers {
+            plugins: BTreeMap::from([(
+                "plug".to_owned(),
+                McpPluginDocument {
+                    dir: PathBuf::from("/plugin-root"),
+                    servers: McpSettings::from_value(json!({
+                        "mcpServers": {
+                            "escape": {"command": "srv", "target": "session_default", "cwd": "/etc"}
+                        }
+                    }))
+                    .unwrap(),
+                },
+            )]),
+            extra: BTreeMap::new(),
+        };
+        assert!(plugin_escape.validate().is_err());
+
+        let plugin_parent_escape = McpPluginServers {
+            plugins: BTreeMap::from([(
+                "plug".to_owned(),
+                McpPluginDocument {
+                    dir: PathBuf::from("/plugin-root"),
+                    servers: McpSettings::from_value(json!({
+                        "mcpServers": {
+                            "escape": {
+                                "command": "srv",
+                                "target": "session_default",
+                                "cwd": "../outside"
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                },
+            )]),
+            extra: BTreeMap::new(),
+        };
+        assert!(plugin_parent_escape.validate().is_err());
+
+        let temp_plugin =
+            std::env::temp_dir().join(format!("dim-plugin-confine-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_plugin).unwrap();
+        let plugin_session_default_rel = McpPluginDocument {
+            dir: temp_plugin.clone(),
+            servers: McpSettings::from_value(json!({
+                "mcpServers": {
+                    "rel": {
+                        "command": "srv",
+                        "target": "session_default",
+                        "cwd": "packages/mcp"
+                    }
+                }
+            }))
+            .unwrap(),
+        };
+        assert!(plugin_session_default_rel.confine().is_ok());
+        let _ = std::fs::remove_dir_all(&temp_plugin);
+
+        let plugin_remote_ok = McpPluginServers {
+            plugins: BTreeMap::from([(
+                "plug".to_owned(),
+                McpPluginDocument {
+                    dir: PathBuf::from("/plugin-root"),
+                    servers: McpSettings::from_value(json!({
+                        "mcpServers": {
+                            "remote": {"command": "srv", "target": "worker-1", "cwd": "/opt/mcp"},
+                            "default": {"command": "srv", "target": "session_default"}
+                        }
+                    }))
+                    .unwrap(),
+                },
+            )]),
+            extra: BTreeMap::new(),
+        };
+        assert!(plugin_remote_ok.validate().is_ok());
+
+        let remote_with_var_cwd: McpServerSettings = serde_json::from_value(json!({
+            "type": "stdio",
+            "command": "srv",
+            "target": "worker-1",
+            "cwd": "${HOME}/mcp"
+        }))
+        .unwrap();
+        let expanded = expand(
+            &remote_with_var_cwd,
+            Origin::User,
+            &|name| (name == "HOME").then(|| "/host-home".into()),
+            &BTreeSet::new(),
+        );
+        let McpServerSettings::Stdio { cwd, .. } = expanded.configuration else {
+            panic!("stdio");
+        };
+        assert_eq!(cwd.as_deref(), Some("${HOME}/mcp"));
+        assert!(expanded.referenced.is_empty());
     }
 }

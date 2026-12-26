@@ -149,6 +149,7 @@ pub struct ServerConfig {
     pub plugin_configs: BTreeMap<String, Value>,
     pub plugin_files: Option<PathBuf>,
     pub plugin_tools: bool,
+    pub mcp_disable_local_stdio: bool,
     pub peer_id: Option<String>,
     pub expose_env: Option<String>,
     pub go_plugin_dirs: Vec<PathBuf>,
@@ -208,6 +209,7 @@ impl Default for ServerConfig {
             plugin_configs: BTreeMap::new(),
             plugin_files: None,
             plugin_tools: true,
+            mcp_disable_local_stdio: false,
             peer_id: None,
             expose_env: None,
             go_plugin_dirs: Vec::new(),
@@ -1624,9 +1626,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         if native_home.is_some() {
             dim_agent_attachments::install(&mut builder);
         }
-        rows.push(mcp::McpPublication::register(
+        rows.push(mcp::McpPublication::register_with_policy(
             &mut builtins,
             builder.catalog(),
+            mcp::McpStdioPolicy {
+                disable_local_stdio: config.mcp_disable_local_stdio,
+            },
         )?);
         let mcp_platform_home = platform_home.clone();
         rows.push(register_part(

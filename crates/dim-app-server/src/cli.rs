@@ -478,6 +478,9 @@ pub fn run_with(
             "--expose-env" => {
                 config.expose_env = Some(args.next().ok_or("--expose-env requires a target name")?);
             }
+            "--mcp-disable-local-stdio" => {
+                config.mcp_disable_local_stdio = true;
+            }
             "--go-plugins" => {
                 config.go_plugin_dirs.push(PathBuf::from(
                     args.next().ok_or("--go-plugins requires a directory")?,
@@ -546,7 +549,7 @@ pub fn run_with(
             }
             "--help" => {
                 println!(
-                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--root DIR] [--blob-store local|s3 [--blob-s3-bucket NAME --blob-s3-region REGION [--blob-s3-endpoint URL] [--blob-s3-prefix PREFIX] [--blob-s3-path-style] [--blob-s3-credentials-file FILE]]] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--go-plugins DIR] [--links FILE] [--bridge-config FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
+                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--root DIR] [--blob-store local|s3 [--blob-s3-bucket NAME --blob-s3-region REGION [--blob-s3-endpoint URL] [--blob-s3-prefix PREFIX] [--blob-s3-path-style] [--blob-s3-credentials-file FILE]]] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--mcp-disable-local-stdio] [--go-plugins DIR] [--links FILE] [--bridge-config FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
                      dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
