@@ -174,8 +174,10 @@ impl ConfigurationPublisher {
                 let id = Uuid::now_v7().to_string();
                 if handover.is_some() {
                     consumed_ids.push(id.clone());
+                    delivery_ids.push(id.clone());
+                } else if delivery.is_none() {
+                    delivery_ids.push(id.clone());
                 }
-                delivery_ids.push(id.clone());
                 deliveries.push(
                     EventDraft::new(EventKind::InputMessage(InputMessageData {
                         blocks: vec![input.block],
