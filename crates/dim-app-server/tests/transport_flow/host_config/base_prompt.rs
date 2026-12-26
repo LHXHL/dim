@@ -2689,3 +2689,302 @@ async fn skills_reload_during_get() {
         text_version("OTHER_RULES")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_does_not_restore_skills_text_after_the_selection_empties() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with_skills(&mut client, &root, &["glob"], Some(vec!["docs-style"])).await;
+    set_prompts(&mut client, json!({"base":"BASE_A","skills":"RULES_A"})).await;
+    assert_ok(&client.rpc(BASE_REFRESH, json!({"sessionId":id})).await);
+    let (system, _) = turn(&mut client, &model, &id, "adopt RULES_A").await;
+    assert!(system.contains("RULES_A"), "{system}");
+
+    set_prompts(&mut client, json!({"base":"BASE_B","skills":"RULES_B"})).await;
+    let mut held = hold_read_after_check(&id, "base-prompt-pair");
+    let refresh = client.send(BASE_REFRESH, json!({"sessionId":id})).await;
+    settled("the refresh read RULES_B", held.arrived()).await;
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    let emptied = client
+        .rpc(
+            UPDATE,
+            json!({
+                "sessionId":id,
+                "expectedVersion":host["result"]["version"],
+                "skills":[]
+            }),
+        )
+        .await;
+    assert_ok(&emptied);
+    held.release();
+    let refreshed = client.response(refresh).await;
+    assert_ok(&refreshed);
+    assert!(
+        refreshed["result"].get("skills").is_none(),
+        "the refresh reported Skills text for an empty selection: {refreshed}"
+    );
+    let (system, _) = turn(&mut client, &model, &id, "empty after the refresh").await;
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+    assert!(!system.contains("RULES_B"), "{system}");
+
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    let widened = client
+        .rpc(
+            UPDATE,
+            json!({
+                "sessionId":id,
+                "expectedVersion":host["result"]["version"],
+                "skills":["docs-style"]
+            }),
+        )
+        .await;
+    assert_ok(&widened);
+    let (system, _) = turn(&mut client, &model, &id, "restore the original text").await;
+    assert!(system.contains("RULES_A"), "{system}");
+    assert!(!system.contains("RULES_B"), "{system}");
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_picks_up_skills_text_when_the_selection_widens_mid_read() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with_skills(&mut client, &root, &["glob"], Some(vec![])).await;
+    set_prompts(&mut client, json!({"base":"BASE_A","skills":"RULES_A"})).await;
+    assert_ok(&client.rpc(BASE_REFRESH, json!({"sessionId":id})).await);
+    let (system, _) = turn(&mut client, &model, &id, "empty selection").await;
+    assert!(!system.contains("<skills_instructions>"), "{system}");
+
+    set_prompts(&mut client, json!({"base":"BASE_B","skills":"RULES_B"})).await;
+    let mut held = hold_read_after_check(&id, "base-prompt-pair");
+    let refresh = client.send(BASE_REFRESH, json!({"sessionId":id})).await;
+    settled("the refresh read while empty", held.arrived()).await;
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    let widened = client
+        .rpc(
+            UPDATE,
+            json!({
+                "sessionId":id,
+                "expectedVersion":host["result"]["version"],
+                "skills":["docs-style"]
+            }),
+        )
+        .await;
+    assert_ok(&widened);
+    held.release();
+    let refreshed = client.response(refresh).await;
+    assert_ok(&refreshed);
+    assert!(
+        refreshed["result"].get("skills").is_some(),
+        "the refresh left the now-visible Skills text unchanged: {refreshed}"
+    );
+    let (system, _) = turn(&mut client, &model, &id, "widened after the read").await;
+    assert!(system.contains("RULES_B"), "{system}");
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skills_only_update_keeps_tool_declarations() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let _ = create_host(&mut client, &root).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd":root.join("work"), "interactive":false,
+                "tools":["glob", "ask_user"],
+                "permissionPolicy":{"allowedTools":["glob", "ask_user"]},
+                "systemPrompt":"BASE_HOST", "appendSystemPrompt":"APPEND_ONE"
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    turn(&mut client, &model, id, "before the skills update").await;
+    assert_eq!(
+        tool_names(&model.requests.lock().unwrap()[0]),
+        ["glob", "ask_user"]
+    );
+
+    let updated = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":["docs-style"]}),
+        )
+        .await;
+    assert_ok(&updated);
+    turn(&mut client, &model, id, "after the skills update").await;
+    assert_eq!(
+        tool_names(&model.requests.lock().unwrap()[1]),
+        ["glob", "ask_user"],
+        "a skills-only update must not change the model tool declarations"
+    );
+
+    let filtered = client
+        .rpc(
+            UPDATE,
+            json!({
+                "sessionId":id,
+                "expectedVersion":updated["result"]["version"],
+                "appendSystemPrompt":"APPEND_TWO"
+            }),
+        )
+        .await;
+    assert_ok(&filtered);
+    turn(&mut client, &model, id, "after the append update").await;
+    assert_eq!(tool_names(&model.requests.lock().unwrap()[2]), ["glob"]);
+
+    let narrowed = client
+        .rpc(
+            UPDATE,
+            json!({
+                "sessionId":id,
+                "expectedVersion":filtered["result"]["version"],
+                "skills":["docs-style","release-ops"]
+            }),
+        )
+        .await;
+    assert_ok(&narrowed);
+    turn(&mut client, &model, id, "after a filtered skills update").await;
+    assert_eq!(
+        tool_names(&model.requests.lock().unwrap()[3]),
+        ["glob"],
+        "a previously filtered Session stays filtered"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn widening_from_empty_reports_a_reloading_skills_provider() {
+    use dim_agent_capabilities::skills::SkillsBranch;
+    use rutis::host::CtxHost;
+
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with_skills(&mut client, &root, &["glob"], Some(vec![])).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let part = session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|part| part.name == "Skills")
+        .unwrap()
+        .id;
+    let view = server.root().view(part).unwrap();
+
+    let mut replacing = hold_read_after_check(&id, "skills-provider");
+    let restarting = tokio::spawn(view.restart());
+    settled(
+        "the new Skills provider is not yet published",
+        replacing.arrived(),
+    )
+    .await;
+    settled("the branch Skills service is gone", async {
+        while session
+            .line("main")
+            .unwrap()
+            .service::<SkillsBranch>()
+            .is_ok()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let failed = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":["docs-style"]}),
+        )
+        .await;
+    assert_eq!(
+        failed["error"]["data"]["appError"], "service_reloading",
+        "{failed}"
+    );
+    let unchanged = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&unchanged);
+    assert_eq!(unchanged["result"]["version"], 0, "{unchanged}");
+
+    replacing.release();
+    settled("the Skills provider returned", restarting)
+        .await
+        .unwrap()
+        .unwrap();
+    settled("the branch Skills service returned", async {
+        while session
+            .line("main")
+            .unwrap()
+            .service::<SkillsBranch>()
+            .is_err()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let widened = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":["docs-style"]}),
+        )
+        .await;
+    assert_ok(&widened);
+    let (system, _) = turn(&mut client, &model, &id, "after the retry").await;
+    assert!(system.contains("<skills_instructions>"), "{system}");
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_base_is_restored_when_the_selection_is_empty() {
+    let home = private_temp_dir("db-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let id = create_host_with_skills(&mut client, &root, &["glob"], Some(vec![])).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let params = json!({"sessionId":id});
+    set_prompts(
+        &mut client,
+        json!({"base":"RESTORE_BASE_B","skills":"KEEP_RULES_B"}),
+    )
+    .await;
+    assert_ok(&client.rpc(BASE_REFRESH, params.clone()).await);
+    let (first, _) = turn(&mut client, &model, &id, "adopt").await;
+    assert!(first.contains("RESTORE_BASE_B"), "{first}");
+    assert!(!first.contains("<skills_instructions>"), "{first}");
+    clear_branch_text(
+        &session,
+        "main",
+        dim_agent_capabilities::prompt_sources::BASE,
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    assert!(!system_of(&session, "main").contains("RESTORE_BASE_B"));
+    let refreshed = client.rpc(BASE_REFRESH, params).await;
+    assert_ok(&refreshed);
+    assert_eq!(refreshed["result"]["outcome"], "unchanged", "{refreshed}");
+    let (next, _) = turn(&mut client, &model, &id, "after revocation").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        next.contains("RESTORE_BASE_B"),
+        "lost adopted base: {refreshed} {next}"
+    );
+    assert!(!next.contains("<skills_instructions>"), "{next}");
+}

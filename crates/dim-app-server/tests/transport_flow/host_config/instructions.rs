@@ -4165,6 +4165,13 @@ async fn host_config_negotiation_matrix_covers_skills_and_instruction_updates() 
         skills_update["result"].get("skills").is_none(),
         "a client without the update capability keeps the previous reply shape: {skills_update}"
     );
+    let cleared = update_and_skills.rpc(GET, json!({"sessionId": id})).await;
+    assert_ok(&cleared);
+    assert_eq!(cleared["result"]["skills"], json!([]), "{cleared}");
+    assert_eq!(
+        cleared["result"]["version"], skills_update["result"]["version"],
+        "{cleared}"
+    );
 
     let skills_update = skills_update_and_instr_update
         .rpc(
