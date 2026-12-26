@@ -39,7 +39,7 @@ pub(crate) fn branch_entry<'a>(
 }
 
 #[derive(Clone)]
-pub(crate) struct TurnDelivery {
+pub struct TurnDelivery {
     pub turn_id: String,
     pub request_id: String,
 }

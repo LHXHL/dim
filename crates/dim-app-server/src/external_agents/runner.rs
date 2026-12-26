@@ -16,11 +16,14 @@ use dim_agent_capabilities::external_agent::{
     TurnOutcome as ExternalTurnOutcome, TurnRunReply, TurnRunRequest, normalize_utf8_path,
 };
 use dim_agent_capabilities::history::HistoryRenderer;
+use dim_agent_capabilities::host_config::HostAdoption;
 use dim_agent_capabilities::model_provider::{
     ModelProgress, ModelProvider, external_model_provider,
 };
 use dim_agent_capabilities::permission::PermissionState;
+use dim_agent_capabilities::prompt::{Prompt, TurnDelivery};
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
+use dim_agent_capabilities::tool_binding::ToolBinding;
 use dim_agent_questions::Questions;
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, LoopPhase, LoopSnapshot, Names,
@@ -31,8 +34,8 @@ use dim_agent_runtime::{
 use dim_agent_types::{
     AgentEvent, ContentBlock, EventDraft, EventKind, ExtensionEvent, FinishReason,
     InputAppliedData, InputConsumedData, InputMessageData, InputMode, Message, MessageContent,
-    MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role, ToolCallResult,
-    ToolResult, ToolResultData, TurnEndData, TurnOutcome, TurnStartData, UserInput,
+    MessagePart, ModelOutputEndData, ModelOutputOutcome, ModelStartData, Role, TimelinePosition,
+    ToolCallResult, ToolResult, ToolResultData, TurnEndData, TurnOutcome, TurnStartData, UserInput,
 };
 use futures_util::FutureExt;
 use rutis::Ctx;
@@ -100,6 +103,8 @@ struct RunnerState {
     session_config: SessionConfig,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
+    tool_binding: Arc<ToolBinding>,
+    prompt: Arc<Prompt>,
     approval: Arc<Approval>,
     questions: Option<Arc<Questions>>,
     permission_state: Option<Arc<StateCell<PermissionState>>>,
@@ -481,7 +486,10 @@ impl RunnerState {
             turn_id: turn_id.clone(),
             request_id: request_id.clone(),
         })));
-        let appended = self.timeline.append_batch(drafts)?;
+        let (appended, host_config) =
+            self.tool_binding.start_turn(&self.prompt, &turn_id, || {
+                self.timeline.append_batch(drafts)
+            })?;
         let turn_start_seq = appended[0].sequence;
         let cancel = self.lifecycle.child_token();
         *slot = Some(RunningTurn {
@@ -500,6 +508,7 @@ impl RunnerState {
                 request_id.clone(),
                 turn_start_seq,
                 input_ids,
+                host_config,
                 cancel,
             ))
             .catch_unwind()
@@ -546,7 +555,11 @@ impl RunnerState {
         Ok(())
     }
 
-    async fn collect_user_input(&self, input_ids: &[String]) -> UserInput {
+    async fn collect_user_input(
+        &self,
+        input_ids: &[String],
+        handover_inputs: Vec<InputMessageData>,
+    ) -> UserInput {
         let mut content = Vec::new();
         for input_id in input_ids {
             let cached = self.messages.lock().unwrap().get(input_id).cloned();
@@ -555,19 +568,124 @@ impl RunnerState {
                 None => self.lookup_input_message(input_id).await,
             };
             if let Some(data) = data {
-                if let Some(user) = data.user {
-                    content.extend(user.content);
-                } else {
-                    for block in data.blocks {
-                        let dim_agent_types::InputBlock::Raw { text, .. } = block;
-                        if !text.is_empty() {
-                            content.push(ContentBlock::Text { text });
-                        }
-                    }
-                }
+                append_input_content(&mut content, data);
             }
         }
+        for data in handover_inputs {
+            append_input_content(&mut content, data);
+        }
         UserInput { content }
+    }
+
+    async fn collect_handover_inputs(
+        &self,
+        after_seq: u64,
+        turn_id: &str,
+        request_id: &str,
+    ) -> dim_agent_runtime::Result<Vec<InputMessageData>> {
+        let through = self.timeline.committed();
+        let from = after_seq.saturating_add(1);
+        if from > through {
+            return Ok(Vec::new());
+        }
+        let mut inputs = Vec::new();
+        let mut after = None;
+        loop {
+            let reply = self
+                .timeline
+                .query(TimelineQuery {
+                    scope: TimelineQueryScope::Branch,
+                    from: Some(TimelinePosition {
+                        branch_id: self.branch_id.clone(),
+                        sequence: from,
+                    }),
+                    through: Some(through),
+                    include_publishing: true,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::Compare {
+                            left: QueryOperand::Field {
+                                path: "kind".into(),
+                            },
+                            comparison: QueryComparison::Eq,
+                            right: QueryOperand::Value {
+                                value: "input/message".into(),
+                            },
+                        }),
+                        select: QuerySelect::Events,
+                        group_by: Vec::new(),
+                        pick: None,
+                        order_by: Vec::new(),
+                    },
+                    page: Some(QueryPage {
+                        limit: NonZeroU64::new(256).expect("non-zero page size"),
+                        after,
+                    }),
+                })
+                .await?;
+            let QueryOutput::Events { events } = reply.result else {
+                unreachable!("event selection returns events");
+            };
+            for row in events {
+                if let EventKind::InputMessage(data) = &row.event.kind
+                    && data.handover.as_ref().is_some_and(|handover| {
+                        handover.turn_id == turn_id && handover.request_id == request_id
+                    })
+                {
+                    inputs.push(data.clone());
+                }
+            }
+            if reply.next.is_none() {
+                break;
+            }
+            after = reply.next;
+        }
+        Ok(inputs)
+    }
+
+    fn settle_turn_setup_error(
+        &self,
+        turn_id: &str,
+        request_id: &str,
+        cancel: &CancellationToken,
+        error: AgentError,
+    ) {
+        if cancel.is_cancelled() || matches!(error, AgentError::Cancelled(_)) {
+            let interrupted_reason = self
+                .turn
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|turn| turn.turn_id == turn_id)
+                .and_then(|turn| turn.interrupted.clone());
+            let reason = interrupted_reason.unwrap_or_else(|| {
+                if self.closed.load(Ordering::Acquire) {
+                    CAPABILITY_RELOADING.into()
+                } else {
+                    "Interrupted by user".into()
+                }
+            });
+            let _ = self.settle_turn_raw(
+                turn_id,
+                request_id,
+                ModelOutputOutcome::Cancelled {
+                    reason: reason.clone(),
+                },
+                TurnOutcome::Cancelled { reason },
+            );
+        } else {
+            let message = error.to_string();
+            let _ = self.settle_turn_raw(
+                turn_id,
+                request_id,
+                ModelOutputOutcome::Failed {
+                    error: message.clone(),
+                    budget: None,
+                    presentation: None,
+                    failure: None,
+                },
+                TurnOutcome::Failed { error: message },
+            );
+        }
     }
 
     async fn lookup_input_message(&self, input_id: &str) -> Option<InputMessageData> {
@@ -705,9 +823,49 @@ impl RunnerState {
         request_id: String,
         turn_start_seq: u64,
         input_ids: Vec<String>,
+        host_config: Option<HostAdoption>,
         cancel: CancellationToken,
     ) {
-        let input = self.collect_user_input(&input_ids).await;
+        let handover_inputs = if let Some(snapshot) = host_config {
+            let adopted = async {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Err(AgentError::Cancelled(
+                            "turn cancelled before host configuration adoption".into(),
+                        ));
+                    }
+                    result = self.dispatcher.reached(turn_start_seq) => {
+                        result.map_err(AgentError::from)?;
+                    }
+                }
+                let delivery = TurnDelivery {
+                    turn_id: turn_id.clone(),
+                    request_id: request_id.clone(),
+                };
+                self.tool_binding
+                    .adopt_host(&self.prompt, &self.timeline, snapshot, delivery, &cancel)
+                    .await
+            }
+            .await;
+            if let Err(error) = adopted {
+                self.settle_turn_setup_error(&turn_id, &request_id, &cancel, error);
+                return;
+            }
+            match self
+                .collect_handover_inputs(turn_start_seq, &turn_id, &request_id)
+                .await
+            {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    self.settle_turn_setup_error(&turn_id, &request_id, &cancel, error);
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let input = self.collect_user_input(&input_ids, handover_inputs).await;
         let (external_session_id, resume_token, was_used) = {
             let mut cursor = self.cursor.lock().unwrap();
             let was_used = cursor.used;
@@ -1138,6 +1296,19 @@ impl RunnerState {
     }
 }
 
+fn append_input_content(content: &mut Vec<ContentBlock>, data: InputMessageData) {
+    if let Some(user) = data.user {
+        content.extend(user.content);
+    } else {
+        for block in data.blocks {
+            let dim_agent_types::InputBlock::Raw { text, .. } = block;
+            if !text.is_empty() {
+                content.push(ContentBlock::Text { text });
+            }
+        }
+    }
+}
+
 fn decode_turn_result(
     result: Result<SessionValue, rutis_bridge::session::Error>,
     cancelled: bool,
@@ -1217,6 +1388,8 @@ pub(crate) struct ExternalProxyBranchPlugin {
     model_provider: Key<ModelProvider>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
+    tool_binding: Key<ToolBinding>,
+    prompt: Key<Prompt>,
     branch_lifecycle: Key<BranchLifecycle>,
     session_scope: Key<SessionScope>,
     approval: Key<Approval>,
@@ -1236,6 +1409,8 @@ impl ExternalProxyBranchPlugin {
             model_provider: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
+            tool_binding: names.key()?,
+            prompt: names.key()?,
             branch_lifecycle: names.key()?,
             session_scope: names.key()?,
             approval: names.key()?,
@@ -1264,6 +1439,8 @@ impl DynPlugin for ExternalProxyBranchPlugin {
         vec![
             self.timeline.erase(),
             self.dispatcher.erase(),
+            self.tool_binding.erase(),
+            self.prompt.erase(),
             self.branch_lifecycle.erase(),
             self.session_scope.erase(),
             self.approval.erase(),
@@ -1276,6 +1453,8 @@ impl DynPlugin for ExternalProxyBranchPlugin {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
+            let tool_binding = ctx.require_at(&self.tool_binding)?;
+            let prompt = ctx.require_at(&self.prompt)?;
             let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
             let session_scope = ctx.require_at(&self.session_scope)?;
             let approval = ctx.require_at(&self.approval)?;
@@ -1310,6 +1489,8 @@ impl DynPlugin for ExternalProxyBranchPlugin {
                 session_config,
                 timeline,
                 dispatcher: dispatcher.clone(),
+                tool_binding,
+                prompt,
                 approval,
                 questions,
                 permission_state,

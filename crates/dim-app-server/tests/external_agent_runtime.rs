@@ -67,6 +67,10 @@ impl RpcClient {
     }
 
     async fn connect_local(server: &RunningServer) -> Self {
+        Self::connect_local_with_features(server, &[]).await
+    }
+
+    async fn connect_local_with_features(server: &RunningServer, features: &[&str]) -> Self {
         #[cfg(unix)]
         let stream = {
             let path = server.unix_path.as_ref().expect("unix socket path");
@@ -81,7 +85,7 @@ impl RpcClient {
                 .open(pipe)
                 .expect("named pipe connect")
         };
-        Self::handshake(Transport::Local(BufReader::new(stream))).await
+        Self::handshake_with_features(Transport::Local(BufReader::new(stream)), features).await
     }
 
     async fn connect_web(local: &mut Self) -> Self {
@@ -131,22 +135,25 @@ impl RpcClient {
     }
 
     async fn handshake(transport: Transport) -> Self {
+        Self::handshake_with_features(transport, &[]).await
+    }
+
+    async fn handshake_with_features(transport: Transport, features: &[&str]) -> Self {
         let mut client = Self {
             transport,
             next_id: 0,
             notices: Vec::new(),
             features: Vec::new(),
         };
-        let hello = client
-            .rpc(
-                "hello",
-                json!({
-                    "protocolVersion": 4,
-                    "clientKind": "cli",
-                    "clientName": "external-agent-test"
-                }),
-            )
-            .await;
+        let mut params = json!({
+            "protocolVersion": 4,
+            "clientKind": "cli",
+            "clientName": "external-agent-test"
+        });
+        if !features.is_empty() {
+            params["features"] = json!(features);
+        }
+        let hello = client.rpc("hello", params).await;
         assert!(hello.get("result").is_some(), "hello failed: {hello}");
         client.features = hello["result"]["features"]
             .as_array()
@@ -4584,6 +4591,528 @@ async fn delayed_loading_driver_registers_when_provider_becomes_active() {
 
     plugin.dispose().await.expect("dispose delayed plugin");
     wait_for_agent(&mut client, "external:delayed", false).await;
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+async fn start_instruction_server(home: &std::path::Path) -> RunningServer {
+    let native = home.join("native");
+    let user = home.join("user");
+    let work = home.join("work");
+    std::fs::create_dir_all(&native).expect("create native dir");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o700))
+            .expect("set private native permissions");
+    }
+    std::fs::create_dir_all(&user).expect("create user dir");
+    std::fs::create_dir_all(&work).expect("create work dir");
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_local_execution(
+        &mut builder,
+        dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+        dim_agent_capabilities::workspace_tools::WorkspaceToolsConfig {
+            boundary: None,
+            output_root: native.join("outputs"),
+        },
+        Default::default(),
+    );
+    dim_app_server::permission_rules::install(&mut builder);
+    dim_app_server::collaboration::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    let mut config = ServerConfig {
+        product_home: Some(home.to_path_buf()),
+        platform_home: Some(user),
+        target_home: Some(native.clone()),
+        file_roots: vec![home.to_path_buf()],
+        ..Default::default()
+    };
+    #[cfg(unix)]
+    {
+        config.unix_path = Some(native.join("dim.sock"));
+    }
+    #[cfg(windows)]
+    {
+        config.pipe_name = Some(format!(r"\\.\pipe\dim-ext-instr-{}", uuid::Uuid::new_v4()));
+    }
+    serve(builder, config).await.expect("server start")
+}
+
+fn turn_input_text(turn: &TurnRunRequest) -> String {
+    turn.input
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            dim_agent_types::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn rule_revoked_in_text(text: &str, source: &str) -> bool {
+    text.contains(&format!(
+        "<dim-rule source=\"{source}\" scope=\"branch\" op=\"revoke\">"
+    ))
+}
+
+async fn wait_for_recorded_turns(state: &MockDriverState, count: usize) -> Vec<TurnRunRequest> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let turns = state.recorded_turns.lock().unwrap().clone();
+        if turns.len() >= count {
+            return turns;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {count} recorded turns; got {}",
+            turns.len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn submit_and_wait_turn_end(client: &mut RpcClient, session_id: &str, text: &str) {
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session_id,
+                "branchId": ROOT_BRANCH_ID,
+                "text": text,
+            }),
+        )
+        .await;
+    assert_ok(&submitted);
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({
+                "sessionId": session_id,
+                "branchId": ROOT_BRANCH_ID,
+            }),
+        )
+        .await;
+    assert_ok(&idle);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_agent_revokes_queued_project_and_user_rules_when_own_session_disables_them() {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-rules-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("set private permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-rules-")
+        .tempdir()
+        .expect("temp dir");
+    let root = dir.path().canonicalize().expect("canonical root");
+    let work = root.join("work");
+    let user = root.join("user");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    let project_file = work.join("AGENTS.md");
+    let user_file = user.join("AGENTS.md");
+    std::fs::write(&project_file, "PROJECT_RULE_V1").unwrap();
+    std::fs::write(&user_file, "USER_RULE_V1").unwrap();
+
+    let server = start_instruction_server(&root).await;
+    let state = MockDriverState::new(
+        "rules-own",
+        MockTurnBehavior::SimpleText {
+            text: "ok".into(),
+            resume_token: Some("resume-own".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@rules-own".into(),
+        state: state.clone(),
+    });
+
+    let mut client = RpcClient::connect_local_with_features(
+        &server,
+        &[
+            "session.host_config.instructions",
+            "session.host_config.update.instructions",
+        ],
+    )
+    .await;
+    wait_for_agent(&mut client, "external:rules-own", true).await;
+
+    let session_id = create_attached_session(&mut client, &work, Some("external:rules-own")).await;
+    submit_and_wait_turn_end(&mut client, &session_id, "task 1").await;
+
+    let turns = wait_for_recorded_turns(&state, 1).await;
+    let turn1 = turn_input_text(&turns[0]);
+    assert!(turn1.contains("PROJECT_RULE_V1"), "{turn1}");
+    assert!(turn1.contains("USER_RULE_V1"), "{turn1}");
+    assert!(turn1.contains("task 1"), "{turn1}");
+
+    std::fs::write(&project_file, "PROJECT_RULE_V2").unwrap();
+    let refreshed = client
+        .rpc(
+            "session.prompt.refresh",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&refreshed);
+    assert_eq!(refreshed["result"]["outcome"], "adopted");
+    assert_eq!(state.recorded_turns.lock().unwrap().len(), 1);
+
+    let updated = client
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId": session_id,
+                "expectedVersion": 0,
+                "projectInstructions": "off",
+            }),
+        )
+        .await;
+    assert_ok(&updated);
+    let version = updated["result"]["version"].as_u64().expect("version");
+    assert!(version > 0);
+    assert_eq!(updated["result"]["projectInstructions"], "off");
+    assert_eq!(updated["result"]["userInstructions"], "auto");
+
+    submit_and_wait_turn_end(&mut client, &session_id, "task 2").await;
+    let turns = wait_for_recorded_turns(&state, 2).await;
+    let turn2 = turn_input_text(&turns[1]);
+    let project_source = dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
+    let user_source = dim_agent_capabilities::prompt_sources::USER_INSTRUCTIONS;
+    assert!(turn2.contains("task 2"), "{turn2}");
+    assert!(rule_revoked_in_text(&turn2, project_source), "{turn2}");
+    assert!(
+        turn2.rfind("op=\"revoke\"") > turn2.rfind("PROJECT_RULE_V2"),
+        "project revocation must follow the queued project rule: {turn2}"
+    );
+    assert!(!rule_revoked_in_text(&turn2, user_source), "{turn2}");
+
+    submit_and_wait_turn_end(&mut client, &session_id, "task 3").await;
+    let turns = wait_for_recorded_turns(&state, 3).await;
+    let turn3 = turn_input_text(&turns[2]);
+    assert!(turn3.contains("task 3"), "{turn3}");
+    assert!(!rule_revoked_in_text(&turn3, project_source), "{turn3}");
+    assert!(!rule_revoked_in_text(&turn3, user_source), "{turn3}");
+
+    std::fs::write(&user_file, "USER_RULE_V2").unwrap();
+    let refreshed = client
+        .rpc(
+            "session.prompt.refresh",
+            json!({ "sessionId": session_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&refreshed);
+    assert_eq!(refreshed["result"]["outcome"], "adopted");
+    assert_eq!(state.recorded_turns.lock().unwrap().len(), 3);
+
+    let updated = client
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId": session_id,
+                "expectedVersion": version,
+                "userInstructions": "off",
+            }),
+        )
+        .await;
+    assert_ok(&updated);
+    assert_eq!(updated["result"]["userInstructions"], "off");
+
+    submit_and_wait_turn_end(&mut client, &session_id, "task 4").await;
+    let turns = wait_for_recorded_turns(&state, 4).await;
+    let turn4 = turn_input_text(&turns[3]);
+    assert!(turn4.contains("task 4"), "{turn4}");
+    assert!(rule_revoked_in_text(&turn4, user_source), "{turn4}");
+    assert!(
+        turn4.rfind("op=\"revoke\"") > turn4.rfind("USER_RULE_V2"),
+        "user revocation must follow the queued user rule: {turn4}"
+    );
+    assert!(!rule_revoked_in_text(&turn4, project_source), "{turn4}");
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_agent_member_revokes_queued_rule_when_parent_session_disables_source() {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-member-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("set private permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-member-")
+        .tempdir()
+        .expect("temp dir");
+    let root = dir.path().canonicalize().expect("canonical root");
+    let work = root.join("work");
+    let user = root.join("user");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    let project_file = work.join("AGENTS.md");
+    let user_file = user.join("AGENTS.md");
+    std::fs::write(&project_file, "PROJECT_RULE_V1").unwrap();
+    std::fs::write(&user_file, "USER_RULE_V1").unwrap();
+
+    let project_source = dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS;
+    let user_source = dim_agent_capabilities::prompt_sources::USER_INSTRUCTIONS;
+
+    let server = start_instruction_server(&root).await;
+    let state = MockDriverState::new(
+        "rules-member",
+        MockTurnBehavior::SimpleText {
+            text: "member done".into(),
+            resume_token: Some("resume-member-1".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@rules-member".into(),
+        state: state.clone(),
+    });
+
+    let mut client = RpcClient::connect_local_with_features(
+        &server,
+        &[
+            "session.host_config.instructions",
+            "session.host_config.update.instructions",
+        ],
+    )
+    .await;
+    wait_for_agent(&mut client, "external:rules-member", true).await;
+
+    let provider = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": provider,
+                    "displayName": "Fixture",
+                    "connection": {
+                        "driverKind": "openai-compatible",
+                        "baseUrl": "http://127.0.0.1:9/v1",
+                        "auth": { "type": "anonymous" }
+                    },
+                    "models": [{
+                        "modelId": "alpha",
+                        "displayName": "alpha",
+                        "status": "active",
+                        "capabilities": dim_agent_types::CatalogCapabilities::with_limits(32000, 2048)
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "provider.select",
+                json!({ "providerId": provider, "modelId": "alpha" }),
+            )
+            .await,
+    );
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": work.to_str().unwrap(),
+                "tools": ["agent"],
+                "permissionPolicy": { "preset": "read-only", "allowedTools": ["agent"] },
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let leader_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({ "sessionId": leader_id }))
+            .await,
+    );
+
+    let first_req = json!({
+        "action": "request",
+        "agentId": "external:rules-member",
+        "prompt": "delegated task 1",
+    });
+    submit_and_wait_turn_end(&mut client, &leader_id, &format!("tool:agent {first_req}")).await;
+    let turns = wait_for_recorded_turns(&state, 1).await;
+    let turn1 = turn_input_text(&turns[0]);
+    assert!(turn1.contains("PROJECT_RULE_V1"), "{turn1}");
+    assert!(turn1.contains("USER_RULE_V1"), "{turn1}");
+    assert!(turn1.contains("delegated task 1"), "{turn1}");
+
+    let leader_session = server
+        .agent()
+        .unwrap()
+        .get_session(&leader_id)
+        .expect("leader session loaded");
+    let member_id = dim_agent_runtime::testing::chain_events(&leader_session, ROOT_BRANCH_ID, ..)
+        .await
+        .expect("leader chain events")
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            dim_agent_types::EventKind::CollaborationDelivered(
+                dim_agent_types::CollaborationDeliveredData {
+                    delivery: dim_agent_types::CollaborationDelivery::Ok { session_id, .. },
+                    ..
+                },
+            ) => Some(session_id.clone()),
+            _ => None,
+        })
+        .expect("member session id from collaboration/delivered");
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": member_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    std::fs::write(&project_file, "PROJECT_RULE_V2").unwrap();
+    let refreshed = client
+        .rpc(
+            "session.prompt.refresh",
+            json!({ "sessionId": member_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&refreshed);
+    assert_eq!(refreshed["result"]["outcome"], "adopted");
+    assert_eq!(state.recorded_turns.lock().unwrap().len(), 1);
+
+    let leader_off = client
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId": leader_id,
+                "expectedVersion": 0,
+                "projectInstructions": "off",
+            }),
+        )
+        .await;
+    assert_ok(&leader_off);
+    let leader_version = leader_off["result"]["version"].as_u64().expect("version");
+
+    let member_cfg = client
+        .rpc("session.host_config.get", json!({ "sessionId": member_id }))
+        .await;
+    assert_ok(&member_cfg);
+    assert_eq!(member_cfg["result"]["version"], 0);
+    assert_eq!(member_cfg["result"]["projectInstructions"], "off");
+    assert_eq!(member_cfg["result"]["userInstructions"], "auto");
+
+    let second_req = json!({
+        "action": "request",
+        "agentId": "external:rules-member",
+        "sessionId": member_id,
+        "prompt": "delegated task 2",
+    });
+    submit_and_wait_turn_end(&mut client, &leader_id, &format!("tool:agent {second_req}")).await;
+    let turns = wait_for_recorded_turns(&state, 2).await;
+    let turn2 = turn_input_text(&turns[1]);
+    assert!(turn2.contains("delegated task 2"), "{turn2}");
+    assert!(rule_revoked_in_text(&turn2, project_source), "{turn2}");
+    assert!(
+        turn2.rfind("op=\"revoke\"") > turn2.rfind("PROJECT_RULE_V2"),
+        "project revocation must follow the queued project rule: {turn2}"
+    );
+    assert!(!rule_revoked_in_text(&turn2, user_source), "{turn2}");
+
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({ "sessionId": member_id, "branchId": ROOT_BRANCH_ID }),
+            )
+            .await,
+    );
+
+    std::fs::write(&user_file, "USER_RULE_V2").unwrap();
+    let refreshed = client
+        .rpc(
+            "session.prompt.refresh",
+            json!({ "sessionId": member_id, "branchId": ROOT_BRANCH_ID }),
+        )
+        .await;
+    assert_ok(&refreshed);
+    assert_eq!(refreshed["result"]["outcome"], "adopted");
+
+    let leader_user_off = client
+        .rpc(
+            "session.host_config.update",
+            json!({
+                "sessionId": leader_id,
+                "expectedVersion": leader_version,
+                "userInstructions": "off",
+            }),
+        )
+        .await;
+    assert_ok(&leader_user_off);
+
+    drop(client);
+    server.shutdown();
+    server.join().await.expect("server shutdown before restart");
+
+    let server = start_instruction_server(&root).await;
+    let restarted_state = MockDriverState::new(
+        "rules-member",
+        MockTurnBehavior::SimpleText {
+            text: "member restarted".into(),
+            resume_token: Some("resume-member-2".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@rules-member".into(),
+        state: restarted_state.clone(),
+    });
+    let mut client = RpcClient::connect_local_with_features(
+        &server,
+        &[
+            "session.host_config.instructions",
+            "session.host_config.update.instructions",
+        ],
+    )
+    .await;
+    wait_for_agent(&mut client, "external:rules-member", true).await;
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({ "sessionId": member_id }))
+            .await,
+    );
+
+    submit_and_wait_turn_end(&mut client, &member_id, "post-restart task 3").await;
+    let turns = wait_for_recorded_turns(&restarted_state, 1).await;
+    let turn3 = turn_input_text(&turns[0]);
+    assert!(turn3.contains("post-restart task 3"), "{turn3}");
+    assert!(rule_revoked_in_text(&turn3, user_source), "{turn3}");
+    assert!(
+        turn3.rfind("op=\"revoke\"") > turn3.rfind("USER_RULE_V2"),
+        "user revocation after restart must follow the queued user rule: {turn3}"
+    );
+    assert!(!rule_revoked_in_text(&turn3, project_source), "{turn3}");
 
     server.shutdown();
     server.join().await.expect("server shutdown");
