@@ -1957,6 +1957,296 @@ async fn a_late_catalog_list_does_not_overtake_the_turn_adoption() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_branch_and_a_fork_see_the_list_the_parent_was_delivered() {
+    use dim_agent_capabilities::prompt::testing::{hold_first_preparation, hold_read_after_check};
+    use dim_agent_runtime::testing::branch_events;
+
+    let home = private_temp_dir("dh-skills-adoption-children-");
+    write_skill(
+        home.path(),
+        "docs-style",
+        "Writes product documentation",
+        "Follow docs-style.",
+    );
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"tools":["skill","branch"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":host["result"]["version"],"skills":["docs-style","release-ops"]}),
+            )
+            .await,
+    );
+
+    let mut loading = hold_read_after_check(&id, "load-list:main");
+    write_project_skills(home.path());
+    assert_ok(
+        &client
+            .rpc(
+                "skills.refresh",
+                json!({"cwd":home.path().join("work").to_string_lossy()}),
+            )
+            .await,
+    );
+    settled("the catalog refresh computed its list", loading.arrived()).await;
+
+    let mut prepared = hold_first_preparation(&id, "main");
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":"adopt the widened selection"}),
+            )
+            .await,
+    );
+    settled("the first request selected its inputs", prepared.arrived()).await;
+    let mut consumed = hold_read_after_check(&id, "list-result-consumed:main");
+    loading.release();
+    settled("the late catalog list was written", consumed.arrived()).await;
+    consumed.release();
+    prepared.release();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let at = settled("the adopting turn finishes", session.idle("main"))
+        .await
+        .unwrap();
+
+    let messages =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    let adopted = last_list_state(&messages);
+    assert!(
+        adopted.contains("docs-style") && adopted.contains("release-ops"),
+        "the parent model did not receive the widened list: {adopted}"
+    );
+    write_hidden_skill(
+        home.path(),
+        "release-ops",
+        "Ships releases",
+        "Follow release-ops.",
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "skills.refresh",
+                json!({"cwd":home.path().join("work").to_string_lossy()}),
+            )
+            .await,
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let hidden = latest_skill_list(&session)
+            .await
+            .is_some_and(|list| !list.contains("release-ops"));
+        if hidden {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the catalog never hid the operator-only Skill"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let child = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"child work"}),
+        )
+        .await;
+    assert_ok(&child);
+    let child = child["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    settled("the child turn finishes", session.idle(&child))
+        .await
+        .unwrap();
+    let messages =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    let listed = last_list_state(&messages);
+    assert!(
+        listed.contains("docs-style") && !listed.contains("release-ops"),
+        "the child branch listed a Skill its Session does not offer: {listed}"
+    );
+
+    let fork = client
+        .rpc("session.fork", json!({"sessionId":id,"at":at}))
+        .await;
+    assert_ok(&fork);
+    let fork_id = fork["result"]["sessionId"].as_str().unwrap().to_owned();
+    let forked = server.agent().unwrap().get_session(&fork_id).unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":fork_id,"branchId":"main","text":"fork work"}),
+            )
+            .await,
+    );
+    settled("the forked turn finishes", forked.idle("main"))
+        .await
+        .unwrap();
+    let messages =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    let listed = last_list_state(&messages);
+    assert!(
+        listed.contains("docs-style") && !listed.contains("release-ops"),
+        "the forked session listed a Skill its Session does not offer: {listed}"
+    );
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let consumed: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::InputConsumed(data) => Some(data.input_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let lists: Vec<(u64, &str, bool)> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::InputMessage(data)
+                if data.blocks.iter().any(|block| {
+                    matches!(block, dim_agent_types::InputBlock::Raw { text, .. } if text.contains("dim/skills/list"))
+                }) =>
+            {
+                Some((event.sequence, event.id.as_str(), data.handover.is_some()))
+            }
+            _ => None,
+        })
+        .collect();
+    let (handover_at, handover_id) = lists
+        .iter()
+        .rev()
+        .find(|(_, _, handover)| *handover)
+        .map(|(sequence, id, _)| (*sequence, *id))
+        .expect("the adoption delivered a handover list");
+    let guard = lists
+        .iter()
+        .find(|(sequence, _, handover)| !handover && *sequence > handover_at)
+        .map(|(_, id, _)| *id)
+        .expect("the adoption wrote a plain guard copy");
+    assert!(
+        !consumed.contains(&guard),
+        "the plain guard copy was consumed, so the adoption delivered only the handover"
+    );
+    let changed = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::PromptChanged(data)
+                if data.inputs.iter().any(|input| input == handover_id) =>
+            {
+                Some(data)
+            }
+            _ => None,
+        })
+        .expect("the adopting prompt change");
+    assert!(
+        changed.inputs.len() == 1 && changed.inputs[0] == handover_id,
+        "the prompt change registered an input the turn did not consume: {:?}",
+        changed.inputs
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plugin_reloading_the_builtin_list_for_a_child_keeps_one_scope() {
+    use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
+    use dim_agent_runtime::PromptSourceTarget;
+    use dim_agent_types::PromptScope;
+
+    let home = private_temp_dir("dh-skills-child-scope-");
+    write_project_skills(home.path());
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style","release-ops"],"tools":["skill","branch"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+    let at = client
+        .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+        .await["result"]["sequence"]
+        .clone();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    settled("the child turn finishes", session.idle(&child))
+        .await
+        .unwrap();
+
+    let prompt = session.line(&child).unwrap().service::<Prompt>().unwrap();
+    let target = PromptSourceTarget {
+        source: "dim/skills/list".into(),
+        scope: PromptScope::Branch {
+            timeline: child.clone(),
+        },
+    };
+    let outcome = prompt
+        .configure(PromptConfigure {
+            model: None,
+            sources: Vec::new(),
+            reload: vec![target],
+        })
+        .await
+        .expect("a child-scoped reload of the builtin list");
+    assert_eq!(
+        outcome,
+        dim_agent_runtime::ConfigureOutcome::Unchanged,
+        "reloading the builtin list from the child wrote a second copy of it"
+    );
+
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":host["result"]["version"],"skills":[]}),
+            )
+            .await,
+    );
+    deletion::turn(&mut client, &id, "after the empty selection").await;
+    let messages =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    let last = last_list_state(&messages);
+    assert!(
+        last.contains("cleared") && !last.contains("release-ops") && !last.contains("docs-style"),
+        "a list the plugin wrote for the child survived the empty selection: {last}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_skills_reload_uses_the_current_catalog_and_selection() {
     use dim_agent_capabilities::prompt::testing::hold_read_after_check;
     use dim_agent_capabilities::skills::SkillsBranch;
@@ -2067,6 +2357,40 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
     .await;
     deletion::turn(&mut client, &id, "warm").await;
 
+    let probed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let checks = server
+        .agent()
+        .unwrap()
+        .get_session(&id)
+        .unwrap()
+        .session_service::<dim_agent_capabilities::input_queue::SubmitChecks>()
+        .unwrap();
+    checks
+        .register(server.root(), "a_hook_probe".to_owned(), {
+            let probed = probed.clone();
+            move |request, _| {
+                let probed = probed.clone();
+                Box::pin(async move {
+                    let text = serde_json::to_string(&request.user).unwrap_or_default();
+                    let leaked: Vec<String> = ["Follow release-ops.", "R&D-BODY"]
+                        .into_iter()
+                        .filter(|mark| text.contains(mark))
+                        .map(|mark| format!("<dim-hooks>{mark}</dim-hooks>"))
+                        .collect();
+                    if request.entry == dim_agent_capabilities::input_queue::SubmitEntry::Steer {
+                        probed.lock().unwrap().push(text);
+                    }
+                    Ok(
+                        dim_agent_capabilities::input_queue::SubmitCheckReply::Proceed {
+                            blocks: leaked,
+                            warnings: Vec::new(),
+                        },
+                    )
+                })
+            }
+        })
+        .unwrap();
+
     model.hold.store(true, Ordering::SeqCst);
     assert_ok(
         &client
@@ -2156,6 +2480,19 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
             && !steer_text.contains("R&D-BODY"),
         "the promotion kept an unselected Skill or dropped the operator's first block: {steer_text}"
     );
+    let probed = probed
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("the steer check");
+    assert!(
+        probed.contains("literal sample")
+            && probed.contains("Follow docs-style.")
+            && !probed.contains("Follow release-ops.")
+            && !probed.contains("R&D-BODY"),
+        "a submit check saw a Skill body the running turn does not offer: {probed}"
+    );
 
     model.release.notify_one();
     assert_ok(
@@ -2171,6 +2508,169 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
         );
     }
 
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_chooses_its_blocks_after_the_submit_checks() {
+    use dim_agent_capabilities::input_queue::{SubmitCheckReply, SubmitChecks, SubmitEntry};
+    use dim_agent_runtime::testing::branch_events;
+
+    let home = private_temp_dir("dh-skills-promote-latest-");
+    write_project_skills(home.path());
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style","release-ops"],"tools":["skill"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+
+    let entered = tokio::sync::watch::channel(false).0;
+    let released = tokio::sync::watch::channel(false).0;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let checks = session.session_service::<SubmitChecks>().unwrap();
+    checks
+        .register(server.root(), "z_skill_probe".to_owned(), {
+            let entered = entered.clone();
+            let released = released.clone();
+            let seen = seen.clone();
+            move |request, _| {
+                let entered = entered.clone();
+                let mut released = released.subscribe();
+                let seen = seen.clone();
+                Box::pin(async move {
+                    if request.entry == SubmitEntry::Steer {
+                        seen.lock()
+                            .unwrap()
+                            .push(serde_json::to_string(&request.user).unwrap_or_default());
+                        entered.send_replace(true);
+                        let _ = released.wait_for(|open| *open).await;
+                    }
+                    Ok(SubmitCheckReply::Proceed {
+                        blocks: Vec::new(),
+                        warnings: Vec::new(),
+                    })
+                })
+            }
+        })
+        .unwrap();
+
+    model.hold.store(true, Ordering::SeqCst);
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":"hold"}),
+            )
+            .await,
+    );
+    settled("the running request is held", model.entered.notified()).await;
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","mode":"queue","text":"first"}),
+            )
+            .await,
+    );
+    let queued = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","mode":"queue","text":"$skill: release-ops keep"}),
+        )
+        .await;
+    assert_ok(&queued);
+    let queued_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
+    let queued_sequence = queued["result"]["event"]["sequence"].as_u64().unwrap();
+    let dispatched = session.dispatch_watch("main").unwrap();
+    settled("the queued input was dispatched", async {
+        while dispatched.borrow().sequence < queued_sequence {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let mut promoting = update_client(&server).await;
+    let promoting_id = id.clone();
+    let promotion = tokio::spawn(async move {
+        promoting
+            .rpc(
+                "session.input.withdraw",
+                json!({
+                    "sessionId":promoting_id,
+                    "branchId":"main",
+                    "inputId":queued_id,
+                    "steerSequence":queued_sequence
+                }),
+            )
+            .await
+    });
+    let mut checked = entered.subscribe();
+    settled(
+        "the submit checks reach their gate",
+        checked.wait_for(|open| *open),
+    )
+    .await
+    .expect("the checks hold");
+    let seen = seen
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .expect("the steer check");
+    assert!(
+        seen.contains("Follow release-ops."),
+        "the Skill check did not expand the reference the turn offers: {seen}"
+    );
+
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":host["result"]["version"],"skills":["docs-style"]}),
+            )
+            .await,
+    );
+
+    model.hold.store(true, Ordering::SeqCst);
+    model.release.notify_one();
+    settled("the next turn is held", model.entered.notified()).await;
+    released.send_replace(true);
+    let promoted = promotion.await.unwrap();
+    assert_ok(&promoted);
+    let steer_id = promoted["result"]["steer"]["inputId"]
+        .as_str()
+        .expect("the promoted steer input")
+        .to_owned();
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let steer = events
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == steer_id => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the promoted steer input");
+    let text = serde_json::to_string(&steer.user).unwrap();
+    assert!(
+        text.contains("keep") && !text.contains("Follow release-ops."),
+        "the promotion kept a Skill body the latest selection drops: {text}"
+    );
+
+    model.release.notify_one();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
     server.shutdown();
     server.join().await.unwrap();
 }
