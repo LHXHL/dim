@@ -683,11 +683,18 @@ impl InputQueue {
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
             if origin == SteerOrigin::Promoted
                 && let Some(user) = steer.user.as_mut()
-                && let Ok(prompt) =
-                    line_owner::<crate::prompt::Prompt>(&self.scope, &self.timeline.branch_id())
-                && let Some(selection) = crate::prompt::pinned_skill_selection(&prompt)
+                && crate::skills::has_skill_blocks(user)
             {
-                crate::skills::strip_unselected_skill_blocks(user, selection.as_deref());
+                let branch = line_owner::<crate::skills::SkillsBranch>(
+                    &self.scope,
+                    &self.timeline.branch_id(),
+                )
+                .map_err(|_| AgentError::Reloading("skills".into()))?;
+                let selection = crate::skills::branch_selection(&branch)
+                    .map_err(|_| AgentError::Reloading("skills".into()))?;
+                if let Some(selection) = selection {
+                    crate::skills::strip_unselected_skill_blocks(user, &selection);
+                }
             }
             warnings = self
                 .run_submit_checks(
