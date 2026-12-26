@@ -3666,3 +3666,97 @@ for (const entries of [true, false]) {
     assert.deepEqual(inheritedUserTexts(view), ["recovered", "edited"])
   })
 }
+
+test("loadEarlier keeps cross-page queued messages at their applied position and keeps withdrawn messages absent", async t => {
+  const page1 = [
+    input(1, "first"),
+    event(2, { kind: "input-applied", inputId: "e1" }),
+    consumed(3, "e1"),
+    event(4, { kind: "turn-start", turnId: "t1" }),
+    event(5, { kind: "text", requestId: "r1", delta: "reply 1" }),
+    input(6, "withdrawn"),
+    input(7, "queued"),
+    event(8, { kind: "model-end", requestId: "r1" }),
+  ]
+  const page2 = [
+    event(9, { kind: "turn-end", turnId: "t1", outcome: "completed" }),
+  ]
+  const page3 = [
+    event(10, { kind: "input-deleted", inputId: "e6" }),
+  ]
+  const page4 = [
+    event(11, { kind: "input-applied", inputId: "e7" }),
+    consumed(12, "e7"),
+    event(13, { kind: "turn-start", turnId: "t2" }),
+    event(14, { kind: "text", requestId: "r2", delta: "reply 2" }),
+    event(15, { kind: "model-end", requestId: "r2" }),
+    event(16, { kind: "turn-end", turnId: "t2", outcome: "completed" }),
+    input(17, "latest"),
+    event(18, { kind: "input-applied", inputId: "e17" }),
+    consumed(19, "e17"),
+    event(20, { kind: "turn-start", turnId: "t3" }),
+    event(21, { kind: "text", requestId: "r3", delta: "reply 3" }),
+    event(22, { kind: "model-end", requestId: "r3" }),
+    event(23, { kind: "turn-end", turnId: "t3", outcome: "completed" }),
+  ]
+
+  const chat = session(t, params => {
+    if (params.before === undefined) return { ...page(page4, 23), nextBefore: 11, done: false }
+    if (params.before === 11) return { ...page(page3, 23), nextBefore: 10, done: false }
+    if (params.before === 10) return { ...page(page2, 23), nextBefore: 9, done: false }
+    return { ...page(page1, 23), nextBefore: 1, done: true }
+  }, {}, true, true, true)
+
+  const view = chat.views.session
+  await eventually(() => view.status === "ready", "ready")
+  for (let index = 0; view.earlier && index < 6; index++) {
+    assert.equal(await chat.loadEarlier("session", "main"), true)
+  }
+  assert.equal(view.earlier, false)
+
+  const visible = view.rows
+    .filter(row => row.kind === "user" || row.kind === "assistant")
+    .map(row => [row.kind, row.text, row.kind === "user" ? row.settled : undefined])
+  assert.deepEqual(visible, [
+    ["user", "first", true],
+    ["assistant", "reply 1", undefined],
+    ["user", "queued", true],
+    ["assistant", "reply 2", undefined],
+    ["user", "latest", true],
+    ["assistant", "reply 3", undefined],
+  ])
+})
+
+test("transcript probing preserves input-deleted pages before earlier messages", async t => {
+  const page1 = [
+    input(1, "withdrawn"),
+  ]
+  const page2 = [
+    event(2, { kind: "turn-end", turnId: "t1", outcome: "completed" }),
+  ]
+  const page3 = [
+    event(3, { kind: "input-deleted", inputId: "e1" }),
+  ]
+  const page4 = [
+    input(4, "latest"),
+    event(5, { kind: "input-applied", inputId: "e4" }),
+    consumed(6, "e4"),
+    event(7, { kind: "text", requestId: "r1", delta: "reply" }),
+    event(8, { kind: "model-end", requestId: "r1" }),
+    event(9, { kind: "turn-end", turnId: "t2", outcome: "completed" }),
+  ]
+
+  const chat = session(t, params => {
+    if (params.before === undefined) return { ...page(page4, 9), nextBefore: 4, done: false }
+    if (params.before === 4) return { ...page(page3, 9), nextBefore: 3, done: false }
+    if (params.before === 3) return { ...page(page2, 9), nextBefore: 2, done: false }
+    return { ...page(page1, 9), nextBefore: 1, done: true }
+  }, {}, true, true, false)
+
+  const view = chat.views.session
+  await eventually(() => view.status === "ready", "ready")
+  assert.equal(view.earlier, true)
+  assert.equal(await chat.loadEarlier("session", "main"), true)
+  assert.equal(view.earlier, false)
+  assert.deepEqual(view.rows.filter(row => row.kind === "user").map(row => row.text), ["latest"])
+})

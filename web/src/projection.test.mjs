@@ -691,3 +691,175 @@ test("an untitled branch-create row caps its raw first-line purpose at 120 Unico
   assert.equal(indentRow.kind, "line")
   assert.equal(indentRow.purpose, "🎉".repeat(116))
 })
+
+function withoutKeys(rows) {
+  return rows.map(({ key: _key, ...rest }) => rest)
+}
+
+function projectAll(events) {
+  const projection = new Projection()
+  for (const item of events) projection.apply(item)
+  return projection
+}
+
+test("prepending an earlier window matches single-pass projection for queued and withdrawn inputs at every split", () => {
+  const say = (sequence, text, mode) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [], ...(mode === undefined ? {} : { mode }) })
+  const applied = (sequence, input) => event(sequence, { kind: "input-applied", inputId: `e${input}` })
+  const consumed = (sequence, input) => event(sequence, { kind: "input-consumed", inputId: `e${input}` })
+  const deleted = (sequence, input) => event(sequence, { kind: "input-deleted", inputId: `e${input}` })
+
+  const events = [
+    say(1, "first"),
+    applied(2, 1),
+    consumed(3, 1),
+    event(4, { kind: "turn-start", turnId: "t1" }),
+    event(5, { kind: "text", requestId: "r1", delta: "reply 1 part 1" }),
+    say(6, "withdrawn"),
+    say(7, "queued A"),
+    say(8, "queued B", "steer"),
+    event(9, { kind: "tool-use", requestId: "r1", callId: "c1", name: "read_file", input: { path: "a.ts" } }),
+    event(10, { kind: "tool-completed", requestId: "r1", callId: "c1", result: { content: [{ type: "text", text: "ok" }] } }),
+    event(11, { kind: "text", requestId: "r2", delta: "reply 1 part 2" }),
+    event(12, { kind: "model-end", requestId: "r2" }),
+    event(13, { kind: "turn-end", turnId: "t1", outcome: "completed" }),
+    deleted(14, 6),
+    applied(15, 7),
+    applied(16, 8),
+    consumed(17, 7),
+    consumed(18, 8),
+    event(19, { kind: "turn-start", turnId: "t2" }),
+    event(20, { kind: "text", requestId: "r3", delta: "reply 2" }),
+    event(21, { kind: "model-end", requestId: "r3" }),
+    event(22, { kind: "turn-end", turnId: "t2", outcome: "completed" }),
+    say(23, "still applied"),
+    applied(24, 23),
+  ]
+
+  const whole = projectAll(events)
+  for (let split = 1; split < events.length; split++) {
+    const earlier = projectAll(events.slice(0, split))
+    const paged = new Projection()
+    for (const item of events.slice(split)) {
+      if (item.content.kind === "tool-completed" && !paged.rows.some(row => row.kind === "tool" && row.callId === item.content.callId)) {
+        paged.rows.push({ kind: "tool", key: `tool-${item.content.callId}`, callId: item.content.callId, name: "read_file", input: { path: "a.ts" }, pending: false, result: item.content.result })
+      }
+      paged.apply(item)
+    }
+    paged.prepend(earlier, `before-${split}`)
+    assert.deepEqual(withoutKeys(paged.rows), withoutKeys(whole.rows), `split at ${split}`)
+    assert.equal(paged.lastTurnEnd, whole.lastTurnEnd, `lastTurnEnd at split ${split}`)
+  }
+})
+
+test("prepending across three windows preserves ordering, withdrawal, and settlement at every split pair", () => {
+  const say = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [] })
+  const applied = (sequence, input) => event(sequence, { kind: "input-applied", inputId: `e${input}` })
+  const consumed = (sequence, input) => event(sequence, { kind: "input-consumed", inputId: `e${input}` })
+  const deleted = (sequence, input) => event(sequence, { kind: "input-deleted", inputId: `e${input}` })
+
+  const cases = [
+    [
+      say(1, "m1"),
+      applied(2, 1),
+      consumed(3, 1),
+      event(4, { kind: "text", requestId: "r1", delta: "a1" }),
+      event(5, { kind: "model-end", requestId: "r1" }),
+      say(6, "withdrawn-across-3"),
+      say(7, "queued-1-to-3"),
+      say(8, "queued-1-to-2"),
+      event(9, { kind: "turn-end", turnId: "t1", outcome: "completed" }),
+      applied(10, 8),
+      consumed(11, 8),
+      event(12, { kind: "text", requestId: "r2", delta: "a2" }),
+      event(13, { kind: "model-end", requestId: "r2" }),
+      say(14, "queued-2-to-3"),
+      event(15, { kind: "turn-end", turnId: "t2", outcome: "completed" }),
+      deleted(16, 6),
+      applied(17, 7),
+      applied(18, 14),
+      consumed(19, 7),
+      consumed(20, 14),
+      event(21, { kind: "text", requestId: "r3", delta: "a3" }),
+      event(22, { kind: "model-end", requestId: "r3" }),
+    ],
+    [
+      say(1, "p1-early"),
+      say(2, "p1-late"),
+      event(3, { kind: "text", requestId: "r1", delta: "r1" }),
+      event(4, { kind: "model-end", requestId: "r1" }),
+      say(5, "p2-mid"),
+      event(6, { kind: "turn-end", turnId: "t1", outcome: "completed" }),
+      applied(7, 5),
+      applied(8, 1),
+      applied(9, 2),
+      event(10, { kind: "text", requestId: "r2", delta: "r2" }),
+      event(11, { kind: "model-end", requestId: "r2" }),
+    ],
+  ]
+
+  for (const events of cases) {
+    const whole = projectAll(events)
+    for (let first = 1; first < events.length - 1; first++) {
+      for (let second = first + 1; second < events.length; second++) {
+        const page1 = projectAll(events.slice(0, first))
+        const page2 = projectAll(events.slice(first, second))
+        const paged = projectAll(events.slice(second))
+        paged.prepend(page2, `before-${second}`)
+        paged.prepend(page1, `before-${first}`)
+        assert.deepEqual(withoutKeys(paged.rows), withoutKeys(whole.rows), `splits ${first}/${second}`)
+        assert.equal(paged.lastTurnEnd, whole.lastTurnEnd, `lastTurnEnd at ${first}/${second}`)
+      }
+    }
+  }
+})
+
+test("relocating a queued user row keeps live tool, line, and stream indices aligned", () => {
+  const say = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [] })
+  const earlierEvents = [
+    say(1, "queued"),
+  ]
+  const newerEvents = [
+    event(2, { kind: "turn-end", turnId: "t1", outcome: "completed" }),
+    event(3, { kind: "input-applied", inputId: "e1" }),
+    event(4, { kind: "input-consumed", inputId: "e1" }),
+    event(5, { kind: "tool-use", requestId: "r1", callId: "c1", name: "exec", input: {} }),
+    event(6, { kind: "branch-create", branchId: "b1", at: 2, prompt: "side", source: { kind: "host", operationId: "op" } }),
+    event(7, { kind: "thinking", requestId: "r1", delta: "weigh" }),
+    event(8, { kind: "text", requestId: "r1", delta: "answer" }),
+  ]
+  const liveEvents = [
+    event(9, { kind: "tool-completed", requestId: "r1", callId: "c1", result: { content: [{ type: "text", text: "done" }] } }),
+    event(10, { kind: "branch-create-failed", branchId: "b1", status: "failed", error: "boom" }),
+    event(11, { kind: "text", requestId: "r1", delta: " more" }),
+    event(12, { kind: "model-end", requestId: "r1" }),
+    event(13, { kind: "turn-end", turnId: "t2", outcome: "completed" }),
+  ]
+
+  const whole = projectAll([...earlierEvents, ...newerEvents, ...liveEvents])
+  const paged = projectAll(newerEvents)
+  paged.prepend(projectAll(earlierEvents), "before-2")
+  for (const item of liveEvents) paged.apply(item)
+  assert.deepEqual(withoutKeys(paged.rows), withoutKeys(whole.rows))
+})
+
+test("removing rows around a pending applied slot keeps the relocated row at its applied index", () => {
+  const say = (sequence, text) => event(sequence, { kind: "input", text, content: [{ type: "text", text }], blocks: [] })
+  const applied = (sequence, input) => event(sequence, { kind: "input-applied", inputId: `e${input}` })
+  const deleted = (sequence, input) => event(sequence, { kind: "input-deleted", inputId: `e${input}` })
+
+  const events = [
+    say(1, "queued"),
+    say(2, "removed-before"),
+    applied(3, 1),
+    say(4, "removed-after"),
+    event(5, { kind: "text", requestId: "r1", delta: "reply" }),
+    event(6, { kind: "model-end", requestId: "r1" }),
+    deleted(7, 2),
+    deleted(8, 4),
+  ]
+
+  const whole = projectAll(events)
+  const paged = projectAll(events.slice(1))
+  paged.prepend(projectAll(events.slice(0, 1)), "before-2")
+  assert.deepEqual(withoutKeys(paged.rows), withoutKeys(whole.rows))
+})
