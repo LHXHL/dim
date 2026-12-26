@@ -1,3 +1,4 @@
+pub(crate) mod mxc;
 pub(crate) mod write_restricted;
 
 use super::{
@@ -7,9 +8,10 @@ use super::{
 use dim_agent_types::grant::{GrantKind, GrantMode};
 use std::{
     ffi::OsString,
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 pub(crate) use write_restricted::process::{SandboxedConPty, SandboxedProcess};
 
@@ -17,38 +19,26 @@ pub(crate) const WINDOWS_WRITE_RESTRICTED_REASON: &str = "Legacy Windows write-o
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowsBackend {
-    #[allow(
-        dead_code,
-        reason = "shared selector variant populated when Windows 11 MXC backend is linked"
-    )]
     Mxc,
     WriteRestricted,
     Unavailable(&'static str),
 }
 
 pub(crate) struct WindowsSandboxPlan {
-    #[allow(dead_code, reason = "shared plan field used by strict/MXC backends")]
     pub(crate) strict: bool,
     pub(crate) network: bool,
     pub(crate) writable_dirs: Vec<(PathBuf, PathBuf)>,
     pub(crate) writable_files: Vec<(PathBuf, PathBuf)>,
-    #[allow(dead_code, reason = "shared plan field used by MXC backend")]
     pub(crate) read_only_dirs: Vec<(PathBuf, PathBuf)>,
-    #[allow(dead_code, reason = "shared plan field used by MXC backend")]
     pub(crate) read_only_files: Vec<(PathBuf, PathBuf)>,
-    #[allow(dead_code, reason = "shared plan field used by MXC backend")]
     pub(crate) denied_dirs: Vec<PathBuf>,
-    #[allow(dead_code, reason = "shared plan field used by MXC backend")]
     pub(crate) denied_files: Vec<PathBuf>,
-    #[allow(dead_code, reason = "shared plan field used by MXC backend")]
     pub(crate) inner_read_only_dirs: Vec<(PathBuf, PathBuf)>,
-    #[allow(dead_code, reason = "shared plan field used by MXC backend")]
     pub(crate) inner_read_only_files: Vec<(PathBuf, PathBuf)>,
     pub(crate) inner_writable_dirs: Vec<(PathBuf, PathBuf)>,
     pub(crate) inner_writable_files: Vec<(PathBuf, PathBuf)>,
     pub(crate) temp_dir: PathBuf,
     pub(crate) product_home: PathBuf,
-    #[allow(dead_code, reason = "shared plan field used by MXC backend")]
     pub(crate) product_homes: Vec<PathBuf>,
 }
 
@@ -58,7 +48,59 @@ pub(crate) struct WindowsSandboxLaunch {
 }
 
 pub(crate) fn probe_backend() -> WindowsBackend {
-    write_restricted::probe_host()
+    match mxc::probe_host() {
+        WindowsBackend::Mxc => WindowsBackend::Mxc,
+        WindowsBackend::WriteRestricted => WindowsBackend::WriteRestricted,
+        WindowsBackend::Unavailable(_) => write_restricted::probe_host(),
+    }
+}
+
+pub(crate) fn maybe_run_helper() {
+    mxc::maybe_run_helper();
+}
+
+pub(crate) fn pipe_reader_stream(mut reader: Box<dyn Read + Send>) -> DuplexStream {
+    let (mut writer, stream) = tokio::io::duplex(64 * 1024);
+    let handle = tokio::runtime::Handle::current();
+    let _ = std::thread::Builder::new()
+        .name("dim-win-pipe-r".into())
+        .spawn(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        if handle.block_on(writer.write_all(&buffer[..count])).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = handle.block_on(writer.shutdown());
+        });
+    stream
+}
+
+pub(crate) fn pipe_writer_stream(mut writer: Box<dyn Write + Send>) -> DuplexStream {
+    let (stream, mut reader) = tokio::io::duplex(64 * 1024);
+    let handle = tokio::runtime::Handle::current();
+    let _ = std::thread::Builder::new()
+        .name("dim-win-pipe-w".into())
+        .spawn(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match handle.block_on(reader.read(&mut buffer)) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => {
+                        if writer.write_all(&buffer[..count]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = writer.flush();
+        });
+    stream
 }
 
 pub(crate) fn sandbox_backend(backend: WindowsBackend) -> SandboxBackend {
@@ -142,6 +184,47 @@ async fn resolve_directory_roots(paths: &[PathBuf]) -> Result<Vec<(PathBuf, Path
     Ok(directories)
 }
 
+async fn existing_roots(paths: &[PathBuf]) -> Vec<(PathBuf, PathBuf)> {
+    let mut directories = Vec::new();
+    for path in paths {
+        if !path.is_absolute() {
+            continue;
+        }
+        let Ok(canonical) = tokio::fs::canonicalize(path).await else {
+            continue;
+        };
+        if tokio::fs::metadata(&canonical)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+        {
+            push_unique(
+                &mut directories,
+                (
+                    strip_verbatim_prefix(path),
+                    strip_verbatim_prefix(&canonical),
+                ),
+            );
+        }
+    }
+    directories.sort_by_key(|(path, _)| path.components().count());
+    directories
+}
+
+fn toolchain_roots(platform: &HostPlatform) -> Vec<PathBuf> {
+    let runtimes = platform.home.join("runtimes");
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for toolchain in platform.installed_toolchains() {
+        let root = toolchain.root;
+        if root == platform.home || root == runtimes || !root.is_dir() {
+            continue;
+        }
+        if !roots.iter().any(|known| known == &root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
 #[derive(Default)]
 struct ResolvedGrants {
     read_dirs: Vec<(PathBuf, PathBuf)>,
@@ -153,6 +236,7 @@ struct ResolvedGrants {
 async fn resolve_sandbox_grants(
     platform: &HostPlatform,
     grants: &[SandboxGrant],
+    allow_missing: bool,
 ) -> ResolvedGrants {
     let mut resolved = ResolvedGrants::default();
     for grant in grants {
@@ -173,27 +257,48 @@ async fn resolve_sandbox_grants(
         {
             continue;
         }
-        let Ok(metadata) = tokio::fs::metadata(&canonical).await else {
-            continue;
-        };
         let entry = (
             strip_verbatim_prefix(&path),
             strip_verbatim_prefix(&canonical),
         );
-        match (grant.kind, grant.mode) {
-            (GrantKind::Dir, GrantMode::Read) if metadata.is_dir() => {
-                push_unique(&mut resolved.read_dirs, entry);
+        match tokio::fs::metadata(&canonical).await {
+            Ok(metadata) => match (grant.kind, grant.mode) {
+                (GrantKind::Dir, GrantMode::Read) if metadata.is_dir() => {
+                    push_unique(&mut resolved.read_dirs, entry);
+                }
+                (GrantKind::Dir, GrantMode::Write) if metadata.is_dir() => {
+                    push_unique(&mut resolved.write_dirs, entry);
+                }
+                (GrantKind::File, GrantMode::Read) if metadata.is_file() => {
+                    push_unique(&mut resolved.read_files, entry);
+                }
+                (GrantKind::File, GrantMode::Write) if metadata.is_file() => {
+                    push_unique(&mut resolved.write_files, entry);
+                }
+                _ => {}
+            },
+            Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => {
+                if tokio::fs::symlink_metadata(&canonical)
+                    .await
+                    .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+                {
+                    match (grant.kind, grant.mode) {
+                        (GrantKind::Dir, GrantMode::Read) => {
+                            push_unique(&mut resolved.read_dirs, entry);
+                        }
+                        (GrantKind::Dir, GrantMode::Write) => {
+                            push_unique(&mut resolved.write_dirs, entry);
+                        }
+                        (GrantKind::File, GrantMode::Read) => {
+                            push_unique(&mut resolved.read_files, entry);
+                        }
+                        (GrantKind::File, GrantMode::Write) => {
+                            push_unique(&mut resolved.write_files, entry);
+                        }
+                    }
+                }
             }
-            (GrantKind::Dir, GrantMode::Write) if metadata.is_dir() => {
-                push_unique(&mut resolved.write_dirs, entry);
-            }
-            (GrantKind::File, GrantMode::Read) if metadata.is_file() => {
-                push_unique(&mut resolved.read_files, entry);
-            }
-            (GrantKind::File, GrantMode::Write) if metadata.is_file() => {
-                push_unique(&mut resolved.write_files, entry);
-            }
-            _ => {}
+            Err(_) => {}
         }
     }
     resolved
@@ -247,23 +352,36 @@ async fn compact_sensitive_denylist(
     workspaces: &[(PathBuf, PathBuf)],
     product_homes: &[PathBuf],
 ) -> SensitiveDenylist {
-    let home = env_var(env, "USERPROFILE")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| platform.home.clone());
-    let mut homes = vec![home.clone()];
-    if let Some(process_home) = platform.process_home()
-        && process_home.is_absolute()
-        && !homes
-            .iter()
-            .any(|existing| normalize_path_key(existing) == normalize_path_key(process_home))
-    {
-        homes.push(process_home.to_path_buf());
+    let mut homes: Vec<PathBuf> = Vec::new();
+    let mut push_home = |path: PathBuf| {
+        if path.is_absolute()
+            && !homes
+                .iter()
+                .any(|existing| normalize_path_key(existing) == normalize_path_key(&path))
+        {
+            homes.push(path);
+        }
+    };
+    for key in ["USERPROFILE", "HOME"] {
+        if let Some(value) = env_var(env, key).filter(|value| !value.is_empty()) {
+            push_home(PathBuf::from(value));
+        }
+    }
+    push_home(platform.home.clone());
+    if let Some(process_home) = platform.process_home() {
+        push_home(process_home.to_path_buf());
     }
 
     let mut candidate_dirs: Vec<PathBuf> = product_homes.to_vec();
     let mut candidate_files = Vec::new();
+    if let Some(xdg_config) = env_var(env, "XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        candidate_dirs.push(xdg_config.join("gh"));
+        candidate_dirs.push(xdg_config.join("gcloud"));
+    }
     for home in &homes {
         for rel in [".ssh", ".aws", ".gnupg", ".kube", ".azure", ".terraform.d"] {
             candidate_dirs.push(home.join(rel));
@@ -277,10 +395,12 @@ async fn compact_sensitive_denylist(
             r"Microsoft\Edge\User Data",
             r"BraveSoftware\Brave-Browser\User Data",
             r"Chromium\User Data",
+            r"Vivaldi\User Data",
         ] {
             candidate_dirs.push(local_app_data.join(rel));
         }
         candidate_dirs.push(roaming_app_data.join("Mozilla").join("Firefox"));
+        candidate_dirs.push(roaming_app_data.join("Opera Software"));
         candidate_dirs.push(roaming_app_data.join("GitHub CLI"));
         candidate_dirs.push(roaming_app_data.join("gcloud"));
         candidate_files.extend([
@@ -304,6 +424,7 @@ async fn compact_sensitive_denylist(
             r"Microsoft\Edge\User Data",
             r"BraveSoftware\Brave-Browser\User Data",
             r"Chromium\User Data",
+            r"Vivaldi\User Data",
         ] {
             candidate_dirs.push(local.join(rel));
         }
@@ -314,6 +435,7 @@ async fn compact_sensitive_denylist(
         .filter(|path| path.is_absolute())
     {
         candidate_dirs.push(roaming.join("Mozilla").join("Firefox"));
+        candidate_dirs.push(roaming.join("Opera Software"));
         candidate_dirs.push(roaming.join("GitHub CLI"));
         candidate_dirs.push(roaming.join("gcloud"));
     }
@@ -419,9 +541,8 @@ pub(crate) async fn prepare_plan(
         .into_iter()
         .map(|home| strip_verbatim_prefix(&home))
         .collect();
-    let sensitive =
-        compact_sensitive_denylist(platform, &spec.env, &workspace_dirs, &product_homes).await;
-    let resolved_grants = resolve_sandbox_grants(platform, grants).await;
+    let toolchain_dirs = existing_roots(&toolchain_roots(platform)).await;
+    let strict = platform.has_strict_boundary();
 
     let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
     let temporary = temporary_directory(&name).await.map_err(|error| ProcessSpecError {
@@ -432,82 +553,110 @@ pub(crate) async fn prepare_plan(
     })?;
     let temp_dir = temporary.path.clone();
 
-    let is_inside_product_home = |dest: &Path, src: &Path| {
-        let dest_key = normalize_path_key(dest);
-        let src_key = normalize_path_key(src);
-        product_homes.iter().any(|home| {
-            let home_key = normalize_path_key(home);
-            path_key_starts_with(&dest_key, &home_key) || path_key_starts_with(&src_key, &home_key)
-        })
-    };
-    let is_strict_child_of_product_home = |dest: &Path, src: &Path| {
-        let dest_key = normalize_path_key(dest);
-        let src_key = normalize_path_key(src);
-        product_homes.iter().any(|home| {
-            let home_key = normalize_path_key(home);
-            (path_key_starts_with(&dest_key, &home_key) && dest_key != home_key)
-                || (path_key_starts_with(&src_key, &home_key) && src_key != home_key)
-        })
-    };
-
     let mut writable_dirs = Vec::new();
     let mut writable_files = Vec::new();
+    let mut read_only_dirs = Vec::new();
+    let mut denied_dirs = Vec::new();
+    let mut denied_files = Vec::new();
     let mut inner_read_only_dirs = Vec::new();
     let mut inner_read_only_files = Vec::new();
     let mut inner_writable_dirs = Vec::new();
     let mut inner_writable_files = Vec::new();
 
-    for (dest, src) in workspace_dirs {
-        if is_inside_product_home(&dest, &src) {
-            if super::is_managed_worktree_path(platform, &src)
-                || super::is_managed_worktree_path(platform, &dest)
-            {
-                push_unique(&mut inner_writable_dirs, (dest, src));
-            }
-        } else if sensitive.contains_dir(&dest, &src) {
-            push_unique(&mut inner_writable_dirs, (dest, src));
-        } else {
-            push_unique(&mut writable_dirs, (dest, src));
+    if strict {
+        for entry in workspace_dirs {
+            push_unique(&mut writable_dirs, entry);
         }
-    }
-    for (dest, src) in output_dirs {
-        if is_inside_product_home(&dest, &src) {
-            if is_strict_child_of_product_home(&dest, &src) {
-                push_unique(&mut inner_writable_dirs, (dest, src));
-            }
-        } else if sensitive.contains_dir(&dest, &src) {
-            push_unique(&mut inner_writable_dirs, (dest, src));
-        } else {
-            push_unique(&mut writable_dirs, (dest, src));
+        for entry in output_dirs {
+            push_unique(&mut writable_dirs, entry);
         }
-    }
-    let temp_entry = (temp_dir.clone(), temp_dir.clone());
-    if sensitive.contains_dir(&temp_entry.0, &temp_entry.1) {
-        push_unique(&mut inner_writable_dirs, temp_entry);
+        push_unique(&mut writable_dirs, (temp_dir.clone(), temp_dir.clone()));
+        for entry in toolchain_dirs {
+            push_unique(&mut read_only_dirs, entry);
+        }
     } else {
-        push_unique(&mut writable_dirs, temp_entry);
-    }
-    for entry in resolved_grants.read_dirs {
-        push_unique(&mut inner_read_only_dirs, entry);
-    }
-    for entry in resolved_grants.read_files {
-        push_unique(&mut inner_read_only_files, entry);
-    }
-    for (dest, src) in resolved_grants.write_dirs {
-        if sensitive.contains_dir(&dest, &src) {
-            push_unique(&mut inner_writable_dirs, (dest, src));
-        } else {
-            push_unique(&mut writable_dirs, (dest, src));
+        let sensitive =
+            compact_sensitive_denylist(platform, &spec.env, &workspace_dirs, &product_homes).await;
+        let resolved_grants =
+            resolve_sandbox_grants(platform, grants, backend == WindowsBackend::Mxc).await;
+
+        let is_inside_product_home = |dest: &Path, src: &Path| {
+            let dest_key = normalize_path_key(dest);
+            let src_key = normalize_path_key(src);
+            product_homes.iter().any(|home| {
+                let home_key = normalize_path_key(home);
+                path_key_starts_with(&dest_key, &home_key)
+                    || path_key_starts_with(&src_key, &home_key)
+            })
+        };
+        let is_strict_child_of_product_home = |dest: &Path, src: &Path| {
+            let dest_key = normalize_path_key(dest);
+            let src_key = normalize_path_key(src);
+            product_homes.iter().any(|home| {
+                let home_key = normalize_path_key(home);
+                (path_key_starts_with(&dest_key, &home_key) && dest_key != home_key)
+                    || (path_key_starts_with(&src_key, &home_key) && src_key != home_key)
+            })
+        };
+
+        for (dest, src) in workspace_dirs {
+            if is_inside_product_home(&dest, &src) {
+                if super::is_managed_worktree_path(platform, &src)
+                    || super::is_managed_worktree_path(platform, &dest)
+                {
+                    push_unique(&mut inner_writable_dirs, (dest, src));
+                }
+            } else if sensitive.contains_dir(&dest, &src) {
+                push_unique(&mut inner_writable_dirs, (dest, src));
+            } else {
+                push_unique(&mut writable_dirs, (dest, src));
+            }
         }
-    }
-    for (dest, src) in resolved_grants.write_files {
-        if sensitive.contains_file(&dest, &src) {
-            push_unique(&mut inner_writable_files, (dest, src));
-        } else {
-            push_unique(&mut writable_files, (dest, src));
+        for (dest, src) in output_dirs {
+            if is_inside_product_home(&dest, &src) {
+                if is_strict_child_of_product_home(&dest, &src) {
+                    push_unique(&mut inner_writable_dirs, (dest, src));
+                }
+            } else if sensitive.contains_dir(&dest, &src) {
+                push_unique(&mut inner_writable_dirs, (dest, src));
+            } else {
+                push_unique(&mut writable_dirs, (dest, src));
+            }
         }
+        let temp_entry = (temp_dir.clone(), temp_dir.clone());
+        if sensitive.contains_dir(&temp_entry.0, &temp_entry.1) {
+            push_unique(&mut inner_writable_dirs, temp_entry);
+        } else {
+            push_unique(&mut writable_dirs, temp_entry);
+        }
+        for entry in toolchain_dirs {
+            push_unique(&mut inner_read_only_dirs, entry);
+        }
+        for entry in resolved_grants.read_dirs {
+            push_unique(&mut inner_read_only_dirs, entry);
+        }
+        for entry in resolved_grants.read_files {
+            push_unique(&mut inner_read_only_files, entry);
+        }
+        for (dest, src) in resolved_grants.write_dirs {
+            if sensitive.contains_dir(&dest, &src) {
+                push_unique(&mut inner_writable_dirs, (dest, src));
+            } else {
+                push_unique(&mut writable_dirs, (dest, src));
+            }
+        }
+        for (dest, src) in resolved_grants.write_files {
+            if sensitive.contains_file(&dest, &src) {
+                push_unique(&mut inner_writable_files, (dest, src));
+            } else {
+                push_unique(&mut writable_files, (dest, src));
+            }
+        }
+        denied_dirs = sensitive.dirs;
+        denied_files = sensitive.files;
     }
     writable_dirs.sort_by_key(|(path, _)| path.components().count());
+    read_only_dirs.sort_by_key(|(path, _)| path.components().count());
     inner_read_only_dirs.sort_by_key(|(path, _)| path.components().count());
     inner_writable_dirs.sort_by_key(|(path, _)| path.components().count());
 
@@ -524,14 +673,14 @@ pub(crate) async fn prepare_plan(
 
     let product_home = strip_verbatim_prefix(&product_home_dir(platform));
     let plan = WindowsSandboxPlan {
-        strict: platform.has_strict_boundary(),
+        strict,
         network: settings.network,
         writable_dirs,
         writable_files,
-        read_only_dirs: Vec::new(),
+        read_only_dirs,
         read_only_files: Vec::new(),
-        denied_dirs: sensitive.dirs,
-        denied_files: sensitive.files,
+        denied_dirs,
+        denied_files,
         inner_read_only_dirs,
         inner_read_only_files,
         inner_writable_dirs,
@@ -549,11 +698,8 @@ pub(crate) fn spawn_tree(
     stdin: SpawnStdin,
 ) -> io::Result<ProcessTree> {
     match launch.backend {
+        WindowsBackend::Mxc => mxc::spawn_tree(spec, &launch.plan, stdin),
         WindowsBackend::WriteRestricted => write_restricted::spawn_tree(spec, launch.plan, stdin),
-        WindowsBackend::Mxc => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "MXC backend is not linked in this build",
-        )),
         WindowsBackend::Unavailable(reason) => {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, reason))
         }
@@ -564,13 +710,11 @@ pub(crate) fn spawn_pty(
     spec: ProcessSpec,
     launch: WindowsSandboxLaunch,
     size: PtySize,
+    helper_exe: Option<&Path>,
 ) -> io::Result<PtyProcessTree> {
     match launch.backend {
+        WindowsBackend::Mxc => mxc::spawn_pty(spec, &launch.plan, size, helper_exe),
         WindowsBackend::WriteRestricted => write_restricted::spawn_pty(spec, launch.plan, size),
-        WindowsBackend::Mxc => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "MXC backend is not linked in this build",
-        )),
         WindowsBackend::Unavailable(reason) => {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, reason))
         }
