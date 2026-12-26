@@ -15,13 +15,13 @@ use std::{
 use tokio::{io::AsyncWriteExt, time::Instant};
 use url::Url;
 
-pub async fn list(client: &mut Client, cwd: &str) -> Result<()> {
+pub(crate) async fn list(client: &mut Client, cwd: &str) -> Result<()> {
     let (rows, notes) = catalog_report(client, cwd).await?;
     print_report(rows, notes);
     Ok(())
 }
 
-pub fn print_report(rows: Vec<String>, notes: Vec<String>) {
+pub(crate) fn print_report(rows: Vec<String>, notes: Vec<String>) {
     for row in rows {
         println!("{row}");
     }
@@ -70,7 +70,7 @@ async fn hidden(input: &mut Input, prompt: &str) -> Result<Option<String>> {
     Ok(result)
 }
 
-pub async fn sign_in(
+pub(crate) async fn sign_in(
     client: &mut Client,
     cwd: &str,
     input: &mut Input,
@@ -227,7 +227,7 @@ fn restart(id: &str) {
     eprintln!("Stopped waiting. Run mcp login {id:?} to start again.");
 }
 
-pub async fn sign_out(
+pub(crate) async fn sign_out(
     client: &mut Client,
     cwd: &str,
     id: &str,
@@ -244,7 +244,7 @@ pub async fn sign_out(
     Ok(0)
 }
 
-pub async fn disconnect(
+pub(crate) async fn disconnect(
     client: &mut Client,
     cwd: &str,
     id: &str,
@@ -256,14 +256,14 @@ pub async fn disconnect(
     Ok(0)
 }
 
-pub async fn session_status(client: &mut Client, session: &str) -> Result<()> {
+pub(crate) async fn session_status(client: &mut Client, session: &str) -> Result<()> {
     for line in session_report(client, session).await? {
         println!("{line}");
     }
     Ok(())
 }
 
-pub async fn command(
+pub(crate) async fn command(
     client: &mut Client,
     cwd: &str,
     input: &mut Input,

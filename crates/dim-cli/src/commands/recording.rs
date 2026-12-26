@@ -16,12 +16,12 @@ struct Document {
     enabled: bool,
 }
 
-pub struct State {
+pub(crate) struct State {
     pub enabled: bool,
     revision: String,
 }
 
-pub fn path(options: &Options) -> PathBuf {
+pub(crate) fn path(options: &Options) -> PathBuf {
     let root = match options.model_config {
         Some(_) => options.home.join("rust"),
         None => options.home.clone(),
@@ -29,7 +29,7 @@ pub fn path(options: &Options) -> PathBuf {
     root.join("model-log").join("recordings.jsonl")
 }
 
-pub fn report(state: &State, options: &Options) -> String {
+pub(crate) fn report(state: &State, options: &Options) -> String {
     if state.enabled {
         format!("Model request recording is on: {}", path(options).display())
     } else {
@@ -37,7 +37,7 @@ pub fn report(state: &State, options: &Options) -> String {
     }
 }
 
-pub async fn read(client: &mut Client) -> Result<State> {
+pub(crate) async fn read(client: &mut Client) -> Result<State> {
     let snapshot: Snapshot = client
         .typed("settings.read", json!({"source": SOURCE, "scope": "user"}))
         .await?;
@@ -47,7 +47,7 @@ pub async fn read(client: &mut Client) -> Result<State> {
     })
 }
 
-pub async fn set(client: &mut Client, enabled: bool) -> Result<State> {
+pub(crate) async fn set(client: &mut Client, enabled: bool) -> Result<State> {
     let current = read(client).await?;
     if current.enabled == enabled {
         return Ok(current);
@@ -69,7 +69,11 @@ pub async fn set(client: &mut Client, enabled: bool) -> Result<State> {
     })
 }
 
-pub async fn run(client: &mut Client, options: &Options, enabled: Option<bool>) -> Result<i32> {
+pub(crate) async fn run(
+    client: &mut Client,
+    options: &Options,
+    enabled: Option<bool>,
+) -> Result<i32> {
     let state = match enabled {
         Some(enabled) => set(client, enabled).await?,
         None => read(client).await?,

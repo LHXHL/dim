@@ -520,7 +520,7 @@ pub enum Action {
         keep: Option<usize>,
         yes: bool,
     },
-    Worktree(crate::worktree_command::Command),
+    Worktree(crate::commands::worktree::Command),
     Timeline {
         session_id: String,
         output: Option<PathBuf>,
@@ -546,9 +546,9 @@ pub enum Action {
     McpDisconnect(String),
     McpImport(McpImport),
     Management(crate::model::session::ManagementRequest),
-    Prompt(crate::prompt_command::Command),
-    Settings(crate::settings_command::Command),
-    Env(crate::env_command::Command),
+    Prompt(crate::commands::prompt::Command),
+    Settings(crate::commands::settings::Command),
+    Env(crate::commands::env::Command),
     ManagementEdit {
         area: crate::model::session::Area,
         id: Option<String>,
@@ -915,7 +915,7 @@ impl Options {
                                 return Err("Supply --older-than only once".into());
                             }
                         }
-                        Action::Worktree(crate::worktree_command::Command::Prune {
+                        Action::Worktree(crate::commands::worktree::Command::Prune {
                             older_than,
                             ..
                         }) => {
@@ -939,8 +939,9 @@ impl Options {
                                 return Err("Supply --keep only once".into());
                             }
                         }
-                        Action::Worktree(crate::worktree_command::Command::Prune {
-                            keep, ..
+                        Action::Worktree(crate::commands::worktree::Command::Prune {
+                            keep,
+                            ..
                         }) => {
                             if keep.replace(count).is_some() {
                                 return Err("Supply --keep only once".into());
@@ -951,7 +952,7 @@ impl Options {
                 }
                 "--yes" => match &mut options.action {
                     Action::SessionCleanup { yes, .. } => *yes = true,
-                    Action::Worktree(crate::worktree_command::Command::Prune { yes, .. }) => {
+                    Action::Worktree(crate::commands::worktree::Command::Prune { yes, .. }) => {
                         *yes = true;
                     }
                     Action::McpImport(import) => import.yes = true,
@@ -963,8 +964,8 @@ impl Options {
                 },
                 "--force" => match &mut options.action {
                     Action::Worktree(
-                        crate::worktree_command::Command::Remove { force, .. }
-                        | crate::worktree_command::Command::Prune { force, .. },
+                        crate::commands::worktree::Command::Remove { force, .. }
+                        | crate::commands::worktree::Command::Prune { force, .. },
                     ) => *force = true,
                     _ => return Err("--force requires worktree remove or worktree prune".into()),
                 },
@@ -1193,7 +1194,7 @@ impl Options {
                     }
                 }
                 "worktree" if matches!(options.action, Action::Chat) => {
-                    use crate::worktree_command::Command;
+                    use crate::commands::worktree::Command;
                     options.action = match args.next().as_deref() {
                         Some("list") => Action::Worktree(Command::List),
                         Some("remove") => Action::Worktree(Command::Remove {
@@ -1206,7 +1207,7 @@ impl Options {
                             yes: false,
                             force: false,
                         }),
-                        _ => return Err(crate::worktree_command::USAGE.into()),
+                        _ => return Err(crate::commands::worktree::USAGE.into()),
                     };
                 }
                 "export" if matches!(options.action, Action::Chat) => {
@@ -1217,7 +1218,7 @@ impl Options {
                     };
                 }
                 "plugin" if matches!(options.action, Action::Chat) => {
-                    let (method, params) = crate::plugin_command::parse(&mut args)?;
+                    let (method, params) = crate::commands::plugin::parse(&mut args)?;
                     options.action = Action::Plugin { method, params };
                 }
                 "modality" if matches!(options.action, Action::Chat) => {
@@ -1451,7 +1452,7 @@ impl Options {
                     });
                 }
                 "prompt" if matches!(options.action, Action::Chat) => {
-                    use crate::prompt_command::{Command, field};
+                    use crate::commands::prompt::{Command, field};
                     options.action = match args.next().as_deref() {
                         None => Action::Prompt(Command::List),
                         Some("show") => Action::Prompt(Command::Show {
@@ -1476,7 +1477,7 @@ impl Options {
                     };
                 }
                 "settings" if matches!(options.action, Action::Chat) => {
-                    use crate::settings_command::Command;
+                    use crate::commands::settings::Command;
                     options.action = match args.next().as_deref() {
                         None | Some("list") => Action::Settings(Command::List),
                         Some("get") => Action::Settings(Command::Get {
@@ -1501,7 +1502,7 @@ impl Options {
                     };
                 }
                 "env" if matches!(options.action, Action::Chat) => {
-                    use crate::env_command::Command;
+                    use crate::commands::env::Command;
                     options.action = match args.next().as_deref() {
                         None | Some("list") => Action::Env(Command::List),
                         Some("connect") => {
@@ -1567,7 +1568,7 @@ impl Options {
                             name: value(&mut args)?,
                         }),
                         Some("link") => {
-                            use crate::env_command::LinkCommand;
+                            use crate::commands::env::LinkCommand;
                             match args.next().as_deref() {
                                 None | Some("list") => {
                                     Action::Env(Command::Link(LinkCommand::List))
@@ -1688,7 +1689,7 @@ impl Options {
                             }
                         }
                         Some("expose") => {
-                            use crate::env_command::ExposeCommand;
+                            use crate::commands::env::ExposeCommand;
                             match args.next().as_deref() {
                                 None | Some("status") => {
                                     Action::Env(Command::Expose(ExposeCommand::Status))
@@ -1742,7 +1743,7 @@ impl Options {
                             }
                         }
                         Some("share") | Some("shared") => {
-                            use crate::env_command::ShareCommand;
+                            use crate::commands::env::ShareCommand;
                             match args.next().as_deref() {
                                 None | Some("list") | Some("peers") => {
                                     Action::Env(Command::Share(ShareCommand::List))
@@ -2281,12 +2282,12 @@ impl Options {
                 "Use session cleanup --older-than DURATION or session cleanup --keep N".into(),
             );
         }
-        if let Action::Worktree(crate::worktree_command::Command::Prune {
+        if let Action::Worktree(crate::commands::worktree::Command::Prune {
             older_than, keep, ..
         }) = &options.action
             && older_than.is_some() == keep.is_some()
         {
-            return Err(crate::worktree_command::SELECTOR_USAGE.into());
+            return Err(crate::commands::worktree::SELECTOR_USAGE.into());
         }
         if options.clear_preferences.is_some()
             && (!matches!(options.action, Action::Models(_)) || options.refresh)
@@ -3140,7 +3141,7 @@ mod worktree_tests {
         Options::parse(args)
     }
 
-    fn command(arguments: &[&str]) -> crate::worktree_command::Command {
+    fn command(arguments: &[&str]) -> crate::commands::worktree::Command {
         match parse(arguments).unwrap().action {
             Action::Worktree(command) => command,
             other => panic!("expected a worktree command, not {other:?}"),
@@ -3151,17 +3152,17 @@ mod worktree_tests {
     fn the_worktree_commands_parse_to_their_own_fields() {
         assert!(matches!(
             command(&["worktree", "list"]),
-            crate::worktree_command::Command::List
+            crate::commands::worktree::Command::List
         ));
         match command(&["worktree", "remove", "4f2abc"]) {
-            crate::worktree_command::Command::Remove { task_id, force } => {
+            crate::commands::worktree::Command::Remove { task_id, force } => {
                 assert_eq!(task_id, "4f2abc");
                 assert!(!force);
             }
             other => panic!("expected a removal, not {other:?}"),
         }
         match command(&["worktree", "remove", "4f2abc", "--force"]) {
-            crate::worktree_command::Command::Remove { force, .. } => assert!(force),
+            crate::commands::worktree::Command::Remove { force, .. } => assert!(force),
             other => panic!("expected a removal, not {other:?}"),
         }
         match command(&[
@@ -3172,7 +3173,7 @@ mod worktree_tests {
             "--yes",
             "--force",
         ]) {
-            crate::worktree_command::Command::Prune {
+            crate::commands::worktree::Command::Prune {
                 older_than,
                 keep,
                 yes,
@@ -3186,7 +3187,7 @@ mod worktree_tests {
             other => panic!("expected a prune, not {other:?}"),
         }
         match command(&["worktree", "prune", "--keep", "3"]) {
-            crate::worktree_command::Command::Prune {
+            crate::commands::worktree::Command::Prune {
                 older_than, keep, ..
             } => {
                 assert_eq!(older_than, None);
@@ -3204,7 +3205,7 @@ mod worktree_tests {
         for arguments in [vec!["worktree"], vec!["worktree", "show"]] {
             assert_eq!(
                 parse(&arguments).err().unwrap().to_string(),
-                crate::worktree_command::USAGE,
+                crate::commands::worktree::USAGE,
                 "{arguments:?}"
             );
         }
@@ -3232,7 +3233,7 @@ mod worktree_tests {
         ] {
             assert_eq!(
                 parse(&arguments).err().unwrap().to_string(),
-                crate::worktree_command::SELECTOR_USAGE,
+                crate::commands::worktree::SELECTOR_USAGE,
                 "{arguments:?}"
             );
         }
@@ -3361,7 +3362,7 @@ mod worktree_tests {
         assert!(list.json);
         assert!(matches!(
             list.action,
-            Action::Env(crate::env_command::Command::List)
+            Action::Env(crate::commands::env::Command::List)
         ));
 
         let connect = parse(&[
@@ -3380,7 +3381,7 @@ mod worktree_tests {
         assert!(connect.json);
         assert!(matches!(
             connect.action,
-            Action::Env(crate::env_command::Command::Connect {
+            Action::Env(crate::commands::env::Command::Connect {
                 ref name,
                 ref template,
                 timeout_seconds,
@@ -3395,15 +3396,15 @@ mod worktree_tests {
         let disconnect = parse(&["env", "disconnect", "sandbox-1"]).unwrap();
         assert!(matches!(
             disconnect.action,
-            Action::Env(crate::env_command::Command::Disconnect { ref name }) if name == "sandbox-1"
+            Action::Env(crate::commands::env::Command::Disconnect { ref name }) if name == "sandbox-1"
         ));
 
         let link_list = parse(&["env", "link", "list", "--json"]).unwrap();
         assert!(link_list.json);
         assert!(matches!(
             link_list.action,
-            Action::Env(crate::env_command::Command::Link(
-                crate::env_command::LinkCommand::List
+            Action::Env(crate::commands::env::Command::Link(
+                crate::commands::env::LinkCommand::List
             ))
         ));
 
@@ -3421,8 +3422,8 @@ mod worktree_tests {
         assert!(link_install.json);
         assert!(matches!(
             link_install.action,
-            Action::Env(crate::env_command::Command::Link(
-                crate::env_command::LinkCommand::Install {
+            Action::Env(crate::commands::env::Command::Link(
+                crate::commands::env::LinkCommand::Install {
                     ref plugin,
                     ref release_url,
                     force,
@@ -3450,8 +3451,8 @@ mod worktree_tests {
         .unwrap();
         assert!(matches!(
             link_add.action,
-            Action::Env(crate::env_command::Command::Link(
-                crate::env_command::LinkCommand::Add {
+            Action::Env(crate::commands::env::Command::Link(
+                crate::commands::env::LinkCommand::Add {
                     ref id,
                     ref plugin,
                     ref address,
@@ -3472,8 +3473,8 @@ mod worktree_tests {
         assert!(link_remove.json);
         assert!(matches!(
             link_remove.action,
-            Action::Env(crate::env_command::Command::Link(
-                crate::env_command::LinkCommand::Remove { ref id }
+            Action::Env(crate::commands::env::Command::Link(
+                crate::commands::env::LinkCommand::Remove { ref id }
             )) if id == "vps-1"
         ));
 
@@ -3481,8 +3482,8 @@ mod worktree_tests {
         assert!(expose_on.json);
         assert!(matches!(
             expose_on.action,
-            Action::Env(crate::env_command::Command::Expose(
-                crate::env_command::ExposeCommand::Set {
+            Action::Env(crate::commands::env::Command::Expose(
+                crate::commands::env::ExposeCommand::Set {
                     enabled: true,
                     ref target,
                 }
@@ -3492,8 +3493,8 @@ mod worktree_tests {
         let expose_off = parse(&["env", "expose", "off"]).unwrap();
         assert!(matches!(
             expose_off.action,
-            Action::Env(crate::env_command::Command::Expose(
-                crate::env_command::ExposeCommand::Set {
+            Action::Env(crate::commands::env::Command::Expose(
+                crate::commands::env::ExposeCommand::Set {
                     enabled: false,
                     target: None,
                 }
@@ -3504,8 +3505,8 @@ mod worktree_tests {
         assert!(share_list.json);
         assert!(matches!(
             share_list.action,
-            Action::Env(crate::env_command::Command::Share(
-                crate::env_command::ShareCommand::List
+            Action::Env(crate::commands::env::Command::Share(
+                crate::commands::env::ShareCommand::List
             ))
         ));
 
@@ -3522,8 +3523,8 @@ mod worktree_tests {
         .unwrap();
         assert!(matches!(
             share_connect.action,
-            Action::Env(crate::env_command::Command::Share(
-                crate::env_command::ShareCommand::Connect {
+            Action::Env(crate::commands::env::Command::Share(
+                crate::commands::env::ShareCommand::Connect {
                     ref address,
                     ref target,
                     ref identity,
@@ -3536,21 +3537,21 @@ mod worktree_tests {
         let share_disconnect = parse(&["env", "share", "disconnect", "studio"]).unwrap();
         assert!(matches!(
             share_disconnect.action,
-            Action::Env(crate::env_command::Command::Share(
-                crate::env_command::ShareCommand::Disconnect { ref target }
+            Action::Env(crate::commands::env::Command::Share(
+                crate::commands::env::ShareCommand::Disconnect { ref target }
             )) if target == "studio"
         ));
 
         assert_eq!(
-            crate::env_command::normalize_link_plugin_name("websocket-dial"),
+            crate::commands::env::normalize_link_plugin_name("websocket-dial"),
             "go:link-websocket-dial"
         );
         assert_eq!(
-            crate::env_command::normalize_link_plugin_name("link-ssh-dial"),
+            crate::commands::env::normalize_link_plugin_name("link-ssh-dial"),
             "go:link-ssh-dial"
         );
         assert_eq!(
-            crate::env_command::normalize_link_plugin_name("go:link-tailscale"),
+            crate::commands::env::normalize_link_plugin_name("go:link-tailscale"),
             "go:link-tailscale"
         );
     }

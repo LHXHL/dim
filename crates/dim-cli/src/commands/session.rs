@@ -63,7 +63,11 @@ impl Summary {
     }
 }
 
-pub async fn rename(client: &mut Client, session_id: &str, title: Option<&str>) -> Result<()> {
+pub(crate) async fn rename(
+    client: &mut Client,
+    session_id: &str,
+    title: Option<&str>,
+) -> Result<()> {
     match set_title(client, session_id, title).await {
         RenameReply::Titled(title) => {
             println!("Renamed to {}", one_line(&title));
@@ -101,7 +105,7 @@ pub(crate) async fn set_title(
     }
 }
 
-pub async fn delete(client: &mut Client, session_id: &str) -> Result<()> {
+pub(crate) async fn delete(client: &mut Client, session_id: &str) -> Result<()> {
     if !client.supports(&["session.delete"]) {
         return Err(DELETE_UNSUPPORTED.into());
     }
@@ -119,7 +123,7 @@ pub async fn delete(client: &mut Client, session_id: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn cleanup(
+pub(crate) async fn cleanup(
     client: &mut Client,
     older_than: Option<Duration>,
     keep: Option<usize>,

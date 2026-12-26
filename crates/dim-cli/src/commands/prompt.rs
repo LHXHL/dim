@@ -6,7 +6,7 @@ use std::io::{IsTerminal, Read};
 const SOURCE: &str = "prompts";
 
 #[derive(Clone, Debug)]
-pub enum Command {
+pub(crate) enum Command {
     List,
     Show { field: PromptField },
     Edit { field: PromptField },
@@ -14,7 +14,7 @@ pub enum Command {
     Reset { field: PromptField },
 }
 
-pub fn field(name: &str) -> Result<PromptField> {
+pub(crate) fn field(name: &str) -> Result<PromptField> {
     PromptField::parse(name)
         .ok_or_else(|| format!("Use base, summary or skills, not {name}").into())
 }
@@ -28,7 +28,7 @@ fn warn(field: PromptField) {
     }
 }
 
-pub async fn run(client: &mut Client, options: &Options, command: Command) -> Result<i32> {
+pub(crate) async fn run(client: &mut Client, options: &Options, command: Command) -> Result<i32> {
     if !client.supports(&["settings.read", "settings.update"]) {
         return Err("This daemon does not provide prompt overrides".into());
     }

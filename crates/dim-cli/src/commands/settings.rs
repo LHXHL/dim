@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::io::IsTerminal;
 
 #[derive(Clone, Debug)]
-pub enum Command {
+pub(crate) enum Command {
     List,
     Get { source: String },
     Edit { source: String },
@@ -57,7 +57,7 @@ struct SettingsDocument {
     document: Value,
 }
 
-pub async fn run(client: &mut Client, options: &Options, command: Command) -> Result<i32> {
+pub(crate) async fn run(client: &mut Client, options: &Options, command: Command) -> Result<i32> {
     let methods = ["settings.sources", "settings.read", "settings.update"];
     if !client.supports(&methods) {
         return Err("This daemon does not provide settings management".into());

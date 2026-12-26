@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-pub fn update(
+pub(crate) fn update(
     path: &Path,
     mode: Option<u32>,
     update: impl FnOnce(Option<&[u8]>) -> io::Result<Option<Vec<u8>>>,
@@ -97,11 +97,11 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 }
 
 #[cfg(test)]
-pub(super) struct TestChildren(pub(super) Vec<std::process::Child>);
+pub(crate) struct TestChildren(pub(crate) Vec<std::process::Child>);
 
 #[cfg(test)]
 impl TestChildren {
-    pub(super) fn wait(&mut self) {
+    pub(crate) fn wait(&mut self) {
         use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -137,7 +137,7 @@ impl Drop for TestChildren {
 }
 
 #[cfg(test)]
-pub(super) fn test_in_child() -> bool {
+pub(crate) fn test_in_child() -> bool {
     const CHILD: &str = "DIM_TEST_ATOMIC_FLOW";
     let thread = std::thread::current();
     let test = thread.name().expect("the test thread has its test's name");

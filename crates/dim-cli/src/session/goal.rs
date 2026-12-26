@@ -8,7 +8,7 @@ use crate::{
 
 const NOTICE: &str = "Waiting for the goal command before accepting more input.";
 
-pub async fn command(
+pub(super) async fn command(
     client: &mut Client,
     session_id: &str,
     branch_id: &str,

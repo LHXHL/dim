@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::atomic;
+use super::atomic;
 
 pub(crate) fn read(home: &Path, key: &str) -> Option<Value> {
     let text = std::fs::read_to_string(path(home)).ok()?;
@@ -77,7 +77,7 @@ mod tests {
 
     #[test]
     fn concurrent_writers_keep_every_key() {
-        if crate::atomic::test_in_child() {
+        if super::atomic::test_in_child() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

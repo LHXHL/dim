@@ -13,7 +13,7 @@ struct DisconnectRequest<'a> {
 }
 
 #[derive(Clone, Debug)]
-pub enum LinkCommand {
+pub(crate) enum LinkCommand {
     List,
     Install {
         plugin: String,
@@ -40,7 +40,7 @@ pub enum LinkCommand {
 }
 
 #[derive(Clone, Debug)]
-pub enum ExposeCommand {
+pub(crate) enum ExposeCommand {
     Status,
     Set {
         enabled: bool,
@@ -49,7 +49,7 @@ pub enum ExposeCommand {
 }
 
 #[derive(Clone, Debug)]
-pub enum ShareCommand {
+pub(crate) enum ShareCommand {
     List,
     Connect {
         address: String,
@@ -62,7 +62,7 @@ pub enum ShareCommand {
 }
 
 #[derive(Clone, Debug)]
-pub enum Command {
+pub(crate) enum Command {
     List,
     Connect {
         name: String,
@@ -142,7 +142,7 @@ struct DisconnectReply {
     disconnected: bool,
 }
 
-pub async fn run(client: &mut Client, options: &Options, command: Command) -> Result<i32> {
+pub(crate) async fn run(client: &mut Client, options: &Options, command: Command) -> Result<i32> {
     match command {
         Command::List => list(client, options).await,
         Command::Connect {
