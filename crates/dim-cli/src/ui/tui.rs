@@ -3349,8 +3349,11 @@ impl App {
                     .snapshot
                     .as_ref()
                     .is_some_and(|shown| shown.focus != snapshot.focus);
+                let manual = self.snapshot.as_ref().is_some_and(|shown| {
+                    shown.focus_reset_revision != snapshot.focus_reset_revision
+                });
                 if switched {
-                    self.switch_line(snapshot.focus.clone());
+                    self.switch_line(snapshot.focus.clone(), manual);
                 } else if self
                     .snapshot
                     .as_ref()
@@ -9792,7 +9795,7 @@ impl App {
         self.awaiting_window = true;
     }
 
-    fn switch_line(&mut self, line: String) {
+    fn switch_line(&mut self, line: String, manual: bool) {
         self.release_compaction_details();
         self.planner.reset();
         self.thoughts.clear();
@@ -9808,10 +9811,12 @@ impl App {
         self.history_request = None;
         self.awaiting_window = true;
         self.pending_line = Some(line);
-        self.line_draft = None;
-        self.line_title.clear();
-        if let Some((opening, _)) = &mut self.palette_line_stash {
-            *opening = None;
+        if manual {
+            self.line_draft = None;
+            self.line_title.clear();
+            if let Some((opening, _)) = &mut self.palette_line_stash {
+                *opening = None;
+            }
         }
         if matches!(self.prompt, Some(Prompt::Fork(_))) {
             self.prompt = None;
@@ -31961,7 +31966,7 @@ mod tests {
                     drawn.app.host = Box::new(Recorder(sent.clone()));
                     reordered(&mut drawn);
                     if line_switch {
-                        drawn.app.switch_line("main".into());
+                        drawn.app.switch_line("main".into(), true);
                     } else {
                         drawn.app.switch_session("s2".into(), SwitchKind::Resumed);
                     }
@@ -35280,5 +35285,75 @@ mod tests {
                 }] if prompt == "stashed line task"
             ));
         }
+    }
+
+    fn focus_snapshot(focus: &str, revision: u64, projection_id: u64) -> ViewSnapshot {
+        ViewSnapshot {
+            session_id: "s1".into(),
+            projection_id,
+            focus: focus.into(),
+            focus_reset_revision: revision,
+            branch_create_title: true,
+            ..ViewSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn automatic_default_follow_keeps_an_open_line_draft_and_other_focus_changes_clear_it() {
+        let key = |code, mods| InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, mods));
+        let plain = |code| key(code, Modifiers::NONE);
+        let (mut app, sent, _home) = isolated_line_app(true);
+        app.apply(Update::Snapshot(Box::new(focus_snapshot("line-1", 0, 7))));
+        app.draft_line(None, 4, "task body");
+        app.line_title.paste("Title");
+
+        app.handle(key(KeyCode::Char('p'), Modifiers::CTRL));
+        app.apply(Update::Snapshot(Box::new(focus_snapshot("line-2", 0, 8))));
+        app.handle(plain(KeyCode::Esc));
+        let before = sent.borrow().len();
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            &sent.borrow()[before..],
+            [Command::OpenLine {
+                parent,
+                at,
+                prompt,
+                title,
+                ..
+            }] if parent == "line-1"
+                && *at == 4
+                && prompt == "task body"
+                && title.as_deref() == Some("Title")
+        ));
+
+        app.draft_line(None, 4, "manual body");
+        app.line_title.paste("Manual");
+        app.apply(Update::Snapshot(Box::new(focus_snapshot("line-3", 1, 9))));
+        assert!(app.line_draft.is_none());
+        assert!(app.line_title.is_empty());
+
+        app.draft_line(None, 4, "kept body");
+        app.line_title.paste("Kept");
+        app.apply(Update::LineRefusal {
+            projection_id: 9,
+            branch_id: "line-2".into(),
+            text: "already default".into(),
+        });
+        app.apply(Update::Snapshot(Box::new(focus_snapshot("line-2", 1, 9))));
+        assert_eq!(app.line_draft.as_ref().map(|draft| draft.at), Some(4));
+        assert_eq!(app.line_title.text(), "Kept");
+        let before = sent.borrow().len();
+        app.handle(plain(KeyCode::Enter));
+        assert!(matches!(
+            &sent.borrow()[before..],
+            [Command::OpenLine { prompt, title, .. }]
+                if prompt == "kept body" && title.as_deref() == Some("Kept")
+        ));
+
+        app.draft_line(None, 4, "fallback body");
+        app.line_title.paste("Fallback");
+        app.apply(Update::Snapshot(Box::new(focus_snapshot("line-1", 2, 10))));
+        assert!(app.line_draft.is_none());
+        assert!(app.line_title.is_empty());
     }
 }

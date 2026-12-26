@@ -446,6 +446,7 @@ pub struct ViewSnapshot {
     pub unread_lines: std::collections::BTreeSet<String>,
     pub default_branch_id: String,
     pub focus: String,
+    pub focus_reset_revision: u64,
     pub side: Option<SideLine>,
     pub goal: Option<crate::goal::Goal>,
     pub retry: Option<RetryView>,
