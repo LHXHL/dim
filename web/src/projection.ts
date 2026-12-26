@@ -42,12 +42,7 @@ export type TimelineRow =
   | { kind: "turn-start"; key: string; turnId: string; at: number }
   | { kind: "turn-end"; key: string; turnId: string; at: number; sequence: number; completed: boolean }
 
-/**
- * Where a user input is: held by the queue, applied and waiting for a request
- * (a stop can end the turn before one takes it), consumed by a request at a
- * sequence, or settled by the turn end after that.
- */
-type InputProgress = { kind: "held" } | { kind: "applied" } | { kind: "consumed"; at: number } | { kind: "settled" }
+type InputProgress = { kind: "held" } | { kind: "applied" } | { kind: "consumed"; at: number } | { kind: "settled" } | { kind: "deleted" }
 
 /** A request's reasoning or answer while it is still arriving. */
 type Stream = {
@@ -168,6 +163,7 @@ export class Projection {
   private asks: Array<{ requestId: string; callId: string; questions: AskQuestion[] }> = []
   /** Each user input's progress through its turn, by input id; an id may arrive before its message's row, in a later window. */
   private inputs = new Map<string, InputProgress>()
+  private appliedSlots = new Map<string, { index: number; sequence: number }>()
   /** Messages the server holds in the queue: written, not yet adopted, not withdrawn. */
   private held = new Map<string, QueuedInput>()
   goal: Goal | undefined
@@ -287,16 +283,22 @@ export class Projection {
       case "input-applied": {
         if (this.inputs.get(content.inputId)?.kind !== "settled") this.inputs.set(content.inputId, { kind: "applied" })
         const index = this.lastRow(row => row.kind === "user" && row.inputId === content.inputId)
-        if (index >= 0 && index < this.rows.length - 1) {
-          const row = this.rows[index]!
-          this.removeRow(index)
-          this.push(row)
+        if (index >= 0) {
+          this.appliedSlots.delete(content.inputId)
+          if (index < this.rows.length - 1) {
+            const row = this.rows[index]!
+            this.removeRow(index)
+            this.push(row)
+          }
+        } else {
+          this.appliedSlots.set(content.inputId, { index: this.rows.length, sequence: event.sequence })
         }
         this.updateUserRows(content.inputId)
         break
       }
       case "input-deleted": {
-        this.inputs.delete(content.inputId)
+        this.inputs.set(content.inputId, { kind: "deleted" })
+        this.appliedSlots.delete(content.inputId)
         const index = this.lastRow(row => row.kind === "user" && row.inputId === content.inputId)
         if (index >= 0) this.removeRow(index)
         break
@@ -579,28 +581,52 @@ export class Projection {
     this.removeRow(thought.index)
   }
 
-  private removeRow(index: number): void {
-    this.rows.splice(index, 1)
-    const shift = (value: number): number => value > index ? value - 1 : value
+  private shiftIndices(shift: (value: number) => number): void {
     for (const stream of [...this.answers.values(), ...this.thoughts.values()]) stream.index = shift(stream.index)
     for (const [callId, value] of this.tools) this.tools.set(callId, shift(value))
     for (const [branchId, value] of this.lines) this.lines.set(branchId, shift(value))
   }
 
-  /**
-   * Puts an earlier window's rows before these. Its inputs' progress joins
-   * this one's: what this window saw of an input wins, and an input the
-   * earlier window saw consumed is settled when this window's newest turn end
-   * follows the consumption.
-   */
+  private removeRow(index: number): void {
+    this.rows.splice(index, 1)
+    const shift = (value: number): number => value > index ? value - 1 : value
+    this.shiftIndices(shift)
+    for (const slot of this.appliedSlots.values()) slot.index = shift(slot.index)
+  }
+
+  private insertRow(index: number, row: TimelineRow, sequence: number): void {
+    this.rows.splice(index, 0, row)
+    this.shiftIndices(value => value >= index ? value + 1 : value)
+    for (const slot of this.appliedSlots.values()) {
+      if (slot.index > index || (slot.index === index && slot.sequence > sequence)) slot.index++
+    }
+  }
+
   prepend(earlier: Projection, prefix: string): void {
     for (const [id, progress] of earlier.inputs) {
       if (this.inputs.has(id)) continue
       const ended = progress.kind === "consumed" && this.lastTurnEnd !== undefined && this.lastTurnEnd > progress.at
       this.inputs.set(id, ended ? { kind: "settled" } : progress)
     }
+    if (earlier.lastTurnEnd !== undefined && (this.lastTurnEnd === undefined || earlier.lastTurnEnd > this.lastTurnEnd)) {
+      this.lastTurnEnd = earlier.lastTurnEnd
+    }
     const hydrated = new Set(this.rows.flatMap(row => row.kind === "tool" ? [row.callId] : []))
-    const rows = earlier.rows.filter(row => row.kind !== "tool" || !hydrated.has(row.callId))
+    const rows: TimelineRow[] = []
+    const relocated: Array<{ inputId: string; row: TimelineRow }> = []
+    const keptBefore: number[] = [0]
+    for (const row of earlier.rows) {
+      const drop = (row.kind === "tool" && hydrated.has(row.callId))
+        || (row.kind === "user" && this.inputs.get(row.inputId)?.kind === "deleted")
+      if (!drop) {
+        if (row.kind === "user" && this.appliedSlots.has(row.inputId)) {
+          relocated.push({ inputId: row.inputId, row: { ...row, key: `${prefix}:${row.key}` } })
+        } else {
+          rows.push(row)
+        }
+      }
+      keptBefore.push(rows.length)
+    }
     const boundary = this.rows.findIndex(row => row.kind === "turn-start" || row.kind === "turn-end")
     const end = this.rows[boundary]
     if (end?.kind === "turn-end" && !this.rows.slice(0, boundary).some(row => row.kind === "assistant")) {
@@ -614,10 +640,19 @@ export class Projection {
       }
     }
     const count = rows.length
-    for (const stream of [...this.answers.values(), ...this.thoughts.values()]) stream.index += count
-    for (const [key, index] of this.tools) this.tools.set(key, index + count)
-    for (const [key, index] of this.lines) this.lines.set(key, index + count)
+    this.shiftIndices(value => value + count)
+    for (const slot of this.appliedSlots.values()) slot.index += count
+    for (const [id, slot] of earlier.appliedSlots) {
+      if (this.appliedSlots.has(id) || this.inputs.get(id)?.kind === "deleted") continue
+      this.appliedSlots.set(id, { index: keptBefore[slot.index]!, sequence: slot.sequence })
+    }
     this.rows = rows.map(row => ({ ...row, key: `${prefix}:${row.key}`, ...((row.kind === "assistant" || row.kind === "thinking") ? { streaming: false } : {}) })).concat(this.rows)
+    for (const { inputId, row } of relocated) {
+      const slot = this.appliedSlots.get(inputId)
+      if (slot === undefined) continue
+      this.appliedSlots.delete(inputId)
+      this.insertRow(slot.index, row, slot.sequence)
+    }
     this.updateUserRows()
   }
 
@@ -628,7 +663,14 @@ export class Projection {
       const progress = this.inputs.get(row.inputId)?.kind
       const settled = progress === "settled"
       const pending = progress === "applied" ? "applied" : progress === "held" && row.pending === "submitted" ? "submitted" : undefined
-      if (row.settled !== settled || row.pending !== pending) this.update(index, { settled, pending })
+      if (row.settled !== settled || row.pending !== pending) {
+        if (pending === undefined) {
+          const { pending: _pending, ...rest } = row
+          this.rows[index] = { ...rest, settled }
+        } else {
+          this.update(index, { settled, pending })
+        }
+      }
       if (inputId !== undefined) break
     }
   }
