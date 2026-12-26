@@ -13,7 +13,9 @@ pub use catalog::{
 };
 pub use install::selection_path;
 pub use management::{SkillsManagement, management_key};
-pub(crate) use session::{INSTRUCTIONS_SOURCE, LIST, SessionSkills, instructions_text};
+pub(crate) use session::{
+    INSTRUCTIONS_SOURCE, LIST, SessionSkills, instructions_text, strip_unselected_skill_blocks,
+};
 pub use session::{SkillsBranch, SkillsBranchPlugin, SkillsPlugin};
 
 use crate::skill_settings::SkillInstallation;

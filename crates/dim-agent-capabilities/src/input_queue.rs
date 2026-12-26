@@ -325,6 +325,7 @@ pub struct InputQueue {
     update_gate: tokio::sync::Mutex<()>,
     lifecycle: CancellationToken,
     checks: Arc<SubmitChecks>,
+    scope: Arc<dim_agent_runtime::SessionScope>,
 }
 
 struct WithdrawalWaiter<'a> {
@@ -680,6 +681,14 @@ impl InputQueue {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
+            if origin == SteerOrigin::Promoted
+                && let Some(user) = steer.user.as_mut()
+                && let Ok(prompt) =
+                    line_owner::<crate::prompt::Prompt>(&self.scope, &self.timeline.branch_id())
+                && let Some(selection) = crate::prompt::pinned_skill_selection(&prompt)
+            {
+                crate::skills::strip_unselected_skill_blocks(user, selection.as_deref());
+            }
             warnings = self
                 .run_submit_checks(
                     SubmitEntry::Steer,
@@ -774,6 +783,7 @@ pub struct InputQueuePlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     checks: Key<SubmitChecks>,
+    scope: Key<dim_agent_runtime::SessionScope>,
 }
 impl InputQueuePlugin {
     pub fn new(names: &Names<'_>) -> std::result::Result<Self, Error> {
@@ -783,6 +793,7 @@ impl InputQueuePlugin {
             timeline: names.key()?,
             dispatcher: names.key()?,
             checks: names.key()?,
+            scope: names.key()?,
         })
     }
 }
@@ -795,6 +806,7 @@ impl DynPlugin for InputQueuePlugin {
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.checks.erase(),
+            self.scope.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -802,6 +814,7 @@ impl DynPlugin for InputQueuePlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let checks = ctx.require_at(&self.checks)?;
+            let scope = ctx.require_at(&self.scope)?;
             let queue = Arc::new(InputQueue {
                 state: Mutex::new(QueueState::default()),
                 observable: Arc::new(StateCell::new(InputSnapshot::default())),
@@ -813,6 +826,7 @@ impl DynPlugin for InputQueuePlugin {
                 answered: tokio::sync::Notify::new(),
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
+                scope,
             });
             let owner = queue.clone();
             let read = queue.clone();

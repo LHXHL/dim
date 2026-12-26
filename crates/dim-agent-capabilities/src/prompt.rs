@@ -4,7 +4,7 @@ pub mod testing;
 
 use crate::{
     context_block,
-    context_preparation::{ConfigurationPublisher, ToolSetAdoption},
+    context_preparation::{ConfigurationPublisher, PublishedInput, ToolSetAdoption},
     host_config::{HostAdoption, InstructionGate, InstructionSource, InstructionTokens, TurnPin},
     prompt_guide::{GuideComposeRequest, GuideEntries},
     prompt_sources::{
@@ -110,7 +110,30 @@ fn push_revoke_all(
         }
     }
 }
-
+fn change_source(change: &PromptChange) -> &str {
+    match change {
+        PromptChange::Set { entry } => &entry.source,
+        PromptChange::Revoke { source, .. } => source,
+    }
+}
+fn list_state_block(block: &InputBlock) -> bool {
+    matches!(
+        block,
+        InputBlock::Raw { text, .. }
+            if text.starts_with("<dim-state source=\"dim/skills/list\"")
+    )
+}
+fn forced_list_block(entry: Option<&PromptEntry>, scope: &PromptScope) -> InputBlock {
+    if let Some(entry) = entry {
+        return context_input(entry, false, Some(entry), false);
+    }
+    let source = crate::skills::LIST;
+    let scope = serde_json::to_string(scope).expect("prompt scope serializes");
+    context_block::retire(
+        format!("<dim-state source=\"{source}\" cleared=\"true\"></dim-state>"),
+        format!("state:{source}:{scope}"),
+    )
+}
 fn map_load_error(
     target: &PromptSourceTarget,
     cancel: &CancellationToken,
@@ -157,8 +180,14 @@ fn validate_entry(target: &PromptSourceTarget, entry: &PromptEntry) -> Result<()
     Ok(())
 }
 
-fn context_rules(before: &PromptSnapshot, changes: &[PromptChange]) -> Vec<InputBlock> {
+fn context_rules(before: &PromptSnapshot, changes: &[PromptChange]) -> Vec<PublishedInput> {
     context_changes(before, changes, false)
+        .into_iter()
+        .map(|block| PublishedInput {
+            block,
+            handover: true,
+        })
+        .collect()
 }
 
 pub async fn migrate_prompt_references(timeline: Arc<Timeline>) -> Result<bool> {
@@ -215,14 +244,16 @@ struct PromptState {
     pending: BTreeMap<String, Pending>,
     instructions: [SourceMeta; 2],
     turn_pin: Option<(String, TurnPin)>,
-    skills: Option<Vec<String>>,
+    skills: Option<Arc<[String]>>,
+    skills_list_inputs: std::collections::BTreeSet<String>,
     read_owed: [u64; 2],
     read_paid: [u64; 2],
 }
 
 pub struct Prompt {
     sources: Arc<PromptSources>,
-    skills: Option<Arc<crate::skills::SessionSkills>>,
+    skills: rutis::host::Key<crate::skills::SessionSkills>,
+    skills_installed: bool,
     publisher: Arc<ConfigurationPublisher>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
@@ -460,6 +491,14 @@ impl Prompt {
             return Err(AgentError::Cancelled("instruction stamp expired".into()));
         }
         let events = self.write(drafts)?;
+        for event in &events {
+            if let EventKind::InputMessage(data) = &event.kind
+                && data.handover.is_none()
+                && data.blocks.iter().any(list_state_block)
+            {
+                state.skills_list_inputs.insert(event.id.clone());
+            }
+        }
         Self::record_instruction_stamps_locked(&mut state, accepted_stamps, true);
         drop(_order);
         after(&mut state, &events);
@@ -659,7 +698,7 @@ impl Prompt {
                 loaded.push((target.clone(), value));
                 continue;
             }
-            if let Some(session_skills) = &self.skills
+            if let Some(session_skills) = self.session_skills()?
                 && (target.source == crate::skills::LIST
                     || target.source == crate::skills::INSTRUCTIONS_SOURCE)
             {
@@ -926,6 +965,34 @@ impl Prompt {
         }
         let through = self.timeline.sequence();
         self.advance(through).await?;
+        let tracked = {
+            let state = self.state.lock().unwrap();
+            state.skills_list_inputs.iter().cloned().collect::<Vec<_>>()
+        };
+        if !tracked.is_empty() {
+            let consumed = recovery::consumed(&self.timeline, &tracked, through).await?;
+            if !consumed.is_empty() {
+                let mut state = self.state.lock().unwrap();
+                state.skills_list_inputs.retain(|id| !consumed.contains(id));
+            }
+        }
+        let force_list = delivery.is_some()
+            && host.as_ref().is_some_and(|host| host.apply)
+            && !self.state.lock().unwrap().skills_list_inputs.is_empty();
+        let pinned_list = if force_list {
+            host.as_ref()
+                .zip(self.session_skills()?)
+                .map(|(host, skills)| {
+                    skills.list_entry(
+                        host.mount.effective_skills(&host.config),
+                        PromptScope::Branch {
+                            timeline: ROOT_BRANCH_ID.into(),
+                        },
+                    )
+                })
+        } else {
+            None
+        };
         let tools_changed = tools.is_some();
         let split_root = match (&host, tools_changed) {
             (Some(host), true) if host.split_creation => {
@@ -998,18 +1065,30 @@ impl Prompt {
                 };
                 if let Some(host) = &host
                     && host.apply
-                    && let Some(skills) = &self.skills
                 {
-                    push_entry_change(
-                        &current.snapshot.entries,
-                        &mut changes,
-                        crate::skills::LIST.to_owned(),
-                        root_scope.clone(),
-                        skills.list_entry(
-                            host.mount.effective_skills(&host.config),
+                    if let Some(pinned) = &pinned_list {
+                        changes.retain(|change| change_source(change) != crate::skills::LIST);
+                        match pinned {
+                            Some(entry) => changes.push(PromptChange::Set {
+                                entry: entry.clone(),
+                            }),
+                            None => changes.push(PromptChange::Revoke {
+                                source: crate::skills::LIST.into(),
+                                scope: root_scope.clone(),
+                            }),
+                        }
+                    } else if let Some(skills) = self.session_skills()? {
+                        push_entry_change(
+                            &current.snapshot.entries,
+                            &mut changes,
+                            crate::skills::LIST.to_owned(),
                             root_scope.clone(),
-                        ),
-                    );
+                            skills.list_entry(
+                                host.mount.effective_skills(&host.config),
+                                root_scope.clone(),
+                            ),
+                        );
+                    }
                 }
                 let model = host.as_ref().filter(|_| tools_changed).and_then(|host| {
                     current
@@ -1046,13 +1125,30 @@ impl Prompt {
                 .await;
             }
             let mut retry_stale = false;
+            let forced_list = pinned_list.clone();
+            let forced_scope = root_scope.clone();
             let published = self
                 .adopt(
                     changes,
                     model,
                     tools.clone(),
                     delivery.as_ref(),
-                    context_rules,
+                    move |before, changes| {
+                        let mut inputs = context_rules(before, changes);
+                        if let Some(pinned) = &forced_list {
+                            inputs.retain(|input| !list_state_block(&input.block));
+                            let block = forced_list_block(pinned.as_ref(), &forced_scope);
+                            inputs.push(PublishedInput {
+                                block: block.clone(),
+                                handover: true,
+                            });
+                            inputs.push(PublishedInput {
+                                block,
+                                handover: false,
+                            });
+                        }
+                        inputs
+                    },
                     |mut drafts| {
                         if let Some(host) = &host
                             && host.apply
@@ -1082,10 +1178,8 @@ impl Prompt {
                                             Self::supersede(state, &owner);
                                         }
                                     }
-                                    state.skills = host
-                                        .mount
-                                        .effective_skills(&host.config)
-                                        .map(<[String]>::to_vec);
+                                    state.skills =
+                                        host.mount.effective_skills(&host.config).map(Arc::from);
                                 }
                                 if clear_reenable && let Some((_, pin)) = state.turn_pin.as_mut() {
                                     pin.reenable = [false; 2];
@@ -1205,12 +1299,22 @@ impl Prompt {
                 && pin.mode(source) == InstructionMode::Auto)
     }
 
-    fn skill_selection(&self) -> Option<Vec<String>> {
+    fn session_skills(&self) -> Result<Option<Arc<crate::skills::SessionSkills>>> {
+        if !self.skills_installed {
+            return Ok(None);
+        }
+        self.ctx
+            .get_at(&self.skills)
+            .map(Some)
+            .ok_or_else(|| AgentError::Reloading("skills".into()))
+    }
+
+    fn skill_selection(&self) -> Option<Arc<[String]>> {
         let state = self.state.lock().unwrap();
-        state.turn_pin.as_ref().map_or_else(
-            || state.skills.clone(),
-            |(_, pin)| pin.skills.as_deref().map(<[String]>::to_vec),
-        )
+        state
+            .turn_pin
+            .as_ref()
+            .map_or_else(|| state.skills.clone(), |(_, pin)| pin.skills.clone())
     }
 
     async fn consume_result(&self, id: &str) -> Result<()> {
@@ -1392,7 +1496,7 @@ impl Prompt {
         model: Option<ModelSelection>,
         tools: Option<ToolSetAdoption>,
         delivery: Option<&TurnDelivery>,
-        inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<InputBlock> + Send,
+        inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<PublishedInput> + Send,
         write: impl FnOnce(Vec<EventDraft>) -> Result<Vec<Arc<AgentEvent>>> + Send,
     ) -> Result<Option<u64>> {
         let sequence = {
@@ -1582,11 +1686,12 @@ impl DynPlugin for PromptPlugin {
             }
             let (adoption, mut adoptions) = tokio::sync::mpsc::unbounded_channel();
             let state = Arc::new(StateCell::new(PromptSnapshot::default()));
-            let skills = ctx.get_at(&self.skills);
+            let skills_installed = ctx.get_at(&self.skills).is_some();
             let service = Arc::new(Prompt {
                 this: std::sync::OnceLock::new(),
                 sources,
-                skills,
+                skills: self.skills.clone(),
+                skills_installed,
                 publisher,
                 timeline: timeline.clone(),
                 dispatcher: dispatcher.clone(),
@@ -2298,31 +2403,34 @@ pub(crate) fn pin_turn(prompt: &Prompt, turn_id: String, pin: TurnPin) {
 }
 
 pub(crate) fn seed_skills(prompt: &Prompt, skills: Option<Vec<String>>) {
-    prompt.state.lock().unwrap().skills = skills;
+    prompt.state.lock().unwrap().skills = skills.map(Arc::from);
 }
 
-pub(crate) fn pinned_skill_selection(prompt: &Prompt) -> Option<Option<Vec<String>>> {
+pub(crate) fn pinned_skill_selection(prompt: &Prompt) -> Option<Option<Arc<[String]>>> {
     prompt
         .state
         .lock()
         .unwrap()
         .turn_pin
         .as_ref()
-        .map(|(_, pin)| pin.skills.as_deref().map(<[String]>::to_vec))
+        .map(|(_, pin)| pin.skills.clone())
 }
 
-pub(crate) fn skill_selection_for_turn(prompt: &Prompt, turn_id: &str) -> Option<Vec<String>> {
+pub(crate) fn skill_selection_for_turn(prompt: &Prompt, turn_id: &str) -> Option<Arc<[String]>> {
     let state = prompt.state.lock().unwrap();
     match &state.turn_pin {
-        Some((id, pin)) if id == turn_id => pin.skills.as_deref().map(<[String]>::to_vec),
+        Some((id, pin)) if id == turn_id => pin.skills.clone(),
         _ => state.skills.clone(),
     }
 }
 
 pub(crate) fn skill_selection_empty(prompt: &Prompt) -> bool {
-    prompt
-        .skill_selection()
-        .is_some_and(|skills| skills.is_empty())
+    let state = prompt.state.lock().unwrap();
+    let skills = state
+        .turn_pin
+        .as_ref()
+        .map_or_else(|| state.skills.as_deref(), |(_, pin)| pin.skills.as_deref());
+    skills.is_some_and(<[String]>::is_empty)
 }
 
 pub(crate) fn clear_turn_pin(prompt: &Prompt, turn_id: &str) {

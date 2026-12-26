@@ -75,6 +75,13 @@ fn offers(selection: Option<&[String]>, name: &str) -> bool {
     selection.is_none_or(|selection| selection.iter().any(|selected| selected == name))
 }
 
+pub(crate) enum SkillLookup {
+    Found(Arc<SkillDefinition>),
+    NotOffered,
+    Disabled,
+    Unknown,
+}
+
 fn project(view: View, selection: Option<&[String]>) -> View {
     let Some(selection) = selection else {
         return view;
@@ -123,20 +130,33 @@ impl SessionSkills {
                 .unwrap_or_else(|| super::INSTRUCTIONS.to_owned()),
         )
     }
-    pub(crate) fn instructions_text(&self) -> String {
-        self.instructions.to_string()
-    }
     fn current(&self) -> View {
         self.current.lock().unwrap().clone()
     }
-    pub(crate) fn project(&self, selection: Option<&[String]>) -> View {
-        project(self.current(), selection)
+    pub(crate) fn find(
+        &self,
+        selection: Option<&[String]>,
+        name: &str,
+    ) -> std::result::Result<SkillLookup, SkillsError> {
+        if is_empty_selection(selection) || !offers(selection, name) {
+            return Ok(SkillLookup::NotOffered);
+        }
+        let view = self.current()?;
+        Ok(match view.skills.get(name) {
+            Some(skill) => SkillLookup::Found(skill.clone()),
+            None if view.disabled.contains(name) => SkillLookup::Disabled,
+            None => SkillLookup::Unknown,
+        })
     }
     fn list(&self, selection: Option<&[String]>) -> Result<Vec<SkillSummary>, SkillsError> {
+        if is_empty_selection(selection) {
+            return Ok(Vec::new());
+        }
         Ok(self
-            .project(selection)?
+            .current()?
             .skills
             .values()
+            .filter(|skill| offers(selection, &skill.name))
             .map(|skill| SkillSummary {
                 id: skill.id.clone(),
                 name: skill.name.clone(),
@@ -150,7 +170,7 @@ impl SessionSkills {
         selection: Option<&[String]>,
         scope: PromptScope,
     ) -> Option<PromptEntry> {
-        let list = match self.project(selection) {
+        let list = match project(self.current(), selection) {
             Ok(view) => view.list.clone(),
             Err(error) => Some(crate::context_block::text(&format!(
                 "Skills unavailable: {error}"
@@ -204,11 +224,10 @@ impl LoadPrompt for SessionSkills {
             if cancel.is_cancelled() {
                 return Err(HostError::Cancelled("prompt source load cancelled".into()));
             }
-            Ok(if target.source == INSTRUCTIONS_SOURCE {
-                self.instructions_entry(None, target.scope)
-            } else {
-                self.list_entry(None, target.scope)
-            })
+            Err(HostError::failed(format!(
+                "skill source {} is loaded by the branch prompt",
+                target.source
+            )))
         })
     }
 }
@@ -502,7 +521,7 @@ impl SkillSubmitCheck {
     fn selection(
         &self,
         request: &SubmitCheckRequest,
-    ) -> std::result::Result<Option<Vec<String>>, HostError> {
+    ) -> std::result::Result<Option<Arc<[String]>>, HostError> {
         if request.mode != InputMode::Queue
             && let Ok(prompt) = line_owner::<Prompt>(&self.scope, &request.branch_id)
             && let Some(selection) = crate::prompt::pinned_skill_selection(&prompt)
@@ -544,9 +563,6 @@ impl SkillSubmitCheck {
             return Ok(nothing);
         }
         let selection = self.selection(&request)?;
-        let Ok(view) = self.skills.project(selection.as_deref()) else {
-            return Ok(nothing);
-        };
         let already: std::collections::BTreeSet<String> = user
             .content
             .iter()
@@ -562,8 +578,9 @@ impl SkillSubmitCheck {
             if !seen.insert(name.clone()) || already.contains(&crate::context_block::attr(&name)) {
                 continue;
             }
-            let Some(skill) = view.skills.get(&name) else {
-                continue;
+            let skill = match self.skills.find(selection.as_deref(), &name) {
+                Ok(SkillLookup::Found(skill)) => skill,
+                _ => continue,
             };
             if !skill.user_invocable {
                 continue;
@@ -571,7 +588,7 @@ impl SkillSubmitCheck {
             blocks.push(crate::context_block::element(
                 "dim-skill",
                 &[("name", skill.name.as_str())],
-                &skill_text(skill),
+                &skill_text(&skill),
             ));
         }
         Ok(SubmitCheckReply::Proceed {
@@ -595,12 +612,25 @@ fn existing_skill(index: usize, block: &ContentBlock) -> Option<String> {
     if index == 0 {
         return None;
     }
+    skill_block_name(block).map(str::to_owned)
+}
+
+fn skill_block_name(block: &ContentBlock) -> Option<&str> {
     let ContentBlock::Text { text } = block else {
         return None;
     };
     let rest = text.strip_prefix("<dim-skill name=\"")?;
     let name = rest.split('"').next()?;
-    (!name.is_empty()).then(|| name.to_owned())
+    (!name.is_empty()).then_some(name)
+}
+
+pub(crate) fn strip_unselected_skill_blocks(user: &mut UserInput, selection: Option<&[String]>) {
+    let Some(selection) = selection else {
+        return;
+    };
+    user.content.retain(|block| {
+        skill_block_name(block).is_none_or(|name| selection.iter().any(|selected| selected == name))
+    });
 }
 
 fn referenced(content: &[ContentBlock]) -> Vec<String> {
@@ -675,22 +705,20 @@ impl ToolHandler for SkillTool {
                         .map_err(HostError::from_agent)?
                 }
             };
-            let view = match self.skills.project(selection.as_deref()) {
-                Ok(view) => view,
-                Err(error) => return Ok(failure(format!("Skills unavailable: {error}"))),
-            };
-            let skill = match view.skills.get(name) {
-                Some(skill) => skill.clone(),
-                None if !offers(selection.as_deref(), name) => {
+            let view = match self.skills.find(selection.as_deref(), name) {
+                Ok(SkillLookup::Found(skill)) => skill,
+                Ok(SkillLookup::NotOffered) => {
                     return Ok(failure(format!(
                         "Skill {name} is not offered by this Session"
                     )));
                 }
-                None if view.disabled.contains(name) => {
+                Ok(SkillLookup::Disabled) => {
                     return Ok(failure(format!("Skill is disabled: {name}")));
                 }
-                None => return Ok(failure(unknown_skill(name))),
+                Ok(SkillLookup::Unknown) => return Ok(failure(unknown_skill(name))),
+                Err(error) => return Ok(failure(format!("Skills unavailable: {error}"))),
             };
+            let skill = view;
             if !skill.model_invocable {
                 return Ok(failure(format!(
                     "Skill {name} is operator-only: ask the operator to invoke it with /skill:{name}"
@@ -730,7 +758,7 @@ pub struct SkillsBranch {
     registry: Weak<ToolRegistry>,
 }
 impl SkillsBranch {
-    fn selection(&self) -> Result<Option<Vec<String>>, SkillsFaceError> {
+    fn selection(&self) -> Result<Option<Arc<[String]>>, SkillsFaceError> {
         let prompt = self.prompt.upgrade().ok_or(SkillsFaceError::Closed)?;
         if let Some(selection) = crate::prompt::pinned_skill_selection(&prompt) {
             return Ok(selection);
@@ -752,8 +780,8 @@ impl SkillsBranch {
     }
 }
 
-pub(crate) fn instructions_text(branch: &SkillsBranch) -> String {
-    branch.skills.instructions_text()
+pub(crate) fn instructions_text(branch: &SkillsBranch) -> &str {
+    &branch.skills.instructions
 }
 
 async fn clear_stale_instructions(

@@ -29,6 +29,11 @@ pub(crate) struct ToolSetAdoption {
     pub tool_sources: Vec<ToolSourceVersion>,
 }
 
+pub(crate) struct PublishedInput {
+    pub block: InputBlock,
+    pub handover: bool,
+}
+
 pub struct ConfigurationPublisher {
     timeline: Arc<Timeline>,
     lifecycle: Arc<BranchLifecycle>,
@@ -48,7 +53,7 @@ impl ConfigurationPublisher {
         model: Option<ModelSelection>,
         tools: Option<ToolSetAdoption>,
         delivery: Option<&crate::prompt::TurnDelivery>,
-        inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<InputBlock> + Send,
+        inputs: impl FnOnce(&PromptSnapshot, &[PromptChange]) -> Vec<PublishedInput> + Send,
         write: impl FnOnce(Vec<EventDraft>) -> RuntimeResult<Vec<Arc<AgentEvent>>> + Send,
     ) -> RuntimeResult<Option<u64>> {
         let (before, previous_configuration) = adopted;
@@ -161,22 +166,33 @@ impl ConfigurationPublisher {
                 turn_id: delivery.turn_id.clone(),
                 request_id: delivery.request_id.clone(),
             });
-            let deliveries: Vec<EventDraft> = inputs(before, &changes)
+            let built: Vec<(EventDraft, bool)> = inputs(before, &changes)
                 .into_iter()
-                .map(|block| {
-                    EventDraft::new(EventKind::InputMessage(InputMessageData {
-                        blocks: vec![block],
-                        mode: Some(InputMode::Append),
-                        handover: handover.clone(),
-                        ..Default::default()
-                    }))
-                    .with_id(Uuid::now_v7().to_string())
+                .map(|input| {
+                    let handover = input.handover.then(|| handover.clone()).flatten();
+                    let consumed = handover.is_some();
+                    (
+                        EventDraft::new(EventKind::InputMessage(InputMessageData {
+                            blocks: vec![input.block],
+                            mode: Some(InputMode::Append),
+                            handover,
+                            ..Default::default()
+                        }))
+                        .with_id(Uuid::now_v7().to_string()),
+                        consumed,
+                    )
                 })
                 .collect();
-            let delivery_ids: Vec<String> = deliveries
+            let delivery_ids: Vec<String> = built
                 .iter()
-                .map(|draft| draft.id.clone().expect("assigned delivery id"))
+                .map(|(draft, _)| draft.id.clone().expect("assigned delivery id"))
                 .collect();
+            let consumed_ids: Vec<String> = built
+                .iter()
+                .filter(|(_, consumed)| *consumed)
+                .map(|(draft, _)| draft.id.clone().expect("assigned delivery id"))
+                .collect();
+            let deliveries: Vec<EventDraft> = built.into_iter().map(|(draft, _)| draft).collect();
             let data = PromptChangedData {
                 timeline: self.lifecycle.identity().branch_id,
                 revision: revision.clone(),
@@ -192,8 +208,8 @@ impl ConfigurationPublisher {
             let system = before.system_after(&data.changes);
             drafts.push(EventKind::PromptChanged(data).into());
             drafts.extend(deliveries);
-            if handover.is_some() {
-                drafts.extend(delivery_ids.into_iter().map(|input_id| {
+            if handover.is_some() && !consumed_ids.is_empty() {
+                drafts.extend(consumed_ids.into_iter().map(|input_id| {
                     EventKind::InputConsumed(InputConsumedData { input_id }).into()
                 }));
             }

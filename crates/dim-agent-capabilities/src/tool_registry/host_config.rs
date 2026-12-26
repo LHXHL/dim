@@ -942,16 +942,18 @@ pub(crate) fn branch_adopted(
         return false;
     }
     let prompts = prompts();
+    if !adopted_body(&prompts, BASE, snapshot.settings.base_prompt.as_ref()) {
+        return false;
+    }
     if skills.is_some_and(<[String]>::is_empty) {
         return crate::prompt::branch_entry(&prompts, INSTRUCTIONS_SOURCE).is_none()
             && crate::prompt::branch_entry(&prompts, LIST).is_none();
     }
-    adopted_body(&prompts, BASE, snapshot.settings.base_prompt.as_ref())
-        && adopted_body(
-            &prompts,
-            INSTRUCTIONS_SOURCE,
-            snapshot.settings.skills_instructions.as_ref(),
-        )
+    adopted_body(
+        &prompts,
+        INSTRUCTIONS_SOURCE,
+        snapshot.settings.skills_instructions.as_ref(),
+    )
 }
 
 #[allow(
@@ -1385,29 +1387,29 @@ pub fn get(session: &Session) -> Result<Snapshot> {
     Ok(get_view(session)?.0)
 }
 
-pub(crate) fn committed_skills(registry: &ToolRegistry) -> Result<Option<Vec<String>>> {
+pub(crate) fn committed_skills(registry: &ToolRegistry) -> Result<Option<Arc<[String]>>> {
     let state = registry.host_config.lock().unwrap();
     state.active_generation()?;
     Ok(match state.current() {
-        Some(snapshot) => snapshot
-            .effective_skills(&registry.config)
-            .map(<[String]>::to_vec),
-        None => registry.config.skills.clone(),
+        Some(snapshot) => snapshot.effective_skills(&registry.config).map(Arc::from),
+        None => registry.config.skills.clone().map(Arc::from),
     })
 }
 
-fn skills_instructions(session: &Session) -> Option<String> {
-    let root = session.line(ROOT_BRANCH_ID).ok()?;
+fn skills_instructions(session: &Session) -> Result<Option<String>> {
+    let root = session.line(ROOT_BRANCH_ID)?;
     if let Some(prompt) = root.get::<PromptSnapshot>()
         && let Some(entry) = crate::prompt::branch_entry(&prompt, INSTRUCTIONS_SOURCE)
+        && !entry.body.trim().is_empty()
     {
-        return Some(entry.body.clone()).filter(|text| !text.trim().is_empty());
+        return Ok(Some(entry.body.clone()));
     }
-    root.service::<crate::skills::SkillsBranch>()
-        .ok()
-        .as_deref()
-        .map(crate::skills::instructions_text)
-        .filter(|text| !text.trim().is_empty())
+    match root.service::<crate::skills::SkillsBranch>() {
+        Ok(branch) => Ok(Some(crate::skills::instructions_text(&branch).to_owned())
+            .filter(|text| !text.trim().is_empty())),
+        Err(error @ (AgentError::Reloading(_) | AgentError::Closed(_))) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 pub fn instruction_seed(session: &Session) -> Result<InheritanceSeed> {
@@ -1472,6 +1474,10 @@ pub async fn update_view(
             }
         }
     }
+    let skills_only = patch.tools.is_none()
+        && patch.append_system_prompt.is_none()
+        && patch.project_instructions.is_none()
+        && patch.user_instructions.is_none();
     let stored_instructions = (patch.skills.is_some()
         && current.settings.skills_instructions.is_none()
         && current
@@ -1479,6 +1485,7 @@ pub async fn update_view(
             .is_some_and(<[String]>::is_empty)
             != patch.skills.as_deref().is_some_and(<[String]>::is_empty))
     .then(|| skills_instructions(session))
+    .transpose()?
     .flatten();
     if patch.append_system_prompt.is_some() && current.creation.is_none() {
         return Err(AgentError::InvalidInput(
@@ -1500,18 +1507,17 @@ pub async fn update_view(
                 });
             }
             let mut next = current.clone();
-            let patch = patch.clone();
-            if let Some(names) = patch.tools.clone() {
-                next.settings.tools = Some(names);
+            if let Some(names) = &patch.tools {
+                next.settings.tools = Some(names.clone());
             }
-            if let Some(names) = patch.skills.clone() {
-                next.settings.skills = Some(names);
+            if let Some(names) = &patch.skills {
+                next.settings.skills = Some(names.clone());
             }
             if let Some(text) = &stored_instructions {
                 next.settings.skills_instructions = Some(text.clone());
             }
-            if let Some(text) = patch.append_system_prompt {
-                next.settings.append_system_prompt = Some(text);
+            if let Some(text) = &patch.append_system_prompt {
+                next.settings.append_system_prompt = Some(text.clone());
             }
             let inherited = inherited_modes(state, session.id());
             let own = current.effective_instructions(&registry.config);
@@ -1537,7 +1543,11 @@ pub async fn update_view(
             if next.settings == current.settings {
                 return Ok(None);
             }
-            next.settings.origin = Origin::Update;
+            next.settings.origin = if skills_only && current.settings.origin != Origin::Update {
+                Origin::Text
+            } else {
+                Origin::Update
+            };
             Ok(Some(next))
         },
     )
@@ -1865,40 +1875,54 @@ pub async fn base_prompt_refresh(
         .base_prompt_refresh
         .clone();
     let _refresh = refresh.lock().await;
-    let Some((resolved, settings, branches, root, generation)) =
-        stable_prompt_inputs(session, &registry).await?
-    else {
-        return Ok(None);
-    };
-    let base = branch_adoptions(&branches, BASE);
-    let skills = branch_adoptions(&branches, INSTRUCTIONS_SOURCE);
-    let no_skills = settings
-        .effective_skills(session.config())
-        .is_some_and(<[String]>::is_empty);
-    let (committed, _, written) =
-        commit(session, &root, &registry, generation, None, |latest, _| {
-            let state = base_prompt_state(latest, &resolved, &base, &skills, no_skills);
-            let changed = !state.base.current()
-                || state
-                    .skills
-                    .as_ref()
-                    .is_some_and(|skills| !skills.current());
-            if !changed {
-                return Ok(None);
-            }
-            let mut next = latest.clone();
-            next.settings.origin = if latest.settings.origin == Origin::Update {
-                Origin::Update
-            } else {
-                Origin::Text
-            };
-            next.settings.base_prompt = Some(resolved.base.clone());
-            if resolved.skills.is_some() && !no_skills {
-                next.settings.skills_instructions = resolved.skills.clone();
-            }
-            Ok(Some(next))
-        })
-        .await?;
-    let state = base_prompt_state(&committed, &resolved, &base, &skills, no_skills);
-    Ok(Some((written, state)))
+    loop {
+        let Some((resolved, settings, branches, root, generation)) =
+            stable_prompt_inputs(session, &registry).await?
+        else {
+            return Ok(None);
+        };
+        let sampled_empty = settings
+            .effective_skills(session.config())
+            .is_some_and(<[String]>::is_empty);
+        let base = branch_adoptions(&branches, BASE);
+        let skills = branch_adoptions(&branches, INSTRUCTIONS_SOURCE);
+        let (committed, _, written) =
+            commit(session, &root, &registry, generation, None, |latest, _| {
+                let latest_empty = latest
+                    .effective_skills(session.config())
+                    .is_some_and(<[String]>::is_empty);
+                if latest_empty != sampled_empty {
+                    return Ok(None);
+                }
+                let state = base_prompt_state(latest, &resolved, &base, &skills, latest_empty);
+                let changed = !state.base.current()
+                    || state
+                        .skills
+                        .as_ref()
+                        .is_some_and(|skills| !skills.current());
+                if !changed {
+                    return Ok(None);
+                }
+                let mut next = latest.clone();
+                next.settings.origin = if latest.settings.origin == Origin::Update {
+                    Origin::Update
+                } else {
+                    Origin::Text
+                };
+                next.settings.base_prompt = Some(resolved.base.clone());
+                if resolved.skills.is_some() && !latest_empty {
+                    next.settings.skills_instructions = resolved.skills.clone();
+                }
+                Ok(Some(next))
+            })
+            .await?;
+        let committed_empty = committed
+            .effective_skills(session.config())
+            .is_some_and(<[String]>::is_empty);
+        if !written && committed_empty != sampled_empty {
+            continue;
+        }
+        let state = base_prompt_state(&committed, &resolved, &base, &skills, committed_empty);
+        return Ok(Some((written, state)));
+    }
 }
