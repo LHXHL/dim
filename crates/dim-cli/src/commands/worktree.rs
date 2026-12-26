@@ -3,10 +3,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Write};
 
-pub const USAGE: &str = "Use worktree list, worktree remove TASK_ID [--force] or \
+pub(crate) const USAGE: &str = "Use worktree list, worktree remove TASK_ID [--force] or \
 worktree prune (--older-than DURATION | --keep N) [--yes] [--force]";
 
-pub const SELECTOR_USAGE: &str =
+pub(crate) const SELECTOR_USAGE: &str =
     "Use worktree prune --older-than DURATION or worktree prune --keep N";
 
 const LIST_UNSUPPORTED: &str = "This daemon does not support listing managed worktrees";
@@ -17,7 +17,7 @@ const COLUMNS: &str = "Columns: task id, repository, root, branch, head, changed
 last used, Sessions, state";
 
 #[derive(Clone, Debug)]
-pub enum Command {
+pub(crate) enum Command {
     List,
     Remove {
         task_id: String,
@@ -31,7 +31,7 @@ pub enum Command {
     },
 }
 
-pub async fn run(client: &mut Client, command: &Command, json: bool) -> Result<i32> {
+pub(crate) async fn run(client: &mut Client, command: &Command, json: bool) -> Result<i32> {
     match command {
         Command::List => list(client, json).await,
         Command::Remove { task_id, force } => remove(client, task_id, *force, json).await,
@@ -44,7 +44,7 @@ pub async fn run(client: &mut Client, command: &Command, json: bool) -> Result<i
     }
 }
 
-pub async fn list(client: &mut Client, json: bool) -> Result<i32> {
+pub(crate) async fn list(client: &mut Client, json: bool) -> Result<i32> {
     if !client.supports(&["worktree.list"]) {
         return Err(LIST_UNSUPPORTED.into());
     }
@@ -66,7 +66,12 @@ pub async fn list(client: &mut Client, json: bool) -> Result<i32> {
     Ok(0)
 }
 
-pub async fn remove(client: &mut Client, task_id: &str, force: bool, json: bool) -> Result<i32> {
+pub(crate) async fn remove(
+    client: &mut Client,
+    task_id: &str,
+    force: bool,
+    json: bool,
+) -> Result<i32> {
     if !client.supports(&["worktree.remove"]) {
         return Err(REMOVE_UNSUPPORTED.into());
     }
@@ -86,7 +91,7 @@ pub async fn remove(client: &mut Client, task_id: &str, force: bool, json: bool)
     Ok(0)
 }
 
-pub async fn prune(
+pub(crate) async fn prune(
     client: &mut Client,
     older_than: Option<&str>,
     keep: Option<usize>,

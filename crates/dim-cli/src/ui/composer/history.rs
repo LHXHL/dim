@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, Sender};
 
-use crate::atomic;
+use crate::configure::atomic;
 
 const FILE: &str = "input-history.json";
 const MAX_ENTRIES: usize = 10;

@@ -42,7 +42,7 @@ enum Step {
 
 const CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub async fn run(client: &mut Client, options: &Options, operation: &str) -> Result<i32> {
+pub(crate) async fn run(client: &mut Client, options: &Options, operation: &str) -> Result<i32> {
     run_with(
         client,
         options,

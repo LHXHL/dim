@@ -88,8 +88,8 @@ use crate::ui::update_drafts::{
     UpdateDrafts,
 };
 use crate::ui::upgrade_dialog::{Blocked, UpgradeDialog};
-use crate::usage::format_tokens;
 use crate::wire::Configuration;
+use crate::wire::usage::format_tokens;
 
 const COMPOSER_PLACEHOLDER: &str = "Ask anything... · Ctrl+J newline";
 const SHELL_PLACEHOLDER: &str = "Run a shell command · Esc to exit";
@@ -3929,7 +3929,7 @@ impl App {
                         Tone::Warning,
                     ),
                     DeleteOutcome::Unsupported => (
-                        t(crate::session_command::DELETE_UNSUPPORTED).to_owned(),
+                        t(crate::commands::session::DELETE_UNSUPPORTED).to_owned(),
                         Tone::Warning,
                     ),
                     DeleteOutcome::ClosedNotRemoved(message) | DeleteOutcome::Failed(message) => (

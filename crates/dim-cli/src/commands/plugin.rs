@@ -72,7 +72,7 @@ fn detect_local_format(dir: &Path) -> (bool, bool) {
     (has_native, has_compat)
 }
 
-pub fn parse(
+pub(crate) fn parse(
     args: &mut dyn Iterator<Item = String>,
 ) -> std::result::Result<(String, Value), String> {
     let command = args.next().ok_or(USAGE)?;
@@ -502,7 +502,7 @@ fn parse_marketplace(rest: Vec<String>) -> std::result::Result<(String, Value), 
     }
 }
 
-pub fn call(action: &PluginAction) -> (&'static str, Value) {
+pub(crate) fn call(action: &PluginAction) -> (&'static str, Value) {
     match action {
         PluginAction::Enable(name) => ("plugin.enable", json!({"name": name})),
         PluginAction::Disable(name) => ("plugin.disable", json!({"name": name})),
@@ -688,7 +688,7 @@ fn compat_owns(compat_list: &Value, target: &str) -> bool {
         .any(|item| item["name"].as_str() == Some(target))
 }
 
-pub async fn run(client: &mut Client, method: &str, mut params: Value) -> Result<i32> {
+pub(crate) async fn run(client: &mut Client, method: &str, mut params: Value) -> Result<i32> {
     let force_native = params
         .as_object_mut()
         .and_then(|obj| obj.remove("__native"))

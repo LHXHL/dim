@@ -1,4 +1,4 @@
-pub fn format_tokens(value: f64) -> String {
+pub(crate) fn format_tokens(value: f64) -> String {
     let (scaled, unit) = if value >= 1_000_000.0 {
         ((value / 100_000.0).floor() / 10.0, "M")
     } else if value >= 1_000.0 {

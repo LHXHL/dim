@@ -3,11 +3,19 @@ use std::{path::Path, process::Stdio, time::Duration};
 
 const OFFLINE_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
-pub async fn vacuum(options: &Options, database: Option<&Path>, locale: Locale) -> Result<()> {
+pub(crate) async fn vacuum(
+    options: &Options,
+    database: Option<&Path>,
+    locale: Locale,
+) -> Result<()> {
     run_offline(options, database, "--vacuum", locale).await
 }
 
-pub async fn migrate(options: &Options, database: Option<&Path>, locale: Locale) -> Result<()> {
+pub(crate) async fn migrate(
+    options: &Options,
+    database: Option<&Path>,
+    locale: Locale,
+) -> Result<()> {
     run_offline(options, database, "--migrate", locale).await
 }
 

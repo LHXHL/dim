@@ -60,7 +60,7 @@ fn require_rules(client: &Client) -> Result<()> {
     clippy::too_many_arguments,
     reason = "one parameter per piece of the prompt, the line and the listing it acts on"
 )]
-pub async fn command(
+pub(super) async fn command(
     client: &mut Client,
     input: &mut Input,
     interrupts: &mut Interrupts,

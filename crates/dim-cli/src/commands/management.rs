@@ -3,13 +3,13 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use super::mcp::print_report;
 use crate::Result;
 use crate::args::{McpImport, Options};
 use crate::client::Client;
 use crate::management::{
     self, editor, hooks, mcp, models, permissions, scheduler, skills, workflow,
 };
-use crate::mcp_command::print_report;
 use crate::model::session::{
     ActionKind, Area, ManagementAction, ManagementRequest, ManagementResult,
 };
@@ -17,7 +17,7 @@ use crate::permission;
 use crate::sanitize::{safe, safe_line};
 use crate::ui::i18n::{t, tf};
 
-pub async fn run(
+pub(crate) async fn run(
     client: &mut Client,
     options: &Options,
     request: &ManagementRequest,
@@ -57,7 +57,7 @@ pub async fn run(
     }
 }
 
-pub async fn edit(
+pub(crate) async fn edit(
     client: &mut Client,
     options: &Options,
     area: Area,
@@ -124,7 +124,7 @@ pub async fn edit(
     outcome
 }
 
-pub async fn set(
+pub(crate) async fn set(
     client: &mut Client,
     options: &Options,
     area: Area,
@@ -175,7 +175,12 @@ pub async fn set(
     .await
 }
 
-pub async fn add(client: &mut Client, options: &Options, area: Area, path: &Path) -> Result<i32> {
+pub(crate) async fn add(
+    client: &mut Client,
+    options: &Options,
+    area: Area,
+    path: &Path,
+) -> Result<i32> {
     if area == Area::Workflow {
         return add_workflow(client, options, path).await;
     }
@@ -325,7 +330,7 @@ async fn edit_workflow(client: &mut Client, options: &Options, id: Option<String
     }
 }
 
-pub async fn control(client: &mut Client, run_id: &str, action: &str) -> Result<i32> {
+pub(crate) async fn control(client: &mut Client, run_id: &str, action: &str) -> Result<i32> {
     if !matches!(action, "pause" | "resume" | "stop") {
         return Err("Use workflow control RUN_ID pause|resume|stop"
             .to_owned()
@@ -359,7 +364,7 @@ pub async fn control(client: &mut Client, run_id: &str, action: &str) -> Result<
     Ok(0)
 }
 
-pub async fn start(
+pub(crate) async fn start(
     client: &mut Client,
     options: &Options,
     area: Area,
@@ -389,7 +394,11 @@ pub async fn start(
     run(client, options, &request).await
 }
 
-pub async fn import(client: &mut Client, options: &Options, import: &McpImport) -> Result<i32> {
+pub(crate) async fn import(
+    client: &mut Client,
+    options: &Options,
+    import: &McpImport,
+) -> Result<i32> {
     let McpImport {
         path,
         discover,

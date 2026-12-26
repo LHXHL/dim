@@ -8,7 +8,7 @@ use sha2::{Digest, Sha512};
 const PACKAGE: &str = "dimcode-web";
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-pub async fn install(
+pub(crate) async fn install(
     home: &Path,
     version: &str,
     registry: &str,
