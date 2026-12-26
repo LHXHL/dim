@@ -5299,9 +5299,6 @@ async fn external_agent_own_session_adopts_an_updated_skill_selection() {
             .await;
     let refresh =
         tokio::spawn(async move { refreshing.rpc("skills.refresh", json!({"cwd":cwd})).await });
-    tokio::time::timeout(Duration::from_secs(10), written.arrived())
-        .await
-        .expect("the refreshed list was written");
     let narrowed = client
         .rpc(
             "session.host_config.update",
@@ -5315,9 +5312,37 @@ async fn external_agent_own_session_adopts_an_updated_skill_selection() {
     assert_ok(&narrowed);
     assert_eq!(narrowed["result"]["skills"], json!(["docs-style"]));
     let version = narrowed["result"]["version"].clone();
+    let mut adopting =
+        dim_agent_capabilities::prompt::testing::hold_tool_adopt(&session_id, ROOT_BRANCH_ID);
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": session_id,
+                    "branchId": ROOT_BRANCH_ID,
+                    "text": "task 1b",
+                }),
+            )
+            .await,
+    );
+    tokio::time::timeout(Duration::from_secs(10), adopting.arrived())
+        .await
+        .expect("the turn selected its inputs before adoption");
+    tokio::time::timeout(Duration::from_secs(10), written.arrived())
+        .await
+        .expect("the refreshed list was written after selection");
     written.release();
     assert_ok(&refresh.await.expect("the refresh task"));
-    submit_and_wait_turn_end(&mut client, &session_id, "task 1b").await;
+    adopting.release();
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":session_id,"branchId":ROOT_BRANCH_ID}),
+            )
+            .await,
+    );
     let turns = wait_for_recorded_turns(&state, 2).await;
     let after_refresh = turn_input_text(&turns[1]);
     let last = &after_refresh[after_refresh
@@ -5326,16 +5351,19 @@ async fn external_agent_own_session_adopts_an_updated_skill_selection() {
     assert!(
         last.contains("Writes refreshed docs")
             && !last.contains("release-ops")
-            && after_refresh.matches("dim/skills/list").count() >= 2,
-        "a turn did not receive the forced and ordinary pinned lists: {after_refresh}"
+            && after_refresh.matches("dim/skills/list").count() == 1,
+        "a turn did not receive the forced pinned list: {after_refresh}"
     );
 
     submit_and_wait_turn_end(&mut client, &session_id, "task 2").await;
     let turns = wait_for_recorded_turns(&state, 3).await;
     let second = turn_input_text(&turns[2]);
+    let last = &second[second
+        .rfind("dim/skills/list")
+        .unwrap_or_else(|| panic!("no ordinary list in task 2: {second}"))..];
     assert!(
-        !second.contains("dim/skills/list") && !second.contains("release-ops"),
-        "the consumed copy was sent again: {second}"
+        last.contains("docs-style") && !last.contains("release-ops"),
+        "the ordinary copy was not sent after the forced list: {second}"
     );
 
     let emptied = client

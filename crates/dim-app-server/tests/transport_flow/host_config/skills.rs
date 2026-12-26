@@ -242,7 +242,7 @@ async fn a_creation_selection_filters_lists_references_and_host_config() {
     let selected = create(
         &mut client,
         home.path(),
-        json!({"skills":["docs-style"],"tools":["skill"]}),
+        json!({"skills":["docs-style"],"tools":["skill"],"projectInstructions":"off"}),
     )
     .await;
     assert_eq!(
@@ -2117,11 +2117,10 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
             _ => None,
         })
         .expect("the queued input");
+    let queued_text = serde_json::to_string(&queued_input.user).unwrap();
     assert!(
-        serde_json::to_string(&queued_input.user)
-            .unwrap()
-            .contains("Follow release-ops."),
-        "the queue expanded the newly offered Skill"
+        queued_text.contains("Follow release-ops.") && queued_text.contains("R&D-BODY"),
+        "the queue expanded the newly offered Skills: {queued_text}"
     );
 
     let promoted = client
@@ -2273,7 +2272,7 @@ async fn an_adoption_during_a_skills_reload_ends_only_the_turn() {
     let id = create(
         &mut client,
         home.path(),
-        json!({"skills":["docs-style"],"tools":["skill"]}),
+        json!({"skills":["docs-style"],"tools":["skill","branch"]}),
     )
     .await;
     deletion::turn(&mut client, &id, "warm").await;
@@ -2353,6 +2352,13 @@ async fn an_adoption_during_a_skills_reload_ends_only_the_turn() {
         list.contains("docs-style") && list.contains("release-ops"),
         "{list}"
     );
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":0,"prompt":"other branch"}),
+        )
+        .await;
+    assert_ok(&branch);
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -2365,20 +2371,26 @@ async fn an_instruction_adoption_during_a_skills_reload_still_runs() {
 
     let home = private_temp_dir("dh-skills-instr-reload-");
     write_project_skills(home.path());
+    std::fs::write(home.path().join("work/AGENTS.md"), "PROJECT_RULE").unwrap();
     let (server, mut plain, model) = product(home.path(), None).await;
     select_model(&mut plain).await;
     let mut client = update_client(&server).await;
     let id = create(
         &mut client,
         home.path(),
-        json!({"skills":["docs-style"],"tools":["skill"]}),
+        json!({"skills":["docs-style"],"tools":["skill"],"projectInstructions":"off"}),
     )
     .await;
     deletion::turn(&mut client, &id, "warm").await;
     let updated = client
         .rpc(
             UPDATE,
-            json!({"sessionId":id,"expectedVersion":0,"appendSystemPrompt":"APPEND_RELOAD"}),
+            json!({
+                "sessionId":id,
+                "expectedVersion":0,
+                "projectInstructions":"auto",
+                "appendSystemPrompt":"APPEND_RELOAD"
+            }),
         )
         .await;
     assert_ok(&updated);
@@ -2411,9 +2423,19 @@ async fn an_instruction_adoption_during_a_skills_reload_still_runs() {
     })
     .await;
     deletion::turn(&mut client, &id, "instruction adoption during reload").await;
-    let system =
-        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().system).unwrap();
-    assert!(system.contains("APPEND_RELOAD"), "{system}");
+    let (system, messages) = {
+        let requests = model.requests.lock().unwrap();
+        let request = requests.last().unwrap();
+        (
+            serde_json::to_string(&request.system).unwrap(),
+            serde_json::to_string(&request.messages).unwrap(),
+        )
+    };
+    assert!(
+        system.contains("APPEND_RELOAD") && messages.contains("PROJECT_RULE"),
+        "{system}
+{messages}"
+    );
     assert!(session.failure().is_none(), "the whole Session was closed");
     replacing.release();
     settled("the Skills provider returned", restarting)
@@ -2487,6 +2509,289 @@ async fn plugins_load_the_skill_sources_with_the_committed_selection() {
     assert!(
         load("dim/skills/instructions").await.is_none(),
         "empty instructions"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+fn write_hidden_skill(home: &Path, name: &str, description: &str, body: &str) {
+    let dir = home.join("work/.agents/skills").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!(
+            "---\nname: {name}\ndescription: {description}\ndisable-model-invocation: true\n---\n\n{body}\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_explicit_selection_keeps_operator_only_skills_out_of_the_model_list() {
+    use dim_agent_capabilities::prompt_sources::PromptSources;
+    use dim_agent_runtime::cancelled_on;
+    use tokio_util::sync::CancellationToken;
+
+    let home = private_temp_dir("dh-skills-hidden-");
+    write_project_skills(home.path());
+    write_hidden_skill(
+        home.path(),
+        "hidden",
+        "Only invoked by the operator",
+        "HIDDEN-BODY",
+    );
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style","hidden"],"tools":["skill"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let messages =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    let last = last_list_state(&messages);
+    assert!(
+        !last.contains("hidden") && last.contains("docs-style"),
+        "the model request listed an operator-only Skill: {last}"
+    );
+    let sources = session.session_service::<PromptSources>().unwrap();
+    let initial = sources.initial().expect("prompt sources");
+    let target = initial
+        .sources
+        .iter()
+        .find(|target| target.source == "dim/skills/list")
+        .unwrap()
+        .clone();
+    let list = sources
+        .load(target, cancelled_on(&CancellationToken::new()))
+        .await
+        .expect("a direct list load")
+        .expect("a list");
+    assert!(
+        !list.body.contains("hidden") && list.body.contains("docs-style"),
+        "{}",
+        list.body
+    );
+    deletion::turn(&mut client, &id, "$skill: hidden").await;
+    let texts =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    assert!(
+        texts.contains("HIDDEN-BODY"),
+        "the operator reference did not load: {texts}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_adoption_recomputes_the_list_from_the_current_catalog() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("dh-skills-default-refresh-");
+    write_skill(
+        home.path(),
+        "docs-style",
+        "Writes product documentation",
+        "Follow docs-style.",
+    );
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+    let id = create(&mut client, home.path(), json!({})).await;
+    deletion::turn(&mut client, &id, "warm").await;
+    write_skill(
+        home.path(),
+        "new-skill",
+        "Appears in the current catalog",
+        "NEW-BODY",
+    );
+    let mut listed = hold_read_after_check(&id, "load-list:main");
+    let cwd = home.path().join("work").to_string_lossy().to_string();
+    let mut refreshing = update_client(&server).await;
+    let refresh =
+        tokio::spawn(async move { refreshing.rpc("skills.refresh", json!({"cwd":cwd})).await });
+    settled("the refreshed list started", listed.arrived()).await;
+    let updated = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"appendSystemPrompt":"APPEND_REFRESH"}),
+        )
+        .await;
+    assert_ok(&updated);
+    deletion::turn(&mut client, &id, "adopt while the list load is held").await;
+    listed.release();
+    assert_ok(&refresh.await.expect("the refresh task"));
+    deletion::turn(&mut client, &id, "after the list load").await;
+    let messages =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    let last = last_list_state(&messages);
+    assert!(
+        last.contains("new-skill") && last.contains("Appears in the current catalog"),
+        "the append adoption kept an old list: {last}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_before_an_append_adoption_recomputes_the_list() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    use dim_agent_capabilities::skills::SkillsBranch;
+    use rutis::host::CtxHost;
+
+    let home = private_temp_dir("dh-skills-reload-before-append-");
+    write_project_skills(home.path());
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+    write_skill(
+        home.path(),
+        "docs-style",
+        "Changed before the reload scan",
+        "Follow docs-style.",
+    );
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let part = session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|part| part.name == "Skills")
+        .unwrap()
+        .id;
+    let view = server.root().view(part).unwrap();
+    let mut replacing = hold_read_after_check(&id, "skills-provider");
+    let restarting = tokio::spawn(view.restart());
+    settled("the resumed scan is held", replacing.arrived()).await;
+    replacing.release();
+    settled("the Skills provider returned", restarting)
+        .await
+        .unwrap()
+        .unwrap();
+    settled("the branch Skills service returned", async {
+        while session
+            .line("main")
+            .unwrap()
+            .service::<SkillsBranch>()
+            .is_err()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let updated = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"appendSystemPrompt":"APPEND_AFTER_RELOAD"}),
+        )
+        .await;
+    assert_ok(&updated);
+    deletion::turn(&mut client, &id, "after the reload scan").await;
+    let messages =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    let last = last_list_state(&messages);
+    assert!(
+        last.contains("Changed before the reload scan")
+            && !last.contains("Writes product documentation"),
+        "the append adoption did not recompute the reloaded list: {last}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promoting_an_escaped_name_inside_the_turn_selection_keeps_it() {
+    use dim_agent_runtime::testing::branch_events;
+
+    let home = private_temp_dir("dh-skills-promote-escape-");
+    write_project_skills(home.path());
+    write_skill(home.path(), "R&D", "Ships research", "R&D-BODY");
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style","R&D"],"tools":["skill"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+    model.hold.store(true, Ordering::SeqCst);
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":"first"}),
+            )
+            .await,
+    );
+    settled("the running request is held", model.entered.notified()).await;
+    let queued = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","mode":"queue","text":"$skill: R&D now"}),
+        )
+        .await;
+    assert_ok(&queued);
+    let queued_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
+    let queued_sequence = queued["result"]["event"]["sequence"].as_u64().unwrap();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let dispatched = session.dispatch_watch("main").unwrap();
+    settled("the queued input was dispatched", async {
+        while dispatched.borrow().sequence < queued_sequence {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let queued_input = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == queued_id => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the queued input");
+    assert!(
+        serde_json::to_string(&queued_input.user)
+            .unwrap()
+            .contains("R&D-BODY"),
+        "the queue did not expand R&D"
+    );
+    let promoted = client
+        .rpc(
+            "session.input.withdraw",
+            json!({"sessionId":id,"branchId":"main","inputId":queued_id,"steerSequence":queued_sequence}),
+        )
+        .await;
+    assert_ok(&promoted);
+    let steer_id = promoted["result"]["steer"]["inputId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let after = branch_events(&session, "main", ..).await.unwrap();
+    let steer = after
+        .iter()
+        .find_map(|event| match (&event.kind, event.id.as_str()) {
+            (EventKind::InputMessage(data), id) if id == steer_id => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the promoted steer");
+    let text = serde_json::to_string(&steer.user).unwrap();
+    assert!(
+        text.contains("R&D-BODY") && text.contains("R&amp;D"),
+        "{text}"
     );
     server.shutdown();
     server.join().await.unwrap();
