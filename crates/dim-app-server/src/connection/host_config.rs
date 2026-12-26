@@ -147,8 +147,9 @@ pub(super) async fn get(
     let config = session.config();
     let effective = instructions.then_some(view.1);
     let selected = skills
-        .then(|| view.0.effective_skills(config).map(<[String]>::to_vec))
-        .flatten();
+        .then_some(view.0.effective_skills(config))
+        .flatten()
+        .map(<[String]>::to_vec);
     Ok(reply(view.0, effective, selected))
 }
 
@@ -203,12 +204,9 @@ pub(super) async fn update(
     })?;
     let instructions = negotiated.then_some(instructions);
     let skills = skills_negotiated
-        .then(|| {
-            snapshot
-                .effective_skills(session.config())
-                .map(<[String]>::to_vec)
-        })
-        .flatten();
+        .then_some(snapshot.effective_skills(session.config()))
+        .flatten()
+        .map(<[String]>::to_vec);
     Ok(reply(snapshot, instructions, skills))
 }
 
