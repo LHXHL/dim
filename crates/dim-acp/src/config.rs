@@ -1,6 +1,8 @@
 use crate::rpc::Rpc;
 use agent_client_protocol::{Error, schema::v1 as acp};
-use dim_agent_types::{ModelId, PermissionPolicy, PermissionPreset, ROOT_BRANCH_ID};
+use dim_agent_types::{
+    ModelId, ModelReasoning, PermissionPolicy, PermissionPreset, ROOT_BRANCH_ID,
+};
 use dim_client::wire::{AdoptedConfiguration, Configuration, Event, EventContent};
 use serde::Deserialize;
 use serde_json::json;
@@ -27,6 +29,25 @@ pub(crate) struct Model {
     pub provider: String,
     pub id: String,
     pub name: String,
+    efforts: Option<Vec<String>>,
+}
+fn effort_values(declared: bool, reasoning: Option<&ModelReasoning>) -> Option<Vec<String>> {
+    if !declared {
+        return Some(Vec::new());
+    }
+    let reasoning = reasoning?;
+    if !reasoning.supported {
+        return Some(Vec::new());
+    }
+    let choices = reasoning.offered_efforts();
+    if choices.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        std::iter::once(PROVIDER_DEFAULT.to_owned())
+            .chain(choices)
+            .collect(),
+    )
 }
 #[derive(Clone, Default)]
 pub(crate) struct ConfigResponse {
@@ -68,6 +89,20 @@ pub(crate) async fn models(rpc: &Rpc) -> Result<Vec<Model>, Error> {
     struct Entry {
         id: String,
         name: String,
+        #[serde(default)]
+        capabilities: Option<Declared>,
+        #[serde(default)]
+        metadata: Option<Metadata>,
+    }
+    #[derive(Deserialize)]
+    struct Declared {
+        #[serde(default)]
+        reasoning: Option<bool>,
+    }
+    #[derive(Deserialize)]
+    struct Metadata {
+        #[serde(default)]
+        reasoning: Option<ModelReasoning>,
     }
     let mut choices = Vec::new();
     let mut after = None;
@@ -77,10 +112,23 @@ pub(crate) async fn models(rpc: &Rpc) -> Result<Vec<Model>, Error> {
             params["after"] = json!(cursor);
         }
         let page: Page = rpc.typed("provider.models.query", params).await?;
-        choices.extend(page.models.into_iter().map(|row| Model {
-            provider: row.provider_id,
-            id: row.model.id,
-            name: row.model.name,
+        choices.extend(page.models.into_iter().map(|row| {
+            let declared = row
+                .model
+                .capabilities
+                .as_ref()
+                .and_then(|capabilities| capabilities.reasoning);
+            let reasoning = row
+                .model
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.reasoning.as_ref());
+            Model {
+                provider: row.provider_id,
+                efforts: declared.and_then(|declared| effort_values(declared, reasoning)),
+                id: row.model.id,
+                name: row.model.name,
+            }
         }));
         after = page.next;
         if after.is_none() {
@@ -202,6 +250,15 @@ impl Config {
         }
     }
 
+    pub(crate) fn declared_efforts(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.models.iter().filter_map(|model| {
+            model
+                .efforts
+                .as_deref()
+                .map(|efforts| (model.id.as_str(), efforts))
+        })
+    }
+
     pub(crate) fn options(&self) -> Vec<acp::SessionConfigOption> {
         fn choice(value: &str, name: &str) -> acp::SessionConfigSelectOption {
             acp::SessionConfigSelectOption::new(value.to_owned(), name.to_owned())
@@ -252,11 +309,8 @@ impl Config {
                     .collect(),
             ));
         }
-        if let Some((choices, current)) = self.effort() {
+        if let Some((mut values, current)) = self.effort() {
             let current = current.unwrap_or(PROVIDER_DEFAULT);
-            let mut values: Vec<String> = std::iter::once(PROVIDER_DEFAULT.to_owned())
-                .chain(choices)
-                .collect();
             if !values.iter().any(|value| value == current) {
                 values.push(current.to_owned());
             }
@@ -277,19 +331,15 @@ impl Config {
             return None;
         }
         let snapshot = current.capability_snapshot.as_ref()?;
-        let reasoning = snapshot
-            .reasoning
-            .as_ref()
-            .filter(|reasoning| reasoning.supported && snapshot.capabilities.reasoning)?;
-        let choices = reasoning.offered_efforts();
-        if choices.is_empty() {
+        let values = effort_values(snapshot.capabilities.reasoning, snapshot.reasoning.as_ref())?;
+        if values.is_empty() {
             return None;
         }
         let adopted = current
             .model_preferences
             .as_ref()
             .and_then(|preferences| preferences.reasoning_effort.as_deref());
-        Some((choices, adopted))
+        Some((values, adopted))
     }
 
     pub(crate) async fn recover_model(rpc: &Rpc, id: &str, value: &str) -> Result<Self, Error> {
@@ -405,12 +455,12 @@ impl Config {
                 struct Adopted {
                     outcome: String,
                 }
-                let Some((choices, _)) = self.effort() else {
+                let Some((values, _)) = self.effort() else {
                     return Err(Error::invalid_params());
                 };
                 let patch = if value == PROVIDER_DEFAULT {
                     json!({"action":"clear"})
-                } else if choices.iter().any(|choice| choice == value) {
+                } else if values.iter().any(|choice| choice == value) {
                     json!(value)
                 } else {
                     return Err(Error::invalid_params());

@@ -1,12 +1,13 @@
+use crate::config::Config;
 use crate::projection::tool_id;
 use agent_client_protocol::Error;
 use dim_agent_types::{
     CollaborationDelivery, CollaborationOutcome, PreferenceUpdate, SessionConfigExpectation,
 };
 use dim_client::wire::{Event, EventContent};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Default)]
 pub(crate) struct Controls {
@@ -116,6 +117,34 @@ pub(crate) fn controls(method: &str, value: &Value) -> Result<Controls, Error> {
 pub(crate) fn unsupported(field: &str) -> Error {
     Error::new(-32602, format!("Unsupported Lody control: {field}"))
         .data(json!({"code":"unsupported_control","field":field}))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelCapabilities<'a> {
+    version: u32,
+    models: BTreeMap<&'a str, ModelEfforts<'a>>,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelEfforts<'a> {
+    effort_values: &'a [String],
+}
+
+pub(crate) fn model_capabilities(config: &Config, agent: Option<&str>) -> Option<Value> {
+    if agent.is_some_and(|agent| agent.starts_with("external:")) {
+        return None;
+    }
+    let models: BTreeMap<_, _> = config
+        .declared_efforts()
+        .map(|(id, effort_values)| (id, ModelEfforts { effort_values }))
+        .collect();
+    if models.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "modelCapabilities": ModelCapabilities { version: 1, models }
+    }))
 }
 
 pub(crate) fn capabilities(fork: bool) -> Value {

@@ -458,6 +458,8 @@ pub struct Attached {
     pub auto_compact_window: Option<u64>,
     #[serde(default)]
     pub auto_compact_window_explicit: bool,
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 impl Attached {
     pub fn configuration(&self) -> Option<Configuration> {

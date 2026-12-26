@@ -185,6 +185,7 @@ pub(crate) struct Prepared {
     turn: Option<String>,
     output: Option<dim_agent_types::ActiveOutput>,
     model_through: u64,
+    agent_id: Option<String>,
 }
 
 impl Prepared {
@@ -430,6 +431,7 @@ struct Session {
     prompt: Option<Prompt>,
     command: Option<Command>,
     config: Config,
+    agent_id: Option<String>,
     configuring: bool,
     policy_revision: u64,
     model_through: u64,
@@ -470,6 +472,7 @@ pub(crate) struct Gateway {
     login: Option<crate::auth::Login>,
     auth_methods: Vec<crate::auth::Method>,
     authenticating: std::collections::HashSet<String>,
+    lody_extensions: bool,
     subagent_events: bool,
     compaction_updates: bool,
     recovering: bool,
@@ -592,6 +595,7 @@ impl Gateway {
             login,
             auth_methods: Vec::new(),
             authenticating: std::collections::HashSet::new(),
+            lody_extensions: false,
             subagent_events: false,
             compaction_updates: false,
             recovering: false,
@@ -824,6 +828,10 @@ impl Gateway {
             if self.initialized || self.initializing {
                 return reply.respond_with_error(Error::invalid_request());
             }
+            self.lody_extensions = request
+                .params
+                .pointer("/clientCapabilities/_meta/lody")
+                .is_some_and(Value::is_object);
             self.subagent_events = request
                 .params
                 .pointer("/clientCapabilities/_meta/lody/subagentEvents/version")
@@ -1171,11 +1179,22 @@ impl Gateway {
                             && !self.mcp.supported()
                         {
                             let response = session.config.response();
+                            let meta = self
+                                .lody_extensions
+                                .then(|| {
+                                    crate::lody::model_capabilities(
+                                        &session.config,
+                                        session.agent_id.as_deref(),
+                                    )
+                                })
+                                .flatten()
+                                .map(|lody| acp::Meta::from_iter([("lody".to_owned(), lody)]));
                             self.commands(&id)?;
                             return reply.respond(
                                 acp::ResumeSessionResponse::new()
                                     .modes(response.modes)
-                                    .config_options(response.config_options),
+                                    .config_options(response.config_options)
+                                    .meta(meta),
                             );
                         }
                         let added = match self.mcp.plan(&id, servers) {
@@ -2068,6 +2087,7 @@ impl Gateway {
                             prompt: None,
                             command: None,
                             config: prepared.config,
+                            agent_id: prepared.agent_id,
                             configuring: false,
                             policy_revision: 0,
                             model_through: prepared.model_through,
@@ -2174,6 +2194,15 @@ impl Gateway {
                         }
                         session.projection.through = prepared.through;
                         let state = session.config.response();
+                        let lody = self
+                            .lody_extensions
+                            .then(|| {
+                                crate::lody::model_capabilities(
+                                    &session.config,
+                                    session.agent_id.as_deref(),
+                                )
+                            })
+                            .flatten();
                         self.sessions
                             .insert(id.clone(), Slot::Ready(Box::new(session)));
                         self.commands(&id)?;
@@ -2181,6 +2210,15 @@ impl Gateway {
                             self.title(&id, prepared.title, prepared.title_revision)
                                 .await?;
                         }
+                        let mut meta = if before.is_some() || !complete {
+                            history(chain_through, before, complete, false)
+                        } else {
+                            acp::Meta::new()
+                        };
+                        if let Some(lody) = &lody {
+                            meta.insert("lody".into(), lody.clone());
+                        }
+                        let meta = (!meta.is_empty()).then_some(meta);
                         for waiter in loading.waiters {
                             if !matches!(waiter.kind, Preparation::New)
                                 && waiter.reply.cancellation().is_cancelled()
@@ -2190,26 +2228,24 @@ impl Gateway {
                                     .respond_with_error(Error::request_cancelled())?;
                                 continue;
                             }
-                            let meta = (before.is_some() || !complete)
-                                .then(|| history(chain_through, before, complete, false));
                             match waiter.kind {
                                 Preparation::New => waiter.reply.respond(
                                     acp::NewSessionResponse::new(id.clone())
                                         .modes(state.modes.clone())
                                         .config_options(state.config_options.clone())
-                                        .meta(meta),
+                                        .meta(meta.clone()),
                                 )?,
                                 Preparation::Load => waiter.reply.respond(
                                     acp::LoadSessionResponse::new()
                                         .modes(state.modes.clone())
                                         .config_options(state.config_options.clone())
-                                        .meta(meta),
+                                        .meta(meta.clone()),
                                 )?,
                                 Preparation::Resume => waiter.reply.respond(
                                     acp::ResumeSessionResponse::new()
                                         .modes(state.modes.clone())
                                         .config_options(state.config_options.clone())
-                                        .meta(meta),
+                                        .meta(meta.clone()),
                                 )?,
                             }
                         }
@@ -4292,5 +4328,6 @@ async fn read_history(
         turn,
         output,
         model_through,
+        agent_id: attached.agent_id,
     })
 }

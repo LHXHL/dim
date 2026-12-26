@@ -2900,6 +2900,383 @@ fn acp_stdio_model_switch_replaces_effort_choices_and_refuses_a_missing_value() 
     daemon.join().unwrap();
 }
 
+fn catalog_model(provider: &str, id: &str, declared: bool, reasoning: Value) -> Value {
+    let mut model = json!({
+        "id": id,
+        "name": format!("Model {id}"),
+        "capabilities": {"reasoning": declared}
+    });
+    if !reasoning.is_null() {
+        model["metadata"] = json!({"reasoning": reasoning});
+    }
+    json!({"providerId": provider, "model": model})
+}
+
+fn lody_catalog() -> Value {
+    let mut undeclared = catalog_model(
+        "test",
+        "undeclared",
+        true,
+        json!({"supported":true,"effortOptions":["x"]}),
+    );
+    undeclared["model"]
+        .as_object_mut()
+        .unwrap()
+        .remove("capabilities");
+    json!({"models":[
+        catalog_model("test","model",true,json!({"supported":true,"effortOptions":["low","high"],"off":{"kind":"thinking_type","value":"disabled"}})),
+        catalog_model("test","other",true,json!({"supported":true,"effortOptions":["minimal","max"]})),
+        catalog_model("test","plain",true,json!({"supported":false})),
+        catalog_model("test","closed",false,json!({"supported":true,"effortOptions":["low"]})),
+        catalog_model("test","quiet",true,Value::Null),
+        catalog_model("test","bare",false,Value::Null),
+        undeclared,
+        catalog_model("alpha","shared",true,json!({"supported":true,"effortOptions":["a"]})),
+        catalog_model("beta","shared",true,json!({"supported":true,"effortOptions":["b"]})),
+    ],"next":null})
+}
+
+fn declaration_for(model: &str, reasoning: Value) -> Value {
+    let mut snapshot = declaration(reasoning);
+    snapshot["target"]["modelId"] = json!(model);
+    snapshot
+}
+
+fn config_option<'a>(response: &'a Value, id: &str) -> Option<&'a Value> {
+    response["result"]["configOptions"]
+        .as_array()?
+        .iter()
+        .find(|option| option["id"] == id)
+}
+
+fn declared_efforts(created: &Value, model: &str) -> Vec<String> {
+    created["result"]["_meta"]["lody"]["modelCapabilities"]["models"][model]["effortValues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn lody_model_capabilities() -> Value {
+    json!({"lody":{"modelCapabilities":{"version":1,"models":{
+        "model":{"effortValues":["provider-default","low","high","none"]},
+        "other":{"effortValues":["provider-default","minimal","max"]},
+        "plain":{"effortValues":[]},
+        "closed":{"effortValues":[]},
+        "bare":{"effortValues":[]}
+    }}}})
+}
+
+#[test]
+fn acp_stdio_lody_reports_every_model_effort_before_the_switch() {
+    let home = Home::new();
+    let cwd = fs::canonicalize(&home.0).unwrap();
+    let request_cwd = cwd.to_str().unwrap().to_owned();
+    let daemon = home.daemon(move |wire| {
+        let mut methods = METHODS.to_vec();
+        methods.extend([
+            "session.methods",
+            "provider.models.query",
+            "session.model.update",
+        ]);
+        wire.hello(&methods);
+        wire.created();
+        let attached = |wire: &mut Wire| {
+            let attach = wire.read("session.attach");
+            let mut record = attach_record(&attach);
+            record["capabilitySnapshot"] = declaration_for(
+                "model",
+                json!({"supported":true,"effortOptions":["low","high"],"off":{"kind":"thinking_type","value":"disabled"}}),
+            );
+            wire.reply(&attach, record);
+        };
+        let methods = |wire: &mut Wire| {
+            let methods = wire.read("session.methods");
+            wire.reply(
+                &methods,
+                json!({"methods":[{"name":"session.model.update","mutating":true}]}),
+            );
+        };
+        let catalog = |wire: &mut Wire| {
+            let catalog = wire.read("provider.models.query");
+            wire.reply(&catalog, lody_catalog());
+        };
+        attached(wire);
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+        );
+        methods(wire);
+        catalog(wire);
+
+        attached(wire);
+        let history = wire.read("session.history");
+        wire.reply(&history,json!({"events":[event(900,"saved","step","text",json!({"turn_id":"turn","request_id":"reply","delta":"saved"}))],"through":1000,"nextBefore":900,"nextAfter":900,"done":true}));
+        methods(wire);
+        catalog(wire);
+
+        for (sequence, model, reasoning) in [
+            (
+                9,
+                "other",
+                json!({"supported":true,"effortOptions":["minimal","max"]}),
+            ),
+            (10, "plain", json!({"supported":false})),
+            (
+                11,
+                "model",
+                json!({"supported":true,"effortOptions":["low","high"],"off":{"kind":"thinking_type","value":"disabled"}}),
+            ),
+        ] {
+            let update = wire.read("session.model.update");
+            assert_eq!(update["params"]["modelId"], model, "{update}");
+            let mut event = configured_event(sequence, model, json!({}));
+            event["data"]["capability_snapshot"] = declaration_for(model, reasoning);
+            wire.notice(
+                "session.event",
+                json!({"sessionId":"session","branchId":"main","event":event}),
+            );
+            wire.reply(
+                &update,
+                json!({"outcome":"adopted","model":{"providerId":"test","modelId":model}}),
+            );
+            catalog(wire);
+        }
+        detached_eof(wire);
+    });
+    let mut peer = Peer::start(&home);
+    peer.send(
+        1,
+        "initialize",
+        json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{}}}}),
+    );
+    assert_eq!(peer.response(1)["result"]["protocolVersion"], 1);
+    peer.send(2, "session/new", json!({"cwd":request_cwd,"mcpServers":[]}));
+    let created = peer.response(2);
+    assert_eq!(
+        created["result"]["_meta"],
+        lody_model_capabilities(),
+        "{created}"
+    );
+    peer.send(
+        3,
+        "session/load",
+        json!({"sessionId":"session","cwd":request_cwd,"mcpServers":[]}),
+    );
+    let loaded = peer.response(3);
+    assert_eq!(
+        loaded["result"]["_meta"]["dim/history"],
+        json!({"through":1000,"before":900,"complete":false}),
+        "{loaded}"
+    );
+    assert_eq!(
+        loaded["result"]["_meta"]["lody"], created["result"]["_meta"]["lody"],
+        "{loaded}"
+    );
+    peer.send(
+        4,
+        "session/resume",
+        json!({"sessionId":"session","cwd":request_cwd,"mcpServers":[]}),
+    );
+    let resumed = peer.response(4);
+    assert_eq!(
+        resumed["result"]["_meta"], created["result"]["_meta"],
+        "{resumed}"
+    );
+    for (request, model) in [(5, "other"), (6, "plain"), (7, "model")] {
+        peer.send(
+            request,
+            "session/set_config_option",
+            json!({"sessionId":"session","configId":"model","value":model}),
+        );
+        let switched = peer.response(request);
+        assert!(switched.get("error").is_none(), "{switched}");
+        let current = config_option(&switched, "model")
+            .unwrap_or_else(|| panic!("no model option after the switch: {switched}"));
+        assert_eq!(current["currentValue"], model, "{switched}");
+        let declared = declared_efforts(&created, model);
+        let Some(option) = config_option(&switched, "effort") else {
+            assert!(
+                declared.is_empty(),
+                "the switch to {model} lost its effort option: {switched}"
+            );
+            continue;
+        };
+        assert!(
+            !declared.is_empty(),
+            "the switch to {model} gained an effort option: {switched}"
+        );
+        let values: Vec<String> = option["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|choice| choice["value"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(values, declared, "{switched}");
+    }
+    peer.close();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn acp_stdio_keeps_session_replies_unchanged_without_the_lody_declaration_or_catalog() {
+    for (lody, catalog, external) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            let mut methods = METHODS.to_vec();
+            methods.push("session.methods");
+            if catalog {
+                methods.extend(["provider.models.query", "session.model.update"]);
+            }
+            wire.hello(&methods);
+            wire.created();
+            for _ in 0..if external { 2 } else { 1 } {
+                let attach = wire.read("session.attach");
+                let mut record = attach_record(&attach);
+                if external {
+                    record["agentId"] = json!("external:codex");
+                }
+                wire.reply(&attach, record);
+                let history = wire.read("session.history");
+                wire.reply(
+                    &history,
+                    json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+                );
+                let methods = wire.read("session.methods");
+                wire.reply(
+                    &methods,
+                    if catalog {
+                        json!({"methods":[{"name":"session.model.update","mutating":true}]})
+                    } else {
+                        json!({"methods":[]})
+                    },
+                );
+                if catalog {
+                    let catalog = wire.read("provider.models.query");
+                    wire.reply(&catalog, lody_catalog());
+                }
+            }
+            detached_eof(wire);
+        });
+        let mut peer = Peer::start(&home);
+        if lody {
+            peer.send(
+                1,
+                "initialize",
+                json!({"protocolVersion":1,"clientCapabilities":{"_meta":{"lody":{}}}}),
+            );
+            assert_eq!(peer.response(1)["result"]["protocolVersion"], 1);
+        } else {
+            peer.initialize();
+        }
+        peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+        let created = peer.response(2);
+        assert!(created.get("error").is_none(), "{created}");
+        assert!(
+            created["result"].get("_meta").is_none(),
+            "lody={lody} catalog={catalog} external={external}: {created}"
+        );
+        if catalog {
+            assert!(
+                config_option(&created, "model")
+                    .is_some_and(|option| option["currentValue"] == "model"),
+                "lody={lody} catalog={catalog} external={external}: {created}"
+            );
+        }
+        if external {
+            peer.send(
+                3,
+                "session/load",
+                json!({"sessionId":"session","cwd":home.0,"mcpServers":[]}),
+            );
+            let loaded = peer.response(3);
+            assert!(loaded.get("error").is_none(), "{loaded}");
+            assert!(
+                loaded["result"].get("_meta").is_none(),
+                "an external driven Session must not report catalog efforts: {loaded}"
+            );
+            assert!(
+                config_option(&loaded, "model")
+                    .is_some_and(|option| option["currentValue"] == "model"),
+                "{loaded}"
+            );
+        }
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
+fn acp_stdio_reads_the_lody_declaration_from_a_version_two_initialize() {
+    for declared in [true, false] {
+        let home = Home::new();
+        let daemon = home.daemon(|wire| {
+            let mut methods = METHODS.to_vec();
+            methods.extend([
+                "session.methods",
+                "provider.models.query",
+                "session.model.update",
+            ]);
+            wire.hello(&methods);
+            wire.created();
+            let attach = wire.read("session.attach");
+            let mut record = attach_record(&attach);
+            record["capabilitySnapshot"] =
+                declaration(json!({"supported":true,"effortOptions":["low"]}));
+            wire.reply(&attach, record);
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+            );
+            let methods = wire.read("session.methods");
+            wire.reply(
+                &methods,
+                json!({"methods":[{"name":"session.model.update","mutating":true}]}),
+            );
+            let catalog = wire.read("provider.models.query");
+            wire.reply(
+                &catalog,
+                json!({"models":[catalog_model("test","model",true,json!({"supported":true,"effortOptions":["low"]}))],"next":null}),
+            );
+            detached_eof(wire);
+        });
+        let mut peer = Peer::start(&home);
+        let capabilities = if declared {
+            json!({"_meta":{"lody":{}}})
+        } else {
+            json!({})
+        };
+        peer.send(1,"initialize",json!({"protocolVersion":2,"info":{"name":"lody","version":"0.125.1"},"clientCapabilities":{"_meta":{"lody":{"subagentEvents":{"version":1}}}},"capabilities":capabilities}));
+        assert_eq!(peer.response(1)["result"]["protocolVersion"], 1);
+        peer.send(2, "session/new", json!({"cwd":home.0,"mcpServers":[]}));
+        let created = peer.response(2);
+        assert!(created.get("error").is_none(), "{created}");
+        if declared {
+            assert_eq!(
+                created["result"]["_meta"],
+                json!({"lody":{"modelCapabilities":{"version":1,"models":{
+                    "model":{"effortValues":["provider-default","low"]}
+                }}}}),
+                "{created}"
+            );
+        } else {
+            assert!(
+                created["result"].get("_meta").is_none(),
+                "the version 2 client capabilities are the effective declaration: {created}"
+            );
+        }
+        peer.close();
+        daemon.join().unwrap();
+    }
+}
+
 #[test]
 fn acp_stdio_lody_snapshots_background_lifecycle_and_terminal_fork_use_real_facts() {
     for version in [0, 2, 1] {
