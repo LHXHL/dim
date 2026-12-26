@@ -2248,6 +2248,28 @@ async fn a_child_branch_and_a_fork_see_the_list_the_parent_was_delivered() {
         changed.inputs
     );
 
+    let forked_events = dim_agent_runtime::testing::branch_events(&forked, "main", ..)
+        .await
+        .unwrap();
+    assert!(
+        forked_events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::PromptChanged(data) if data.inputs.iter().any(|input| input == handover_id)
+        )),
+        "the fork lost the list change the parent turn delivered"
+    );
+    assert!(
+        forked_events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputConsumed(data) if data.input_id == handover_id
+        )),
+        "the fork lost the consumption of the delivered list"
+    );
+    assert!(
+        !forked_events.iter().any(|event| event.id == guard),
+        "the fork kept the plain guard copy of the list"
+    );
+
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -2462,17 +2484,21 @@ async fn a_legacy_child_instruction_scope_is_cleared_after_the_selection_empties
 
     let (server, _, model) = product(home.path(), None).await;
     let mut client = negotiated_client(&server).await;
-    let host = client.rpc(GET, json!({"sessionId":id})).await;
-    assert_ok(&host);
-    assert_ok(
-        &client
-            .rpc(
-                UPDATE,
-                json!({"sessionId":id,"expectedVersion":host["result"]["version"],"appendSystemPrompt":"legacy"}),
-            )
-            .await,
-    );
     branch_turn(&mut client, &id, &child, "after the upgrade").await;
+    let restored = server.agent().unwrap().get_session(&id).unwrap();
+    let snapshot = restored
+        .line(&child)
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap();
+    assert!(
+        !snapshot
+            .entries
+            .keys()
+            .any(|(source, _)| source == "dim/skills/instructions"),
+        "{:?}",
+        snapshot.entries.keys().collect::<Vec<_>>()
+    );
     let (system, _) = model_texts(&model);
     assert!(!system.contains("<skills_instructions>"), "{system}");
 
@@ -2516,7 +2542,11 @@ async fn legacy_child_instruction_scopes_leave_the_system_prompt_when_the_select
     );
     branch_turn(&mut client, &id, &grandchild, "before the upgrade").await;
     let (system, _) = model_texts(&model);
-    assert!(system.contains("<skills_instructions>"), "{system}");
+    assert!(
+        system.contains("Legacy child skills instructions.")
+            && system.contains("Legacy grandchild skills instructions."),
+        "the fixture lost one of its legacy instruction scopes: {system}"
+    );
 
     let host = client.rpc(GET, json!({"sessionId":id})).await;
     assert_ok(&host);
@@ -2542,6 +2572,29 @@ async fn legacy_child_instruction_scopes_leave_the_system_prompt_when_the_select
     branch_turn(&mut client, &id, &grandchild, "after the restart").await;
     let (system, _) = model_texts(&model);
     assert!(!system.contains("<skills_instructions>"), "{system}");
+
+    let host = client.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&host);
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":host["result"]["version"],"skills":["docs-style"]}),
+            )
+            .await,
+    );
+    branch_turn(&mut client, &id, &grandchild, "after the widened selection").await;
+    let (system, _) = model_texts(&model);
+    assert_eq!(
+        system.matches("<skills_instructions>").count(),
+        1,
+        "the restored selection took a legacy instruction copy with it: {system}"
+    );
+    assert!(
+        !system.contains("Legacy child skills instructions.")
+            && !system.contains("Legacy grandchild skills instructions."),
+        "{system}"
+    );
 
     server.shutdown();
     server.join().await.unwrap();
@@ -2580,6 +2633,20 @@ async fn legacy_child_instruction_scopes_do_not_block_reopening() {
     let (server, _, model) = product(home.path(), None).await;
     let mut client = negotiated_client(&server).await;
     branch_turn(&mut client, &id, &grandchild, "after the upgrade").await;
+    let restored = server.agent().unwrap().get_session(&id).unwrap();
+    let snapshot = restored
+        .line(&grandchild)
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap();
+    assert!(
+        !snapshot
+            .entries
+            .keys()
+            .any(|(source, _)| source == "dim/skills/instructions"),
+        "{:?}",
+        snapshot.entries.keys().collect::<Vec<_>>()
+    );
     let (system, _) = model_texts(&model);
     assert!(!system.contains("<skills_instructions>"), "{system}");
 
@@ -2945,18 +3012,17 @@ struct Promotions {
 }
 
 impl Promotions {
-    async fn start(selection: &[&str]) -> Self {
+    async fn start(selection: Option<&[&str]>) -> Self {
         let home = private_temp_dir("dh-skills-promote-selection-");
         write_project_skills(home.path());
         let (server, mut plain, model) = product(home.path(), None).await;
         select_model(&mut plain).await;
         let mut client = update_client(&server).await;
-        let id = create(
-            &mut client,
-            home.path(),
-            json!({"skills":selection,"tools":["skill"]}),
-        )
-        .await;
+        let mut created = json!({"tools":["skill"]});
+        if let Some(selection) = selection {
+            created["skills"] = json!(selection);
+        }
+        let id = create(&mut client, home.path(), created).await;
         deletion::turn(&mut client, &id, "warm").await;
         let session = server.agent().unwrap().get_session(&id).unwrap();
         let hook = Probe::new();
@@ -3055,7 +3121,7 @@ async fn promote(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_promotion_is_rejected_when_the_selection_widens_under_the_checks() {
-    let promotions = Promotions::start(&["docs-style"]).await;
+    let promotions = Promotions::start(Some(&["docs-style"])).await;
     let mut client = update_client(&promotions.server).await;
     promotions.hold_turn(&mut client).await;
     promotions
@@ -3157,7 +3223,7 @@ async fn a_promotion_is_rejected_when_the_selection_widens_under_the_checks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_promotion_is_rejected_when_the_selection_narrows_under_the_checks() {
-    let promotions = Promotions::start(&["docs-style", "release-ops"]).await;
+    let promotions = Promotions::start(Some(&["docs-style", "release-ops"])).await;
     let mut client = update_client(&promotions.server).await;
     promotions.hold_turn(&mut client).await;
     promotions
@@ -3243,63 +3309,65 @@ async fn a_promotion_is_rejected_when_the_selection_narrows_under_the_checks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_promotion_settles_when_the_turn_changes_but_the_selection_holds() {
-    let promotions = Promotions::start(&["docs-style", "release-ops"]).await;
-    let mut client = update_client(&promotions.server).await;
-    promotions.hold_turn(&mut client).await;
-    promotions
-        .queue(&mut client, "tool:wait {\"millis\":20}")
+    for selection in [Some(&["docs-style", "release-ops"][..]), None] {
+        let promotions = Promotions::start(selection).await;
+        let mut client = update_client(&promotions.server).await;
+        promotions.hold_turn(&mut client).await;
+        promotions
+            .queue(&mut client, "tool:wait {\"millis\":20}")
+            .await;
+        let (queued_id, queued_sequence) = promotions
+            .queue(&mut client, "$skill: docs-style keep-same")
+            .await;
+
+        promotions.tail.arm();
+        let promotion = promote(
+            &promotions.server,
+            &promotions.id,
+            &queued_id,
+            queued_sequence,
+        )
         .await;
-    let (queued_id, queued_sequence) = promotions
-        .queue(&mut client, "$skill: docs-style keep-same")
-        .await;
+        promotions.tail.holds().await;
+        promotions.model.hold.store(true, Ordering::SeqCst);
+        promotions.model.release.notify_one();
+        settled("the next turn is held", promotions.model.entered.notified()).await;
+        promotions.tail.open();
+        let promoted = promotion.await.unwrap();
+        assert_ok(&promoted);
+        assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
 
-    promotions.tail.arm();
-    let promotion = promote(
-        &promotions.server,
-        &promotions.id,
-        &queued_id,
-        queued_sequence,
-    )
-    .await;
-    promotions.tail.holds().await;
-    promotions.model.hold.store(true, Ordering::SeqCst);
-    promotions.model.release.notify_one();
-    settled("the next turn is held", promotions.model.entered.notified()).await;
-    promotions.tail.open();
-    let promoted = promotion.await.unwrap();
-    assert_ok(&promoted);
-    assert_eq!(promoted["result"]["status"], "deleted", "{promoted}");
+        promotions.model.release.notify_one();
+        assert_ok(
+            &client
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId":promotions.id,"branchId":"main"}),
+                )
+                .await,
+        );
+        let delivered = promotions
+            .model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| serde_json::to_string(&request.messages).unwrap())
+            .find(|messages| messages.contains("keep-same"))
+            .expect("the promoted steer reached a request");
+        assert_eq!(
+            delivered.matches("Follow docs-style.").count(),
+            1,
+            "the promotion across a turn change lost or repeated the Skill body: {delivered}"
+        );
 
-    promotions.model.release.notify_one();
-    assert_ok(
-        &client
-            .rpc(
-                "session.idle",
-                json!({"sessionId":promotions.id,"branchId":"main"}),
-            )
-            .await,
-    );
-    let delivered = promotions
-        .model
-        .requests
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|request| serde_json::to_string(&request.messages).unwrap())
-        .find(|messages| messages.contains("keep-same"))
-        .expect("the promoted steer reached a request");
-    assert_eq!(
-        delivered.matches("Follow docs-style.").count(),
-        1,
-        "the promotion across a turn change lost or repeated the Skill body: {delivered}"
-    );
-
-    promotions.finish().await;
+        promotions.finish().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_promotion_is_rejected_when_the_selection_returns_to_an_earlier_value() {
-    let promotions = Promotions::start(&["docs-style"]).await;
+    let promotions = Promotions::start(Some(&["docs-style"])).await;
     let mut client = update_client(&promotions.server).await;
     promotions.hold_turn(&mut client).await;
     promotions.queue(&mut client, "one").await;
