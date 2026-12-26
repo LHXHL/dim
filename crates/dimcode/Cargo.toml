@@ -51,6 +51,7 @@ dev-tests = []
 serde_json.workspace = true
 tokio.workspace = true
 dim-cli = { path = "../dim-cli" }
+dim-endpoint.workspace = true
 dim-migration.workspace = true
 dim-app-server.workspace = true
 dim-session-title.workspace = true

@@ -15,7 +15,6 @@ mod connection;
 mod content_encoding_fixture;
 mod control;
 pub mod e2b_environment;
-pub mod endpoint;
 pub mod environment;
 mod exec_shell_settings;
 mod execution_settings;

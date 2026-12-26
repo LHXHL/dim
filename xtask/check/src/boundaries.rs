@@ -202,6 +202,14 @@ fn verify_package_roles(
                     }
                 }
                 Role::HostOrDelivery | Role::LegacyFragmentOrSplit => {
+                    if name == "dim-endpoint"
+                        && !matches!(dep.as_str(), "dim-agent-types" | "dim-agent-capabilities")
+                    {
+                        return Err(format!(
+                            "dim-endpoint may depend only on dim-agent-types or dim-agent-capabilities, not {dep}"
+                        )
+                        .into());
+                    }
                     if name == "dim-app-server" && (dep == "dim-cli" || dep == "dimcode") {
                         return Err(format!("dim-app-server cannot depend on {dep}").into());
                     }
@@ -677,6 +685,44 @@ mod tests {
             error.contains("dim-cli -> dim-migration -> dim-app-server"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn dim_endpoint_depends_only_on_types_or_capabilities() {
+        let boundaries = ModuleBoundaries {
+            package_roles: PackageRoles {
+                foundation: BTreeSet::from([
+                    "dim-agent-types".into(),
+                    "dim-agent-runtime".into(),
+                    "dim-agent-capabilities".into(),
+                ]),
+                host_or_delivery: BTreeSet::from(["dim-app-server".into(), "dim-endpoint".into()]),
+                ..PackageRoles::default()
+            },
+            ..ModuleBoundaries::default()
+        };
+        let allowed = BTreeMap::from([
+            ("dim-agent-types".into(), BTreeSet::new()),
+            ("dim-agent-runtime".into(), BTreeSet::new()),
+            ("dim-agent-capabilities".into(), BTreeSet::new()),
+            ("dim-app-server".into(), BTreeSet::new()),
+            (
+                "dim-endpoint".into(),
+                BTreeSet::from(["dim-agent-types".into(), "dim-agent-capabilities".into()]),
+            ),
+        ]);
+        verify_package_roles(&boundaries, &allowed).unwrap();
+
+        for forbidden in ["dim-agent-runtime", "dim-app-server"] {
+            let mut bad = allowed.clone();
+            bad.get_mut("dim-endpoint")
+                .unwrap()
+                .insert(forbidden.into());
+            let error = verify_package_roles(&boundaries, &bad)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("dim-endpoint may depend only on"), "{error}");
+        }
     }
 
     #[test]

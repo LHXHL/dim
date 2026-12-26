@@ -18,13 +18,13 @@ use dim_agent_capabilities::environment::{MountTarget, SERVICE_FS_HOST, SERVICE_
 use dim_agent_capabilities::file_storage::ReadReply;
 use dim_agent_capabilities::host::cancelled_on;
 use dim_app_server::e2b_environment::{E2bConnectRequest, E2bEnvironmentError, E2bEnvironments};
-use dim_app_server::endpoint::{EndpointConfig, serve_channel};
 use dim_app_server::environment::ExecutionEnvironments;
 use dim_app_server::sandbox_settings::{
     SOURCE as SANDBOX_SOURCE, SandboxSettings, SandboxSettingsError,
 };
 use dim_app_server::settings::{ReadUser, ReplaceUser, Settings, SettingsScope};
 use dim_app_server::{ServerConfig, serve};
+use dim_endpoint::{EndpointConfig, serve_channel};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use rutis_bridge::channel::{Close, Closer};

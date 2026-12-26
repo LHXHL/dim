@@ -24,9 +24,6 @@ use dim_agent_types::{
     AgentEvent, CollaborationOutcome, EventKind, MessageContent, MessagePart, ModelRequest, Role,
     ToolContent, ToolMode,
 };
-use dim_app_server::endpoint::{
-    EndpointConfig, EndpointLinksConfig, mount_endpoint_plugins, start_links,
-};
 use dim_app_server::environment::{EnvironmentError, ExecutionEnvironments};
 use dim_app_server::links::{
     LinkRow, archive_filename_for_current_host, lookup_official_plugin, read_links_file,
@@ -34,6 +31,7 @@ use dim_app_server::links::{
 use dim_app_server::{
     CollaborationMembers, MemberCall, MemberError, MemberReply, RunningServer, ServerConfig, serve,
 };
+use dim_endpoint::{EndpointConfig, EndpointLinksConfig, mount_endpoint_plugins, start_links};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, FiberView, Key, TypeKey};
 use rutis_bridge::channel::PeerId;

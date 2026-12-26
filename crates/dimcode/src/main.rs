@@ -114,7 +114,7 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("endpoint") {
-        if let Err(error) = dim_app_server::endpoint::run_cli(std::env::args().skip(2)) {
+        if let Err(error) = dim_endpoint::run_cli(std::env::args().skip(2)) {
             eprintln!("Error: {error}");
             std::process::exit(1);
         }

@@ -1816,6 +1816,7 @@ dependencies = [
  "dim-app-server",
  "dim-cli",
  "dim-client",
+ "dim-endpoint",
  "dim-event-hub",
  "dim-goal",
  "dim-image-understanding",
