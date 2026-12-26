@@ -6,11 +6,11 @@ use crate::{
         ListSubscriptionsRequest, Origin, SubscribeRequest, SubscribeTarget, UnsubscribeRequest,
     },
 };
+use dim_agent_capabilities::methods::ManagementMethods;
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply,
 };
 use dim_agent_types::InputMode;
-use dim_app_server::methods::ManagementMethods;
 use rutis::Ctx;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

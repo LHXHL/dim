@@ -4,14 +4,14 @@ use crate::{
     runs,
     runs::{Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
 };
+use dim_agent_capabilities::{
+    CallRequest, LaunchOrigin, LaunchRequest, SessionRequest, Sessions, SessionsError,
+    SessionsErrorKind,
+};
 use dim_agent_runtime::InputWrite;
 use dim_agent_types::{
     AgentEvent, ContentBlock, DEFAULT_BRANCH_ID, InputBlock, InputMessageData, InputMode,
     PermissionPolicy, PermissionPreset, ROOT_BRANCH_ID, UserInput, markup::escaped,
-};
-use dim_app_server::{
-    CallRequest, LaunchOrigin, LaunchRequest, SessionRequest, Sessions, SessionsError,
-    SessionsErrorKind,
 };
 use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
@@ -233,7 +233,7 @@ pub async fn accept(shared: Arc<Shared>, job_id: &str) -> Result<Delivery, Sched
 }
 
 pub async fn tick(shared: &Arc<Shared>) -> Result<(), SchedulerError> {
-    dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || {
+    dim_agent_capabilities::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || {
         tick_inner(shared)
     })
     .await
@@ -463,8 +463,10 @@ fn stop_time_passed(run: &Delivery, now: Timestamp) -> bool {
 }
 
 pub async fn prune(shared: Arc<Shared>) {
-    let admitted =
-        dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async {
+    let admitted = dim_agent_capabilities::ProcessActivity::keep_typed(
+        &shared.activity,
+        &shared.ctx,
+        || async {
             let _pass = shared.pruning.lock().await;
             let pending = match prune_once(&shared).await {
                 Ok(pending) => pending,
@@ -476,8 +478,9 @@ pub async fn prune(shared: Arc<Shared>) {
             shared
                 .retention
                 .store(pending, std::sync::atomic::Ordering::Relaxed);
-        })
-        .await;
+        },
+    )
+    .await;
     if admitted.is_err() {
         shared
             .retention
@@ -649,8 +652,10 @@ async fn stop_at(shared: Arc<Shared>, run_id: String, session_id: String, deadli
         return;
     }
     loop {
-        let done =
-            dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async {
+        let done = dim_agent_capabilities::ProcessActivity::keep_typed(
+            &shared.activity,
+            &shared.ctx,
+            || async {
                 if !record_exists(&shared, &run_id).await {
                     ended(&shared);
                     return true;
@@ -674,9 +679,10 @@ async fn stop_at(shared: Arc<Shared>, run_id: String, session_id: String, deadli
                     }
                     Err(_) => false,
                 }
-            })
-            .await
-            .ok();
+            },
+        )
+        .await
+        .ok();
         match done {
             None => {
                 if !shared.pause(std::time::Duration::from_secs(1)).await {
@@ -806,22 +812,26 @@ async fn settle_target_gone(
 }
 
 pub async fn settle_delivering(shared: &Arc<Shared>) {
-    let _ = dim_app_server::ProcessActivity::keep_typed(&shared.activity, &shared.ctx, || async {
-        let _pass = shared.settling.lock().await;
-        let deliveries = match runs::read(&shared.files, &shared.stop).await {
-            Ok(deliveries) => deliveries,
-            Err(error) => {
-                tracing::warn!(%error, "scheduler lookup pass failed");
-                return;
+    let _ = dim_agent_capabilities::ProcessActivity::keep_typed(
+        &shared.activity,
+        &shared.ctx,
+        || async {
+            let _pass = shared.settling.lock().await;
+            let deliveries = match runs::read(&shared.files, &shared.stop).await {
+                Ok(deliveries) => deliveries,
+                Err(error) => {
+                    tracing::warn!(%error, "scheduler lookup pass failed");
+                    return;
+                }
+            };
+            for run in deliveries
+                .iter()
+                .filter(|run| run.state == DeliveryState::Delivering)
+            {
+                lookup_now(shared, &run.run_id).await;
             }
-        };
-        for run in deliveries
-            .iter()
-            .filter(|run| run.state == DeliveryState::Delivering)
-        {
-            lookup_now(shared, &run.run_id).await;
-        }
-    })
+        },
+    )
     .await;
 }
 

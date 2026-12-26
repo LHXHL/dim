@@ -59,6 +59,8 @@ pub(crate) const SESSION_NAMESPACE: &str = "session.agent";
 mod sessions;
 #[cfg(feature = "testing")]
 pub use sessions::SessionsTestBackend;
+#[cfg(feature = "testing")]
+pub use sessions::sessions_from_test_backend;
 pub use sessions::{
     CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
     LaunchOrigin, LaunchReply, LaunchRequest, SessionPermissions, SessionRef, SessionRequest,
@@ -342,16 +344,7 @@ impl Event for UnloadedSessionDeleted {
     const NAME: &'static str = "agent/unloaded-session-deleted";
     type Value = ();
 }
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionDeleted {
-    pub agent_id: String,
-    pub session_id: String,
-}
-impl Event for SessionDeleted {
-    const NAME: &'static str = "agent/session-deleted";
-    type Value = ();
-}
+pub use dim_agent_capabilities::SessionDeleted;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentOpError {
@@ -1026,8 +1019,10 @@ impl Plugin for AgentDirectoryPlugin {
             default_agent_id: OnceLock::new(),
             server_instance_id: uuid::Uuid::new_v4().to_string(),
         }))?;
-        ctx.provide_as::<Sessions>(Arc::new(Sessions::new(ctx.clone())))?;
-        ctx.provide_as::<SessionPermissions>(Arc::new(SessionPermissions::new(ctx.clone())))?;
+        ctx.provide_as::<Sessions>(Arc::new(sessions::make_sessions_service(ctx.clone())))?;
+        ctx.provide_as::<SessionPermissions>(Arc::new(sessions::make_permissions_service(
+            ctx.clone(),
+        )))?;
         Ok(())
     }
 }

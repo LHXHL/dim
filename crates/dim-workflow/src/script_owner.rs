@@ -8,14 +8,15 @@ use crate::script_events::{Events, SessionNotices};
 use crate::script_report::{self, Delivery, ReportSink, Reports};
 use crate::script_run::{self, Control, StartRun, SubmitRun};
 use crate::script_stage::{SessionStages, sessions};
+use dim_agent_capabilities::methods::ManagementMethods;
 use dim_agent_capabilities::methods::{
     Handler, Interruption, MethodCall, MethodDecl, RpcError, params,
 };
+use dim_agent_capabilities::{
+    Empty, ProcessActivity, ProcessActivityError, SessionPermissions, Sessions,
+};
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, PublicService};
 use dim_agent_types::PermissionPolicy;
-use dim_app_server::methods::ManagementMethods;
-use dim_app_server::protocol::Empty;
-use dim_app_server::{ProcessActivity, ProcessActivityError, SessionPermissions, Sessions};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use rutis_bridge::session::{HostDispatch, host_key};

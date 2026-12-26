@@ -3,8 +3,10 @@ use crate::{
     model::{Origin, Target, source_of},
     state::InstanceState,
 };
+use dim_agent_capabilities::file_storage::plugin_files::{
+    PluginFileError, PluginFiles, WithLock, WithLockChange,
+};
 use dim_agent_types::InputMode;
-use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},

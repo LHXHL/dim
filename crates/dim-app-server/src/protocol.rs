@@ -732,14 +732,7 @@ pub struct ModelSelection {
     )]
     pub model_id: Option<String>,
 }
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CreateWorktree {
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub base: Option<String>,
-    #[serde(default, deserialize_with = "optional_non_null")]
-    pub branch: Option<String>,
-}
+pub use dim_agent_capabilities::CreateWorktree;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelPreview {
@@ -2417,15 +2410,7 @@ fn protocol_version<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
     Ok(value as u32)
 }
 
-pub(crate) fn optional_worktree<'de, D>(deserializer: D) -> Result<Option<CreateWorktree>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
-    CreateWorktree::deserialize(serde_json::Value::Object(fields))
-        .map(Some)
-        .map_err(serde::de::Error::custom)
-}
+pub(crate) use dim_agent_capabilities::optional_worktree;
 
 pub(crate) fn optional_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where

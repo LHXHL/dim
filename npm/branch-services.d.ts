@@ -1337,6 +1337,139 @@ export interface ProcessActivity {
   fault(fault: ProcessFault): Promise<void>
 }
 
+export type SessionRef = {
+  sessionId: string
+  branchId: string
+}
+
+export type SessionsError =
+  | { code: "rejected"; message: string }
+  | { code: "no_session"; message: string }
+  | { code: "session_closing"; message: string }
+  | { code: "session_reloading"; message: string }
+  | { code: "session_unavailable"; message: string; reason: string }
+  | { code: "no_line"; message: string; line: string }
+  | { code: "no_service"; message: string; service: string }
+  | { code: "not_data_face"; message: string; service: string }
+  | { code: "method_not_routable"; message: string; service: string; method: string }
+  | { code: "wrong_scope"; message: string; service: string; group: string }
+  | { code: "routed"; name: string; owner_code?: string | null; message: string; data?: import('./plugin.js').BridgeJsonValue | null; retryable: boolean }
+  | { code: "agent_unknown"; message: string }
+  | { code: "session_closed"; message: string }
+  | { code: "branch_missing"; message: string }
+  | { code: "branch_ended"; message: string }
+  | { code: "reloading"; message: string }
+  | { code: "future_sequence"; message: string }
+  | { code: "ambiguous"; message: string }
+  | { code: "publication_unknown"; message: string }
+  | { code: "failed"; message: string }
+
+export interface SessionPermissions {
+  /** @throws {SessionsErrorThrown} */
+  permission(request: SessionRef): Promise<PermissionState>
+}
+
+export type ModelId = {
+  providerId: string
+  modelId: string
+}
+
+export type LaunchOrigin = "automation"
+
+export type CreateWorktree = {
+  base?: string | null
+  branch?: string | null
+}
+
+export type LaunchRequest = {
+  launchId?: string | null
+  agent?: string | null
+  cwd: string
+  model?: ModelId | null
+  reasoningEffort?: string
+  policy?: Partial<import('./plugin.js').PermissionPolicy> | null
+  starter?: SessionRef | null
+  origin?: LaunchOrigin | null
+  title?: string | null
+  tools?: string[] | null
+  skills?: string[] | null
+  worktree?: CreateWorktree | null
+}
+
+export type CreatedWorktreeReply = {
+  taskId: string
+  root: string
+  cwd: string
+  repository: string
+  sourceCwd?: string | null
+  base: string
+  branch: string
+}
+
+export type LaunchReply = {
+  sessionId: string
+  policy: import('./plugin.js').PermissionPolicy
+  worktree?: CreatedWorktreeReply | null
+}
+
+export type LaunchModelRequest = {
+  cwd: string
+  agent?: string | null
+  model?: ModelId | null
+  reasoningEffort?: string
+}
+
+export type SessionRequest = {
+  sessionId: string
+}
+
+export type ExistsReply = {
+  exists: boolean
+}
+
+export type DefaultBranchReply = {
+  defaultBranchId: string
+}
+
+export type HistoryRequest = {
+  sessionId: string
+  branchId: string
+  after?: number | bigint | null
+  through?: number | bigint | null
+  atLeast?: number | bigint | null
+  limit?: number | bigint | null
+}
+
+export type HistoryPage = {
+  through: number | bigint
+  events: import('./plugin.js').BranchEvent[]
+}
+
+export type CallRequest = {
+  sessionId: string
+  lineId?: string | null
+  service: string
+  method: string
+  args?: import('./plugin.js').BridgeJsonValue[]
+}
+
+export interface Sessions {
+  /** @throws {SessionsErrorThrown} */
+  launch(request: LaunchRequest): Promise<LaunchReply>
+  /** @throws {SessionsErrorThrown} */
+  validateLaunchModel(request: LaunchModelRequest): Promise<void>
+  /** @throws {SessionsErrorThrown} */
+  exists(request: SessionRequest): Promise<ExistsReply>
+  /** @throws {SessionsErrorThrown} */
+  delete(request: SessionRequest): Promise<Empty>
+  /** @throws {SessionsErrorThrown} */
+  permissionDefaults(request: Empty): Promise<import('./plugin.js').PermissionPolicy>
+  /** @throws {SessionsErrorThrown} */
+  defaultBranchId(request: SessionRequest): Promise<DefaultBranchReply>
+  /** @throws {SessionsErrorThrown} */
+  history(request: HistoryRequest): Promise<HistoryPage>
+}
+
 export type PromptScope =
   | { kind: "branch"; timeline: string }
   | { kind: "turn"; timeline: string; id: string }
@@ -1345,11 +1478,6 @@ export type PromptScope =
 export type PromptSourceTarget = {
   source: string
   scope: PromptScope
-}
-
-export type ModelId = {
-  providerId: string
-  modelId: string
 }
 
 export type ModelInputLimits = {
@@ -3358,137 +3486,6 @@ export interface DimAccount {
   title(request: TitleRequest, cancelled: () => void | Promise<void>): Promise<TitleReply>
 }
 
-export type SessionRef = {
-  sessionId: string
-  branchId: string
-}
-
-export type SessionsError =
-  | { code: "rejected"; message: string }
-  | { code: "no_session"; message: string }
-  | { code: "session_closing"; message: string }
-  | { code: "session_reloading"; message: string }
-  | { code: "session_unavailable"; message: string; reason: string }
-  | { code: "no_line"; message: string; line: string }
-  | { code: "no_service"; message: string; service: string }
-  | { code: "not_data_face"; message: string; service: string }
-  | { code: "method_not_routable"; message: string; service: string; method: string }
-  | { code: "wrong_scope"; message: string; service: string; group: string }
-  | { code: "routed"; name: string; owner_code?: string | null; message: string; data?: import('./plugin.js').BridgeJsonValue | null; retryable: boolean }
-  | { code: "agent_unknown"; message: string }
-  | { code: "session_closed"; message: string }
-  | { code: "branch_missing"; message: string }
-  | { code: "branch_ended"; message: string }
-  | { code: "reloading"; message: string }
-  | { code: "future_sequence"; message: string }
-  | { code: "ambiguous"; message: string }
-  | { code: "publication_unknown"; message: string }
-  | { code: "failed"; message: string }
-
-export interface SessionPermissions {
-  /** @throws {SessionsErrorThrown} */
-  permission(request: SessionRef): Promise<PermissionState>
-}
-
-export type LaunchOrigin = "automation"
-
-export type CreateWorktree = {
-  base?: string | null
-  branch?: string | null
-}
-
-export type LaunchRequest = {
-  launchId?: string | null
-  agent?: string | null
-  cwd: string
-  model?: ModelId | null
-  reasoningEffort?: string
-  policy?: Partial<import('./plugin.js').PermissionPolicy> | null
-  starter?: SessionRef | null
-  origin?: LaunchOrigin | null
-  title?: string | null
-  tools?: string[] | null
-  skills?: string[] | null
-  worktree?: CreateWorktree | null
-}
-
-export type CreatedWorktreeReply = {
-  taskId: string
-  root: string
-  cwd: string
-  repository: string
-  sourceCwd?: string | null
-  base: string
-  branch: string
-}
-
-export type LaunchReply = {
-  sessionId: string
-  policy: import('./plugin.js').PermissionPolicy
-  worktree?: CreatedWorktreeReply | null
-}
-
-export type LaunchModelRequest = {
-  cwd: string
-  agent?: string | null
-  model?: ModelId | null
-  reasoningEffort?: string
-}
-
-export type SessionRequest = {
-  sessionId: string
-}
-
-export type ExistsReply = {
-  exists: boolean
-}
-
-export type Empty2 = {
-}
-
-export type DefaultBranchReply = {
-  defaultBranchId: string
-}
-
-export type HistoryRequest = {
-  sessionId: string
-  branchId: string
-  after?: number | bigint | null
-  through?: number | bigint | null
-  atLeast?: number | bigint | null
-  limit?: number | bigint | null
-}
-
-export type HistoryPage = {
-  through: number | bigint
-  events: import('./plugin.js').BranchEvent[]
-}
-
-export type CallRequest = {
-  sessionId: string
-  lineId?: string | null
-  service: string
-  method: string
-  args?: import('./plugin.js').BridgeJsonValue[]
-}
-
-export interface Sessions {
-  /** @throws {SessionsErrorThrown} */
-  launch(request: LaunchRequest): Promise<LaunchReply>
-  /** @throws {SessionsErrorThrown} */
-  validateLaunchModel(request: LaunchModelRequest): Promise<void>
-  /** @throws {SessionsErrorThrown} */
-  exists(request: SessionRequest): Promise<ExistsReply>
-  /** @throws {SessionsErrorThrown} */
-  delete(request: SessionRequest): Promise<Empty2>
-  /** @throws {SessionsErrorThrown} */
-  permissionDefaults(request: Empty2): Promise<import('./plugin.js').PermissionPolicy>
-  /** @throws {SessionsErrorThrown} */
-  defaultBranchId(request: SessionRequest): Promise<DefaultBranchReply>
-  /** @throws {SessionsErrorThrown} */
-  history(request: HistoryRequest): Promise<HistoryPage>
-}
-
 export type AgentDescriptionsReply = {
   leader?: string | null
   member?: string | null
@@ -4803,6 +4800,8 @@ export interface Services {
   permissionRules: PermissionRules
   permission: Permission
   processActivity: ProcessActivity
+  sessionPermissions: SessionPermissions
+  sessions: Sessions
   prompt: Prompt
   guideEntries: GuideEntries
   promptSettings: PromptSettings
@@ -4834,8 +4833,6 @@ export interface Services {
   timelineStore: TimelineStoreFace
   scheduleJobs: ScheduleJobs
   dimAccount: DimAccount
-  sessionPermissions: SessionPermissions
-  sessions: Sessions
   collaborationSession: CollaborationSession
   collaborationMembers: CollaborationMembers
   collaborationMember: PeerMemberService

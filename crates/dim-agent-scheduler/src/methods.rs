@@ -7,6 +7,13 @@ use crate::{
     runs::{self, Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
 };
 use dim_agent_capabilities::{
+    LaunchModelRequest, ProcessActivity, ProcessActivityError, SessionRequest, Sessions,
+    SessionsErrorKind,
+    file_storage::plugin_files::PluginFiles,
+    methods::ManagementMethods,
+    settings::{Settings, SettingsChanged, settings_changes},
+};
+use dim_agent_capabilities::{
     methods::{
         Caller as RpcCaller, Handler, Interruption, MethodCall, MethodDecl, NotifyError, RpcError,
         params, reply,
@@ -17,13 +24,6 @@ use dim_agent_runtime::{
     CancelledFn, Names, PartRegistry, PartScope, cancelled_on, read_until_cancelled,
 };
 use dim_agent_types::{InputMode, ModelId, PermissionPreset};
-use dim_app_server::{
-    LaunchModelRequest, ProcessActivity, ProcessActivityError, SessionRequest, Sessions,
-    SessionsErrorKind,
-    methods::ManagementMethods,
-    plugin_files::PluginFiles,
-    settings::{Settings, SettingsChanged, settings_changes},
-};
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -315,7 +315,7 @@ pub struct SchedulerPlugin {
     activity: Key<ProcessActivity>,
     pub(crate) deliveries: DeliveryHolds,
     settings: Key<Settings>,
-    files: Key<dim_app_server::plugin_files::PluginFiles>,
+    files: Key<dim_agent_capabilities::file_storage::plugin_files::PluginFiles>,
     methods: Key<ManagementMethods>,
     sessions: Key<Sessions>,
     parts: Key<PartRegistry>,
