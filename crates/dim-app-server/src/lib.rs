@@ -120,6 +120,7 @@ pub struct ServerConfig {
     pub database_path: Option<PathBuf>,
     pub offline_migration: storage::OfflineMigration,
     pub session_postgres_url_file: Option<PathBuf>,
+    pub blob_store: storage::BlobStoreConfig,
     pub output_root: Option<PathBuf>,
     pub target_home: Option<PathBuf>,
     pub product_home: Option<PathBuf>,
@@ -176,6 +177,7 @@ impl Default for ServerConfig {
             database_path: None,
             offline_migration: storage::OfflineMigration::default(),
             session_postgres_url_file: None,
+            blob_store: storage::BlobStoreConfig::default(),
             output_root: None,
             target_home: None,
             product_home: None,
@@ -921,6 +923,19 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             "PostgreSQL Session storage requires a local database or target home".into(),
         ));
     }
+    let configured_blob_store: Option<Arc<dyn storage::BlobStore>> = match &config.blob_store {
+        storage::BlobStoreConfig::LocalFs => None,
+        storage::BlobStoreConfig::S3(s3_config) => {
+            if config.database_path.is_none() {
+                return Err(ServerError::Configuration(
+                    "S3 blob storage requires a local database or target home".into(),
+                ));
+            }
+            Some(Arc::new(
+                storage::S3BlobStore::from_config(s3_config).map_err(ServerError::Configuration)?,
+            ))
+        }
+    };
     let mut file_roots = Vec::new();
     for root in &config.file_roots {
         let root = std::fs::canonicalize(root)?;
@@ -1311,12 +1326,14 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(storage_methods::StorageMethodsPlugin::new(names)?))
         })?);
+        let blob_store = configured_blob_store.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |names| {
                 let mut plugin = storage::SessionStorePlugin::new(names, files_root)?;
                 plugin.postgres = postgres.clone();
+                plugin.blob_store = blob_store.clone();
                 Ok(Box::new(plugin))
             },
         )?);

@@ -283,6 +283,7 @@ impl WorkspaceTools {
                             target: &resolved.target,
                             cwd: std::path::Path::new(&resolved.cwd),
                             remote_host,
+                            session_files: self.owner.as_deref(),
                             session_id: &self.session_id,
                             show_env,
                             on_demand: resolved.on_demand,
@@ -338,6 +339,9 @@ impl WorkspaceTools {
         let Some(path) = fields.get("outputPath").and_then(|value| value.as_str()) else {
             return Ok(());
         };
+        if path.starts_with(crate::host::BLOB_REF_PREFIX) {
+            return Ok(());
+        }
         let path = PathBuf::from(path);
         if !path.exists() {
             return Ok(());

@@ -758,6 +758,14 @@ fn extract_dim_event_file_attr(text: &str) -> Option<(usize, usize, String)> {
 }
 
 fn extract_session_file_from_path(raw: &str) -> Option<(String, String)> {
+    if let Some(rest) = raw.strip_prefix("blob:session-files/")
+        && let Some((file_id, name)) = rest.split_once('/')
+        && !name.is_empty()
+        && !name.contains('/')
+        && uuid::Uuid::parse_str(file_id).is_ok()
+    {
+        return Some((file_id.to_owned(), name.to_owned()));
+    }
     let path = std::path::Path::new(raw);
     let name = path.file_name()?.to_str()?.to_owned();
     let file_dir = path.parent()?;

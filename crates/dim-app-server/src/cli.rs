@@ -374,6 +374,14 @@ pub fn run_with(
     let mut session_rows = None;
     let mut python = None;
     let mut roots = Vec::new();
+    let mut blob_store_kind = env_non_empty("DIM_BLOB_STORE");
+    let mut blob_s3_bucket = env_non_empty("DIM_BLOB_S3_BUCKET");
+    let mut blob_s3_region = env_non_empty("DIM_BLOB_S3_REGION");
+    let mut blob_s3_endpoint = env_non_empty("DIM_BLOB_S3_ENDPOINT");
+    let mut blob_s3_prefix = env_non_empty("DIM_BLOB_S3_PREFIX");
+    let mut blob_s3_path_style = env_bool("DIM_BLOB_S3_PATH_STYLE")?;
+    let mut blob_s3_credentials_file =
+        std::env::var_os("DIM_BLOB_S3_CREDENTIALS_FILE").map(PathBuf::from);
     let mut args = argv.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -500,9 +508,40 @@ pub fn run_with(
                     .ok_or("--root requires a directory")?;
                 roots.push(PathBuf::from(value));
             }
+            "--blob-store" => {
+                blob_store_kind = Some(args.next().ok_or("--blob-store requires local or s3")?);
+            }
+            "--blob-s3-bucket" => {
+                blob_s3_bucket = Some(
+                    args.next()
+                        .ok_or("--blob-s3-bucket requires a bucket name")?,
+                );
+            }
+            "--blob-s3-region" => {
+                blob_s3_region = Some(args.next().ok_or("--blob-s3-region requires a region")?);
+            }
+            "--blob-s3-endpoint" => {
+                blob_s3_endpoint = Some(args.next().ok_or("--blob-s3-endpoint requires a URL")?);
+            }
+            "--blob-s3-prefix" => {
+                blob_s3_prefix = Some(
+                    args.next()
+                        .ok_or("--blob-s3-prefix requires a key prefix")?,
+                );
+            }
+            "--blob-s3-path-style" => {
+                blob_s3_path_style = true;
+            }
+            "--blob-s3-credentials-file" => {
+                let value = args
+                    .next()
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                    .ok_or("--blob-s3-credentials-file requires a file path")?;
+                blob_s3_credentials_file = Some(PathBuf::from(value));
+            }
             "--help" => {
                 println!(
-                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--root DIR] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--go-plugins DIR] [--links FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
+                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--platform-home DIR] [--root DIR] [--blob-store local|s3 [--blob-s3-bucket NAME --blob-s3-region REGION [--blob-s3-endpoint URL] [--blob-s3-prefix PREFIX] [--blob-s3-path-style] [--blob-s3-credentials-file FILE]]] [--secrets-store FILE [--secrets-key-file FILE]] [--peer-id ID] [--expose-env NAME] [--go-plugins DIR] [--links FILE] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
                      dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
@@ -597,6 +636,15 @@ pub fn run_with(
     if config.secrets_store.is_some() && config.product_home.is_none() {
         return Err("--secrets-store requires --product-home".into());
     }
+    config.blob_store = resolve_blob_store_config(BlobStoreCliArgs {
+        kind: blob_store_kind,
+        bucket: blob_s3_bucket,
+        region: blob_s3_region,
+        endpoint_url: blob_s3_endpoint,
+        key_prefix: blob_s3_prefix,
+        force_path_style: blob_s3_path_style,
+        credentials_file: blob_s3_credentials_file,
+    })?;
     if config.product_home.is_none() && config.plugin_files.is_none() {
         config.plugin_files = config.target_home.clone();
     }
@@ -900,4 +948,158 @@ async fn terminate_signal() -> std::io::Result<()> {
     }
     #[cfg(not(any(unix, windows)))]
     std::future::pending().await
+}
+
+struct BlobStoreCliArgs {
+    kind: Option<String>,
+    bucket: Option<String>,
+    region: Option<String>,
+    endpoint_url: Option<String>,
+    key_prefix: Option<String>,
+    force_path_style: bool,
+    credentials_file: Option<PathBuf>,
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn env_bool(name: &str) -> Result<bool, String> {
+    let Some(raw) = env_non_empty(name) else {
+        return Ok(false);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(format!(
+            "{name} must be a boolean (true/false/1/0), got {raw:?}"
+        )),
+    }
+}
+
+fn resolve_blob_store_config(
+    args: BlobStoreCliArgs,
+) -> Result<crate::storage::BlobStoreConfig, String> {
+    let has_s3_option = args.bucket.is_some()
+        || args.region.is_some()
+        || args.endpoint_url.is_some()
+        || args.key_prefix.is_some()
+        || args.force_path_style
+        || args.credentials_file.is_some();
+    let effective_kind = match args.kind.as_deref().map(str::trim) {
+        Some("local") => {
+            if has_s3_option {
+                return Err("Cannot combine --blob-store local with --blob-s3-* options".to_owned());
+            }
+            "local"
+        }
+        Some("s3") => "s3",
+        Some(other) => {
+            return Err(format!(
+                "Unknown --blob-store value {other:?}; expected \"local\" or \"s3\""
+            ));
+        }
+        None if has_s3_option => "s3",
+        None => "local",
+    };
+    if effective_kind == "local" {
+        return Ok(crate::storage::BlobStoreConfig::LocalFs);
+    }
+    let bucket = args.bucket.ok_or_else(|| {
+        "S3 blob storage requires --blob-s3-bucket or DIM_BLOB_S3_BUCKET".to_owned()
+    })?;
+    let region = args
+        .region
+        .or_else(|| env_non_empty("AWS_REGION"))
+        .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
+        .ok_or_else(|| {
+            "S3 blob storage requires --blob-s3-region, DIM_BLOB_S3_REGION, AWS_REGION, or AWS_DEFAULT_REGION"
+                .to_owned()
+        })?;
+    let credentials = match args.credentials_file {
+        Some(path) => crate::storage::S3CredentialsSource::File(path),
+        None => crate::storage::S3CredentialsSource::Environment,
+    };
+    Ok(crate::storage::BlobStoreConfig::S3(
+        crate::storage::S3BlobStoreConfig {
+            bucket,
+            region,
+            endpoint_url: args.endpoint_url,
+            key_prefix: args.key_prefix,
+            force_path_style: args.force_path_style,
+            credentials,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blob_store_cli_resolution_defaults_to_local_and_validates_s3_options() {
+        let default = resolve_blob_store_config(BlobStoreCliArgs {
+            kind: None,
+            bucket: None,
+            region: None,
+            endpoint_url: None,
+            key_prefix: None,
+            force_path_style: false,
+            credentials_file: None,
+        })
+        .unwrap();
+        assert_eq!(default, crate::storage::BlobStoreConfig::LocalFs);
+
+        assert!(
+            resolve_blob_store_config(BlobStoreCliArgs {
+                kind: Some("local".into()),
+                bucket: Some("b".into()),
+                region: None,
+                endpoint_url: None,
+                key_prefix: None,
+                force_path_style: false,
+                credentials_file: None,
+            })
+            .is_err()
+        );
+
+        assert!(
+            resolve_blob_store_config(BlobStoreCliArgs {
+                kind: Some("gcs".into()),
+                bucket: None,
+                region: None,
+                endpoint_url: None,
+                key_prefix: None,
+                force_path_style: false,
+                credentials_file: None,
+            })
+            .is_err()
+        );
+
+        let s3 = resolve_blob_store_config(BlobStoreCliArgs {
+            kind: None,
+            bucket: Some("dim-blobs".into()),
+            region: Some("us-east-1".into()),
+            endpoint_url: Some("http://127.0.0.1:9000".into()),
+            key_prefix: Some("prod".into()),
+            force_path_style: true,
+            credentials_file: Some(PathBuf::from("/etc/dim/s3.json")),
+        })
+        .unwrap();
+        assert_eq!(
+            s3,
+            crate::storage::BlobStoreConfig::S3(crate::storage::S3BlobStoreConfig {
+                bucket: "dim-blobs".into(),
+                region: "us-east-1".into(),
+                endpoint_url: Some("http://127.0.0.1:9000".into()),
+                key_prefix: Some("prod".into()),
+                force_path_style: true,
+                credentials: crate::storage::S3CredentialsSource::File(PathBuf::from(
+                    "/etc/dim/s3.json"
+                )),
+            })
+        );
+    }
 }
