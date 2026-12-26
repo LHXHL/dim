@@ -1674,6 +1674,9 @@ pub mod testing {
     type Hold = (PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>);
     static HOLDS: Mutex<Vec<Hold>> = Mutex::new(Vec::new());
 
+    type RetainHold = (String, oneshot::Sender<()>, oneshot::Receiver<()>);
+    static RETAIN_HOLDS: Mutex<Vec<RetainHold>> = Mutex::new(Vec::new());
+
     pub struct HeldStart {
         arrived: oneshot::Receiver<()>,
         _release: oneshot::Sender<()>,
@@ -1703,6 +1706,43 @@ pub mod testing {
             let index = holds
                 .iter()
                 .position(|(dir, ..)| Path::new(output_path).starts_with(dir));
+            index.map(|index| holds.swap_remove(index))
+        };
+        if let Some((_, arrive, released)) = hold {
+            let _ = arrive.send(());
+            let _ = released.await;
+        }
+    }
+
+    pub struct HeldRetain {
+        arrived: oneshot::Receiver<()>,
+        _release: oneshot::Sender<()>,
+    }
+    impl HeldRetain {
+        pub async fn arrived(&mut self) {
+            let _ = (&mut self.arrived).await;
+        }
+    }
+
+    pub fn hold_retain(command: &str) -> HeldRetain {
+        let (arrive, arrived) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        RETAIN_HOLDS
+            .lock()
+            .unwrap()
+            .push((command.to_owned(), arrive, released));
+        HeldRetain {
+            arrived,
+            _release: release,
+        }
+    }
+
+    pub(in crate::workspace_tools) async fn pause_retain(command: &str) {
+        let hold = {
+            let mut holds = RETAIN_HOLDS.lock().unwrap();
+            let index = holds
+                .iter()
+                .position(|(held, ..)| command.contains(held.as_str()));
             index.map(|index| holds.swap_remove(index))
         };
         if let Some((_, arrive, released)) = hold {
