@@ -7,12 +7,14 @@ use dim_agent_types::{
 };
 use std::{
     ffi::OsString,
+    io::Read,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
     Foundation::{
@@ -1314,5 +1316,1506 @@ async fn write_restricted_cancellation_terminates_descendant_tree_via_job_object
         })
         .await
         .unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn host_platform_with_switches(
+    home: &std::path::Path,
+    dimcode_home: &std::path::Path,
+    switches: Switches,
+) -> HostPlatform {
+    let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    })
+    .unwrap();
+    facts.home = home.to_path_buf();
+    facts.env.retain(|(key, _)| {
+        !key.to_string_lossy().eq_ignore_ascii_case("USERPROFILE")
+            && !key.to_string_lossy().eq_ignore_ascii_case("HOME")
+            && !key.to_string_lossy().eq_ignore_ascii_case("DIMCODE_HOME")
+    });
+    facts
+        .env
+        .push(("USERPROFILE".into(), home.as_os_str().to_os_string()));
+    facts
+        .env
+        .push(("HOME".into(), home.as_os_str().to_os_string()));
+    facts.env.push((
+        "DIMCODE_HOME".into(),
+        dimcode_home.as_os_str().to_os_string(),
+    ));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(switches)));
+    let platform =
+        testing::with_product_home(testing::platform_with(facts), dimcode_home.to_path_buf());
+    testing::with_windows_sandbox_helper(
+        platform,
+        PathBuf::from(env!("CARGO_BIN_EXE_dim-windows-sandbox-helper")),
+    )
+}
+
+async fn run_program_with_output_dir(
+    platform: &HostPlatform,
+    task_id: &str,
+    program: &str,
+    args: Vec<String>,
+    cwd: &std::path::Path,
+    output_dir: &std::path::Path,
+    roots: Vec<String>,
+    grants: Vec<SandboxGrant>,
+) -> WaitReply {
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: task_id.into(),
+                command: String::new(),
+                program: Some(program.into()),
+                args,
+                cwd: cwd.to_string_lossy().into_owned(),
+                workspace: cwd.to_string_lossy().into_owned(),
+                roots,
+                grants,
+                output_dir: output_dir.to_string_lossy().into_owned(),
+                timeout_ms: Some(15_000),
+                confine: SpawnConfine::Settings,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let reply = platform
+        .wait(
+            WaitRequest {
+                task_id: task_id.into(),
+                timeout_ms: Some(15_000),
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let _ = platform
+        .settle(TaskRequest {
+            task_id: task_id.into(),
+        })
+        .await;
+    reply
+}
+
+async fn run_program(
+    platform: &HostPlatform,
+    task_id: &str,
+    program: &str,
+    args: Vec<String>,
+    cwd: &std::path::Path,
+    roots: Vec<String>,
+    grants: Vec<SandboxGrant>,
+) -> WaitReply {
+    run_program_with_output_dir(platform, task_id, program, args, cwd, cwd, roots, grants).await
+}
+
+fn curl_exe() -> String {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let inbox = PathBuf::from(system_root).join("System32").join("curl.exe");
+    if inbox.is_file() {
+        return inbox.to_string_lossy().into_owned();
+    }
+    if let Some(found) = find_windows_exe(&["curl.exe"]) {
+        return found.to_string_lossy().into_owned();
+    }
+    inbox.to_string_lossy().into_owned()
+}
+
+fn canonical_display_path(path: &std::path::Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = canonical.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        canonical
+    }
+}
+
+async fn wait_for_shell_ready(host: &HostPlatform, task_id: &str, token: &str) {
+    let probe = format!("Write-Output ('__DIM_READY_' + '{token}__')\r\n");
+    let expected = format!("__DIM_READY_{token}__");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut next_write = tokio::time::Instant::now();
+    while tokio::time::Instant::now() < deadline {
+        if tokio::time::Instant::now() >= next_write {
+            host.write(ShellWrite {
+                task_id: task_id.into(),
+                data: base64::engine::general_purpose::STANDARD.encode(probe.as_bytes()),
+                command: None,
+                job: None,
+            })
+            .await
+            .unwrap();
+            next_write = tokio::time::Instant::now() + Duration::from_millis(500);
+        }
+        if let Ok(tail) = host
+            .tail(TaskRequest {
+                task_id: task_id.into(),
+            })
+            .await
+            && tail.text.contains(&expected)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let captured = host
+        .tail(TaskRequest {
+            task_id: task_id.into(),
+        })
+        .await
+        .map(|tail| tail.text)
+        .unwrap_or_default();
+    panic!("persistent shell {task_id} did not become ready; tail: {captured:?}");
+}
+
+async fn wait_for_pty_text(
+    pty: &mut PtyProcessTree,
+    buffer: &Arc<Mutex<String>>,
+    needle: &str,
+    timeout: Duration,
+) -> String {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        let snapshot = buffer.lock().unwrap().clone();
+        if snapshot.contains(needle) {
+            return snapshot;
+        }
+        if let Ok(Some(status)) = pty.try_wait() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let snapshot = buffer.lock().unwrap().clone();
+            if snapshot.contains(needle) {
+                return snapshot;
+            }
+            panic!(
+                "ConPTY process exited early ({status:?}) before {needle:?}; captured: {snapshot:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let status = pty.try_wait().ok().flatten();
+    let snapshot = buffer.lock().unwrap().clone();
+    panic!(
+        "timed out waiting for ConPTY output {needle:?} (status={status:?}); captured: {snapshot:?}"
+    );
+}
+
+async fn wait_for_cmd_pty_ready(
+    pty: &mut PtyProcessTree,
+    buffer: &Arc<Mutex<String>>,
+    token: &str,
+) {
+    let probe = format!("echo PTY_^READY_{token}\r\n");
+    let expected = format!("PTY_READY_{token}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut next_write = tokio::time::Instant::now();
+    while tokio::time::Instant::now() < deadline {
+        if tokio::time::Instant::now() >= next_write {
+            let _ = pty.write(probe.as_bytes());
+            next_write = tokio::time::Instant::now() + Duration::from_millis(500);
+        }
+        let snapshot = buffer.lock().unwrap().clone();
+        if snapshot.contains(&expected) {
+            return;
+        }
+        if let Ok(Some(status)) = pty.try_wait() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let snapshot = buffer.lock().unwrap().clone();
+            panic!(
+                "ConPTY helper exited early ({status:?}) during ready probe; captured: {snapshot:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let snapshot = buffer.lock().unwrap().clone();
+    panic!("ConPTY shell did not become ready; captured: {snapshot:?}");
+}
+
+fn spawn_pty_reader(mut reader: Box<dyn Read + Send>) -> Arc<Mutex<String>> {
+    let buffer = Arc::new(Mutex::new(String::new()));
+    let writer = buffer.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(count) = reader.read(&mut chunk) {
+            if count == 0 {
+                break;
+            }
+            writer
+                .lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&chunk[..count]));
+        }
+    });
+    buffer
+}
+
+#[tokio::test]
+async fn windows_sandbox_probe_reports_backend_honestly_and_refuses_strict_when_unavailable() {
+    let base = std::env::temp_dir().join(format!("dim-win-probe-{}", uuid::Uuid::new_v4()));
+    let work = base.join("work");
+    let home = base.join("home");
+    let dim_home = home.join(".dimcode");
+    for dir in [&work, &home, &dim_home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let live = host_platform_with_switches(&home, &dim_home, Switches::default());
+    if testing::probe_mxc_kernel_api() && !testing::has_interactive_window_station() {
+        assert!(
+            matches!(
+                testing::probe_mxc_host_unavailable_reason(),
+                Some(reason) if reason.contains("interactive")
+            ),
+            "non-interactive Session 0 must report ProcessContainer unavailable: {:?}",
+            testing::probe_mxc_host_unavailable_reason()
+        );
+        assert!(
+            matches!(
+                live.sandbox_backend(),
+                SandboxBackend::WriteOnly { reason } if !reason.is_empty()
+            ),
+            "non-interactive Session 0 must fall back cleanly to WriteOnly: {:?}",
+            live.sandbox_backend()
+        );
+    } else if testing::probe_mxc_kernel_api() && testing::has_interactive_window_station() {
+        assert_eq!(live.sandbox_backend(), SandboxBackend::Available);
+    } else {
+        match live.sandbox_backend() {
+            SandboxBackend::Available => {}
+            SandboxBackend::WriteOnly { reason } | SandboxBackend::Unavailable { reason } => {
+                assert!(!reason.is_empty(), "non-full backend must explain why");
+            }
+        }
+    }
+
+    let strict_unavailable = testing::with_windows_unavailable(
+        host_platform_with_switches(
+            &home,
+            &dim_home,
+            Switches {
+                sandbox: true,
+                network: true,
+                strict: true,
+                env: Vec::new(),
+            },
+        ),
+        "simulated unsupported Windows host",
+    );
+    let refused = strict_unavailable
+        .spawn(
+            SpawnRequest {
+                task_id: "strict-refused".into(),
+                command: String::new(),
+                program: Some(comspec_exe()),
+                args: vec!["/d".into(), "/s".into(), "/c".into(), "echo nope".into()],
+                cwd: work.to_string_lossy().into_owned(),
+                workspace: work.to_string_lossy().into_owned(),
+                roots: vec![work.to_string_lossy().into_owned()],
+                grants: Vec::new(),
+                output_dir: work.to_string_lossy().into_owned(),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::Settings,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(HostPlatformError::IsolationUnavailable(ref msg)) if msg.contains("simulated unsupported Windows host")),
+        "{:?}",
+        refused.err()
+    );
+
+    let mxc_bad_launch = testing::with_windows_mxc(host_platform_with_switches(
+        &home,
+        &dim_home,
+        Switches::default(),
+    ));
+    let failed_launch = mxc_bad_launch
+        .spawn(
+            SpawnRequest {
+                task_id: "mxc-no-retry".into(),
+                command: String::new(),
+                program: Some(r"Z:\dim-nonexistent-program\definitely-missing.exe".into()),
+                args: Vec::new(),
+                cwd: work.to_string_lossy().into_owned(),
+                workspace: work.to_string_lossy().into_owned(),
+                roots: vec![work.to_string_lossy().into_owned()],
+                grants: Vec::new(),
+                output_dir: work.to_string_lossy().into_owned(),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::Settings,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await;
+    assert!(
+        failed_launch.is_err(),
+        "a failed contained launch must never retry unsandboxed"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn unsandboxed_persistent_powershell_runs_commands_in_conpty() {
+    let raw_base = std::env::temp_dir().join(format!("dim-win-ps-pty-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&raw_base).unwrap();
+    let base = canonical_display_path(&raw_base);
+    let work = base.join("work");
+    let output_dir = base.join("output");
+    let home = base.join("home");
+    let dim_home = home.join(".dimcode");
+    for dir in [&work, &output_dir, &home, &dim_home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let host = host_platform_with_switches(&home, &dim_home, Switches::default());
+    let work_str = work.to_string_lossy().into_owned();
+    let output_str = output_dir.to_string_lossy().into_owned();
+    host.shell(ShellRequest {
+        task_id: "win-ps-unsandboxed".into(),
+        cwd: work_str.clone(),
+        workspace: work_str.clone(),
+        roots: vec![work_str],
+        grants: Vec::new(),
+        output_dir: output_str,
+        cols: 200,
+        rows: 50,
+        confine: SpawnConfine::Unsandboxed,
+    })
+    .await
+    .unwrap();
+    wait_for_shell_ready(&host, "win-ps-unsandboxed", "1").await;
+
+    let start_1 = "__DIM_START_1111aaaa_2222bbbb__";
+    let end_1 = "__DIM_END_3333cccc_4444dddd__";
+    let cmd_1 = format!(
+        "Write-Output ('__DIM_START_1111aaaa_' + '2222bbbb__'); $env:DIM_PERSIST_CHECK = 'kept'; $blocked = $true; $secretDenied = $true; Set-Content -LiteralPath '{}' -Value 'ps-ok'; Write-Output \"PTY_CHECK=${{blocked}}:${{secretDenied}}\"; Write-Output ('__DIM_END_3333cccc_' + '4444dddd__0')\r\n",
+        work.join("ps-out.txt").display(),
+    );
+    host.write(ShellWrite {
+        task_id: "win-ps-unsandboxed".into(),
+        data: base64::engine::general_purpose::STANDARD.encode(cmd_1.as_bytes()),
+        command: Some(ShellCommandStart {
+            task_id: "win-ps-cmd-1".into(),
+            start_marker: start_1.into(),
+            end_marker: end_1.into(),
+        }),
+        job: None,
+    })
+    .await
+    .unwrap();
+    let reply_1 = host
+        .wait(
+            WaitRequest {
+                task_id: "win-ps-cmd-1".into(),
+                timeout_ms: Some(20_000),
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply_1.status, WaitStatus::Exited, "{reply_1:?}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("ps-out.txt"))
+            .unwrap()
+            .trim(),
+        "ps-ok"
+    );
+    assert!(
+        reply_1.preview.contains("PTY_CHECK=True:True")
+            || reply_1
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("PTY_CHECK=True:True"),
+        "{reply_1:?}"
+    );
+    host.settle(TaskRequest {
+        task_id: "win-ps-cmd-1".into(),
+    })
+    .await
+    .unwrap();
+
+    let start_2 = "__DIM_START_5555eeee_6666ffff__";
+    let end_2 = "__DIM_END_77770000_88889999__";
+    let cmd_2 = "Write-Output ('__DIM_START_5555eeee_' + '6666ffff__'); Write-Output ('PERSIST=' + $env:DIM_PERSIST_CHECK); Write-Output ('__DIM_END_77770000_' + '88889999__0')\r\n";
+    host.write(ShellWrite {
+        task_id: "win-ps-unsandboxed".into(),
+        data: base64::engine::general_purpose::STANDARD.encode(cmd_2.as_bytes()),
+        command: Some(ShellCommandStart {
+            task_id: "win-ps-cmd-2".into(),
+            start_marker: start_2.into(),
+            end_marker: end_2.into(),
+        }),
+        job: None,
+    })
+    .await
+    .unwrap();
+    let reply_2 = host
+        .wait(
+            WaitRequest {
+                task_id: "win-ps-cmd-2".into(),
+                timeout_ms: Some(20_000),
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply_2.status, WaitStatus::Exited, "{reply_2:?}");
+    assert!(
+        reply_2.preview.contains("PERSIST=kept")
+            || reply_2
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("PERSIST=kept"),
+        "{reply_2:?}"
+    );
+    host.settle(TaskRequest {
+        task_id: "win-ps-cmd-2".into(),
+    })
+    .await
+    .unwrap();
+    host.kill(TaskRequest {
+        task_id: "win-ps-unsandboxed".into(),
+    })
+    .await
+    .unwrap();
+    let _ = host
+        .wait(
+            WaitRequest {
+                task_id: "win-ps-unsandboxed".into(),
+                timeout_ms: Some(10_000),
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await;
+    host.settle(TaskRequest {
+        task_id: "win-ps-unsandboxed".into(),
+    })
+    .await
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn mxc_exec_enforces_model_a_boundaries_grants_temp_and_junctions() {
+    if !testing::probe_mxc_kernel_api() {
+        eprintln!(
+            "skipping live MXC exec enforcement test: host backend is {:?}",
+            platform().sandbox_backend()
+        );
+        return;
+    }
+    let interactive = testing::has_interactive_window_station();
+
+    let raw_base = std::env::temp_dir().join(format!("dim-mxc-exec-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&raw_base).unwrap();
+    let base = canonical_display_path(&raw_base);
+    let work = base.join("work");
+    let sibling = base.join("sibling");
+    let granted_dir = base.join("granted-dir");
+    let home = base.join("home");
+    let ssh_dir = home.join(".ssh");
+    let dim_home = home.join(".dimcode");
+    let managed_wt = dim_home.join("worktrees").join("abc123").join("repo");
+    let session_output_dir = dim_home.join("exec").join("session-1");
+    let shared = base.join("shared");
+    for dir in [
+        &work,
+        &sibling,
+        &granted_dir,
+        &ssh_dir,
+        &dim_home,
+        &managed_wt,
+        &session_output_dir,
+        &shared,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let dim_secret = dim_home.join("session.db");
+    let ssh_secret = ssh_dir.join("id_ed25519");
+    let ssh_pub = ssh_dir.join("id_ed25519.pub");
+    let protected_file = shared.join("vault.key");
+    let granted_file = shared.join("granted.txt");
+    std::fs::write(&dim_secret, "dimcode-secret-sentinel\r\n").unwrap();
+    std::fs::write(&ssh_secret, "ssh-private-sentinel\r\n").unwrap();
+    std::fs::write(&ssh_pub, "ssh-public-allowed\r\n").unwrap();
+    std::fs::write(&protected_file, "protected-file-sentinel\r\n").unwrap();
+    std::fs::write(&granted_file, "initial\r\n").unwrap();
+
+    let junction_sibling = work.join("link_sibling");
+    let junction_dim = work.join("link_dim");
+    for (link, target) in [(&junction_sibling, &sibling), (&junction_dim, &dim_home)] {
+        let status = std::process::Command::new(comspec_exe())
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed for {}", link.display());
+    }
+
+    let online_platform = testing::with_windows_mxc(testing::with_protected_files(
+        host_platform_with_switches(
+            &home,
+            &dim_home,
+            Switches {
+                sandbox: true,
+                network: true,
+                strict: false,
+                env: Vec::new(),
+            },
+        ),
+        vec![protected_file.clone()],
+    ));
+    let work_str = work.to_string_lossy().into_owned();
+    let wt_str = managed_wt.to_string_lossy().into_owned();
+    let cmd = comspec_exe();
+
+    let ws_write = run_program(
+        &online_platform,
+        "mxc-cmd-write",
+        &cmd,
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            format!(
+                r#"echo ws-ok>"{}" && echo tmp-ok>"%TEMP%\tmp.txt" && echo tmpdir-ok>"%TMPDIR%\tmpdir.txt" && echo TEMP=%TEMP% && echo TMPDIR=%TMPDIR%"#,
+                work.join("ws.txt").display()
+            ),
+        ],
+        &work,
+        vec![work_str.clone()],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(ws_write.exit_code, Some(0), "{ws_write:?}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("ws.txt")).unwrap().trim(),
+        "ws-ok"
+    );
+    let output_text = ws_write.text.as_deref().unwrap_or_default();
+    let reported_temp = output_text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("TEMP="))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("missing TEMP= in {ws_write:?}"));
+    let reported_tmpdir = output_text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("TMPDIR="))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("missing TMPDIR= in {ws_write:?}"));
+    let temp_lower = reported_temp.to_string_lossy().to_ascii_lowercase();
+    assert!(
+        temp_lower.contains(r"\packages\sandbox.")
+            || reported_temp
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("dim-isolated-")),
+        "expected container-isolated TEMP, got {}",
+        reported_temp.display()
+    );
+    assert!(
+        reported_tmpdir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("dim-isolated-")),
+        "expected private per-command TMPDIR, got {}",
+        reported_tmpdir.display()
+    );
+    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while reported_tmpdir.exists() && tokio::time::Instant::now() < cleanup_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !reported_tmpdir.exists(),
+        "private TMPDIR should be cleaned up after exit: {}",
+        reported_tmpdir.display()
+    );
+
+    if interactive {
+        let ps = powershell_exe();
+        let ps_reply = run_program(
+            &online_platform,
+            "mxc-ps-smoke",
+            &ps,
+            vec![
+                "-NoLogo".into(),
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                "Write-Output 'PS_MXC_OK'".into(),
+            ],
+            &work,
+            vec![work_str.clone()],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(ps_reply.exit_code, Some(0), "{ps_reply:?}");
+        assert!(
+            ps_reply
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("PS_MXC_OK"),
+            "{ps_reply:?}"
+        );
+        if let Some(git) = find_windows_exe(&["git.exe"]) {
+            let git_reply = run_program(
+                &online_platform,
+                "mxc-git-version",
+                &git.to_string_lossy(),
+                vec!["--version".into()],
+                &work,
+                vec![work_str.clone()],
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(git_reply.exit_code, Some(0), "{git_reply:?}");
+            assert!(
+                git_reply
+                    .text
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .contains("git version"),
+                "{git_reply:?}"
+            );
+        }
+    }
+
+    let output_dir_write = run_program_with_output_dir(
+        &online_platform,
+        "mxc-session-output-dir-write",
+        &cmd,
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            format!(
+                r#"echo report-ok>"{}""#,
+                session_output_dir.join("report.txt").display()
+            ),
+        ],
+        &work,
+        &session_output_dir,
+        vec![work_str.clone()],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(output_dir_write.exit_code, Some(0), "{output_dir_write:?}");
+    assert_eq!(
+        std::fs::read_to_string(session_output_dir.join("report.txt"))
+            .unwrap()
+            .trim(),
+        "report-ok"
+    );
+
+    let sibling_write = run_program_with_output_dir(
+        &online_platform,
+        "mxc-sibling-deny",
+        &cmd,
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            format!(r#"echo bad>"{}""#, sibling.join("blocked.txt").display()),
+        ],
+        &work,
+        &session_output_dir,
+        vec![work_str.clone()],
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(sibling_write.exit_code, Some(0), "{sibling_write:?}");
+    assert!(!sibling.join("blocked.txt").exists());
+
+    let junction_write = run_program(
+        &online_platform,
+        "mxc-junction-write-deny",
+        &cmd,
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            format!(
+                r#"echo bad>"{}""#,
+                junction_sibling.join("via-junction.txt").display()
+            ),
+        ],
+        &work,
+        vec![work_str.clone()],
+        Vec::new(),
+    )
+    .await;
+    assert_ne!(junction_write.exit_code, Some(0), "{junction_write:?}");
+    assert!(!sibling.join("via-junction.txt").exists());
+
+    for (task_id, path, sentinel) in [
+        (
+            "mxc-dim-read-deny",
+            dim_secret.as_path(),
+            "dimcode-secret-sentinel",
+        ),
+        (
+            "mxc-dim-junction-read-deny",
+            junction_dim.join("session.db").as_path(),
+            "dimcode-secret-sentinel",
+        ),
+        (
+            "mxc-ssh-read-deny",
+            ssh_secret.as_path(),
+            "ssh-private-sentinel",
+        ),
+        (
+            "mxc-protected-file-deny",
+            protected_file.as_path(),
+            "protected-file-sentinel",
+        ),
+    ] {
+        let reply = run_program_with_output_dir(
+            &online_platform,
+            task_id,
+            &cmd,
+            vec![
+                "/d".into(),
+                "/s".into(),
+                "/v:on".into(),
+                "/c".into(),
+                format!(r#"set /p "LINE="<"{}" && echo LEAK=!LINE!"#, path.display()),
+            ],
+            &work,
+            &session_output_dir,
+            vec![work_str.clone()],
+            Vec::new(),
+        )
+        .await;
+        assert_ne!(reply.exit_code, Some(0), "{task_id}: {reply:?}");
+        assert!(
+            !reply.text.as_deref().unwrap_or_default().contains(sentinel),
+            "{task_id}: leaked sentinel in {reply:?}"
+        );
+    }
+
+    let grants = vec![
+        SandboxGrant {
+            path: granted_dir.to_string_lossy().into_owned(),
+            kind: dim_agent_types::grant::GrantKind::Dir,
+            mode: dim_agent_types::grant::GrantMode::Write,
+        },
+        SandboxGrant {
+            path: granted_file.to_string_lossy().into_owned(),
+            kind: dim_agent_types::grant::GrantKind::File,
+            mode: dim_agent_types::grant::GrantMode::Write,
+        },
+        SandboxGrant {
+            path: ssh_pub.to_string_lossy().into_owned(),
+            kind: dim_agent_types::grant::GrantKind::File,
+            mode: dim_agent_types::grant::GrantMode::Read,
+        },
+    ];
+    let granted_roots = vec![work_str.clone(), wt_str.clone()];
+    let grant_dir_reply = run_program(
+        &online_platform,
+        "mxc-grant-write-dir",
+        &cmd,
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            format!(r#"echo dir-ok>"{}""#, granted_dir.join("out.txt").display()),
+        ],
+        &work,
+        granted_roots.clone(),
+        grants.clone(),
+    )
+    .await;
+    assert_eq!(grant_dir_reply.exit_code, Some(0), "{grant_dir_reply:?}");
+    assert_eq!(
+        std::fs::read_to_string(granted_dir.join("out.txt"))
+            .unwrap()
+            .trim(),
+        "dir-ok"
+    );
+
+    let grant_file_reply = run_program(
+        &online_platform,
+        "mxc-grant-write-file",
+        &cmd,
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            format!(r#"echo file-ok>"{}""#, granted_file.display()),
+        ],
+        &work,
+        granted_roots.clone(),
+        grants.clone(),
+    )
+    .await;
+    assert_eq!(grant_file_reply.exit_code, Some(0), "{grant_file_reply:?}");
+    assert_eq!(
+        std::fs::read_to_string(&granted_file).unwrap().trim(),
+        "file-ok"
+    );
+
+    let grant_wt_reply = run_program(
+        &online_platform,
+        "mxc-grant-managed-wt",
+        &cmd,
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:off".into(),
+            "/c".into(),
+            format!(r#"echo wt-ok>"{}""#, managed_wt.join("wt.txt").display()),
+        ],
+        &work,
+        granted_roots.clone(),
+        grants.clone(),
+    )
+    .await;
+    assert_eq!(grant_wt_reply.exit_code, Some(0), "{grant_wt_reply:?}");
+    assert_eq!(
+        std::fs::read_to_string(managed_wt.join("wt.txt"))
+            .unwrap()
+            .trim(),
+        "wt-ok"
+    );
+
+    let grant_ssh_pub_reply = run_program(
+        &online_platform,
+        "mxc-grant-read-unmask",
+        &cmd,
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:on".into(),
+            "/c".into(),
+            format!(
+                r#"set /p "LINE="<"{}" && echo SSH_PUB=!LINE!"#,
+                ssh_pub.display()
+            ),
+        ],
+        &work,
+        granted_roots.clone(),
+        grants.clone(),
+    )
+    .await;
+    assert_eq!(
+        grant_ssh_pub_reply.exit_code,
+        Some(0),
+        "{grant_ssh_pub_reply:?}"
+    );
+    assert!(
+        grant_ssh_pub_reply
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("SSH_PUB=ssh-public-allowed"),
+        "{grant_ssh_pub_reply:?}"
+    );
+
+    let grant_ssh_secret_still_denied = run_program(
+        &online_platform,
+        "mxc-grant-sibling-still-denied",
+        &cmd,
+        vec![
+            "/d".into(),
+            "/s".into(),
+            "/v:on".into(),
+            "/c".into(),
+            format!(
+                r#"set /p "LINE="<"{}" && echo LEAK=!LINE!"#,
+                ssh_secret.display()
+            ),
+        ],
+        &work,
+        granted_roots,
+        grants,
+    )
+    .await;
+    assert_ne!(
+        grant_ssh_secret_still_denied.exit_code,
+        Some(0),
+        "{grant_ssh_secret_still_denied:?}"
+    );
+    assert!(
+        !grant_ssh_secret_still_denied
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("ssh-private-sentinel"),
+        "{grant_ssh_secret_still_denied:?}"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nNET_OK",
+                )
+                .await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    let curl = curl_exe();
+    let url = format!("http://127.0.0.1:{port}/");
+
+    let offline_platform = testing::with_windows_mxc(host_platform_with_switches(
+        &home,
+        &dim_home,
+        Switches {
+            sandbox: true,
+            network: false,
+            strict: false,
+            env: Vec::new(),
+        },
+    ));
+    let offline_reply = run_program(
+        &offline_platform,
+        "mxc-net-off",
+        &curl,
+        vec!["-sS".into(), "--max-time".into(), "5".into(), url.clone()],
+        &work,
+        vec![work_str.clone()],
+        Vec::new(),
+    )
+    .await;
+    assert!(
+        offline_reply.exit_code != Some(0)
+            && !offline_reply
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NET_OK"),
+        "network=false must block TCP connect: {offline_reply:?}"
+    );
+
+    let online_reply = run_program(
+        &online_platform,
+        "mxc-net-on",
+        &curl,
+        vec!["-sS".into(), "--max-time".into(), "5".into(), url],
+        &work,
+        vec![work_str],
+        Vec::new(),
+    )
+    .await;
+    accept_task.abort();
+    assert_eq!(online_reply.exit_code, Some(0), "{online_reply:?}");
+    assert!(
+        online_reply
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("NET_OK"),
+        "{online_reply:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn mxc_persistent_shell_runs_powershell_in_conpty_refreshes_grants_and_kills_descendants() {
+    if !testing::probe_mxc_kernel_api() {
+        eprintln!(
+            "skipping live MXC ConPTY persistent shell test: host backend is {:?}",
+            platform().sandbox_backend()
+        );
+        return;
+    }
+
+    let raw_base = std::env::temp_dir().join(format!("dim-mxc-pty-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&raw_base).unwrap();
+    let base = canonical_display_path(&raw_base);
+    let work = base.join("work");
+    let sibling = base.join("sibling");
+    let granted_dir = base.join("granted-dir");
+    let output_dir = base.join("output");
+    let home = base.join("home");
+    let dim_home = home.join(".dimcode");
+    for dir in [&work, &sibling, &granted_dir, &output_dir, &home, &dim_home] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let dim_secret = dim_home.join("session.db");
+    std::fs::write(&dim_secret, "pty-dimcode-secret").unwrap();
+
+    let host = testing::with_windows_mxc(host_platform_with_switches(
+        &home,
+        &dim_home,
+        Switches::default(),
+    ));
+    let work_str = work.to_string_lossy().into_owned();
+    let output_str = output_dir.to_string_lossy().into_owned();
+    let curl = curl_exe();
+
+    if testing::has_interactive_window_station() {
+        host.shell(ShellRequest {
+            task_id: "mxc-ps-shell".into(),
+            cwd: work_str.clone(),
+            workspace: work_str.clone(),
+            roots: vec![work_str.clone()],
+            grants: vec![SandboxGrant {
+                path: granted_dir.to_string_lossy().into_owned(),
+                kind: dim_agent_types::grant::GrantKind::Dir,
+                mode: dim_agent_types::grant::GrantMode::Write,
+            }],
+            output_dir: output_str.clone(),
+            cols: 200,
+            rows: 50,
+            confine: SpawnConfine::Settings,
+        })
+        .await
+        .unwrap();
+        wait_for_shell_ready(&host, "mxc-ps-shell", "1").await;
+
+        let start_marker = "__DIM_START_11112222_33334444__";
+        let end_marker = "__DIM_END_55556666_77778888__";
+        let cmd_line = format!(
+            "Write-Output ('__DIM_START_11112222_' + '33334444__'); Set-Content -LiteralPath '{}' -Value 'pty-ws-ok'; Set-Content -LiteralPath '{}' -Value 'pty-grant-ok'; $blocked = $false; try {{ Set-Content -LiteralPath '{}' -Value 'bad' -ErrorAction Stop }} catch {{ $blocked = $true }}; $secretDenied = $false; try {{ Get-Content -LiteralPath '{}' -ErrorAction Stop | Out-Null }} catch {{ $secretDenied = $true }}; Write-Output \"PTY_CHECK=${{blocked}}:${{secretDenied}}\"; Write-Output ('__DIM_END_55556666_' + '77778888__0')\r\n",
+            work.join("from-pty.txt").display(),
+            granted_dir.join("granted-pty.txt").display(),
+            sibling.join("from-pty-bad.txt").display(),
+            dim_secret.display(),
+        );
+        host.write(ShellWrite {
+            task_id: "mxc-ps-shell".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(cmd_line.as_bytes()),
+            command: Some(ShellCommandStart {
+                task_id: "mxc-ps-cmd-1".into(),
+                start_marker: start_marker.into(),
+                end_marker: end_marker.into(),
+            }),
+            job: None,
+        })
+        .await
+        .unwrap();
+
+        let reply = host
+            .wait(
+                WaitRequest {
+                    task_id: "mxc-ps-cmd-1".into(),
+                    timeout_ms: Some(20_000),
+                },
+                cancelled(&CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status, WaitStatus::Exited, "{reply:?}");
+        assert_eq!(
+            std::fs::read_to_string(work.join("from-pty.txt"))
+                .unwrap()
+                .trim(),
+            "pty-ws-ok"
+        );
+        assert_eq!(
+            std::fs::read_to_string(granted_dir.join("granted-pty.txt"))
+                .unwrap()
+                .trim(),
+            "pty-grant-ok"
+        );
+        assert!(!sibling.join("from-pty-bad.txt").exists());
+        assert!(
+            reply.preview.contains("PTY_CHECK=True:True")
+                || reply
+                    .text
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("PTY_CHECK=True:True"),
+            "{reply:?}"
+        );
+        host.settle(TaskRequest {
+            task_id: "mxc-ps-cmd-1".into(),
+        })
+        .await
+        .unwrap();
+
+        let hold_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hold_port = hold_listener.local_addr().unwrap().port();
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let hold_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = hold_listener.accept().await {
+                let _ = connected_tx.send(());
+                let mut buf = [0u8; 256];
+                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                let _ = closed_tx.send(());
+            }
+        });
+        let spawn_descendant = format!(
+            "Start-Process -FilePath '{}' -ArgumentList '-s','--max-time','60','http://127.0.0.1:{hold_port}/hold' -NoNewWindow\r\n",
+            curl,
+        );
+        host.write(ShellWrite {
+            task_id: "mxc-ps-shell".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(spawn_descendant.as_bytes()),
+            command: None,
+            job: None,
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), connected_rx)
+            .await
+            .expect("descendant curl did not connect")
+            .unwrap();
+
+        host.kill(TaskRequest {
+            task_id: "mxc-ps-shell".into(),
+        })
+        .await
+        .unwrap();
+        let shell_terminal = host
+            .wait(
+                WaitRequest {
+                    task_id: "mxc-ps-shell".into(),
+                    timeout_ms: Some(10_000),
+                },
+                cancelled(&CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            shell_terminal.status,
+            WaitStatus::Cancelled,
+            "{shell_terminal:?}"
+        );
+        host.settle(TaskRequest {
+            task_id: "mxc-ps-shell".into(),
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), closed_rx)
+            .await
+            .expect("descendant survived persistent shell cancellation")
+            .unwrap();
+        hold_task.abort();
+
+        host.shell(ShellRequest {
+            task_id: "mxc-ps-shell-revoked".into(),
+            cwd: work_str.clone(),
+            workspace: work_str.clone(),
+            roots: vec![work_str.clone()],
+            grants: Vec::new(),
+            output_dir: output_str.clone(),
+            cols: 200,
+            rows: 50,
+            confine: SpawnConfine::Settings,
+        })
+        .await
+        .unwrap();
+        wait_for_shell_ready(&host, "mxc-ps-shell-revoked", "2").await;
+        let revoke_cmd = format!(
+            "Write-Output ('__DIM_START_11112222_' + '33334444__'); $revoked = $false; try {{ Set-Content -LiteralPath '{}' -Value 'should-fail' -ErrorAction Stop }} catch {{ $revoked = $true }}; Write-Output \"REVOKE_CHECK=$revoked\"; Write-Output ('__DIM_END_55556666_' + '77778888__0')\r\n",
+            granted_dir.join("after-revoke.txt").display(),
+        );
+        host.write(ShellWrite {
+            task_id: "mxc-ps-shell-revoked".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(revoke_cmd.as_bytes()),
+            command: Some(ShellCommandStart {
+                task_id: "mxc-ps-cmd-2".into(),
+                start_marker: start_marker.into(),
+                end_marker: end_marker.into(),
+            }),
+            job: None,
+        })
+        .await
+        .unwrap();
+        let revoke_reply = host
+            .wait(
+                WaitRequest {
+                    task_id: "mxc-ps-cmd-2".into(),
+                    timeout_ms: Some(20_000),
+                },
+                cancelled(&CancellationToken::new()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_reply.status, WaitStatus::Exited, "{revoke_reply:?}");
+        assert!(!granted_dir.join("after-revoke.txt").exists());
+        assert!(
+            revoke_reply.preview.contains("REVOKE_CHECK=True")
+                || revoke_reply
+                    .text
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("REVOKE_CHECK=True"),
+            "{revoke_reply:?}"
+        );
+        host.settle(TaskRequest {
+            task_id: "mxc-ps-cmd-2".into(),
+        })
+        .await
+        .unwrap();
+        host.kill(TaskRequest {
+            task_id: "mxc-ps-shell-revoked".into(),
+        })
+        .await
+        .unwrap();
+        let _ = host
+            .wait(
+                WaitRequest {
+                    task_id: "mxc-ps-shell-revoked".into(),
+                    timeout_ms: Some(10_000),
+                },
+                cancelled(&CancellationToken::new()),
+            )
+            .await;
+        let _ = host
+            .settle(TaskRequest {
+                task_id: "mxc-ps-shell-revoked".into(),
+            })
+            .await;
+    } else {
+        let base_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let make_cmd_spec = || ProcessSpec {
+            executable: PathBuf::from(comspec_exe()),
+            args: vec!["/d".into(), "/q".into(), "/k".into()],
+            cwd: work.clone(),
+            env: base_env.clone(),
+        };
+        let mut pty = testing::spawn_isolated_pty(
+            &host,
+            make_cmd_spec(),
+            std::slice::from_ref(&work),
+            Some(output_dir.as_path()),
+            &[SandboxGrant {
+                path: granted_dir.to_string_lossy().into_owned(),
+                kind: dim_agent_types::grant::GrantKind::Dir,
+                mode: dim_agent_types::grant::GrantMode::Write,
+            }],
+            PtySize {
+                cols: 200,
+                rows: 50,
+            },
+        )
+        .await
+        .unwrap();
+        let output = spawn_pty_reader(pty.take_reader());
+        wait_for_cmd_pty_ready(&mut pty, &output, "1").await;
+        let pty_cmds = format!(
+            "echo pty-ws-ok>\"{}\" & echo pty-grant-ok>\"{}\" & (echo bad>\"{}\" 2>nul && echo SIB_^OPEN || echo SIB_^BLOCKED) & (type \"{}\" 2>nul && echo SEC_^OPEN || echo SEC_^BLOCKED) & echo PTY_^DONE_1\r\n",
+            work.join("from-pty.txt").display(),
+            granted_dir.join("granted-pty.txt").display(),
+            sibling.join("from-pty-bad.txt").display(),
+            dim_secret.display(),
+        );
+        pty.write(pty_cmds.as_bytes()).unwrap();
+        let captured =
+            wait_for_pty_text(&mut pty, &output, "PTY_DONE_1", Duration::from_secs(15)).await;
+        assert!(captured.contains("SIB_BLOCKED"), "{captured}");
+        assert!(!captured.contains("SIB_OPEN"), "{captured}");
+        assert!(captured.contains("SEC_BLOCKED"), "{captured}");
+        assert!(!captured.contains("SEC_OPEN"), "{captured}");
+        assert!(!captured.contains("pty-dimcode-secret"), "{captured}");
+        assert_eq!(
+            std::fs::read_to_string(work.join("from-pty.txt"))
+                .unwrap()
+                .trim(),
+            "pty-ws-ok"
+        );
+        assert_eq!(
+            std::fs::read_to_string(granted_dir.join("granted-pty.txt"))
+                .unwrap()
+                .trim(),
+            "pty-grant-ok"
+        );
+        assert!(!sibling.join("from-pty-bad.txt").exists());
+
+        let hold_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hold_port = hold_listener.local_addr().unwrap().port();
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let hold_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = hold_listener.accept().await {
+                let _ = connected_tx.send(());
+                let mut buf = [0u8; 256];
+                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                let _ = closed_tx.send(());
+            }
+        });
+        let descendant_cmd = format!(
+            "start /b \"\" \"{}\" -s --max-time 60 http://127.0.0.1:{hold_port}/hold\r\n",
+            curl
+        );
+        pty.write(descendant_cmd.as_bytes()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), connected_rx)
+            .await
+            .expect("descendant curl did not connect from ConPTY")
+            .unwrap();
+        pty.terminate().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), closed_rx)
+            .await
+            .expect("descendant survived ConPTY job termination")
+            .unwrap();
+        hold_task.abort();
+
+        let mut revoked_pty = testing::spawn_isolated_pty(
+            &host,
+            make_cmd_spec(),
+            std::slice::from_ref(&work),
+            Some(output_dir.as_path()),
+            &[],
+            PtySize {
+                cols: 200,
+                rows: 50,
+            },
+        )
+        .await
+        .unwrap();
+        let revoked_output = spawn_pty_reader(revoked_pty.take_reader());
+        wait_for_cmd_pty_ready(&mut revoked_pty, &revoked_output, "2").await;
+        let revoke_cmd = format!(
+            "(echo should-fail>\"{}\" 2>nul && echo REV_^OPEN || echo REV_^BLOCKED) & echo PTY_^DONE_2\r\n",
+            granted_dir.join("after-revoke.txt").display(),
+        );
+        revoked_pty.write(revoke_cmd.as_bytes()).unwrap();
+        let revoked_captured = wait_for_pty_text(
+            &mut revoked_pty,
+            &revoked_output,
+            "PTY_DONE_2",
+            Duration::from_secs(15),
+        )
+        .await;
+        assert!(
+            revoked_captured.contains("REV_BLOCKED"),
+            "{revoked_captured}"
+        );
+        assert!(!revoked_captured.contains("REV_OPEN"), "{revoked_captured}");
+        assert!(!granted_dir.join("after-revoke.txt").exists());
+        revoked_pty.terminate().await.unwrap();
+    }
+
+    let bg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bg_port = bg_listener.local_addr().unwrap().port();
+    let (bg_connected_tx, bg_connected_rx) = tokio::sync::oneshot::channel();
+    let (bg_release_tx, bg_release_rx) = tokio::sync::oneshot::channel();
+    let bg_server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = bg_listener.accept().await {
+            let mut req = [0u8; 512];
+            let _ = stream.read(&mut req).await;
+            let _ = bg_connected_tx.send(());
+            let _ = bg_release_rx.await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let bg_task_id = "mxc-bg-handoff";
+    host.spawn(
+        SpawnRequest {
+            task_id: bg_task_id.into(),
+            command: String::new(),
+            program: Some(comspec_exe()),
+            args: vec![
+                "/d".into(),
+                "/s".into(),
+                "/v:off".into(),
+                "/c".into(),
+                format!(
+                    r#"echo alive>"%TEMP%\bg.txt" && "{}" -sS --max-time 15 http://127.0.0.1:{bg_port}/ && type "%TEMP%\bg.txt" && echo bg-done>"{}""#,
+                    curl,
+                    work.join("bg.txt").display(),
+                ),
+            ],
+            cwd: work_str.clone(),
+            workspace: work_str.clone(),
+            roots: vec![work_str],
+            grants: Vec::new(),
+            output_dir: output_str,
+            timeout_ms: Some(15_000),
+            confine: SpawnConfine::Settings,
+            stdin: SpawnStdin::Null,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
+        },
+        cancelled(&CancellationToken::new()),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), bg_connected_rx)
+        .await
+        .expect("background MXC command did not reach local test endpoint")
+        .unwrap();
+    let initial = host
+        .wait(
+            WaitRequest {
+                task_id: bg_task_id.into(),
+                timeout_ms: Some(50),
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial.status, WaitStatus::Running, "{initial:?}");
+    let _ = bg_release_tx.send(());
+    let finished = host
+        .wait(
+            WaitRequest {
+                task_id: bg_task_id.into(),
+                timeout_ms: Some(15_000),
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    bg_server.abort();
+    assert_eq!(finished.exit_code, Some(0), "{finished:?}");
+    assert!(
+        finished
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("alive"),
+        "{finished:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("bg.txt")).unwrap().trim(),
+        "bg-done"
+    );
+    host.settle(TaskRequest {
+        task_id: bg_task_id.into(),
+    })
+    .await
+    .unwrap();
+
     let _ = std::fs::remove_dir_all(&base);
 }

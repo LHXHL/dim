@@ -21,3 +21,9 @@ if ($reset) {
 New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
 Set-Content -LiteralPath $stampFile -Value $env:CACHE_STAMP -NoNewline
 "CARGO_TARGET_DIR=$targetDir" >> $env:GITHUB_ENV
+if (-not $env:RC_PATH) {
+  $rc = Get-Command rc.exe -ErrorAction SilentlyContinue
+  if ($rc) {
+    "RC_PATH=$($rc.Source)" >> $env:GITHUB_ENV
+  }
+}

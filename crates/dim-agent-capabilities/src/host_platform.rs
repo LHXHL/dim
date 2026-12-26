@@ -56,6 +56,11 @@ pub(crate) const WRITE_ONLY_NETWORK_OFF_UNSUPPORTED: &str = "Kernel network-off 
 pub(crate) const WRITE_ONLY_STRICT_UNSUPPORTED: &str =
     "Strict read/write workspace isolation is unsupported on the legacy Windows write-only sandbox";
 
+#[cfg(windows)]
+pub fn maybe_run_windows_sandbox_helper() {
+    windows_sandbox::maybe_run_helper();
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Os {
     #[serde(rename = "darwin")]
@@ -411,6 +416,8 @@ pub struct HostPlatform {
     backend_override: Option<SandboxBackend>,
     #[cfg(windows)]
     windows_backend: Arc<std::sync::OnceLock<windows_sandbox::WindowsBackend>>,
+    #[cfg(windows)]
+    windows_sandbox_helper: Option<PathBuf>,
 }
 
 struct ResolvedShell {
@@ -1031,6 +1038,8 @@ impl HostPlatform {
             backend_override: None,
             #[cfg(windows)]
             windows_backend: Arc::new(std::sync::OnceLock::new()),
+            #[cfg(windows)]
+            windows_sandbox_helper: None,
         })
     }
     #[cfg(windows)]
@@ -3001,6 +3010,7 @@ enum WindowsPipeRead {
     Stdout(ChildStdout),
     Stderr(ChildStderr),
     File(tokio::fs::File),
+    Duplex(tokio::io::DuplexStream),
 }
 
 #[cfg(windows)]
@@ -3014,12 +3024,20 @@ impl AsyncRead for WindowsPipeRead {
             Self::Stdout(pipe) => std::pin::Pin::new(pipe).poll_read(cx, buf),
             Self::Stderr(pipe) => std::pin::Pin::new(pipe).poll_read(cx, buf),
             Self::File(file) => std::pin::Pin::new(file).poll_read(cx, buf),
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
         }
     }
 }
 
 #[cfg(windows)]
 pub struct ProcessStdout(WindowsPipeRead);
+
+#[cfg(windows)]
+impl ProcessStdout {
+    pub(crate) fn from_duplex(stream: tokio::io::DuplexStream) -> Self {
+        Self(WindowsPipeRead::Duplex(stream))
+    }
+}
 
 #[cfg(windows)]
 impl AsyncRead for ProcessStdout {
@@ -3036,6 +3054,13 @@ impl AsyncRead for ProcessStdout {
 pub struct ProcessStderr(WindowsPipeRead);
 
 #[cfg(windows)]
+impl ProcessStderr {
+    pub(crate) fn from_duplex(stream: tokio::io::DuplexStream) -> Self {
+        Self(WindowsPipeRead::Duplex(stream))
+    }
+}
+
+#[cfg(windows)]
 impl AsyncRead for ProcessStderr {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,
@@ -3050,6 +3075,7 @@ impl AsyncRead for ProcessStderr {
 pub(crate) enum ProcessStdin {
     Tokio(ChildStdin),
     File(tokio::fs::File),
+    Duplex(tokio::io::DuplexStream),
 }
 
 #[cfg(windows)]
@@ -3062,6 +3088,7 @@ impl tokio::io::AsyncWrite for ProcessStdin {
         match self.get_mut() {
             Self::Tokio(pipe) => std::pin::Pin::new(pipe).poll_write(cx, buf),
             Self::File(file) => std::pin::Pin::new(file).poll_write(cx, buf),
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
         }
     }
 
@@ -3072,6 +3099,7 @@ impl tokio::io::AsyncWrite for ProcessStdin {
         match self.get_mut() {
             Self::Tokio(pipe) => std::pin::Pin::new(pipe).poll_flush(cx),
             Self::File(file) => std::pin::Pin::new(file).poll_flush(cx),
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_flush(cx),
         }
     }
 
@@ -3082,14 +3110,22 @@ impl tokio::io::AsyncWrite for ProcessStdin {
         match self.get_mut() {
             Self::Tokio(pipe) => std::pin::Pin::new(pipe).poll_shutdown(cx),
             Self::File(file) => std::pin::Pin::new(file).poll_shutdown(cx),
+            Self::Duplex(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
         }
     }
 }
 
 #[cfg(windows)]
 enum WindowsProcess {
-    Tokio(Child),
-    Sandboxed(windows_sandbox::SandboxedProcess),
+    Tokio {
+        child: Child,
+        job: native::Job,
+    },
+    Sandboxed {
+        process: windows_sandbox::SandboxedProcess,
+        job: native::Job,
+    },
+    Mxc(windows_sandbox::mxc::MxcPipeChild),
 }
 
 pub struct ProcessTree {
@@ -3102,8 +3138,6 @@ pub struct ProcessTree {
     reaped: bool,
     terminating: bool,
     terminated: bool,
-    #[cfg(windows)]
-    job: native::Job,
     temporary: Option<TemporaryDirectory>,
 }
 impl ProcessTree {
@@ -3118,11 +3152,24 @@ impl ProcessTree {
         job: native::Job,
     ) -> Self {
         Self {
-            child: WindowsProcess::Sandboxed(sandboxed),
+            child: WindowsProcess::Sandboxed {
+                process: sandboxed,
+                job,
+            },
             reaped: false,
             terminating: false,
             terminated: false,
-            job,
+            temporary: None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_windows_mxc(child: windows_sandbox::mxc::MxcPipeChild) -> Self {
+        Self {
+            child: WindowsProcess::Mxc(child),
+            reaped: false,
+            terminating: false,
+            terminated: false,
             temporary: None,
         }
     }
@@ -3137,12 +3184,13 @@ impl ProcessTree {
         }
         #[cfg(windows)]
         match &mut self.child {
-            WindowsProcess::Tokio(child) => ProcessStdout(WindowsPipeRead::Stdout(
+            WindowsProcess::Tokio { child, .. } => ProcessStdout(WindowsPipeRead::Stdout(
                 child.stdout.take().expect("stdout is taken once"),
             )),
-            WindowsProcess::Sandboxed(process) => {
+            WindowsProcess::Sandboxed { process, .. } => {
                 ProcessStdout(WindowsPipeRead::File(process.take_stdout()))
             }
+            WindowsProcess::Mxc(child) => child.stdout(),
         }
     }
     pub fn stderr(&mut self) -> ProcessStderr {
@@ -3152,12 +3200,13 @@ impl ProcessTree {
         }
         #[cfg(windows)]
         match &mut self.child {
-            WindowsProcess::Tokio(child) => ProcessStderr(WindowsPipeRead::Stderr(
+            WindowsProcess::Tokio { child, .. } => ProcessStderr(WindowsPipeRead::Stderr(
                 child.stderr.take().expect("stderr is taken once"),
             )),
-            WindowsProcess::Sandboxed(process) => {
+            WindowsProcess::Sandboxed { process, .. } => {
                 ProcessStderr(WindowsPipeRead::File(process.take_stderr()))
             }
+            WindowsProcess::Mxc(child) => child.stderr(),
         }
     }
     pub(crate) fn stdin(&mut self) -> Option<ProcessStdin> {
@@ -3167,8 +3216,11 @@ impl ProcessTree {
         }
         #[cfg(windows)]
         match &mut self.child {
-            WindowsProcess::Tokio(child) => child.stdin.take().map(ProcessStdin::Tokio),
-            WindowsProcess::Sandboxed(process) => process.take_stdin().map(ProcessStdin::File),
+            WindowsProcess::Tokio { child, .. } => child.stdin.take().map(ProcessStdin::Tokio),
+            WindowsProcess::Sandboxed { process, .. } => {
+                process.take_stdin().map(ProcessStdin::File)
+            }
+            WindowsProcess::Mxc(child) => child.stdin(),
         }
     }
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
@@ -3176,8 +3228,9 @@ impl ProcessTree {
         let status = self.child.wait().await?;
         #[cfg(windows)]
         let status = match &mut self.child {
-            WindowsProcess::Tokio(child) => child.wait().await?,
-            WindowsProcess::Sandboxed(process) => process.wait().await?,
+            WindowsProcess::Tokio { child, .. } => child.wait().await?,
+            WindowsProcess::Sandboxed { process, .. } => process.wait().await?,
+            WindowsProcess::Mxc(child) => child.wait().await?,
         };
         self.reaped = true;
         Ok(status)
@@ -3207,7 +3260,12 @@ impl Drop for ProcessTree {
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         if self.released() {
-            self.job.keep_processes();
+            match &self.child {
+                WindowsProcess::Tokio { job, .. } | WindowsProcess::Sandboxed { job, .. } => {
+                    job.keep_processes();
+                }
+                WindowsProcess::Mxc(_) => {}
+            }
         }
     }
 }
@@ -4378,26 +4436,40 @@ mod windows {
             return Err(error);
         }
         Ok(ProcessTree {
-            child: WindowsProcess::Tokio(child),
+            child: WindowsProcess::Tokio { child, job },
             reaped: false,
             terminating: false,
             terminated: false,
-            job,
             temporary: None,
         })
     }
 
     pub async fn terminate(tree: &mut ProcessTree) -> io::Result<()> {
-        tree.job.terminate(1)?;
-        tree.wait().await?;
-        let deadline = tokio::time::Instant::now() + TERMINATE_CONFIRM;
-        while tree.job.active_processes()? > 0 {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(io::Error::other("job processes are still alive"));
+        match &mut tree.child {
+            WindowsProcess::Tokio { job, .. } | WindowsProcess::Sandboxed { job, .. } => {
+                job.terminate(1)?;
+                tree.wait().await?;
+                let deadline = tokio::time::Instant::now() + TERMINATE_CONFIRM;
+                while match &tree.child {
+                    WindowsProcess::Tokio { job, .. } | WindowsProcess::Sandboxed { job, .. } => {
+                        job.active_processes()?
+                    }
+                    WindowsProcess::Mxc(_) => 0,
+                } > 0
+                {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(io::Error::other("job processes are still alive"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Ok(())
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            WindowsProcess::Mxc(child) => {
+                child.terminate().await?;
+                tree.reaped = true;
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 
@@ -4409,10 +4481,7 @@ pub struct PtySize {
 
 #[cfg(windows)]
 enum WindowsPty {
-    Portable {
-        child: Box<dyn portable_pty::Child + Send>,
-        master: Box<dyn portable_pty::MasterPty + Send>,
-    },
+    Native(windows_sandbox::mxc::NativeConPty),
     Sandboxed(windows_sandbox::SandboxedConPty),
 }
 
@@ -4445,6 +4514,25 @@ impl PtyProcessTree {
     ) -> Self {
         Self {
             pty: WindowsPty::Sandboxed(conpty),
+            reader: Some(reader),
+            writer,
+            job,
+            terminating: false,
+            terminated: false,
+            reaped: false,
+            temporary: None,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_windows_native(
+        conpty: windows_sandbox::mxc::NativeConPty,
+        reader: Box<dyn std::io::Read + Send>,
+        writer: Box<dyn std::io::Write + Send>,
+        job: native::Job,
+    ) -> Self {
+        Self {
+            pty: WindowsPty::Native(conpty),
             reader: Some(reader),
             writer,
             job,
@@ -4544,14 +4632,7 @@ impl PtyProcessTree {
         }
         #[cfg(windows)]
         match &self.pty {
-            WindowsPty::Portable { master, .. } => master
-                .resize(portable_pty::PtySize {
-                    rows: size.rows,
-                    cols: size.cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                })
-                .map_err(io::Error::other),
+            WindowsPty::Native(conpty) => conpty.resize(size),
             WindowsPty::Sandboxed(conpty) => conpty.resize(size),
         }
     }
@@ -4560,7 +4641,7 @@ impl PtyProcessTree {
         let result = self.child.wait();
         #[cfg(windows)]
         let result = match &mut self.pty {
-            WindowsPty::Portable { child, .. } => child.wait(),
+            WindowsPty::Native(conpty) => conpty.wait(),
             WindowsPty::Sandboxed(conpty) => conpty.wait(),
         };
         result.inspect(|_| {
@@ -4572,7 +4653,7 @@ impl PtyProcessTree {
         let result = self.child.try_wait();
         #[cfg(windows)]
         let result = match &mut self.pty {
-            WindowsPty::Portable { child, .. } => child.try_wait(),
+            WindowsPty::Native(conpty) => conpty.try_wait(),
             WindowsPty::Sandboxed(conpty) => conpty.try_wait(),
         };
         result.inspect(|status| {
@@ -4608,6 +4689,9 @@ impl PtyProcessTree {
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                if let WindowsPty::Native(conpty) = &self.pty {
+                    conpty.close();
                 }
             }
             self.terminated = true;
@@ -4847,7 +4931,12 @@ impl HostPlatform {
         let mut pty = {
             #[cfg(windows)]
             if let Some(launch) = prepared.sandbox {
-                windows_sandbox::spawn_pty(prepared.spec, launch, size)?
+                windows_sandbox::spawn_pty(
+                    prepared.spec,
+                    launch,
+                    size,
+                    self.windows_sandbox_helper.as_deref(),
+                )?
             } else {
                 self.spawn_pty(prepared.spec, size)?
             }
@@ -4858,6 +4947,7 @@ impl HostPlatform {
         Ok(pty)
     }
 
+    #[cfg(unix)]
     fn spawn_pty(&self, spec: ProcessSpec, size: PtySize) -> io::Result<PtyProcessTree> {
         let pty_system = portable_pty::native_pty_system();
         let pty = pty_system
@@ -4878,33 +4968,23 @@ impl HostPlatform {
         let child = pty.slave.spawn_command(cmd).map_err(io::Error::other)?;
         let reader = pty.master.try_clone_reader().map_err(io::Error::other)?;
         let writer = pty.master.take_writer().map_err(io::Error::other)?;
-        #[cfg(unix)]
         let pid = child.process_id().unwrap_or(0);
-        #[cfg(windows)]
-        let job = native::Job::new()?;
-        #[cfg(windows)]
-        job.assign(child.process_id().unwrap_or(0))?;
         Ok(PtyProcessTree {
-            #[cfg(unix)]
             child,
-            #[cfg(unix)]
             master: pty.master,
-            #[cfg(windows)]
-            pty: WindowsPty::Portable {
-                child,
-                master: pty.master,
-            },
             reader: Some(reader),
             writer,
-            #[cfg(unix)]
             pid,
-            #[cfg(windows)]
-            job,
             terminating: false,
             terminated: false,
             reaped: false,
             temporary: None,
         })
+    }
+
+    #[cfg(windows)]
+    fn spawn_pty(&self, spec: ProcessSpec, size: PtySize) -> io::Result<PtyProcessTree> {
+        windows_sandbox::mxc::spawn_plain_pty(spec, size)
     }
 
     fn remove_exec_directory(&self, path: &Path) -> io::Result<()> {
@@ -6550,3 +6630,7 @@ mod tests {
         assert_eq!(decoded_unsandboxed.confine, SpawnConfine::Unsandboxed);
     }
 }
+
+#[cfg(test)]
+#[path = "host_platform/windows_sandbox/mxc/policy.rs"]
+mod windows_mxc_policy_tests;

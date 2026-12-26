@@ -44,6 +44,66 @@ pub fn with_sandbox_backend(mut platform: HostPlatform, backend: SandboxBackend)
 }
 
 #[cfg(windows)]
+pub fn with_windows_mxc(platform: HostPlatform) -> HostPlatform {
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let _ = cell.set(super::windows_sandbox::WindowsBackend::Mxc);
+    HostPlatform {
+        windows_backend: cell,
+        ..platform
+    }
+}
+
+#[cfg(windows)]
+pub fn with_windows_sandbox_helper(mut platform: HostPlatform, helper: PathBuf) -> HostPlatform {
+    platform.windows_sandbox_helper = Some(helper);
+    platform
+}
+
+#[cfg(windows)]
+pub fn with_protected_files(mut platform: HostPlatform, files: Vec<PathBuf>) -> HostPlatform {
+    platform.protected_files = files;
+    platform
+}
+
+#[cfg(windows)]
+pub fn probe_mxc_kernel_api() -> bool {
+    super::windows_sandbox::mxc::probe_psec_api().is_ok()
+}
+
+#[cfg(windows)]
+pub fn probe_mxc_host_unavailable_reason() -> Option<&'static str> {
+    match super::windows_sandbox::mxc::probe_host() {
+        super::windows_sandbox::WindowsBackend::Unavailable(reason) => Some(reason),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub fn has_interactive_window_station() -> bool {
+    super::windows_sandbox::mxc::has_interactive_window_station()
+}
+
+#[cfg(windows)]
+pub async fn spawn_isolated_pty(
+    platform: &HostPlatform,
+    spec: ProcessSpec,
+    workspaces: &[PathBuf],
+    output_dir: Option<&Path>,
+    grants: &[SandboxGrant],
+    size: PtySize,
+) -> Result<PtyProcessTree, ProcessSpecError> {
+    let prepared = platform
+        .prepare_isolated_process(spec, workspaces, output_dir, grants)
+        .await?;
+    platform
+        .spawn_prepared_pty(prepared, size)
+        .map_err(|error| ProcessSpecError {
+            code: "spawn_failed",
+            reason: error.to_string(),
+        })
+}
+
+#[cfg(windows)]
 pub fn with_windows_write_restricted(platform: HostPlatform) -> HostPlatform {
     let cell = Arc::new(std::sync::OnceLock::new());
     let _ = cell.set(super::windows_sandbox::WindowsBackend::WriteRestricted);
