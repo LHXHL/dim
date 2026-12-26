@@ -458,7 +458,7 @@ impl Snapshot {
             .effective_skills(config)
             .is_some_and(<[String]>::is_empty)
         {
-            change(INSTRUCTIONS_SOURCE, None);
+            crate::prompt::push_revoke_all(&before.entries, &mut changes, INSTRUCTIONS_SOURCE);
         } else if let Some(text) = &self.settings.skills_instructions {
             change(
                 INSTRUCTIONS_SOURCE,

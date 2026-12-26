@@ -99,7 +99,7 @@ fn push_entry_change(
     }
 }
 
-fn push_revoke_all(
+pub(crate) fn push_revoke_all(
     entries: &BTreeMap<Key, PromptEntry>,
     changes: &mut Vec<PromptChange>,
     source_name: &str,
@@ -1564,6 +1564,10 @@ impl Prompt {
         let mut targets = Vec::with_capacity(request.sources.len() + request.reload.len());
         for source in &mut request.sources {
             let PromptSourceAdoption { target, entry, .. } = source;
+            if entry.is_none() {
+                targets.push(target.clone());
+                continue;
+            }
             if let Some(entry) = entry.as_ref() {
                 validate_entry(target, entry).map_err(PromptConfigureError::from)?;
             }
