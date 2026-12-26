@@ -439,6 +439,7 @@ async fn a_row_that_fails_while_the_group_is_starting_is_refused() {
         );
         wait_service_gone(&stage.root, &Key::<HeldService>::of()).await;
         wait_plugin_gone(&stage.root, "HeldRow").await;
+        wait_plugin_gone(&stage.root, "RowB").await;
         stage.root.shutdown().await.unwrap();
     }
 }

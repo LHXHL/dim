@@ -183,17 +183,22 @@ async fn settle(
     created: &rutis_loader::edit::Instance,
     anchor: &Ctx,
 ) -> std::result::Result<(), SessionInstanceError> {
+    let mut waiting: Vec<(&str, &FiberView, tokio::sync::watch::Receiver<Snapshot>)> = created
+        .rows
+        .iter()
+        .map(|(row, view)| (row.as_str(), view, view.watch()))
+        .collect();
     loop {
         let mut diagnostics = None;
-        let mut waiting: Option<tokio::sync::watch::Receiver<Snapshot>> = None;
-        for (row, view) in &created.rows {
-            let mut states = view.watch();
+        let mut starting = false;
+        for (row, view, states) in &mut waiting {
             let state = states.borrow_and_update().state;
             match state {
                 FiberState::Active => continue,
                 FiberState::Pending | FiberState::Loading => {}
                 _ => return Err(NotReady(format!("{row}: {state:?}"))),
             }
+            starting = true;
             let diagnostics = diagnostics.get_or_insert_with(|| anchor.diagnostics());
             let unmet = diagnostics
                 .plugins
@@ -208,15 +213,19 @@ async fn settle(
             if unmet {
                 return Err(NotReady(format!("{row}: {state:?}")));
             }
-            if waiting.is_none() {
-                waiting = Some(states);
-            }
         }
-        let mut states = match waiting {
-            Some(states) => states,
-            None => return Ok(()),
-        };
-        let _ = states.changed().await;
+        if !starting {
+            return Ok(());
+        }
+        let changed = futures_util::future::select_all(
+            waiting
+                .iter_mut()
+                .map(|(_, _, states)| Box::pin(states.changed())),
+        );
+        let (changed, index, _) = changed.await;
+        if changed.is_err() {
+            return Err(NotReady(format!("{}: disposed", waiting[index].0)));
+        }
     }
 }
 
@@ -316,6 +325,8 @@ mod tests {
     struct Held {
         gate: Arc<Notify>,
         started: Arc<Notify>,
+        fail: bool,
+        provide: bool,
     }
     impl Plugin for Held {
         type Deps = ();
@@ -323,10 +334,18 @@ mod tests {
             "test.held"
         }
         async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-            ctx.provide_at(Key::<HeldService>::of(), Arc::new(HeldService))?;
+            if self.provide {
+                ctx.provide_at(Key::<HeldService>::of(), Arc::new(HeldService))?;
+            }
             self.started.notify_one();
             tokio::select! {
-                _ = self.gate.notified() => Ok(()),
+                _ = self.gate.notified() => {
+                    if self.fail {
+                        Err(rutis::Error::msg("the row failed on purpose"))
+                    } else {
+                        Ok(())
+                    }
+                }
                 _ = ctx.cancelled() => Ok(()),
             }
         }
@@ -345,6 +364,8 @@ mod tests {
             ctx.plugin(Held {
                 gate: self.gate.clone(),
                 started: self.started.clone(),
+                fail: false,
+                provide: true,
             });
             Ok(())
         }
@@ -359,19 +380,38 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn deliver_stops_when_the_session_closes() {
-        let root = Ctx::root().unwrap();
-        let group = root.plugin(Ready);
+    async fn held(root: &Ctx) -> (FiberView, Arc<Notify>) {
         let gate = Arc::new(Notify::new());
         let started = Arc::new(Notify::new());
         let row = root.plugin(Held {
             gate: gate.clone(),
             started: started.clone(),
+            fail: false,
+            provide: true,
         });
         tokio::time::timeout(SETTLED, started.notified())
             .await
-            .expect("the row starts");
+            .expect("the held row starts");
+        (row, gate)
+    }
+
+    fn two_rows(group: &FiberView, a: &FiberView, b: &FiberView) -> Instance {
+        Instance {
+            plugin: group.id,
+            view: group.clone(),
+            report: vec![
+                ("a".to_owned(), InstanceResult::Waiting),
+                ("b".to_owned(), InstanceResult::Waiting),
+            ],
+            rows: vec![("a".to_owned(), a.clone()), ("b".to_owned(), b.clone())],
+        }
+    }
+
+    #[tokio::test]
+    async fn deliver_stops_when_the_session_closes_or_any_row_fails() {
+        let root = Ctx::root().unwrap();
+        let group = root.plugin(Ready);
+        let (row, gate) = held(&root).await;
         let created = instance(&group, &row);
         let closing = CancellationToken::new();
         let mut delivery = Box::pin(deliver(LONG, &closing, &root, &created));
@@ -385,6 +425,8 @@ mod tests {
             matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("session closing")),
             "{error:?}"
         );
+        gate.notify_one();
+        row.shutdown().await.unwrap();
         let active = root.plugin(Ready);
         wait_active(
             &root,
@@ -397,8 +439,58 @@ mod tests {
         deliver(LONG, &closing, &root, &instance(&group, &active))
             .await
             .expect("an active group is delivered even while closing");
-        gate.notify_one();
-        row.shutdown().await.unwrap();
+        let (a, a_gate) = held(&root).await;
+        let b_gate = Arc::new(Notify::new());
+        let b_started = Arc::new(Notify::new());
+        let b = root.plugin(Held {
+            gate: b_gate.clone(),
+            started: b_started.clone(),
+            fail: true,
+            provide: false,
+        });
+        tokio::time::timeout(SETTLED, b_started.notified())
+            .await
+            .expect("the failing row starts");
+        let two = two_rows(&group, &a, &b);
+        let closing = CancellationToken::new();
+        let mut delivery = Box::pin(deliver(LONG, &closing, &root, &two));
+        assert!(delivery.as_mut().now_or_never().is_none(), "deliver waits");
+        b_gate.notify_one();
+        let error = tokio::time::timeout(SETTLED, delivery)
+            .await
+            .expect("a failing row ends the wait at once")
+            .expect_err("the row fails");
+        assert!(
+            matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("b:") && reason.contains("Failed")),
+            "{error:?}"
+        );
+        a_gate.notify_one();
+        a.shutdown().await.unwrap();
+        let (a, a_gate) = held(&root).await;
+        let b = root.plugin(Ready);
+        wait_active(
+            &root,
+            std::slice::from_ref(&b),
+            SETTLED,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let two = two_rows(&group, &a, &b);
+        let closing = CancellationToken::new();
+        let mut delivery = Box::pin(deliver(LONG, &closing, &root, &two));
+        assert!(delivery.as_mut().now_or_never().is_none(), "deliver waits");
+        b.shutdown().await.unwrap();
+        let error = tokio::time::timeout(SETTLED, delivery)
+            .await
+            .expect("a stopped row ends the wait at once")
+            .expect_err("the row stopped");
+        assert!(
+            matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("b:") && (reason.contains("Disposed") || reason.contains("disposed"))),
+            "{error:?}"
+        );
+        a_gate.notify_one();
+        a.shutdown().await.unwrap();
     }
 
     #[tokio::test]
