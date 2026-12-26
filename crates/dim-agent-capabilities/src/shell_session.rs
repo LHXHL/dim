@@ -279,6 +279,7 @@ struct Inner {
     grants_revision: u64,
     sandbox_grants: Vec<crate::host_platform::SandboxGrant>,
     confine: crate::host_platform::SpawnConfine,
+    boundary: Option<crate::host_platform::EffectiveShellBoundary>,
     dialect: ShellDialect,
     shell_exe: Option<PathBuf>,
     queue: VecDeque<QueuedCommand>,
@@ -349,6 +350,7 @@ impl ShellSession {
                 grants_revision: 0,
                 sandbox_grants: Vec::new(),
                 confine: crate::host_platform::SpawnConfine::Settings,
+                boundary: None,
                 dialect: ShellDialect::Posix,
                 shell_exe: None,
                 queue: VecDeque::new(),
@@ -1084,6 +1086,15 @@ impl ShellSession {
                 .map_err(|error| HostError::failed(format!("Shell output directory: {error}")))?;
         }
         let live_confine = self.current_local_confine();
+        let live_boundary = match &self.host {
+            ShellBackend::Local(platform) => {
+                match platform.local_shell_boundary(live_confine).await {
+                    Ok(boundary) => Some(boundary),
+                    Err(_) => Some(crate::host_platform::EffectiveShellBoundary::Refused),
+                }
+            }
+            ShellBackend::Remote { .. } => None,
+        };
         let live_grants_revision = match live_confine {
             crate::host_platform::SpawnConfine::Settings => self.current_grants_revision(),
             crate::host_platform::SpawnConfine::Unsandboxed
@@ -1101,11 +1112,16 @@ impl ShellSession {
                 .as_ref()
                 .is_some_and(|id| self.host.task_alive(id));
             if alive && inner.cwd.as_ref() == Some(&desired_cwd) {
-                if inner.confine == live_confine && inner.grants_revision == live_grants_revision {
+                let boundary_matches = inner.confine == live_confine
+                    && inner.boundary == live_boundary
+                    && !matches!(
+                        live_boundary,
+                        Some(crate::host_platform::EffectiveShellBoundary::Refused)
+                    );
+                if boundary_matches && inner.grants_revision == live_grants_revision {
                     return Ok(ShellReady::Ready(None));
                 }
-                if inner.confine == live_confine
-                    && live_confine == crate::host_platform::SpawnConfine::Settings
+                if boundary_matches && live_confine == crate::host_platform::SpawnConfine::Settings
                 {
                     drop(inner);
                     let (rev_now, current_grants) = self.local_sandbox_grants().await?;
@@ -1120,6 +1136,7 @@ impl ShellSession {
                     if still_alive
                         && inner.cwd.as_ref() == Some(&desired_cwd)
                         && inner.confine == live_confine
+                        && inner.boundary == live_boundary
                         && inner.sandbox_grants == current_grants
                     {
                         inner.grants_revision = rev_now;
@@ -1128,7 +1145,10 @@ impl ShellSession {
                     prefetched_grants = Some((rev_now, current_grants));
                     boundary_restart = still_alive && inner.cwd.as_ref() == Some(&desired_cwd);
                 } else {
-                    boundary_restart = true;
+                    boundary_restart = !matches!(
+                        live_boundary,
+                        Some(crate::host_platform::EffectiveShellBoundary::Refused)
+                    );
                 }
             }
         }
@@ -1294,6 +1314,7 @@ impl ShellSession {
             inner.grants_revision = grants_revision;
             inner.sandbox_grants = sandbox_grants.clone();
             inner.confine = live_confine;
+            inner.boundary = live_boundary;
             inner.shell_exe = Some(PathBuf::from(exe));
             inner.dialect = dialect;
             inner.shell_exit = None;
@@ -1356,8 +1377,13 @@ impl ShellSession {
                     ));
                 }
                 Some(prev) => {
-                    if live_cwd_within_boundary(&prev, live_confine, &roots_paths, &launch_grants)
-                        && self.restore_live_cwd(&prev).await
+                    if live_cwd_within_boundary(
+                        &prev,
+                        live_confine,
+                        live_boundary,
+                        &roots_paths,
+                        &launch_grants,
+                    ) && self.restore_live_cwd(&prev).await
                     {
                         return Ok(ShellReady::Ready(Some(format!(
                             "[shell was reset; working directory restored to {}]",
@@ -2385,10 +2411,19 @@ fn pwsh_background(
 fn live_cwd_within_boundary(
     live_cwd: &Path,
     confine: crate::host_platform::SpawnConfine,
+    boundary: Option<crate::host_platform::EffectiveShellBoundary>,
     roots: &[PathBuf],
     grants: &[crate::host_platform::SandboxGrant],
 ) -> bool {
-    if confine != crate::host_platform::SpawnConfine::Settings {
+    if confine != crate::host_platform::SpawnConfine::Settings
+        || matches!(
+            boundary,
+            Some(
+                crate::host_platform::EffectiveShellBoundary::Unconfined
+                    | crate::host_platform::EffectiveShellBoundary::Open
+            )
+        )
+    {
         return live_cwd.is_dir();
     }
     let canonical = std::fs::canonicalize(live_cwd).unwrap_or_else(|_| live_cwd.to_path_buf());
@@ -2396,6 +2431,12 @@ fn live_cwd_within_boundary(
         let root_canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
         canonical.starts_with(&root_canonical)
     });
+    if matches!(
+        boundary,
+        Some(crate::host_platform::EffectiveShellBoundary::StrictWorkspace { .. })
+    ) {
+        return in_roots;
+    }
     let in_dir_grants = grants.iter().any(|grant| {
         grant.kind == dim_agent_types::grant::GrantKind::Dir && {
             let grant_path = PathBuf::from(&grant.path);

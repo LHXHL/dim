@@ -109,7 +109,7 @@ impl HostPlatform {
         confinement: Confinement,
         cancel: CancellationToken,
     ) -> Result<ConfinedOutput, ConfinedError> {
-        let (process, confined) = self.confined_spec(spec, &confinement).await?;
+        let (process, confined) = self.confined_spec(spec, &confinement, &cancel).await?;
         if cancel.is_cancelled() {
             return Err(ConfinedError::Cancelled);
         }
@@ -151,6 +151,14 @@ impl HostPlatform {
         &self,
         spec: ConfinedSpec,
         confinement: &Confinement,
+        #[cfg_attr(
+            not(all(unix, not(target_os = "macos"))),
+            expect(
+                unused_variables,
+                reason = "only the Linux bubblewrap readiness probe observes cancellation"
+            )
+        )]
+        cancel: &CancellationToken,
     ) -> Result<(ProcessSpec, bool), ConfinedError> {
         let Some(cwd) = confinement.write.first() else {
             return Err(ConfinedError::InvalidPath {
@@ -187,7 +195,15 @@ impl HostPlatform {
                 .await
                 .map_err(|reason| ConfinedError::Spawn(io::Error::other(reason)))?;
             #[cfg(all(unix, not(target_os = "macos")))]
-            let backend = super::isolation::bubblewrap(&self.env).is_some();
+            let backend = {
+                let backend = self
+                    .sandbox_backend_for_network_async(false, Some(cancel.child_token()))
+                    .await;
+                if cancel.is_cancelled() {
+                    return Err(ConfinedError::Cancelled);
+                }
+                matches!(backend, super::SandboxBackend::Available)
+            };
             #[cfg(target_os = "macos")]
             let backend = true;
             if !backend {

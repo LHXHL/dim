@@ -2761,6 +2761,7 @@ impl Worker {
                 }),
             )
             .await;
+        let saved = response.is_ok();
         if let Ok(value) = &response {
             self.isolation_preserved = Some(execution_preserved(value));
         }
@@ -2768,6 +2769,9 @@ impl Worker {
             &response,
             Err(error) if client::app_error(error) == Some("settings_conflict")
         );
+        if saved {
+            self.report_sandbox_backend().await;
+        }
         self.send(Update::Isolation(
             response
                 .map_err(|error| error.to_string())
@@ -2775,6 +2779,7 @@ impl Worker {
         ));
         if conflict {
             self.read_isolation().await;
+            self.report_sandbox_backend().await;
         }
     }
 
@@ -10269,6 +10274,179 @@ mod tests {
             .find(|u| matches!(u, Update::Isolation(_)))
             .expect("isolation error update is sent");
         assert!(matches!(update, Update::Isolation(Err(_))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_isolation_refreshes_backend_status_for_both_network_toggles() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let home = tempfile::tempdir().unwrap();
+        let endpoint = home.path().join("daemon.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut options =
+            Options::parse(["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter())
+                .unwrap();
+        options.set_workspace_path(home.path().to_str().unwrap().to_owned());
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&sent);
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut revision = 1usize;
+            let mut sandbox = true;
+            let mut network = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    return;
+                };
+                let method = request["method"].as_str().unwrap_or("").to_owned();
+                recorded.lock().unwrap().push(method.clone());
+                let reply = match method.as_str() {
+                    "hello" => {
+                        let mut features = TEST_FEATURES.to_vec();
+                        features.extend([
+                            "settings.read",
+                            "settings.update",
+                            "host.execution.backend",
+                        ]);
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "instanceId":"backend-refresh","serverVersion":"test","protocolVersion":4,
+                            "features":features,"daemonProfile":{"kind":"product"}
+                        }})
+                    }
+                    "settings.read" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "revision": format!("r{revision}"),
+                        "document": {"sandbox": sandbox, "network": network}
+                    }}),
+                    "settings.update" => {
+                        revision += 1;
+                        sandbox = request["params"]["document"]["sandbox"]
+                            .as_bool()
+                            .unwrap_or(sandbox);
+                        network = request["params"]["document"]["network"]
+                            .as_bool()
+                            .unwrap_or(network);
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "revision": format!("r{revision}"),
+                            "document": {"sandbox": sandbox, "network": network}
+                        }})
+                    }
+                    "host.execution.backend" => {
+                        let result = if network {
+                            json!({"available": true, "strictWorkspace": false})
+                        } else {
+                            json!({
+                                "available": false,
+                                "strictWorkspace": false,
+                                "reason": "offline --unshare-net probe failed"
+                            })
+                        };
+                        json!({"jsonrpc":"2.0","id":request["id"],"result": result})
+                    }
+                    _ => continue,
+                };
+                if writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let client = Client::connect(&dim_client::ConnectionConfig {
+            endpoint,
+            server: dim_client::Server {
+                program: std::env::current_exe().unwrap(),
+                embedded: false,
+            },
+            profile: None,
+            client_kind: "cli",
+            client_name: "dim-cli-test",
+            protocol_version: 4,
+        })
+        .await
+        .unwrap();
+        let (updates_tx, updates_rx) = mpsc::channel();
+        let mut worker = Worker::new(options, client, updates_tx, rutis::Ctx::root().unwrap());
+
+        worker
+            .command(Command::ReadIsolation)
+            .await
+            .expect("read isolation handled");
+        let initial: Vec<_> = updates_rx.try_iter().collect();
+        assert!(initial.iter().any(|update| matches!(
+            update,
+            Update::IsolationBackend(Ok(SandboxBackend {
+                unavailable: Some(reason),
+                ..
+            })) if reason.contains("--unshare-net")
+        )));
+        sent.lock().unwrap().clear();
+
+        worker
+            .command(Command::SaveIsolation {
+                expected_revision: "r1".into(),
+                sandbox: true,
+                network: true,
+            })
+            .await
+            .expect("network-on save handled");
+        let methods = sent.lock().unwrap().clone();
+        assert_eq!(methods, ["settings.update", "host.execution.backend"]);
+        let online_updates: Vec<_> = updates_rx.try_iter().collect();
+        assert!(matches!(
+            online_updates.as_slice(),
+            [
+                Update::IsolationBackend(Ok(SandboxBackend {
+                    unavailable: None,
+                    write_only: None,
+                    strict_workspace: Some(false),
+                })),
+                Update::Isolation(Ok(ExecutionSnapshot {
+                    sandbox: true,
+                    network: true,
+                    ..
+                })),
+            ]
+        ));
+        sent.lock().unwrap().clear();
+
+        worker
+            .command(Command::SaveIsolation {
+                expected_revision: "r2".into(),
+                sandbox: true,
+                network: false,
+            })
+            .await
+            .expect("network-off save handled");
+        let methods = sent.lock().unwrap().clone();
+        assert_eq!(methods, ["settings.update", "host.execution.backend"]);
+        let offline_updates: Vec<_> = updates_rx.try_iter().collect();
+        assert!(matches!(
+            offline_updates.as_slice(),
+            [
+                Update::IsolationBackend(Ok(SandboxBackend {
+                    unavailable: Some(reason),
+                    write_only: None,
+                    strict_workspace: Some(false),
+                })),
+                Update::Isolation(Ok(ExecutionSnapshot {
+                    sandbox: true,
+                    network: false,
+                    ..
+                })),
+            ] if reason.contains("--unshare-net")
+        ));
+
+        drop(worker);
+        server.await.unwrap();
     }
 
     #[cfg(unix)]

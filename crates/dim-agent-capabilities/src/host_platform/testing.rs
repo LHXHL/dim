@@ -43,6 +43,21 @@ pub fn with_sandbox_backend(mut platform: HostPlatform, backend: SandboxBackend)
     platform
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn with_bwrap_probe_timing(
+    platform: HostPlatform,
+    success_ttl: Duration,
+    retry_cooldown: Duration,
+    watch_interval: Duration,
+) -> HostPlatform {
+    platform.bwrap_probe.lock().unwrap().set_probe_timing(
+        success_ttl,
+        retry_cooldown,
+        watch_interval,
+    );
+    platform
+}
+
 #[cfg(windows)]
 pub fn with_windows_mxc(platform: HostPlatform) -> HostPlatform {
     let cell = Arc::new(std::sync::OnceLock::new());
@@ -143,7 +158,6 @@ pub fn restricted_token_default_dacl_preserves_existing_aces() -> io::Result<()>
     use super::windows_sandbox::write_restricted::token;
     token::restricted_token_default_dacl_preserves_existing_aces()
 }
-
 pub fn current(shell: ShellStatus) -> HostPlatform {
     platform_with(HostFacts::from_process(shell).expect("the process names a home"))
 }

@@ -635,6 +635,11 @@ export type SandboxBackend =
   | { state: "available" }
   | { state: "write_only"; reason: string }
   | { state: "unavailable"; reason: string }
+  | { state: "failed"; reason: string }
+
+export type SandboxBackendRequest = {
+  network?: boolean
+}
 
 export type HostInfo = {
   os: Os
@@ -827,6 +832,8 @@ export interface HostPlatform {
   spawnWithStdin(request: SpawnWithStdinRequest, cancelled: () => void | Promise<void>): Promise<SpawnWithStdinReply>
   execShell(): Promise<ShellStatus>
   sandboxBackend(): Promise<SandboxBackend>
+  /** @throws {HostPlatformErrorThrown} */
+  sandboxBackendFor(request: SandboxBackendRequest, cancelled: () => void | Promise<void>): Promise<SandboxBackend>
   /** @throws {HostPlatformErrorThrown} */
   execRoot(): Promise<string>
   /** @throws {HostPlatformErrorThrown} */

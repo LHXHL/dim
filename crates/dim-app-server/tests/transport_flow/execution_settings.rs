@@ -181,20 +181,56 @@ async fn execution_settings_decide_the_next_process_boundary() {
     let available = backend["result"]["available"].as_bool().unwrap();
     assert_eq!(backend["result"]["strictWorkspace"], false, "{backend}");
     #[cfg(target_os = "macos")]
+    let bwrap_present = false;
+    #[cfg(target_os = "macos")]
     assert!(available, "macOS has the seatbelt backend: {backend}");
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
+    let bwrap_present = {
         use std::os::unix::fs::PermissionsExt;
-        let expected = std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|directory| {
-                let bwrap = directory.join("bwrap");
-                std::fs::metadata(&bwrap).is_ok_and(|metadata| {
-                    metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+        let bwrap = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|directory| directory.join("bwrap"))
+                .find(|candidate| {
+                    std::fs::metadata(candidate).is_ok_and(|metadata| {
+                        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+                    })
                 })
-            })
+        });
+        let expected = bwrap.as_ref().is_some_and(|executable| {
+            std::process::Command::new(executable)
+                .args([
+                    "--unshare-user",
+                    "--unshare-pid",
+                    "--unshare-ipc",
+                    "--unshare-uts",
+                    "--die-with-parent",
+                    "--cap-drop",
+                    "ALL",
+                    "--ro-bind",
+                    "/",
+                    "/",
+                    "--proc",
+                    "/proc",
+                    "--dev",
+                    "/dev",
+                    "--tmpfs",
+                    "/tmp",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
         });
         assert_eq!(available, expected, "{backend}");
-    }
+        bwrap.is_some()
+    };
+    #[cfg(windows)]
+    let bwrap_present = false;
     if !available {
         assert!(
             backend["result"]["reason"]
@@ -436,6 +472,18 @@ async fn execution_settings_decide_the_next_process_boundary() {
                     }),
                 )
                 .await,
+        );
+    } else if bwrap_present {
+        let refused = run!(json!({"command":"printf x"}));
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert_eq!(
+            refused
+                .structured_content
+                .as_ref()
+                .and_then(|content| content.get("code"))
+                .and_then(Value::as_str),
+            Some("isolation_unavailable"),
+            "{refused:?}"
         );
     } else {
         let degraded = run!(json!({"command":"printf x"}));

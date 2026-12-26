@@ -418,6 +418,11 @@ pub struct HostPlatform {
     windows_backend: Arc<std::sync::OnceLock<windows_sandbox::WindowsBackend>>,
     #[cfg(windows)]
     windows_sandbox_helper: Option<PathBuf>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    bwrap_probe: Arc<std::sync::Mutex<isolation::BwrapProbeCache>>,
+    #[cfg(all(unix, not(target_os = "macos")))]
+    bwrap_watcher_running: Arc<std::sync::Mutex<bool>>,
+    backend_changes: watch::Sender<u64>,
 }
 
 struct ResolvedShell {
@@ -454,12 +459,30 @@ pub struct ProcessSpecError {
     pub reason: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SandboxBackendRequest {
+    #[serde(default = "default_true")]
+    pub network: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum SandboxBackend {
     Available,
     WriteOnly { reason: &'static str },
     Unavailable { reason: &'static str },
+    Failed { reason: &'static str },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalKind {
+    BackendUnavailable,
+    BackendFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,7 +491,20 @@ pub enum LaunchBoundary {
     Workspace,
     WriteOnlyWorkspace,
     StrictWorkspace,
-    Refused { reason: &'static str },
+    Refused {
+        kind: RefusalKind,
+        reason: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EffectiveShellBoundary {
+    Unconfined,
+    Open,
+    Workspace { network: bool },
+    WriteOnlyWorkspace,
+    StrictWorkspace { network: bool },
+    Refused,
 }
 
 pub fn launch_boundary(
@@ -483,16 +519,25 @@ pub fn launch_boundary(
         SandboxBackend::Available if strict_boundary => LaunchBoundary::StrictWorkspace,
         SandboxBackend::Available => LaunchBoundary::Workspace,
         SandboxBackend::WriteOnly { .. } if !settings.network => LaunchBoundary::Refused {
+            kind: RefusalKind::BackendUnavailable,
             reason: WRITE_ONLY_NETWORK_OFF_UNSUPPORTED,
         },
         SandboxBackend::WriteOnly { .. } if strict_boundary => LaunchBoundary::Refused {
+            kind: RefusalKind::BackendUnavailable,
             reason: WRITE_ONLY_STRICT_UNSUPPORTED,
         },
         SandboxBackend::WriteOnly { .. } => LaunchBoundary::WriteOnlyWorkspace,
+        SandboxBackend::Failed { reason } => LaunchBoundary::Refused {
+            kind: RefusalKind::BackendFailed,
+            reason,
+        },
         SandboxBackend::Unavailable { reason }
             if settings.strict || (cfg!(unix) && strict_boundary) =>
         {
-            LaunchBoundary::Refused { reason }
+            LaunchBoundary::Refused {
+                kind: RefusalKind::BackendUnavailable,
+                reason,
+            }
         }
         SandboxBackend::Unavailable { .. } => LaunchBoundary::Open,
     }
@@ -1040,6 +1085,11 @@ impl HostPlatform {
             windows_backend: Arc::new(std::sync::OnceLock::new()),
             #[cfg(windows)]
             windows_sandbox_helper: None,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            bwrap_probe: Arc::default(),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            bwrap_watcher_running: Arc::new(std::sync::Mutex::new(false)),
+            backend_changes: watch::channel(0).0,
         })
     }
     #[cfg(windows)]
@@ -1369,19 +1419,248 @@ impl HostPlatform {
         if let Some(backend) = self.backend_override {
             return backend;
         }
-        match isolation::bubblewrap(&self.env) {
-            Some(_) => SandboxBackend::Available,
-            None => SandboxBackend::Unavailable {
-                reason: isolation::BWRAP_UNAVAILABLE,
+        let (backend, changed) =
+            isolation::probe_sandbox_backend(&self.env, &self.bwrap_probe, true, None);
+        if changed {
+            self.notify_backend_changed();
+        }
+        backend
+    }
+
+    pub async fn sandbox_backend_for(
+        &self,
+        request: SandboxBackendRequest,
+        cancelled: crate::host::CancelledFn,
+    ) -> Result<SandboxBackend, HostPlatformError> {
+        let cancel = CancellationToken::new();
+        let waiter = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                let _ = cancelled().await;
+                cancel.cancel();
+            })
+        };
+        let backend = self
+            .sandbox_backend_for_network_async(request.network, Some(cancel.clone()))
+            .await;
+        waiter.abort();
+        if cancel.is_cancelled() {
+            return Err(HostPlatformError::Cancelled);
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if matches!(
+            backend,
+            SandboxBackend::Failed { reason } if reason == isolation::BWRAP_PROBE_CANCELLED
+        ) {
+            return Err(HostPlatformError::Cancelled);
+        }
+        Ok(backend)
+    }
+
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    pub(crate) async fn sandbox_backend_for_network_async(
+        &self,
+        _network: bool,
+        _cancel: Option<CancellationToken>,
+    ) -> SandboxBackend {
+        self.sandbox_backend()
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(crate) async fn sandbox_backend_for_network_async(
+        &self,
+        network: bool,
+        cancel: Option<CancellationToken>,
+    ) -> SandboxBackend {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(backend) = self.backend_override {
+            return backend;
+        }
+        if let Some((backend, changed)) =
+            isolation::cached_sandbox_backend(&self.env, &self.bwrap_probe, network)
+        {
+            if changed {
+                self.notify_backend_changed();
+            }
+            return backend;
+        }
+        let env = self.env.clone();
+        let cache = self.bwrap_probe.clone();
+        let changes = self.backend_changes.clone();
+        match tokio::task::spawn_blocking(move || {
+            isolation::probe_sandbox_backend(&env, &cache, network, cancel.as_ref())
+        })
+        .await
+        {
+            Ok((backend, changed)) => {
+                if changed {
+                    changes.send_modify(|revision| *revision = revision.wrapping_add(1));
+                }
+                backend
+            }
+            Err(_) => SandboxBackend::Failed {
+                reason: isolation::BWRAP_PROBE_FAILED,
             },
         }
     }
 
-    pub(crate) fn launch_boundary(
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn notify_backend_changed(&self) {
+        self.backend_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn warm_sandbox_backend(&self, cancel: &CancellationToken) {
+        let _ = isolation::probe_sandbox_backend(&self.env, &self.bwrap_probe, true, Some(cancel));
+    }
+
+    pub(crate) fn sandbox_backend_changes(&self) -> watch::Receiver<u64> {
+        self.backend_changes.subscribe()
+    }
+
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    pub(crate) fn watch_sandbox_backend(&self) {}
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(crate) fn watch_sandbox_backend(&self) {
+        let _admission = self.commands.lock().unwrap();
+        if self.command_shutdown.is_cancelled()
+            || self.command_workers.is_closed()
+            || self.backend_changes.receiver_count() == 0
+        {
+            return;
+        }
+        let mut running = self.bwrap_watcher_running.lock().unwrap();
+        if *running {
+            return;
+        }
+        *running = true;
+        let platform = self.clone();
+        self.command_workers.spawn(async move {
+            platform.run_bwrap_watcher().await;
+        });
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    async fn run_bwrap_watcher(self) {
+        struct WatcherReset {
+            running: Arc<std::sync::Mutex<bool>>,
+            armed: bool,
+        }
+        impl Drop for WatcherReset {
+            fn drop(&mut self) {
+                if self.armed {
+                    *self.running.lock().unwrap() = false;
+                }
+            }
+        }
+        let mut reset = WatcherReset {
+            running: self.bwrap_watcher_running.clone(),
+            armed: true,
+        };
+        loop {
+            let interval = self.bwrap_probe.lock().unwrap().watch_interval();
+            tokio::select! {
+                biased;
+                _ = self.command_shutdown.cancelled() => return,
+                _ = self.backend_changes.closed() => {
+                    let mut running = self.bwrap_watcher_running.lock().unwrap();
+                    if self.backend_changes.receiver_count() == 0 {
+                        *running = false;
+                        reset.armed = false;
+                        return;
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep(interval) => {}
+            }
+            if self.backend_changes.receiver_count() == 0 {
+                let mut running = self.bwrap_watcher_running.lock().unwrap();
+                if self.backend_changes.receiver_count() == 0 {
+                    *running = false;
+                    reset.armed = false;
+                    return;
+                }
+            }
+            let network = match &self.execution {
+                Some(execution) => execution
+                    .read(crate::host::cancelled_on(&self.command_shutdown))
+                    .await
+                    .map(|switches| switches.network)
+                    .unwrap_or(true),
+                None => true,
+            };
+            if self.command_shutdown.is_cancelled() {
+                return;
+            }
+            let _ = self
+                .sandbox_backend_for_network_async(
+                    network,
+                    Some(self.command_shutdown.child_token()),
+                )
+                .await;
+        }
+    }
+
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    pub(super) fn invalidate_bwrap_probe_cache(&self) {}
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub(super) fn invalidate_bwrap_probe_cache(&self) {
+        self.bwrap_probe.lock().unwrap().invalidate();
+    }
+
+    fn boundary_from_backend(
         &self,
         settings: &crate::execution_settings::Switches,
+        backend: SandboxBackend,
     ) -> LaunchBoundary {
-        launch_boundary(self.sandbox_backend(), self.strict_boundary, settings)
+        launch_boundary(backend, self.strict_boundary, settings)
+    }
+
+    pub(crate) async fn launch_boundary(
+        &self,
+        settings: &crate::execution_settings::Switches,
+        cancel: Option<CancellationToken>,
+    ) -> LaunchBoundary {
+        if !settings.sandbox {
+            return LaunchBoundary::Open;
+        }
+        let backend = self
+            .sandbox_backend_for_network_async(settings.network, cancel)
+            .await;
+        self.boundary_from_backend(settings, backend)
+    }
+
+    pub(crate) async fn local_shell_boundary(
+        &self,
+        confine: SpawnConfine,
+    ) -> Result<EffectiveShellBoundary, ProcessSpecError> {
+        match confine {
+            SpawnConfine::Unsandboxed | SpawnConfine::None => {
+                Ok(EffectiveShellBoundary::Unconfined)
+            }
+            SpawnConfine::Settings => {
+                let settings = self.execution_settings().await?;
+                let boundary = self
+                    .launch_boundary(&settings, Some(self.command_shutdown.child_token()))
+                    .await;
+                Ok(match boundary {
+                    LaunchBoundary::Open => EffectiveShellBoundary::Open,
+                    LaunchBoundary::Workspace => EffectiveShellBoundary::Workspace {
+                        network: settings.network,
+                    },
+                    LaunchBoundary::WriteOnlyWorkspace => {
+                        EffectiveShellBoundary::WriteOnlyWorkspace
+                    }
+                    LaunchBoundary::StrictWorkspace => EffectiveShellBoundary::StrictWorkspace {
+                        network: settings.network,
+                    },
+                    LaunchBoundary::Refused { .. } => EffectiveShellBoundary::Refused,
+                })
+            }
+        }
     }
 
     fn exec_root_path(&self) -> PathBuf {
@@ -1426,7 +1705,7 @@ impl HostPlatform {
             exec_root: exec_root.to_owned(),
             platform_roots,
             protected_product_homes,
-            backend: self.sandbox_backend(),
+            backend: self.sandbox_backend_for_network_async(true, None).await,
             exec_shell: self.exec_shell().await,
         })
     }
@@ -2372,13 +2651,13 @@ impl HostPlatform {
         if !settings.sandbox {
             return Ok(PreparedProcess::direct(spec));
         }
-        match self.launch_boundary(&settings) {
+        match self.launch_boundary(&settings, None).await {
             LaunchBoundary::Open => {
                 spec.env
                     .retain(|(name, value)| is_agent_allowed_env(name, value, &settings.env));
                 Ok(PreparedProcess::direct(spec))
             }
-            LaunchBoundary::Refused { reason } => Err(ProcessSpecError {
+            LaunchBoundary::Refused { reason, .. } => Err(ProcessSpecError {
                 code: "isolation_unavailable",
                 reason: reason.into(),
             }),
@@ -3443,6 +3722,15 @@ impl DynPlugin for HostPlatformPlugin {
             platform.shell.lock().await.config = config;
             platform.command_shutdown = ctx.cancellation_token().child_token();
             let platform = Arc::new(platform);
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let probe_platform = platform.clone();
+                let cancel = ctx.cancellation_token().child_token();
+                let _ = tokio::task::spawn_blocking(move || {
+                    probe_platform.warm_sandbox_backend(&cancel);
+                })
+                .await;
+            }
             let owner = platform.clone();
             ctx.effect(move || async move {
                 {
@@ -5655,9 +5943,13 @@ pub(crate) mod shell {
                 commands.insert(id.to_owned(), record.clone());
                 (shell, record, file)
             };
+            let had_temporary = prepared.temporary.is_some();
             let mut pty = match self.spawn_prepared_pty(prepared, size) {
                 Ok(pty) => pty,
                 Err(error) => {
+                    if had_temporary {
+                        self.invalidate_bwrap_probe_cache();
+                    }
                     let _ = std::fs::remove_file(&shell.path);
                     self.commands.lock().unwrap().remove(id);
                     return Err(ProcessSpecError {
