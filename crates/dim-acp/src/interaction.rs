@@ -57,7 +57,6 @@ pub(crate) fn approval_key(approval: &Approval) -> String {
 }
 
 pub(crate) fn retryable(error: &agent_client_protocol::Error) -> bool {
-    // The server maps approval states that can no longer be answered onto fixed messages, so text is the only discriminator available here.
     let Some(data) = error
         .data
         .as_ref()
