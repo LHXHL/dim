@@ -1381,13 +1381,25 @@ pub fn get(session: &Session) -> Result<Snapshot> {
     Ok(get_view(session)?.0)
 }
 
-pub(crate) fn committed_skills(registry: &ToolRegistry) -> Result<Option<Arc<[String]>>> {
+pub(crate) type HostSkillsStamp = (u64, Option<u64>);
+
+pub(crate) fn committed_skills(
+    registry: &ToolRegistry,
+) -> Result<(Option<Arc<[String]>>, HostSkillsStamp)> {
     let state = registry.host_config.lock().unwrap();
     state.active_generation()?;
-    Ok(match state.current() {
+    let skills = match state.current() {
         Some(snapshot) => snapshot.effective_skills(&registry.config).map(Arc::from),
         None => registry.config.skills.clone().map(Arc::from),
-    })
+    };
+    let stamp = (
+        state
+            .published
+            .as_ref()
+            .map_or(0, |snapshot| snapshot.version),
+        state.pending.as_ref().map(|(_, snapshot)| snapshot.version),
+    );
+    Ok((skills, stamp))
 }
 
 fn skills_instructions(session: &Session) -> Result<Option<String>> {

@@ -1559,25 +1559,26 @@ impl Prompt {
     async fn configure_inner(
         self: Arc<Self>,
         mut request: PromptConfigure,
+        normalize_skills: bool,
     ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
         self.ensure_open()?;
         let mut targets = Vec::with_capacity(request.sources.len() + request.reload.len());
         for source in &mut request.sources {
             let PromptSourceAdoption { target, entry, .. } = source;
-            if entry.is_none() {
-                targets.push(target.clone());
-                continue;
-            }
             if let Some(entry) = entry.as_ref() {
                 validate_entry(target, entry).map_err(PromptConfigureError::from)?;
             }
-            self.canonical_skill_target(target, entry.as_mut())
-                .map_err(PromptConfigureError::from)?;
+            if normalize_skills {
+                self.canonical_skill_target(target, entry.as_mut())
+                    .map_err(PromptConfigureError::from)?;
+            }
             targets.push(target.clone());
         }
         for target in &mut request.reload {
-            self.canonical_skill_target(target, None)
-                .map_err(PromptConfigureError::from)?;
+            if normalize_skills {
+                self.canonical_skill_target(target, None)
+                    .map_err(PromptConfigureError::from)?;
+            }
         }
         targets.extend(request.reload);
         let update = ConfigureUpdate {
@@ -2144,14 +2145,7 @@ impl Prompt {
         &self,
         request: PromptConfigure,
     ) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
-        let this = self
-            .this
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(|| PromptConfigureError::Closed {
-                message: "Prompt is closed".into(),
-            })?;
-        this.configure_inner(request).await
+        configure_with(self, request, true).await
     }
 }
 
@@ -2452,6 +2446,21 @@ fn scope_text(scope: &PromptScope) -> String {
     }
 }
 
+pub(crate) async fn configure_with(
+    prompt: &Prompt,
+    request: PromptConfigure,
+    normalize_skills: bool,
+) -> std::result::Result<ConfigureOutcome, PromptConfigureError> {
+    let this = prompt
+        .this
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or_else(|| PromptConfigureError::Closed {
+            message: "Prompt is closed".into(),
+        })?;
+    this.configure_inner(request, normalize_skills).await
+}
+
 pub(crate) fn pin_turn(prompt: &Prompt, turn_id: String, pin: TurnPin) {
     prompt.state.lock().unwrap().turn_pin = Some((turn_id, pin));
 }
@@ -2460,14 +2469,14 @@ pub(crate) fn seed_skills(prompt: &Prompt, skills: Option<Vec<String>>) {
     prompt.state.lock().unwrap().skills = skills.map(Arc::from);
 }
 
-pub(crate) fn pinned_skill_selection(prompt: &Prompt) -> Option<Option<Arc<[String]>>> {
+pub(crate) fn pinned_turn_skills(prompt: &Prompt) -> Option<(String, Option<Arc<[String]>>)> {
     prompt
         .state
         .lock()
         .unwrap()
         .turn_pin
         .as_ref()
-        .map(|(_, pin)| pin.skills.clone())
+        .map(|(id, pin)| (id.clone(), pin.skills.clone()))
 }
 
 pub(crate) fn skill_instructions_text(prompt: &Prompt) -> Result<Option<String>> {
@@ -2485,12 +2494,9 @@ pub(crate) fn skill_selection_for_turn(prompt: &Prompt, turn_id: &str) -> Option
 }
 
 pub(crate) fn skill_selection_empty(prompt: &Prompt) -> bool {
-    let state = prompt.state.lock().unwrap();
-    let skills = state
-        .turn_pin
-        .as_ref()
-        .map_or_else(|| state.skills.as_deref(), |(_, pin)| pin.skills.as_deref());
-    skills.is_some_and(<[String]>::is_empty)
+    prompt
+        .skill_selection()
+        .is_some_and(|skills| skills.is_empty())
 }
 
 pub(crate) fn clear_turn_pin(prompt: &Prompt, turn_id: &str) {

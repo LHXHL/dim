@@ -325,8 +325,8 @@ pub struct InputQueue {
     update_gate: tokio::sync::Mutex<()>,
     lifecycle: CancellationToken,
     checks: Arc<SubmitChecks>,
-    scope: Arc<dim_agent_runtime::SessionScope>,
     ctx: Ctx,
+    skills_branch: Key<crate::skills::SkillsBranch>,
     skills_config: Key<crate::skills::SkillsConfig>,
 }
 
@@ -683,11 +683,14 @@ impl InputQueue {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
-            let queued = (origin == SteerOrigin::Promoted)
-                .then(|| steer.user.clone())
-                .flatten();
-            self.filter_promoted_skills(origin, &mut steer.user)?;
-            let shown = steer.user.as_ref().map_or(0, |user| user.content.len());
+            let mut promoted = None;
+            if origin == SteerOrigin::Promoted
+                && self.ctx.get_at(&self.skills_config).is_some()
+                && let Some(user) = steer.user.as_mut()
+            {
+                promoted =
+                    crate::skills::prepare_promoted_skills(&self.ctx, &self.skills_branch, user)?;
+            }
             warnings = self
                 .run_submit_checks(
                     SubmitEntry::Steer,
@@ -697,15 +700,8 @@ impl InputQueue {
                     origin == SteerOrigin::Client,
                 )
                 .await?;
-            if let Some(mut queued) = queued {
-                if let Some(checked) = steer.user.as_ref() {
-                    crate::skills::append_submitted_blocks(
-                        &mut queued,
-                        &checked.content[shown.min(checked.content.len())..],
-                    );
-                }
-                steer.user = Some(queued);
-                self.filter_promoted_skills(origin, &mut steer.user)?;
+            if let Some(checked) = promoted {
+                checked.verify(&self.ctx, &self.skills_branch)?;
             }
         }
         let (withdrawal, replacement) = self.withdraw_commit(request).await?;
@@ -720,19 +716,6 @@ impl InputQueue {
             warnings,
         })
     }
-    fn filter_promoted_skills(
-        &self,
-        origin: SteerOrigin,
-        user: &mut Option<UserInput>,
-    ) -> Result<()> {
-        let known =
-            origin == SteerOrigin::Promoted && self.ctx.get_at(&self.skills_config).is_some();
-        let Some(user) = user.as_mut().filter(|_| known) else {
-            return Ok(());
-        };
-        crate::skills::filter_promoted_skill_blocks(&self.scope, &self.timeline.branch_id(), user)
-    }
-
     async fn withdraw_commit(&self, command: InputWithdrawData) -> Result<WithdrawalAnswer> {
         command
             .validate_external()
@@ -805,7 +788,7 @@ pub struct InputQueuePlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     checks: Key<SubmitChecks>,
-    scope: Key<dim_agent_runtime::SessionScope>,
+    skills_branch: Key<crate::skills::SkillsBranch>,
     skills_config: Key<crate::skills::SkillsConfig>,
 }
 impl InputQueuePlugin {
@@ -816,7 +799,7 @@ impl InputQueuePlugin {
             timeline: names.key()?,
             dispatcher: names.key()?,
             checks: names.key()?,
-            scope: names.key()?,
+            skills_branch: Key::of().instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             skills_config: crate::skills::config_key(names.instance(SESSION_GROUP)?),
         })
     }
@@ -830,7 +813,6 @@ impl DynPlugin for InputQueuePlugin {
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.checks.erase(),
-            self.scope.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -838,7 +820,6 @@ impl DynPlugin for InputQueuePlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let checks = ctx.require_at(&self.checks)?;
-            let scope = ctx.require_at(&self.scope)?;
             let queue = Arc::new(InputQueue {
                 state: Mutex::new(QueueState::default()),
                 observable: Arc::new(StateCell::new(InputSnapshot::default())),
@@ -850,8 +831,8 @@ impl DynPlugin for InputQueuePlugin {
                 answered: tokio::sync::Notify::new(),
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
-                scope,
                 ctx: ctx.clone(),
+                skills_branch: self.skills_branch.clone(),
                 skills_config: self.skills_config.clone(),
             });
             let owner = queue.clone();
