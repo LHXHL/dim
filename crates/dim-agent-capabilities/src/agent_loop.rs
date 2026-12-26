@@ -394,17 +394,9 @@ fn start_prepared(
     let Some(reservation) = crate::model_provider::TurnReservation::acquire(&provider) else {
         return Ok(None);
     };
-    let (written, host_config) = match owner.binding.start_turn(
-        &owner.prompt,
-        |pin| crate::prompt::pin_turn(&owner.prompt, turn_id.clone(), pin),
-        || dim_agent_runtime::core::append_at_dispatch(&owner.dispatcher, through, events),
-    ) {
-        Ok(result) => result,
-        Err(error) => {
-            crate::prompt::clear_turn_pin(&owner.prompt, &turn_id);
-            return Err(error);
-        }
-    };
+    let (written, host_config) = owner.binding.start_turn(&owner.prompt, &turn_id, || {
+        dim_agent_runtime::core::append_at_dispatch(&owner.dispatcher, through, events)
+    })?;
     let Some(events) = written else {
         crate::prompt::clear_turn_pin(&owner.prompt, &turn_id);
         return Ok(None);
@@ -607,24 +599,14 @@ impl NativeAgentLoop {
         }
         let id = uuid::Uuid::new_v4().to_string();
         let mut turn = Turn::opening(id.clone());
-        let (_, host_config) = match self.binding.start_turn(
-            &self.prompt,
-            |pin| crate::prompt::pin_turn(&self.prompt, id.clone(), pin),
-            || {
-                self.timeline.append(
-                    EventKind::TurnStart(TurnStartData {
-                        turn_id: id.clone(),
-                    })
-                    .into(),
-                )
-            },
-        ) {
-            Ok(result) => result,
-            Err(error) => {
-                crate::prompt::clear_turn_pin(&self.prompt, &id);
-                return Err(error);
-            }
-        };
+        let (_, host_config) = self.binding.start_turn(&self.prompt, &id, || {
+            self.timeline.append(
+                EventKind::TurnStart(TurnStartData {
+                    turn_id: id.clone(),
+                })
+                .into(),
+            )
+        })?;
         turn.host_config = host_config;
         *slot = Some(turn);
         Ok(())

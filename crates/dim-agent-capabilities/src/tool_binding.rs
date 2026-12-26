@@ -144,22 +144,26 @@ fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
 }
 
 impl ToolBinding {
-    pub(crate) fn start_turn<T>(
+    pub fn start_turn<T>(
         &self,
         prompt: &Prompt,
-        on_pin: impl FnOnce(crate::host_config::TurnPin),
+        turn_id: &str,
         write: impl FnOnce() -> dim_agent_runtime::Result<T>,
     ) -> dim_agent_runtime::Result<(T, Option<HostAdoption>)> {
         let settled = self.state.lock().unwrap().instructions;
-        crate::host_config::at_turn_start(
+        let result = crate::host_config::at_turn_start(
             &self.registry,
             self.branch_id == dim_agent_types::ROOT_BRANCH_ID,
             &self.mount(),
             || crate::prompt::snapshot(prompt),
             settled,
-            on_pin,
+            |pin| crate::prompt::pin_turn(prompt, turn_id.to_owned(), pin),
             write,
-        )
+        );
+        if result.is_err() {
+            crate::prompt::clear_turn_pin(prompt, turn_id);
+        }
+        result
     }
 
     fn mount(&self) -> Arc<Mount> {
@@ -759,7 +763,7 @@ impl ToolBinding {
         }
     }
 
-    pub(crate) async fn adopt_host(
+    pub async fn adopt_host(
         &self,
         prompt: &Prompt,
         timeline: &Timeline,
