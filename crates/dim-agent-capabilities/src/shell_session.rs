@@ -1259,6 +1259,7 @@ impl ShellSession {
                 cols: 500,
                 rows: 50,
                 confine: live_confine,
+                temp_scope: self.host.is_local().then(|| self.session_id.clone()),
             })
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;

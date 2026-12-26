@@ -1996,6 +1996,7 @@ mod tests {
             stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
+            temp_scope: None,
         }
     }
 

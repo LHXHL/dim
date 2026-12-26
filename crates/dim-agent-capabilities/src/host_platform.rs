@@ -30,6 +30,7 @@ mod isolation;
 pub(crate) mod output;
 mod sandbox_policy;
 mod task;
+mod temp_scope;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 #[cfg(windows)]
@@ -426,6 +427,7 @@ pub struct HostPlatform {
     #[cfg(all(unix, not(target_os = "macos")))]
     bwrap_watcher_running: Arc<std::sync::Mutex<bool>>,
     backend_changes: watch::Sender<u64>,
+    session_temps: Arc<temp_scope::SandboxTempPool>,
 }
 
 struct ResolvedShell {
@@ -544,9 +546,15 @@ pub fn launch_boundary(
     }
 }
 
+#[allow(dead_code, reason = "held for its Drop cleanup lifecycle")]
+pub(crate) enum SandboxTemporary {
+    PerCommand(TemporaryDirectory),
+    Session(Arc<temp_scope::SessionTempDir>),
+}
+
 pub(crate) struct PreparedProcess {
     pub(crate) spec: ProcessSpec,
-    pub(crate) temporary: Option<TemporaryDirectory>,
+    pub(crate) temporary: Option<SandboxTemporary>,
     #[cfg(windows)]
     pub(crate) sandbox: Option<windows_sandbox::WindowsSandboxLaunch>,
 }
@@ -562,7 +570,7 @@ impl PreparedProcess {
     }
 
     #[cfg(unix)]
-    pub(crate) fn with_temporary(spec: ProcessSpec, temporary: Option<TemporaryDirectory>) -> Self {
+    pub(crate) fn with_temporary(spec: ProcessSpec, temporary: Option<SandboxTemporary>) -> Self {
         Self { spec, temporary }
     }
 }
@@ -700,6 +708,8 @@ pub struct ShellRequest {
     pub rows: u16,
     #[serde(default, skip_serializing_if = "SpawnConfine::is_settings")]
     pub confine: SpawnConfine,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_scope: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -892,6 +902,14 @@ pub struct SpawnRequest {
     pub env: BTreeMap<String, Option<String>>,
     #[serde(default)]
     pub remove_env_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_scope: Option<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TempScopeRequest {
+    pub temp_scope: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -1093,6 +1111,7 @@ impl HostPlatform {
             #[cfg(all(unix, not(target_os = "macos")))]
             bwrap_watcher_running: Arc::new(std::sync::Mutex::new(false)),
             backend_changes: watch::channel(0).0,
+            session_temps: Arc::default(),
         })
     }
     #[cfg(windows)]
@@ -1754,6 +1773,13 @@ impl HostPlatform {
                 "taskId must be a single filename component".into(),
             ));
         }
+        if let Some(scope) = &request.temp_scope
+            && !valid_temp_scope(scope)
+        {
+            return Err(HostPlatformError::Invalid(
+                "tempScope must be non-empty and NUL-free".into(),
+            ));
+        }
         let cwd = PathBuf::from(&request.cwd);
         let workspace = PathBuf::from(&request.workspace);
         let output_dir = PathBuf::from(&request.output_dir);
@@ -1856,6 +1882,7 @@ impl HostPlatform {
             output_dir: &output_dir,
             timeout: request.timeout_ms,
             confine: request.confine,
+            temp_scope: request.temp_scope.as_deref(),
             stdin: request.stdin,
             stdout: request.stdout,
             stderr: request.stderr,
@@ -2102,6 +2129,13 @@ impl HostPlatform {
                 "taskId must be a single filename component".into(),
             ));
         }
+        if let Some(scope) = &request.temp_scope
+            && !valid_temp_scope(scope)
+        {
+            return Err(HostPlatformError::Invalid(
+                "tempScope must be non-empty and NUL-free".into(),
+            ));
+        }
         let cwd = PathBuf::from(&request.cwd);
         let workspace = PathBuf::from(&request.workspace);
         let output_dir = PathBuf::from(&request.output_dir);
@@ -2130,6 +2164,7 @@ impl HostPlatform {
                 &request.grants,
                 &output_dir,
                 request.confine,
+                request.temp_scope.as_deref(),
                 PtySize {
                     cols: request.cols,
                     rows: request.rows,
@@ -2142,6 +2177,19 @@ impl HostPlatform {
             task_id: request.task_id,
             output_path: Some(output_path),
         })
+    }
+
+    pub async fn release_temp_scope(
+        &self,
+        request: TempScopeRequest,
+    ) -> Result<(), HostPlatformError> {
+        if !valid_temp_scope(&request.temp_scope) {
+            return Err(HostPlatformError::Invalid(
+                "tempScope must be non-empty and NUL-free".into(),
+            ));
+        }
+        self.session_temps.release(&request.temp_scope).await;
+        Ok(())
     }
 
     pub async fn write(&self, request: ShellWrite) -> Result<(), HostPlatformError> {
@@ -2649,6 +2697,7 @@ impl HostPlatform {
         workspaces: &[PathBuf],
         output_dir: Option<&Path>,
         grants: &[SandboxGrant],
+        temp_scope: Option<&str>,
     ) -> Result<PreparedProcess, ProcessSpecError> {
         let settings = self.execution_settings().await?;
         if !settings.sandbox {
@@ -2675,6 +2724,7 @@ impl HostPlatform {
                     grants,
                     &settings,
                     self.windows_backend(),
+                    temp_scope,
                 )
                 .await?;
                 Ok(PreparedProcess {
@@ -3438,7 +3488,7 @@ pub struct ProcessTree {
     reaped: bool,
     terminating: bool,
     terminated: bool,
-    temporary: Option<TemporaryDirectory>,
+    temporary: Option<SandboxTemporary>,
 }
 impl ProcessTree {
     pub fn spawn(mut command: tokio::process::Command) -> io::Result<Self> {
@@ -3474,7 +3524,7 @@ impl ProcessTree {
         }
     }
 
-    pub(crate) fn hold(&mut self, temporary: Option<TemporaryDirectory>) {
+    pub(crate) fn hold(&mut self, temporary: Option<SandboxTemporary>) {
         self.temporary = temporary;
     }
     pub fn stdout(&mut self) -> ProcessStdout {
@@ -3743,6 +3793,7 @@ impl DynPlugin for HostPlatformPlugin {
             platform.shell.lock().await.config = config;
             platform.command_shutdown = ctx.cancellation_token().child_token();
             let platform = Arc::new(platform);
+            let _ = tokio::task::spawn_blocking(temp_scope::sweep_stale_session_temps).await;
             #[cfg(all(unix, not(target_os = "macos")))]
             {
                 let probe_platform = platform.clone();
@@ -3761,6 +3812,7 @@ impl DynPlugin for HostPlatformPlugin {
                 owner.command_workers.close();
                 owner.command_workers.wait().await;
                 owner.commands.lock().unwrap().clear();
+                owner.session_temps.close().await;
                 Ok(())
             })?;
             crate::environment::provide_targeted_marked_service(
@@ -3772,6 +3824,58 @@ impl DynPlugin for HostPlatformPlugin {
             Ok(Effect::Done)
         })
     }
+}
+
+pub struct SessionTempScopePlugin {
+    platform: Key<HostPlatform>,
+    identity: Key<dim_agent_runtime::SessionScope>,
+    lifecycle: Key<dim_agent_runtime::SessionLifecycle>,
+}
+
+impl SessionTempScopePlugin {
+    pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
+        Ok(Self {
+            platform: names.key()?,
+            identity: names.key()?,
+            lifecycle: names.key()?,
+        })
+    }
+}
+
+impl DynPlugin for SessionTempScopePlugin {
+    fn name(&self) -> &str {
+        "HostPlatformSession"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.identity.erase(), self.lifecycle.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let identity = ctx.require_at(&self.identity)?;
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
+            let session_id = identity.session_id().clone();
+            let platform_key = self.platform.clone();
+            let cleanup_ctx = ctx.clone();
+            ctx.effect(move || async move {
+                use futures_util::FutureExt;
+                if lifecycle.closing().now_or_never().is_some()
+                    && let Some(platform) = cleanup_ctx.get_at(&platform_key)
+                {
+                    let _ = platform
+                        .release_temp_scope(TempScopeRequest {
+                            temp_scope: session_id,
+                        })
+                        .await;
+                }
+                Ok(())
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+fn valid_temp_scope(scope: &str) -> bool {
+    !scope.is_empty() && !scope.contains('\0')
 }
 
 async fn read_config(
@@ -4810,7 +4914,7 @@ pub struct PtyProcessTree {
     terminating: bool,
     terminated: bool,
     reaped: bool,
-    temporary: Option<TemporaryDirectory>,
+    temporary: Option<SandboxTemporary>,
 }
 
 impl PtyProcessTree {
@@ -4852,7 +4956,7 @@ impl PtyProcessTree {
         }
     }
 
-    pub(crate) fn hold(&mut self, temporary: Option<TemporaryDirectory>) {
+    pub(crate) fn hold(&mut self, temporary: Option<SandboxTemporary>) {
         self.temporary = temporary;
     }
     pub(crate) fn job_pid(&self, reported: u32) -> io::Result<u32> {
@@ -5839,6 +5943,7 @@ pub(crate) mod shell {
             grants: &[super::SandboxGrant],
             directory: &Path,
             confine: super::SpawnConfine,
+            temp_scope: Option<&str>,
             size: PtySize,
         ) -> Result<(Arc<ShellTask>, ExecShellRuntime), ProcessSpecError> {
             if !tokio::fs::metadata(cwd)
@@ -5910,7 +6015,7 @@ pub(crate) mod shell {
             };
             let prepared = match confine {
                 super::SpawnConfine::Settings => {
-                    self.prepare_isolated_process(spec, roots, Some(directory), grants)
+                    self.prepare_isolated_process(spec, roots, Some(directory), grants, temp_scope)
                         .await?
                 }
                 super::SpawnConfine::Unsandboxed | super::SpawnConfine::None => {
@@ -6846,7 +6951,7 @@ mod tests {
             .await
             .unwrap();
         let prepared = platform
-            .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None, &[])
+            .prepare_isolated_process(spec, std::slice::from_ref(&workspace), None, &[], None)
             .await
             .unwrap();
         let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();
@@ -6915,11 +7020,13 @@ mod tests {
             cols: 80,
             rows: 24,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         };
         let encoded = serde_json::to_value(&request).unwrap();
         let map = encoded.as_object().unwrap();
         assert!(!map.contains_key("confine"), "encoded={encoded}");
         assert!(!map.contains_key("grants"), "encoded={encoded}");
+        assert!(!map.contains_key("tempScope"), "encoded={encoded}");
         let decoded: PreviousShellRequest = serde_json::from_value(encoded.clone()).unwrap();
         assert_eq!(decoded.task_id, "shell-1");
         assert_eq!(decoded.cwd, "/workspace");
@@ -6931,10 +7038,21 @@ mod tests {
         let round_trip: ShellRequest = serde_json::from_value(encoded).unwrap();
         assert_eq!(round_trip.confine, SpawnConfine::Settings);
         assert!(round_trip.grants.is_empty());
+        assert!(round_trip.temp_scope.is_none());
+
+        let scoped = ShellRequest {
+            temp_scope: Some("session-1".into()),
+            ..request
+        };
+        let encoded_scoped = serde_json::to_value(&scoped).unwrap();
+        assert_eq!(encoded_scoped["tempScope"], "session-1");
+        let decoded_scoped: ShellRequest = serde_json::from_value(encoded_scoped).unwrap();
+        assert_eq!(decoded_scoped.temp_scope.as_deref(), Some("session-1"));
 
         let unsandboxed = ShellRequest {
             confine: SpawnConfine::Unsandboxed,
-            ..request
+            temp_scope: None,
+            ..scoped
         };
         let encoded_unsandboxed = serde_json::to_value(&unsandboxed).unwrap();
         assert_eq!(encoded_unsandboxed["confine"], "unsandboxed");

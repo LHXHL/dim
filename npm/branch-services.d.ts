@@ -755,6 +755,7 @@ export type SpawnRequest = {
   stderr?: StderrSink
   env?: Record<string, string | null>
   removeEnvPrefixes?: string[]
+  tempScope?: string | null
 }
 
 export type SpawnReply = {
@@ -808,6 +809,11 @@ export type ShellRequest = {
   cols: number
   rows: number
   confine?: SpawnConfine
+  tempScope?: string | null
+}
+
+export type TempScopeRequest = {
+  tempScope: string
 }
 
 export type ShellCommandStart = {
@@ -917,6 +923,8 @@ export interface HostPlatform {
   settle(request: TaskRequest): Promise<void>
   /** @throws {HostPlatformErrorThrown} */
   shell(request: ShellRequest): Promise<SpawnReply>
+  /** @throws {HostPlatformErrorThrown} */
+  releaseTempScope(request: TempScopeRequest): Promise<void>
   /** @throws {HostPlatformErrorThrown} */
   write(request: ShellWrite): Promise<void>
   /** @throws {HostPlatformErrorThrown} */

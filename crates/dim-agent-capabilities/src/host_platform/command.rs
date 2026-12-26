@@ -148,6 +148,7 @@ pub(super) struct StartCommand<'a> {
     pub output_dir: &'a Path,
     pub timeout: Option<u64>,
     pub confine: SpawnConfine,
+    pub temp_scope: Option<&'a str>,
     pub stdin: SpawnStdin,
     pub stdout: StdoutSink,
     pub stderr: StderrSink,
@@ -167,6 +168,7 @@ impl HostPlatform {
             output_dir,
             timeout,
             confine,
+            temp_scope,
             stdin,
             stdout,
             stderr,
@@ -207,6 +209,7 @@ impl HostPlatform {
                     roots,
                     matches!(stdout, StdoutSink::Capture).then_some(output_dir),
                     grants,
+                    temp_scope,
                 )
                 .await?
             }

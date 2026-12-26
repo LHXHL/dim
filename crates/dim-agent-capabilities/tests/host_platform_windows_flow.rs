@@ -219,6 +219,7 @@ async fn agent_exec_filters_sentinel_and_keeps_windows_essentials() {
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -324,6 +325,7 @@ async fn run_spawn(
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -674,6 +676,7 @@ async fn write_restricted_runs_cmd_powershell_and_git_via_pipe_and_conpty() {
             cols: 500,
             rows: 50,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -1251,6 +1254,7 @@ async fn write_restricted_refuses_network_off_and_reports_truthful_prompt_bounda
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -1284,6 +1288,7 @@ async fn write_restricted_refuses_network_off_and_reports_truthful_prompt_bounda
             cols: 120,
             rows: 30,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
     {
@@ -1393,6 +1398,7 @@ async fn write_restricted_cancellation_terminates_descendant_tree_via_job_object
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -1522,6 +1528,7 @@ async fn run_program_with_output_dir(
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -1772,6 +1779,7 @@ async fn windows_sandbox_probe_reports_backend_honestly_and_refuses_strict_when_
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -1806,6 +1814,7 @@ async fn windows_sandbox_probe_reports_backend_honestly_and_refuses_strict_when_
                 stderr: StderrSink::Merge,
                 env: Default::default(),
                 remove_env_prefixes: Vec::new(),
+                temp_scope: None,
             },
             cancelled(&CancellationToken::new()),
         )
@@ -1844,6 +1853,7 @@ async fn unsandboxed_persistent_powershell_runs_commands_in_conpty() {
         cols: 200,
         rows: 50,
         confine: SpawnConfine::Unsandboxed,
+        temp_scope: None,
     })
     .await
     .unwrap();
@@ -2540,6 +2550,7 @@ async fn mxc_persistent_shell_runs_powershell_in_conpty_refreshes_grants_and_kil
             cols: 200,
             rows: 50,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -2676,6 +2687,7 @@ async fn mxc_persistent_shell_runs_powershell_in_conpty_refreshes_grants_and_kil
             cols: 200,
             rows: 50,
             confine: SpawnConfine::Settings,
+            temp_scope: None,
         })
         .await
         .unwrap();
@@ -2907,6 +2919,7 @@ async fn mxc_persistent_shell_runs_powershell_in_conpty_refreshes_grants_and_kil
             stderr: StderrSink::Merge,
             env: Default::default(),
             remove_env_prefixes: Vec::new(),
+            temp_scope: None,
         },
         cancelled(&CancellationToken::new()),
     )

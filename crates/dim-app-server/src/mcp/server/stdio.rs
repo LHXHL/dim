@@ -145,6 +145,7 @@ impl Config {
                 .map(|(key, value)| (key.clone(), Some(value.clone())))
                 .collect(),
             remove_env_prefixes: Vec::new(),
+            temp_scope: None,
         };
         platform
             .spawn(request, never_cancelled())

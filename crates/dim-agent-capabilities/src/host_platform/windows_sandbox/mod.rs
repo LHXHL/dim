@@ -9,7 +9,7 @@ use super::sandbox_policy::{
 pub(crate) use super::sandbox_policy::{normalize_path_key, strip_verbatim_prefix};
 use super::{
     HostPlatform, ProcessSpec, ProcessSpecError, ProcessTree, PtyProcessTree, PtySize,
-    SandboxBackend, SandboxGrant, SpawnStdin, TemporaryDirectory, env_var,
+    SandboxBackend, SandboxGrant, SandboxTemporary, SpawnStdin, TemporaryDirectory, env_var,
 };
 use std::{
     io::{self, Read, Write},
@@ -42,6 +42,7 @@ pub(crate) struct WindowsSandboxPlan {
     pub(crate) inner_writable_dirs: Vec<(PathBuf, PathBuf)>,
     pub(crate) inner_writable_files: Vec<(PathBuf, PathBuf)>,
     pub(crate) temp_dir: PathBuf,
+    pub(crate) temp_capability_sid: Option<String>,
     pub(crate) product_home: PathBuf,
     pub(crate) product_homes: Vec<PathBuf>,
 }
@@ -192,6 +193,10 @@ async fn temporary_directory(name: &str) -> io::Result<TemporaryDirectory> {
     Ok(TemporaryDirectory { path, stubs: None })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit sandbox plan inputs avoid a single-use parameter struct"
+)]
 pub(crate) async fn prepare_plan(
     platform: &HostPlatform,
     mut spec: ProcessSpec,
@@ -200,7 +205,8 @@ pub(crate) async fn prepare_plan(
     grants: &[SandboxGrant],
     settings: &crate::execution_settings::Switches,
     backend: WindowsBackend,
-) -> Result<(ProcessSpec, TemporaryDirectory, WindowsSandboxLaunch), ProcessSpecError> {
+    temp_scope: Option<&str>,
+) -> Result<(ProcessSpec, SandboxTemporary, WindowsSandboxLaunch), ProcessSpecError> {
     let invalid = |reason| ProcessSpecError {
         code: "isolation_config_invalid",
         reason,
@@ -219,14 +225,34 @@ pub(crate) async fn prepare_plan(
     let toolchain_dirs = existing_roots(&toolchain_roots(platform)).await;
     let strict = platform.has_strict_boundary();
 
-    let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
-    let temporary = temporary_directory(&name).await.map_err(|error| ProcessSpecError {
-        code: "isolation_unavailable",
-        reason: format!(
-            "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
-        ),
-    })?;
-    let temp_dir = temporary.path.clone();
+    let (temp_dir, temp_capability_sid, temporary) = match temp_scope {
+        Some(scope) => {
+            let session = platform
+                .session_temps
+                .acquire(scope)
+                .await
+                .map_err(|error| ProcessSpecError {
+                    code: "isolation_unavailable",
+                    reason: format!(
+                        "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
+                    ),
+                })?;
+            let path = session.path().to_path_buf();
+            let sid = session.capability_sid().to_owned();
+            (path, Some(sid), SandboxTemporary::Session(session))
+        }
+        None => {
+            let name = format!("dim-isolated-{}", uuid::Uuid::new_v4().simple());
+            let temporary = temporary_directory(&name).await.map_err(|error| ProcessSpecError {
+                code: "isolation_unavailable",
+                reason: format!(
+                    "Isolated temporary directory: {error}; turn the sandbox off in /settings > Command sandbox"
+                ),
+            })?;
+            let path = temporary.path.clone();
+            (path, None, SandboxTemporary::PerCommand(temporary))
+        }
+    };
 
     let mut writable_dirs = Vec::new();
     let mut writable_files = Vec::new();
@@ -304,6 +330,7 @@ pub(crate) async fn prepare_plan(
         inner_writable_dirs,
         inner_writable_files,
         temp_dir,
+        temp_capability_sid,
         product_home,
         product_homes,
     };
