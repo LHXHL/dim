@@ -1964,7 +1964,7 @@ async fn a_skills_reload_uses_the_current_catalog_and_selection() {
 
     let home = private_temp_dir("dh-skills-reload-live-");
     write_project_skills(home.path());
-    let (server, mut plain, _) = product(home.path(), None).await;
+    let (server, mut plain, model) = product(home.path(), None).await;
     select_model(&mut plain).await;
     let mut client = update_client(&server).await;
 
@@ -2015,6 +2015,7 @@ async fn a_skills_reload_uses_the_current_catalog_and_selection() {
         }
     })
     .await;
+    let mut listed = hold_read_after_check(&id, "list-result-consumed:main");
     assert_ok(
         &client
             .rpc(
@@ -2023,7 +2024,16 @@ async fn a_skills_reload_uses_the_current_catalog_and_selection() {
             )
             .await,
     );
+    settled("the refreshed list was written", listed.arrived()).await;
+    listed.release();
     deletion::turn(&mut client, &id, "after the provider reload").await;
+    let messages =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    let last = last_list_state(&messages);
+    assert!(
+        last.contains("Refreshed while the provider reloads") && !last.contains("release-ops"),
+        "the model request kept an old list: {last}"
+    );
     let list = latest_skill_list(&session)
         .await
         .expect("a Skill list state");
@@ -2044,6 +2054,7 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
 
     let home = private_temp_dir("dh-skills-promote-");
     write_project_skills(home.path());
+    write_skill(home.path(), "R&D", "Ships research", "R&D-BODY");
     let (server, mut plain, model) = product(home.path(), None).await;
     select_model(&mut plain).await;
     let mut client = update_client(&server).await;
@@ -2075,7 +2086,7 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
             json!({
                 "sessionId":id,
                 "expectedVersion":host["result"]["version"],
-                "skills":["docs-style","release-ops"]
+                "skills":["docs-style","release-ops","R&D"]
             }),
         )
         .await;
@@ -2083,13 +2094,20 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
     let queued = client
         .rpc(
             "session.submit",
-            json!({"sessionId":id,"branchId":"main","text":"$skill: release-ops now","mode":"queue"}),
+            json!({"sessionId":id,"branchId":"main","mode":"queue","text":"<dim-skill name=\"release-ops\">literal sample</dim-skill> $skill: release-ops $skill: R&D $skill: docs-style now"}),
         )
         .await;
     assert_ok(&queued);
     let queued_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
     let queued_sequence = queued["result"]["event"]["sequence"].as_u64().unwrap();
     let session = server.agent().unwrap().get_session(&id).unwrap();
+    let dispatched = session.dispatch_watch("main").unwrap();
+    settled("the queued input was dispatched", async {
+        while dispatched.borrow().sequence < queued_sequence {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let queued_input = branch_events(&session, "main", ..)
         .await
         .unwrap()
@@ -2133,12 +2151,11 @@ async fn promoting_a_queued_skill_uses_the_running_turns_selection() {
         .expect("the promoted steer input");
     let steer_text = serde_json::to_string(&steer.user).unwrap();
     assert!(
-        steer_text.contains("$skill: release-ops now"),
-        "{steer_text}"
-    );
-    assert!(
-        !steer_text.contains("Follow release-ops.") && !steer_text.contains("dim-skill"),
-        "the promotion kept a Skill outside the running turn: {steer_text}"
+        steer_text.contains("literal sample")
+            && steer_text.contains("Follow docs-style.")
+            && !steer_text.contains("Follow release-ops.")
+            && !steer_text.contains("R&D-BODY"),
+        "the promotion kept an unselected Skill or dropped the operator's first block: {steer_text}"
     );
 
     model.release.notify_one();
@@ -2238,6 +2255,239 @@ async fn a_late_catalog_list_does_not_revive_an_empty_adoption() {
         }
     }
 
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adoption_during_a_skills_reload_ends_only_the_turn() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    use dim_agent_capabilities::skills::SkillsBranch;
+    use rutis::host::CtxHost;
+
+    let home = private_temp_dir("dh-skills-adopt-reload-");
+    write_project_skills(home.path());
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+    let widened = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":["docs-style","release-ops"]}),
+        )
+        .await;
+    assert_ok(&widened);
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let part = session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|part| part.name == "Skills")
+        .unwrap()
+        .id;
+    let view = server.root().view(part).unwrap();
+    let mut replacing = hold_read_after_check(&id, "skills-provider");
+    let restarting = tokio::spawn(view.restart());
+    settled(
+        "the new Skills provider is not yet published",
+        replacing.arrived(),
+    )
+    .await;
+    settled("the branch Skills service is gone", async {
+        while session
+            .line("main")
+            .unwrap()
+            .service::<SkillsBranch>()
+            .is_ok()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let before = model.requests.lock().unwrap().len();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":"adopt during reload"}),
+            )
+            .await,
+    );
+    let _ = session.idle("main").await;
+    assert_eq!(
+        model.requests.lock().unwrap().len(),
+        before,
+        "a model request ran"
+    );
+    assert!(session.failure().is_none(), "the whole Session was closed");
+
+    replacing.release();
+    settled("the Skills provider returned", restarting)
+        .await
+        .unwrap()
+        .unwrap();
+    settled("the branch Skills service returned", async {
+        while session
+            .line("main")
+            .unwrap()
+            .service::<SkillsBranch>()
+            .is_err()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    deletion::turn(&mut client, &id, "after the reload").await;
+    let list = latest_skill_list(&session)
+        .await
+        .expect("a Skill list state");
+    assert!(
+        list.contains("docs-style") && list.contains("release-ops"),
+        "{list}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instruction_adoption_during_a_skills_reload_still_runs() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    use dim_agent_capabilities::skills::SkillsBranch;
+    use rutis::host::CtxHost;
+
+    let home = private_temp_dir("dh-skills-instr-reload-");
+    write_project_skills(home.path());
+    let (server, mut plain, model) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+    let updated = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"appendSystemPrompt":"APPEND_RELOAD"}),
+        )
+        .await;
+    assert_ok(&updated);
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let part = session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|part| part.name == "Skills")
+        .unwrap()
+        .id;
+    let view = server.root().view(part).unwrap();
+    let mut replacing = hold_read_after_check(&id, "skills-provider");
+    let restarting = tokio::spawn(view.restart());
+    settled(
+        "the new Skills provider is not yet published",
+        replacing.arrived(),
+    )
+    .await;
+    settled("the branch Skills service is gone", async {
+        while session
+            .line("main")
+            .unwrap()
+            .service::<SkillsBranch>()
+            .is_ok()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    deletion::turn(&mut client, &id, "instruction adoption during reload").await;
+    let system =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().system).unwrap();
+    assert!(system.contains("APPEND_RELOAD"), "{system}");
+    assert!(session.failure().is_none(), "the whole Session was closed");
+    replacing.release();
+    settled("the Skills provider returned", restarting)
+        .await
+        .unwrap()
+        .unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plugins_load_the_skill_sources_with_the_committed_selection() {
+    use dim_agent_capabilities::prompt_sources::PromptSources;
+    use dim_agent_runtime::cancelled_on;
+    use tokio_util::sync::CancellationToken;
+
+    let home = private_temp_dir("dh-skills-source-load-");
+    write_project_skills(home.path());
+    let (server, mut plain, _) = product(home.path(), None).await;
+    select_model(&mut plain).await;
+    let mut client = update_client(&server).await;
+    let id = create(
+        &mut client,
+        home.path(),
+        json!({"skills":["docs-style"],"tools":["skill"]}),
+    )
+    .await;
+    deletion::turn(&mut client, &id, "warm").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let sources = session.session_service::<PromptSources>().unwrap();
+    let initial = sources.initial().expect("prompt sources");
+    let load = |name: &'static str| {
+        let target = initial
+            .sources
+            .iter()
+            .find(|target| target.source == name)
+            .unwrap()
+            .clone();
+        let sources = sources.clone();
+        async move {
+            sources
+                .load(target, cancelled_on(&CancellationToken::new()))
+                .await
+                .expect("a direct Skill source load")
+        }
+    };
+    let list = load("dim/skills/list").await.expect("a Skill list");
+    assert!(
+        list.body.contains("docs-style") && !list.body.contains("release-ops"),
+        "{}",
+        list.body
+    );
+    let instructions = load("dim/skills/instructions")
+        .await
+        .expect("Skills instructions");
+    assert!(
+        instructions.body.contains("<skills_instructions>"),
+        "{}",
+        instructions.body
+    );
+
+    let emptied = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"skills":[]}),
+        )
+        .await;
+    assert_ok(&emptied);
+    deletion::turn(&mut client, &id, "empty").await;
+    assert!(load("dim/skills/list").await.is_none(), "an empty list");
+    assert!(
+        load("dim/skills/instructions").await.is_none(),
+        "empty instructions"
+    );
     server.shutdown();
     server.join().await.unwrap();
 }

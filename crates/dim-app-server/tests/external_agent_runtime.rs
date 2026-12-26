@@ -5302,16 +5302,6 @@ async fn external_agent_own_session_adopts_an_updated_skill_selection() {
     tokio::time::timeout(Duration::from_secs(10), written.arrived())
         .await
         .expect("the refreshed list was written");
-    written.release();
-    assert_ok(&refresh.await.expect("the refresh task"));
-    submit_and_wait_turn_end(&mut client, &session_id, "task 1b").await;
-    let turns = wait_for_recorded_turns(&state, 2).await;
-    let after_refresh = turn_input_text(&turns[1]);
-    assert!(
-        after_refresh.contains("Writes refreshed docs") && after_refresh.contains("release-ops"),
-        "a turn did not receive the pinned list while an unconsumed list was pending: {after_refresh}"
-    );
-
     let narrowed = client
         .rpc(
             "session.host_config.update",
@@ -5325,13 +5315,27 @@ async fn external_agent_own_session_adopts_an_updated_skill_selection() {
     assert_ok(&narrowed);
     assert_eq!(narrowed["result"]["skills"], json!(["docs-style"]));
     let version = narrowed["result"]["version"].clone();
+    written.release();
+    assert_ok(&refresh.await.expect("the refresh task"));
+    submit_and_wait_turn_end(&mut client, &session_id, "task 1b").await;
+    let turns = wait_for_recorded_turns(&state, 2).await;
+    let after_refresh = turn_input_text(&turns[1]);
+    let last = &after_refresh[after_refresh
+        .rfind("dim/skills/list")
+        .unwrap_or_else(|| panic!("no list in turn 1b: {after_refresh}"))..];
+    assert!(
+        last.contains("Writes refreshed docs")
+            && !last.contains("release-ops")
+            && after_refresh.matches("dim/skills/list").count() >= 2,
+        "a turn did not receive the forced and ordinary pinned lists: {after_refresh}"
+    );
 
     submit_and_wait_turn_end(&mut client, &session_id, "task 2").await;
     let turns = wait_for_recorded_turns(&state, 3).await;
     let second = turn_input_text(&turns[2]);
     assert!(
-        second.contains("docs-style") && !second.contains("release-ops"),
-        "{second}"
+        !second.contains("dim/skills/list") && !second.contains("release-ops"),
+        "the consumed copy was sent again: {second}"
     );
 
     let emptied = client

@@ -734,6 +734,13 @@ async fn steering_a_queued_reference_keeps_one_block() {
     assert_ok(&queued);
     let queued_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
     let queued_sequence = queued["result"]["event"]["sequence"].as_u64().unwrap();
+    let dispatched = session.dispatch_watch("main").unwrap();
+    settled("the queued input was dispatched", async {
+        while dispatched.borrow().sequence < queued_sequence {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let recorded = operator_inputs(&session)
         .await
         .into_iter()
