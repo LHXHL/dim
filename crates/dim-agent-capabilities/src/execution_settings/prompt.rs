@@ -2,7 +2,7 @@ use super::{ExecutionSettings, SOURCE, Switches};
 use crate::{
     branch_input::{append_own, append_own_dispatched},
     host::{ToolExecutionContext, cancelled_on},
-    host_platform::{HostPlatform, LaunchBoundary, Os},
+    host_platform::{HostPlatform, LaunchBoundary, Os, RefusalKind},
     permission::Permission,
     settings::{SettingsChanged, settings_changes},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry},
@@ -38,16 +38,17 @@ pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error>
 
 const EARLIER_PROCESSES: &str = "A persistent shell or background command that started earlier can keep the boundary it started with.";
 
-fn boundary(
+async fn boundary(
     platform: Option<&HostPlatform>,
     settings: &Switches,
     preset: PermissionPreset,
+    cancel: Option<CancellationToken>,
 ) -> LaunchBoundary {
     match platform {
         Some(platform)
             if platform.has_strict_boundary() || preset != PermissionPreset::FullAccess =>
         {
-            platform.launch_boundary(settings)
+            platform.launch_boundary(settings, cancel).await
         }
         None if settings.sandbox && preset != PermissionPreset::FullAccess => {
             LaunchBoundary::Workspace
@@ -64,10 +65,22 @@ fn body(settings: &Switches, boundary: LaunchBoundary, preset: PermissionPreset,
                 admission(preset)
             );
         }
-        LaunchBoundary::Refused { reason } => {
+        LaunchBoundary::Refused {
+            kind: RefusalKind::BackendUnavailable,
+            reason,
+        } => {
             let reason = reason.trim_end_matches('.');
             return format!(
                 "{}New local commands are refused: {reason}. {EARLIER_PROCESSES}",
+                admission(preset)
+            );
+        }
+        LaunchBoundary::Refused {
+            kind: RefusalKind::BackendFailed,
+            reason,
+        } => {
+            return format!(
+                "{}New local commands are refused: the host sandbox failed its readiness check ({reason}). {EARLIER_PROCESSES}",
                 admission(preset)
             );
         }
@@ -136,19 +149,51 @@ pub fn snapshot_for_test(
     platform: Option<&HostPlatform>,
     preset: PermissionPreset,
 ) -> String {
-    snapshot(settings, platform, preset)
+    let os = platform.map_or(Os::CURRENT, HostPlatform::os);
+    let boundary = match platform {
+        Some(platform)
+            if platform.has_strict_boundary() || preset != PermissionPreset::FullAccess =>
+        {
+            crate::host_platform::launch_boundary(
+                platform.sandbox_backend(),
+                platform.has_strict_boundary(),
+                settings,
+            )
+        }
+        None if settings.sandbox && preset != PermissionPreset::FullAccess => {
+            LaunchBoundary::Workspace
+        }
+        _ => LaunchBoundary::Open,
+    };
+    format!(
+        "<dim-state source=\"{SNAPSHOT_SOURCE}\">{}</dim-state>",
+        body(settings, boundary, preset, os)
+    )
 }
 
-fn snapshot(
+async fn snapshot(
     settings: &Switches,
     platform: Option<&HostPlatform>,
     preset: PermissionPreset,
+    cancel: Option<CancellationToken>,
 ) -> String {
     let os = platform.map_or(Os::CURRENT, HostPlatform::os);
     format!(
         "<dim-state source=\"{SNAPSHOT_SOURCE}\">{}</dim-state>",
-        body(settings, boundary(platform, settings, preset), preset, os)
+        body(
+            settings,
+            boundary(platform, settings, preset, cancel).await,
+            preset,
+            os,
+        )
     )
+}
+
+async fn next_backend_change(rx: Option<&mut tokio::sync::watch::Receiver<u64>>) -> Option<()> {
+    match rx {
+        Some(rx) => rx.changed().await.ok(),
+        None => std::future::pending().await,
+    }
 }
 
 fn input(text: String) -> InputMessageData {
@@ -365,6 +410,9 @@ impl DynPlugin for SettingsSnapshotBranch {
             let lifecycle = ctx.cancellation_token();
             let tasks = TaskTracker::new();
             let shared = Arc::new(std::sync::Mutex::new((None, true)));
+            let mut backend_changes = platform
+                .as_ref()
+                .map(|platform| platform.sandbox_backend_changes());
             let opening_budget = opening.budget();
             if phase.phase() == BranchPhase::Loading {
                 let host = host.clone();
@@ -391,7 +439,9 @@ impl DynPlugin for SettingsSnapshotBranch {
                                     &settings,
                                     platform.as_deref(),
                                     permission.state().policy.preset,
-                                );
+                                    Some(lifecycle.child_token()),
+                                )
+                                .await;
                                 if lifecycle.is_cancelled() {
                                     return Ok(());
                                 }
@@ -430,12 +480,18 @@ impl DynPlugin for SettingsSnapshotBranch {
                     _ = lifecycle.cancelled() => return,
                     active = phase.activated() => if !active { return },
                 }
+                if let Some(platform) = platform.as_deref() {
+                    platform.watch_sandbox_backend();
+                }
                 let (mut last, mut pending) = {
                     let shared = shared.lock().unwrap();
                     (shared.0.clone(), shared.1)
                 };
                 loop {
                     if pending {
+                        if let Some(rx) = backend_changes.as_mut() {
+                            rx.borrow_and_update();
+                        }
                         let read = tokio::select! {
                             _ = phase.closing() => return,
                             result = host.read(cancelled_on(&lifecycle.child_token())) => result,
@@ -446,7 +502,9 @@ impl DynPlugin for SettingsSnapshotBranch {
                                     &settings,
                                     platform.as_deref(),
                                     permission.state().policy.preset,
-                                );
+                                    Some(lifecycle.child_token()),
+                                )
+                                .await;
                                 if last.as_deref() == Some(current.as_str()) {
                                     pending = false;
                                 } else if lifecycle.is_cancelled()
@@ -481,6 +539,12 @@ impl DynPlugin for SettingsSnapshotBranch {
                         _ = phase.closing() => return,
                         _ = wake.notified() => pending = true,
                         Ok(()) = permission_changes.changed() => pending = true,
+                        change = next_backend_change(backend_changes.as_mut()) => {
+                            match change {
+                                Some(()) => pending = true,
+                                None => backend_changes = None,
+                            }
+                        }
                         _ = tokio::time::sleep(RETRY), if pending => {}
                     }
                 }
@@ -539,9 +603,15 @@ mod tests {
             strict,
             env: Vec::new(),
         };
-        let state = |platform: &HostPlatform, strict, preset| {
-            snapshot(&switches(strict), Some(platform), preset)
-        };
+        async fn state(platform: &HostPlatform, strict: bool, preset: PermissionPreset) -> String {
+            let settings = Switches {
+                sandbox: true,
+                network: true,
+                strict,
+                env: Vec::new(),
+            };
+            snapshot(&settings, Some(platform), preset, None).await
+        }
         let has_full_sandbox = cfg!(target_os = "macos");
         let is_windows_write_only = matches!(
             ordinary.sandbox_backend(),
@@ -594,7 +664,7 @@ mod tests {
                 },
             ),
         ] {
-            let text = state(platform, strict, preset);
+            let text = state(platform, strict, preset).await;
             assert!(
                 text.contains(expected),
                 "{preset:?} strict={strict}: {text}"
@@ -603,9 +673,11 @@ mod tests {
             assert!(!text.contains("denies commands"), "{text}");
         }
         assert!(
-            state(&ordinary, false, PermissionPreset::ReadOnly).contains(
-                "denies every file-tool write, and denies commands unless the user explicitly allowed"
-            ),
+            state(&ordinary, false, PermissionPreset::ReadOnly)
+                .await
+                .contains(
+                    "denies every file-tool write, and denies commands unless the user explicitly allowed"
+                ),
             "an explicit allow lifts the command denial only"
         );
 
@@ -688,6 +760,7 @@ mod tests {
                 env: Vec::new(),
             },
             LaunchBoundary::Refused {
+                kind: RefusalKind::BackendUnavailable,
                 reason: "Kernel network-off isolation is unsupported on the legacy Windows write-only sandbox",
             },
             PermissionPreset::WorkspaceWrite,
@@ -699,6 +772,23 @@ mod tests {
             ),
             "{windows_refused}"
         );
+
+        let failed_linux = body(
+            &switches(false),
+            LaunchBoundary::Refused {
+                kind: RefusalKind::BackendFailed,
+                reason: "probe rejected",
+            },
+            PermissionPreset::WorkspaceWrite,
+            Os::Linux,
+        );
+        assert!(
+            failed_linux.contains(
+                "New local commands are refused: the host sandbox failed its readiness check (probe rejected)."
+            ),
+            "{failed_linux}"
+        );
+        assert!(failed_linux.contains(EARLIER_PROCESSES), "{failed_linux}");
     }
 
     #[tokio::test]

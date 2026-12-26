@@ -7109,3 +7109,828 @@ print("hardening-ok")
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&tmp_grandparent).unwrap();
 }
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn write_executable_atomically(path: &std::path::Path, content: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = path.with_file_name(format!(".{}.tmp", unique("bwrap")));
+    std::fs::write(&tmp, content).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn find_real_working_bwrap() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let candidate = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("bwrap"))
+            .find(|path| {
+                std::fs::metadata(path)
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+    })?;
+    let ok = std::process::Command::new(&candidate)
+        .args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--die-with-parent",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--",
+            "/bin/sh",
+            "-c",
+            "",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    ok.then_some(candidate)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_probe_platform(
+    bin: &std::path::Path,
+    home: &std::path::Path,
+    switches: Switches,
+) -> HostPlatform {
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+        executable_path: "/bin/sh".into(),
+        edition: ShellEdition::Sh,
+        source: ShellSource::Login,
+        output_encoding: OutputEncoding::Utf8,
+    }))
+    .unwrap();
+    facts.home = home.to_path_buf();
+    facts.env = env(&[
+        ("PATH", bin.to_str().unwrap()),
+        ("HOME", home.to_str().unwrap()),
+    ]);
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(switches)));
+    testing::platform_with(facts)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[tokio::test]
+async fn missing_bwrap_degrades_visibly_and_refuses_under_strict() {
+    let base = tokio::fs::canonicalize(std::env::temp_dir())
+        .await
+        .unwrap()
+        .join(unique("dim-bwrap-missing"));
+    let bin = base.join("bin");
+    let home = base.join("home");
+    let work = base.join("work");
+    let outside = base.join("outside");
+    for dir in [&bin, &home, &work, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let open_platform = linux_probe_platform(&bin, &home, Switches::default());
+    assert!(matches!(
+        open_platform.sandbox_backend(),
+        SandboxBackend::Unavailable { reason } if reason.contains("bubblewrap")
+    ));
+    let marker = outside.join("open.txt");
+    open_platform
+        .spawn(
+            SpawnRequest {
+                task_id: "open-exec".into(),
+                command: format!("printf open > '{}'", marker.display()),
+                cwd: path_string(&work),
+                workspace: path_string(&work),
+                roots: vec![path_string(&work)],
+                grants: Vec::new(),
+                output_dir: path_string(&work),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let reply = open_platform
+        .wait(
+            WaitRequest {
+                task_id: "open-exec".into(),
+                timeout_ms: Some(10_000),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let _ = open_platform
+        .settle(TaskRequest {
+            task_id: "open-exec".into(),
+        })
+        .await;
+    assert_eq!(reply.exit_code, Some(0), "{reply:?}");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "open");
+
+    let strict_platform = linux_probe_platform(
+        &bin,
+        &home,
+        Switches {
+            strict: true,
+            ..Switches::default()
+        },
+    );
+    let strict_err = strict_platform
+        .spawn(
+            SpawnRequest {
+                task_id: "strict-exec".into(),
+                command: "printf blocked".into(),
+                cwd: path_string(&work),
+                workspace: path_string(&work),
+                roots: vec![path_string(&work)],
+                grants: Vec::new(),
+                output_dir: path_string(&work),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .err()
+        .expect("strict mode must refuse missing bwrap");
+    assert!(
+        matches!(strict_err, HostPlatformError::IsolationUnavailable(ref reason) if reason.contains("bubblewrap")),
+        "{strict_err:?}"
+    );
+
+    let rooted_platform =
+        testing::with_strict_boundary(linux_probe_platform(&bin, &home, Switches::default()));
+    let rooted_err = rooted_platform
+        .spawn(
+            SpawnRequest {
+                task_id: "rooted-exec".into(),
+                command: "printf blocked".into(),
+                cwd: path_string(&work),
+                workspace: path_string(&work),
+                roots: vec![path_string(&work)],
+                grants: Vec::new(),
+                output_dir: path_string(&work),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .err()
+        .expect("strict-rooted server must refuse missing bwrap");
+    assert!(
+        matches!(rooted_err, HostPlatformError::IsolationUnavailable(ref reason) if reason.contains("bubblewrap")),
+        "{rooted_err:?}"
+    );
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[tokio::test]
+async fn failing_or_timed_out_bwrap_refuses_launch_and_reaps_probe_child() {
+    let base = tokio::fs::canonicalize(std::env::temp_dir())
+        .await
+        .unwrap()
+        .join(unique("dim-bwrap-failing"));
+    let bin = base.join("bin");
+    let home = base.join("home");
+    let work = base.join("work");
+    for dir in [&bin, &home, &work] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let bwrap = bin.join("bwrap");
+    let args_log = base.join("probe-args.txt");
+    write_executable_atomically(
+        &bwrap,
+        &format!(
+            "#!/bin/sh\n: > '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\nexit 1\n",
+            args_log.display(),
+            args_log.display(),
+        ),
+    );
+
+    let spawn_once = |platform: &HostPlatform, id: &str| {
+        let platform = platform.clone();
+        let id = id.to_owned();
+        let work = work.clone();
+        async move {
+            platform
+                .spawn(
+                    SpawnRequest {
+                        task_id: id,
+                        command: "printf hi".into(),
+                        cwd: path_string(&work),
+                        workspace: path_string(&work),
+                        roots: vec![path_string(&work)],
+                        grants: Vec::new(),
+                        output_dir: path_string(&work),
+                        timeout_ms: Some(10_000),
+                        confine: SpawnConfine::Settings,
+                        program: None,
+                        args: Vec::new(),
+                        stdin: SpawnStdin::Null,
+                        stdout: StdoutSink::Capture,
+                        stderr: StderrSink::Merge,
+                        env: Default::default(),
+                        remove_env_prefixes: Vec::new(),
+                    },
+                    never_cancelled(),
+                )
+                .await
+        }
+    };
+
+    let failing_online = linux_probe_platform(&bin, &home, Switches::default());
+    assert!(matches!(
+        failing_online.sandbox_backend(),
+        SandboxBackend::Failed { reason } if reason.contains("readiness probe failed")
+    ));
+    let recorded_args: Vec<String> = std::fs::read_to_string(&args_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        recorded_args,
+        vec![
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--die-with-parent",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+            "--",
+            "/bin/sh",
+            "-c",
+            "",
+        ]
+    );
+    let online_err = spawn_once(&failing_online, "fail-online")
+        .await
+        .err()
+        .expect("installed-but-failing bwrap must not degrade to Open");
+    assert!(
+        matches!(online_err, HostPlatformError::IsolationUnavailable(ref reason) if reason.contains("readiness probe failed")),
+        "{online_err:?}"
+    );
+
+    let failing_offline = linux_probe_platform(
+        &bin,
+        &home,
+        Switches {
+            sandbox: true,
+            network: false,
+            strict: false,
+            env: Vec::new(),
+        },
+    );
+    let offline_err = spawn_once(&failing_offline, "fail-offline")
+        .await
+        .err()
+        .expect("installed-but-failing bwrap must not drop network=false");
+    assert!(
+        matches!(offline_err, HostPlatformError::IsolationUnavailable(ref reason) if reason.contains("readiness probe failed")),
+        "{offline_err:?}"
+    );
+
+    let sandbox_off = linux_probe_platform(&bin, &home, Switches::unsandboxed());
+    spawn_once(&sandbox_off, "disabled-ok").await.unwrap();
+    let disabled_reply = sandbox_off
+        .wait(
+            WaitRequest {
+                task_id: "disabled-ok".into(),
+                timeout_ms: Some(10_000),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let _ = sandbox_off
+        .settle(TaskRequest {
+            task_id: "disabled-ok".into(),
+        })
+        .await;
+    assert_eq!(disabled_reply.exit_code, Some(0), "{disabled_reply:?}");
+
+    write_executable_atomically(
+        &bwrap,
+        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--unshare-net\" ]; then\n    exit 1\n  fi\ndone\nexit 0\n",
+    );
+    assert_eq!(failing_online.sandbox_backend(), SandboxBackend::Available);
+    let net_err = spawn_once(&failing_offline, "fail-unshare-net")
+        .await
+        .err()
+        .expect("failing --unshare-net probe must refuse network=false launch");
+    assert!(
+        matches!(net_err, HostPlatformError::IsolationUnavailable(ref reason) if reason.contains("--unshare-net")),
+        "{net_err:?}"
+    );
+
+    let child_pid_file = base.join("probe-child.pid");
+    let grandchild_pid_file = base.join("probe-grandchild.pid");
+    write_executable_atomically(
+        &bwrap,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nPATH=/usr/bin:/bin sleep 30 &\necho $! > '{}'\nwait\n",
+            child_pid_file.display(),
+            grandchild_pid_file.display(),
+        ),
+    );
+    let started = std::time::Instant::now();
+    let timed_out_backend = failing_online.sandbox_backend();
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(timed_out_backend, SandboxBackend::Failed { reason } if reason.contains("timed out")),
+        "{timed_out_backend:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "probe timeout exceeded budget: {elapsed:?}"
+    );
+    let timeout_err = spawn_once(&failing_online, "fail-timeout")
+        .await
+        .err()
+        .expect("timed-out bwrap probe must refuse launch");
+    assert!(
+        matches!(timeout_err, HostPlatformError::IsolationUnavailable(ref reason) if reason.contains("timed out")),
+        "{timeout_err:?}"
+    );
+
+    let child_pid: i32 = std::fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let proc_entry = PathBuf::from(format!("/proc/{child_pid}"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while alive(child_pid) || proc_entry.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed-out probe child must be killed and reaped");
+    if let Ok(grandchild_text) = std::fs::read_to_string(&grandchild_pid_file)
+        && let Ok(grandchild_pid) = grandchild_text.trim().parse::<i32>()
+    {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while alive(grandchild_pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("timed-out probe grandchild must be killed");
+    }
+
+    write_executable_atomically(&bwrap, "#!/bin/sh\nexit 0\n");
+    assert_eq!(failing_online.sandbox_backend(), SandboxBackend::Available);
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[tokio::test]
+async fn confined_helper_honors_sandbox_backend_when_bwrap_fails_or_rejects_unshare_net() {
+    let base = tokio::fs::canonicalize(std::env::temp_dir())
+        .await
+        .unwrap()
+        .join(unique("dim-confined-probe-fail"));
+    let write = base.join("write");
+    let bin = base.join("bin");
+    std::fs::create_dir_all(&write).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let bwrap = bin.join("bwrap");
+    write_executable_atomically(&bwrap, "#!/bin/sh\nexit 1\n");
+
+    let mut facts = confined_facts(switch_off());
+    facts.env = env(&[("PATH", bin.to_str().unwrap())]);
+    let platform = testing::platform_with(facts);
+    assert!(matches!(
+        platform.sandbox_backend(),
+        SandboxBackend::Failed { .. }
+    ));
+
+    let output = confined_for_test(
+        &platform,
+        ConfinedSpec {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo artifact > artifact.txt".into()],
+            env: vec![],
+        },
+        Confinement {
+            read: vec![],
+            write: vec![write.clone()],
+            timeout: Duration::from_secs(15),
+            stdout_limit: 64 * 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(output.status.success());
+    assert!(!output.confined);
+    assert_eq!(
+        std::fs::read_to_string(write.join("artifact.txt")).unwrap(),
+        "artifact\n"
+    );
+
+    write_executable_atomically(
+        &bwrap,
+        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--unshare-net\" ]; then\n    exit 1\n  fi\ndone\nexit 0\n",
+    );
+    assert_eq!(platform.sandbox_backend(), SandboxBackend::Available);
+    let output_net = confined_for_test(
+        &platform,
+        ConfinedSpec {
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), "echo net-artifact > net-artifact.txt".into()],
+            env: vec![],
+        },
+        Confinement {
+            read: vec![],
+            write: vec![write.clone()],
+            timeout: Duration::from_secs(15),
+            stdout_limit: 64 * 1024,
+            stderr_limit: 64 * 1024,
+            services: SystemServices::None,
+        },
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert!(output_net.status.success());
+    assert!(!output_net.confined);
+    assert_eq!(
+        std::fs::read_to_string(write.join("net-artifact.txt")).unwrap(),
+        "net-artifact\n"
+    );
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[tokio::test]
+async fn dynamic_bwrap_install_resets_idle_persistent_shell_and_refreshes_execution_state() {
+    use dim_agent_capabilities::adapters::{DefaultPrepareModelPlugin, EchoModel};
+    use dim_agent_capabilities::defaults::{self, NoTools};
+    use dim_agent_capabilities::execution_settings::prompt::{SNAPSHOT_SOURCE, register_parts};
+    use dim_agent_capabilities::history::HistoryRenderer;
+    use dim_agent_capabilities::host::{
+        CompactionStrategyHost, ContextModelHost, IdentityContext, ModelHost, PrepareContextHost,
+        ToolHost,
+    };
+    use dim_agent_capabilities::shell_session::{
+        CallContext, ShellCommandRequest, ShellSession, ShellSessionPlugin,
+    };
+    use dim_agent_capabilities::workspace_tools::background::BackgroundExecPlugin;
+    use dim_agent_runtime::testing::{MinimalHost, chain_events};
+    use dim_agent_runtime::{
+        AgentBuilder, AgentConfig, Feature, PartRegistry, SessionConfig, wait_active,
+    };
+    use dim_agent_types::{EventKind, InputBlock, PermissionPolicy, PermissionPreset, ToolContent};
+    use rutis::Ctx;
+    use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
+
+    struct ExecutionStatePartsPlugin {
+        parts: Key<PartRegistry>,
+    }
+    impl DynPlugin for ExecutionStatePartsPlugin {
+        fn name(&self) -> &str {
+            "ExecutionStateParts"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            vec![self.parts.erase()]
+        }
+        fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+            Box::pin(async move {
+                let parts = ctx.require_at(&self.parts)?;
+                register_parts(ctx, &parts)?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    let Some(bash_exe) = bash() else {
+        return;
+    };
+    let visible_temp = {
+        let var_tmp = std::path::Path::new("/var/tmp");
+        let sys_tmp = std::env::temp_dir();
+        if var_tmp.is_dir()
+            && std::fs::canonicalize(var_tmp).ok() != std::fs::canonicalize(&sys_tmp).ok()
+        {
+            var_tmp.to_path_buf()
+        } else {
+            sys_tmp
+        }
+    };
+    let base = tokio::fs::canonicalize(visible_temp)
+        .await
+        .unwrap()
+        .join(unique("dim-dynamic-bwrap"));
+    let bin = base.join("bin");
+    let home = base.join("home");
+    let work = base.join("work");
+    let outside = base.join("outside");
+    for dir in [&bin, &home, &work, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+        executable_path: bash_exe.to_string_lossy().into_owned(),
+        edition: ShellEdition::Bash,
+        source: ShellSource::Login,
+        output_encoding: OutputEncoding::Utf8,
+    }))
+    .unwrap();
+    facts.home = home.clone();
+    facts.env = env(&[
+        ("PATH", bin.to_str().unwrap()),
+        ("HOME", home.to_str().unwrap()),
+    ]);
+    let execution = Arc::new(ExecutionSettings::fixed(Switches::default()));
+    facts.execution = Some(execution.clone());
+    let platform = Arc::new(testing::with_bwrap_probe_timing(
+        testing::platform_with(facts),
+        Duration::from_millis(120),
+        Duration::from_millis(80),
+        Duration::from_millis(40),
+    ));
+    assert!(matches!(
+        platform.sandbox_backend(),
+        SandboxBackend::Unavailable { .. }
+    ));
+
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .process_value(Arc::new(ModelHost(Arc::new(EchoModel))))
+        .session_value(Arc::new(ToolHost::new(Arc::new(NoTools))))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install(&mut builder);
+    builder.plugin(|names| {
+        Ok(Box::new(ExecutionStatePartsPlugin {
+            parts: names.key()?,
+        }))
+    });
+    builder.require_feature(
+        Feature::new("ShellSession")
+            .branch("BackgroundExec", |names| {
+                Ok(Box::new(BackgroundExecPlugin::new(names)?))
+            })
+            .branch("ShellSession", |names| {
+                Ok(Box::new(ShellSessionPlugin::session(names)?))
+            }),
+    );
+
+    let provide_platform = platform.clone();
+    let provide_execution = execution.clone();
+    let host = MinimalHost::start_with(&builder, move |root, _| {
+        root.provide_as::<HostPlatform>(provide_platform)?;
+        root.provide_as::<ExecutionSettings>(provide_execution)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let process: Vec<_> = host
+        .loader()
+        .entries()
+        .into_iter()
+        .filter(|row| row.instance.is_none())
+        .filter_map(|row| row.view)
+        .collect();
+    wait_active(
+        host.root(),
+        &process,
+        Duration::from_secs(5),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let session = host
+        .create_session(
+            SessionConfig {
+                cwd: path_string(&work),
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let wait_snapshot = |expected: &'static str| {
+        let session = session.clone();
+        async move {
+            let marker = format!("<dim-state source=\"{SNAPSHOT_SOURCE}\">");
+            let mut latest = None;
+            for _ in 0..200 {
+                latest = chain_events(&session, "main", ..)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .find_map(|event| match &event.kind {
+                        EventKind::InputMessage(data) => data.blocks.iter().find_map(|block| {
+                            matches!(block, InputBlock::Raw { text, .. } if text.starts_with(&marker))
+                                .then(|| format!("{block:?}"))
+                        }),
+                        _ => None,
+                    });
+                if latest.as_ref().is_some_and(|text| text.contains(expected)) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("expected {expected:?} in execution snapshot, latest={latest:?}");
+        }
+    };
+
+    wait_snapshot("New local commands run without a sandbox").await;
+
+    let shell = session
+        .line("main")
+        .unwrap()
+        .service::<ShellSession>()
+        .unwrap();
+    let run_shell = |id: &str, command: String| {
+        let shell = shell.clone();
+        let id = id.to_owned();
+        async move {
+            shell
+                .run_command(ShellCommandRequest {
+                    command,
+                    title: Some(id.clone()),
+                    context: CallContext {
+                        turn_id: format!("turn-{id}"),
+                        request_id: format!("req-{id}"),
+                        call_id: format!("call-{id}"),
+                    },
+                    timeout_ms: 15_000,
+                    run_in_background: false,
+                    env: None,
+                    expected_cwd: None,
+                })
+                .await
+        }
+    };
+    let text_of = |result: &dim_agent_types::ToolResult| match &result.content {
+        ToolContent::Text(text) => text.clone(),
+        ToolContent::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(dim_agent_types::ToolContentBlock::text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    let extract_pid = |text: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix("PID="))
+            .map(str::trim)
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("missing PID= in output: {text}"))
+    };
+
+    let open_marker = outside.join("before-bwrap.txt");
+    let first = run_shell(
+        "before-bwrap",
+        format!(
+            "printf open > '{}' && printf 'PID=%s\\n' \"$$\"",
+            open_marker.display()
+        ),
+    )
+    .await
+    .unwrap();
+    assert_ne!(first.is_error, Some(true), "{first:?}");
+    let first_text = text_of(&first);
+    let pid1 = extract_pid(&first_text);
+    assert_eq!(std::fs::read_to_string(&open_marker).unwrap(), "open");
+
+    let real_bwrap = find_real_working_bwrap();
+    let allow_policy = base.join("allow-bwrap");
+    std::fs::write(&allow_policy, "1").unwrap();
+    let bwrap_path = bin.join("bwrap");
+    if let Some(real) = &real_bwrap {
+        write_executable_atomically(
+            &bwrap_path,
+            &format!(
+                "#!/bin/sh\nif [ ! -f '{}' ]; then\n  exit 1\nfi\nexec '{}' \"$@\"\n",
+                allow_policy.display(),
+                real.display(),
+            ),
+        );
+    } else {
+        write_executable_atomically(
+            &bwrap_path,
+            &format!(
+                "#!/bin/sh\nif [ ! -f '{}' ]; then\n  exit 1\nfi\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then\n    shift\n    break\n  fi\n  shift\ndone\nDIM_BWRAP_WRAPPED=1 exec \"$@\"\n",
+                allow_policy.display(),
+            ),
+        );
+    }
+
+    wait_snapshot("New local commands run in a sandbox").await;
+
+    let blocked_marker = outside.join("after-bwrap.txt");
+    let second = run_shell(
+        "after-bwrap",
+        format!(
+            "printf blocked > '{}' 2>/dev/null && echo wrote=yes || echo wrote=no; printf 'PID=%s\\nWRAPPED=%s\\n' \"$$\" \"${{DIM_BWRAP_WRAPPED:-0}}\"",
+            blocked_marker.display()
+        ),
+    )
+    .await
+    .unwrap();
+    assert_ne!(second.is_error, Some(true), "{second:?}");
+    let second_text = text_of(&second);
+    assert!(
+        second_text.contains("[shell was reset]"),
+        "expected idle shell reset after bwrap install: {second_text}"
+    );
+    let pid2 = extract_pid(&second_text);
+    assert_ne!(pid1, pid2, "persistent shell must restart: {second_text}");
+    if real_bwrap.is_some() {
+        assert!(second_text.contains("wrote=no"), "{second_text}");
+        assert!(!blocked_marker.exists());
+    } else {
+        assert!(second_text.contains("WRAPPED=1"), "{second_text}");
+    }
+
+    let bwrap_before = std::fs::metadata(&bwrap_path).unwrap();
+    std::fs::remove_file(&allow_policy).unwrap();
+    wait_snapshot("New local commands are refused: the host sandbox failed its readiness check")
+        .await;
+    let bwrap_after = std::fs::metadata(&bwrap_path).unwrap();
+    assert_eq!(
+        (bwrap_before.len(), bwrap_before.modified().ok()),
+        (bwrap_after.len(), bwrap_after.modified().ok())
+    );
+    let refused = run_shell("after-bwrap-break", "printf nope".into())
+        .await
+        .expect_err("broken bwrap must refuse shell reuse and launch");
+    assert!(
+        refused.reason.contains("isolation is unavailable")
+            || refused.reason.contains("readiness probe failed"),
+        "{refused:?}"
+    );
+
+    std::fs::write(&allow_policy, "1").unwrap();
+    wait_snapshot("New local commands run in a sandbox").await;
+
+    host.close().await.unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
+}

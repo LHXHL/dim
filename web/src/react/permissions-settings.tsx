@@ -178,6 +178,16 @@ export function PermissionsSettings({ text, onDirty }: {
       }, readExecutionSettings)
       setExecution(next)
       setIsolation(next)
+      if (connection.supports("host.execution.backend")) {
+        try {
+          setBackend(await connection.client.call("host.execution.backend", {}, readSandboxBackend))
+        } catch (backendCause) {
+          setIsolationError(text(
+            `Isolation settings saved, but failed to refresh sandbox status: ${errorMessage(backendCause)}`,
+            `隔离设置已保存，但刷新沙盒状态失败：${errorMessage(backendCause)}`,
+          ))
+        }
+      }
       setStatus(text("Isolation settings saved.", "隔离设置已保存。"))
     } catch (cause) {
       const conflict = cause instanceof RpcError && cause.appError === "settings_conflict"

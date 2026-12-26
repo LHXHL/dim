@@ -6,7 +6,7 @@ use dim_agent_capabilities::{
         DecisionChoiceAnswer, DecisionOption, DecisionQuestionSpec, HostError,
         ModelDecisionRequest, SessionFiles, cancelled_on,
     },
-    host_platform::{HostPlatform, LaunchBoundary, launch_boundary},
+    host_platform::{HostPlatform, LaunchBoundary, SandboxBackendRequest, launch_boundary},
     permission::{AdviceReply, AdviceRequest, Decision, DecisionRequest, Permission},
     provider_service::{InvokeMode, InvokeRequest, ProviderService, SelectableRequest},
     session_grants::SessionGrantsHost,
@@ -593,17 +593,21 @@ impl AutoReviewer {
                 .unwrap_or_else(|_| Switches::unsandboxed()),
             None => Switches::default(),
         };
-        let boundary = self
-            .platform
-            .as_ref()
-            .and_then(|key| self.ctx.get_at(key))
-            .map_or(LaunchBoundary::Open, |platform| {
-                launch_boundary(
-                    platform.sandbox_backend(),
-                    platform.has_strict_boundary(),
-                    &switches,
+        let boundary = match self.platform.as_ref().and_then(|key| self.ctx.get_at(key)) {
+            Some(platform) => match platform
+                .sandbox_backend_for(
+                    SandboxBackendRequest {
+                        network: switches.network,
+                    },
+                    cancelled_on(cancel),
                 )
-            });
+                .await
+            {
+                Ok(backend) => launch_boundary(backend, platform.has_strict_boundary(), &switches),
+                Err(_) => LaunchBoundary::Open,
+            },
+            None => LaunchBoundary::Open,
+        };
         LocalSandboxStatus {
             boundary,
             sandbox_enabled: switches.sandbox,
@@ -707,7 +711,7 @@ impl LocalSandboxStatus {
             LaunchBoundary::WriteOnlyWorkspace => Some(
                 "Auto-review requires manual approval: this host uses a write-only sandbox, which confines writes but cannot mask credential reads or disable network access.".to_owned(),
             ),
-            LaunchBoundary::Refused { reason } => Some(format!(
+            LaunchBoundary::Refused { reason, .. } => Some(format!(
                 "Auto-review requires manual approval: local command launch is blocked by the current sandbox settings ({reason})."
             )),
             LaunchBoundary::Open => Some(

@@ -1593,7 +1593,9 @@ async fn windows_sandbox_probe_reports_backend_honestly_and_refuses_strict_when_
     } else {
         match live.sandbox_backend() {
             SandboxBackend::Available => {}
-            SandboxBackend::WriteOnly { reason } | SandboxBackend::Unavailable { reason } => {
+            SandboxBackend::WriteOnly { reason }
+            | SandboxBackend::Unavailable { reason }
+            | SandboxBackend::Failed { reason } => {
                 assert!(!reason.is_empty(), "non-full backend must explain why");
             }
         }

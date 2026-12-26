@@ -17664,6 +17664,112 @@ mod tests {
     }
 
     #[test]
+    fn permissions_panel_updates_backend_status_across_network_toggles_while_open() {
+        use crate::model::session::{ExecutionSnapshot, SandboxBackend};
+        use crate::ui::render::panel::strip_escapes;
+        use dim_agent_types::{PermissionPolicy, PermissionPreset};
+
+        let mut drawn = Drawn::new((112, 40), None, true);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        drawn.app.host = Box::new(Recorder(sent.clone()));
+        let render = |drawn: &mut Drawn| {
+            let frame = drawn.app.frame((112, 40));
+            frame
+                .overlay
+                .as_ref()
+                .map_or(&frame.live, |overlay| &overlay.rows)
+                .iter()
+                .map(|row| strip_escapes(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .replace('│', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        drawn.app.apply(Update::Permissions(Ok(PermissionPolicy {
+            preset: PermissionPreset::WorkspaceWrite,
+            ..Default::default()
+        })));
+        typed(&mut drawn.app, "/permissions");
+        drawn.key(KeyCode::Enter);
+        for _ in 0..4 {
+            drawn.key(KeyCode::Down);
+        }
+        drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
+            unavailable: Some("offline --unshare-net probe failed".into()),
+            write_only: None,
+            strict_workspace: Some(false),
+        })));
+        drawn.app.apply(Update::Isolation(Ok(ExecutionSnapshot {
+            revision: "r1".into(),
+            sandbox: true,
+            network: false,
+        })));
+        let initial = render(&mut drawn);
+        assert!(initial.contains("Network access Off"), "{initial}");
+        assert!(
+            initial.contains("offline --unshare-net probe failed"),
+            "{initial}"
+        );
+
+        drawn.key(KeyCode::Enter);
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::SaveIsolation {
+                expected_revision,
+                sandbox: true,
+                network: true,
+            }) if expected_revision == "r1"
+        ));
+        drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
+            unavailable: None,
+            write_only: None,
+            strict_workspace: Some(false),
+        })));
+        drawn.app.apply(Update::Isolation(Ok(ExecutionSnapshot {
+            revision: "r2".into(),
+            sandbox: true,
+            network: true,
+        })));
+        let online = render(&mut drawn);
+        assert!(online.contains("Network access On"), "{online}");
+        assert!(online.contains("can use the network."), "{online}");
+        assert!(
+            !online.contains("offline --unshare-net probe failed"),
+            "{online}"
+        );
+
+        drawn.key(KeyCode::Enter);
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::SaveIsolation {
+                expected_revision,
+                sandbox: true,
+                network: false,
+            }) if expected_revision == "r2"
+        ));
+        drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
+            unavailable: Some("offline --unshare-net probe failed".into()),
+            write_only: None,
+            strict_workspace: Some(false),
+        })));
+        drawn.app.apply(Update::Isolation(Ok(ExecutionSnapshot {
+            revision: "r3".into(),
+            sandbox: true,
+            network: false,
+        })));
+        let offline = render(&mut drawn);
+        assert!(offline.contains("Network access Off"), "{offline}");
+        assert!(
+            offline.contains("offline --unshare-net probe failed"),
+            "{offline}"
+        );
+        assert!(!offline.contains("have no network."), "{offline}");
+    }
+
+    #[test]
     fn a_server_without_auto_review_shows_it_unavailable() {
         use crate::ui::render::panel::strip_escapes;
 

@@ -267,10 +267,14 @@ impl HostPlatform {
             }
             commands.insert(task_id.to_owned(), record.clone());
         }
+        let had_temporary = prepared.temporary.is_some();
         let spawned = self.spawn_prepared_tree(prepared, stdin);
         let mut tree = match spawned {
             Ok(tree) => tree,
             Err(error) => {
+                if had_temporary {
+                    self.invalidate_bwrap_probe_cache();
+                }
                 let output = task.output_record().await;
                 record.finish(crate::host_platform::Terminal {
                     status: crate::host_platform::TaskStatus::Failed,
